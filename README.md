@@ -159,3 +159,7 @@ cargo build --release -p fjord-app
   ```powershell
   .\scripts\package-windows.ps1 -RegisterUrlScheme
   ```
+
+### Prebuilt Nightly Releases
+
+Automated rolling pre-releases for **macOS (Apple Silicon)** and **Windows (`x86_64`)** — complete with `SHA256SUMS.txt` and SLSA build provenance attestations — are published automatically on every green push to `main` under the [`nightly`](https://github.com/alexvikman/fjord/releases/tag/nightly) release.
