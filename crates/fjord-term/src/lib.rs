@@ -360,6 +360,23 @@ impl Terminal {
         *self.size.lock()
     }
 
+    /// Update the default terminal cursor shape (Block, Beam, or Underline).
+    pub fn set_cursor_shape(&self, shape: CursorShape) {
+        let mut term = self.term.lock();
+        let config = TermConfig {
+            scrolling_history: 10_000,
+            default_cursor_style: ansi::CursorStyle {
+                shape,
+                blinking: false,
+            },
+            ..TermConfig::default()
+        };
+        term.set_options(config);
+        drop(term);
+        self.bump_generation();
+        (self.on_event)(TerminalEvent::Wakeup);
+    }
+
     /// Scroll the viewport by `delta` lines (positive scrolls up into history, negative scrolls down).
     pub fn scroll_lines(&self, delta: i32) {
         if delta == 0 {

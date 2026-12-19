@@ -187,8 +187,26 @@ impl PortForwardRule {
 pub struct VaultSettings {
     pub font_size: f32,
     pub default_username: Option<String>,
+    #[serde(default = "default_ui_theme")]
+    pub ui_theme: String,
+    #[serde(default = "default_color_scheme")]
+    pub color_scheme: String,
+    #[serde(default = "default_cursor_style")]
+    pub cursor_style: String,
     #[serde(default)]
     pub updated_at: u64,
+}
+
+fn default_ui_theme() -> String {
+    "standard".to_string()
+}
+
+fn default_color_scheme() -> String {
+    "fjord-dark".to_string()
+}
+
+fn default_cursor_style() -> String {
+    "block".to_string()
 }
 
 impl Default for VaultSettings {
@@ -196,6 +214,9 @@ impl Default for VaultSettings {
         Self {
             font_size: 13.5,
             default_username: None,
+            ui_theme: default_ui_theme(),
+            color_scheme: default_color_scheme(),
+            cursor_style: default_cursor_style(),
             updated_at: 0,
         }
     }

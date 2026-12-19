@@ -18,12 +18,14 @@ Fjord is organized as a Cargo workspace:
 - **Native Rust SSH + 1Password SSH Agent**: Built-in `russh` client that speaks directly to 1Password's SSH agent on both macOS (`~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock`) and Windows (`\\.\pipe\openssh-ssh-agent`), triggering Touch ID / Windows Hello natively with no external bridge tools.
 - **Encrypted File-Per-Object Vault & Conflict-Free Sync**: Saved hosts, groups, snippets, port forwards, and preferences are end-to-end encrypted (`Argon2id` + `XChaCha20-Poly1305` with UUID-bound AEAD associated data). Each object lives in its own `.fjord` file with atomic writes and live file watching so you can sync seamlessly via Dropbox, iCloud Drive, OneDrive, Syncthing, or Git without conflicts. Optional unlock key storage uses macOS Keychain and Windows Credential Manager.
 - **Command Palette, SFTP, Snippets, Port Forwarding & SSH Config Import**: Press `Cmd+K` / `Ctrl+K` to jump to any saved host, snippet, or action; browse and download remote files over native SFTP; run encrypted snippets; manage live SSH port-forwarding tunnels; import hosts from `~/.ssh/config`; and use the right-click terminal context menu.
+- **First-Run Setup, Settings & Theme Engine**: Clean onboarding screen on first launch, full Settings view (`Cmd+,` / `Ctrl+,`), built-in application layout themes (`Standard`, `Compact`, `Paper`, `Relaxed`, `Minimal`, `Noctis`), 11 curated terminal color schemes (`Fjord Dark`, `Catppuccin Mocha/Latte`, `Gruvbox Dark`, `Nord`, `Tokyo Night`, `Dracula`, `One Dark`, `Solarized Dark`, `Noctis`, `Paper Light`), plus custom JSON color scheme support in `<config_dir>/Fjord/themes/`.
 
 ## Keyboard Shortcuts
 
 | Action | macOS | Windows |
 | --- | --- | --- |
 | Command Palette | `Cmd+K` | `Ctrl+K` |
+| Settings | `Cmd+,` | `Ctrl+,` |
 | New Local Tab | `Cmd+T` | `Ctrl+Shift+T` |
 | Quick Connect SSH | `Cmd+Shift+S` | `Ctrl+Shift+S` |
 | SFTP File Browser | `Cmd+Shift+F` | `Ctrl+Shift+F` |

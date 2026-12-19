@@ -12,7 +12,7 @@ pub mod store;
 
 use thiserror::Error;
 
-pub use config::{LocalAppConfig, default_vault_dir, expand_user_path};
+pub use config::{LocalAppConfig, custom_themes_dir, default_vault_dir, expand_user_path};
 pub use crypto::KdfParams;
 pub use model::{
     ForwardDirection, HostGroup, HostProfile, PortForwardRule, Snippet, VaultSettings,

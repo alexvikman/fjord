@@ -1629,6 +1629,8 @@ dependencies = [
  "fjord-vault",
  "gpui",
  "gpui_platform",
+ "serde",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
  "uuid",

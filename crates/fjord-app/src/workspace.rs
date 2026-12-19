@@ -1,12 +1,13 @@
-//! Top-level Fjord window workspace: integrated titlebar, tab strip, vault sidebar, active terminal, and modals.
+//! Top-level Fjord window workspace: first-run setup screen, integrated titlebar, tab strip,
+//! vault sidebar, active terminal, Settings view, and overlays.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use fjord_ssh::forward::PortForwardManager;
-use fjord_ssh::ssh::{SshAuth, SshConfig};
+use fjord_ssh::ssh::{HostKeyPolicy, SshAuth, SshConfig};
 use fjord_ssh::ssh_config::load_default_ssh_config;
-use fjord_vault::{HostGroup, HostProfile};
+use fjord_vault::{HostGroup, HostProfile, LocalAppConfig, VaultSettings, VaultStore};
 use gpui::{
     AnyElement, App, Context, Entity, SharedString, Subscription, Window, WindowControlArea, div,
     prelude::*, px,
@@ -15,27 +16,36 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::actions::{
-    CloseTab, ImportSshConfig, NewTab, NextTab, OpenCommandPalette, OpenSftp, OpenTools, PrevTab,
-    QuickConnect, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6,
-    SelectTab7, SelectTab8, SelectTab9, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
+    CloseTab, ImportSshConfig, NewTab, NextTab, OpenCommandPalette, OpenSettings, OpenSftp,
+    OpenTools, PrevTab, QuickConnect, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5,
+    SelectTab6, SelectTab7, SelectTab8, SelectTab9, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::command_palette::{CommandPalette, PaletteCommand, PaletteEvent};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
+use crate::settings_modal::{SettingsEvent, SettingsModal};
+use crate::setup_screen::{SetupEvent, SetupScreen};
 use crate::sftp_modal::{SftpModal, SftpModalEvent};
 use crate::sidebar::{SidebarEvent, VaultSidebar};
 use crate::terminal_view::{SessionKind, TerminalView, TerminalViewEvent};
-use crate::theme::{Theme, resolve_mono_font_family, resolve_ui_font_family};
+use crate::theme::{
+    ColorScheme, Theme, available_mono_fonts, load_all_color_schemes, resolve_mono_font_family,
+    resolve_ui_font_family,
+};
 use crate::tools_modal::{ToolsModal, ToolsModalEvent};
 
 const DEFAULT_FONT_SIZE: f32 = 13.5;
 const MIN_FONT_SIZE: f32 = 9.0;
 const MAX_FONT_SIZE: f32 = 28.0;
-const TITLEBAR_HEIGHT: f32 = 38.0;
 
 struct Tab {
     id: Uuid,
     view: Entity<TerminalView>,
     _subscription: Subscription,
+}
+
+struct ActiveSetup {
+    view: Entity<SetupScreen>,
+    _sub: Subscription,
 }
 
 enum ActiveOverlay {
@@ -55,10 +65,16 @@ enum ActiveOverlay {
         view: Entity<ToolsModal>,
         _sub: Subscription,
     },
+    Settings {
+        view: Entity<SettingsModal>,
+        _sub: Subscription,
+    },
 }
 
-/// Main window view hosting the tab bar, collapsible vault sidebar, active terminal, and overlays.
+/// Main window view hosting the first-run setup screen, tab bar, vault sidebar, terminals, and modals.
 pub struct Workspace {
+    config: LocalAppConfig,
+    schemes: Vec<ColorScheme>,
     theme: Theme,
     mono_font_family: SharedString,
     ui_font_family: SharedString,
@@ -69,18 +85,27 @@ pub struct Workspace {
     _sidebar_subscription: Subscription,
     sidebar_open: bool,
     forwards: Arc<PortForwardManager>,
+    setup_screen: Option<ActiveSetup>,
     overlay: Option<ActiveOverlay>,
 }
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let theme = Theme::default();
-        let mono_font_family: SharedString = resolve_mono_font_family(window).into();
+        let config = LocalAppConfig::load();
+        let schemes = load_all_color_schemes();
+        let theme = Theme::compose(&config.ui_theme, &config.color_scheme, &schemes);
+        let mono_font_family: SharedString =
+            resolve_mono_font_family(window, config.font_family.as_deref()).into();
         let ui_font_family: SharedString = resolve_ui_font_family().into();
+        let font_size = config.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+
+        let needs_setup = !config.onboarding_completed && !VaultStore::open(&config.vault_dir).exists();
 
         let sidebar_theme = theme.clone();
         let sidebar_font = ui_font_family.clone();
         let sidebar = cx.new(|cx| VaultSidebar::new(sidebar_theme, sidebar_font, cx));
+        let sidebar_unlocked = sidebar.read(cx).is_unlocked();
+
         let sidebar_subscription = cx.subscribe_in(
             &sidebar,
             window,
@@ -102,21 +127,113 @@ impl Workspace {
         );
 
         let mut workspace = Self {
+            config,
+            schemes,
             theme,
             mono_font_family,
             ui_font_family,
-            font_size: DEFAULT_FONT_SIZE,
+            font_size,
             tabs: Vec::new(),
             active_tab: 0,
             sidebar,
             _sidebar_subscription: sidebar_subscription,
-            sidebar_open: true,
+            sidebar_open: sidebar_unlocked,
             forwards: Arc::new(PortForwardManager::new()),
+            setup_screen: None,
             overlay: None,
         };
 
-        workspace.add_local_tab(window, cx);
+        if needs_setup {
+            workspace.show_setup_screen(window, cx);
+        } else {
+            workspace.add_local_tab(window, cx);
+        }
+
         workspace
+    }
+
+    fn show_setup_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = None;
+        let cfg = self.config.clone();
+        let schemes = self.schemes.clone();
+        let ui_font = self.ui_font_family.clone();
+        let view = cx.new(|cx| SetupScreen::new(cfg, schemes, ui_font, window, cx));
+        let sub = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &SetupEvent, window, cx| match event {
+                SetupEvent::ThemeChanged {
+                    ui_theme_id,
+                    color_scheme_id,
+                } => {
+                    this.config.ui_theme = ui_theme_id.clone();
+                    this.config.color_scheme = color_scheme_id.clone();
+                    this.apply_config_live(window, cx);
+                }
+                SetupEvent::Complete {
+                    config,
+                    vault_unlocked,
+                } => {
+                    this.config = config.clone();
+                    this.setup_screen = None;
+                    this.apply_config_live(window, cx);
+                    this.sidebar.update(cx, |sb, cx| {
+                        sb.reload_from_config(config.clone(), cx);
+                    });
+                    this.sidebar_open = *vault_unlocked && this.sidebar.read(cx).is_unlocked();
+                    if this.tabs.is_empty() {
+                        this.add_local_tab(window, cx);
+                    } else {
+                        this.focus_active_terminal(window, cx);
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        self.setup_screen = Some(ActiveSetup { view, _sub: sub });
+        window.set_window_title("Welcome — Fjord");
+        cx.notify();
+    }
+
+    fn apply_config_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme = Theme::compose(
+            &self.config.ui_theme,
+            &self.config.color_scheme,
+            &self.schemes,
+        );
+        self.font_size = self.config.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        self.mono_font_family =
+            resolve_mono_font_family(window, self.config.font_family.as_deref()).into();
+
+        let new_theme = self.theme.clone();
+        let new_font = self.mono_font_family.clone();
+        let new_size = self.font_size;
+        let cursor_style = self.config.cursor_style.clone();
+
+        self.sidebar.update(cx, |sb, cx| {
+            sb.set_theme(new_theme.clone(), cx);
+            sb.save_vault_settings(
+                VaultSettings {
+                    font_size: new_size,
+                    default_username: self.config.default_ssh_user.clone(),
+                    ui_theme: self.config.ui_theme.clone(),
+                    color_scheme: self.config.color_scheme.clone(),
+                    cursor_style: cursor_style.clone(),
+                    updated_at: 0,
+                },
+                cx,
+            );
+        });
+
+        for tab in &self.tabs {
+            tab.view.update(cx, |view, cx| {
+                view.set_theme(new_theme.clone(), cx);
+                view.set_font_family(&new_font, cx);
+                view.set_font_size(new_size, cx);
+                view.set_cursor_style(&cursor_style, cx);
+            });
+        }
+        cx.notify();
     }
 
     fn focus_active_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -149,28 +266,41 @@ impl Workspace {
         let font_family = self.mono_font_family.clone();
         let font_size = self.font_size;
         let theme = self.theme.clone();
+        let cursor_style = self.config.cursor_style.clone();
 
         let created = cx.new(|cx| {
-            TerminalView::spawn_local(font_family, font_size, theme, cx).unwrap_or_else(|err| {
-                error!("failed to spawn local PTY terminal: {err}");
-                panic!("failed to spawn local PTY terminal: {err}");
-            })
+            let mut view = TerminalView::spawn_local(font_family, font_size, theme, cx)
+                .unwrap_or_else(|err| {
+                    error!("failed to spawn local PTY terminal: {err}");
+                    panic!("failed to spawn local PTY terminal: {err}");
+                });
+            if cursor_style != "block" {
+                view.set_cursor_style(&cursor_style, cx);
+            }
+            view
         });
         self.register_tab(created, window, cx);
     }
 
-    fn add_ssh_tab(&mut self, config: SshConfig, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_ssh_tab(&mut self, mut config: SshConfig, window: &mut Window, cx: &mut Context<Self>) {
+        if self.config.host_key_policy == "strict" {
+            config.host_key_policy = HostKeyPolicy::Strict;
+        }
         let font_family = self.mono_font_family.clone();
         let font_size = self.font_size;
         let theme = self.theme.clone();
+        let cursor_style = self.config.cursor_style.clone();
 
         let created = cx.new(|cx| {
-            TerminalView::spawn_ssh(config, font_family, font_size, theme, cx).unwrap_or_else(
-                |err| {
+            let mut view = TerminalView::spawn_ssh(config, font_family, font_size, theme, cx)
+                .unwrap_or_else(|err| {
                     error!("failed to spawn SSH terminal: {err}");
                     panic!("failed to spawn SSH terminal: {err}");
-                },
-            )
+                });
+            if cursor_style != "block" {
+                view.set_cursor_style(&cursor_style, cx);
+            }
+            view
         });
         self.register_tab(created, window, cx);
     }
@@ -214,6 +344,9 @@ impl Workspace {
     }
 
     fn open_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
         let theme = self.theme.clone();
         let ui_font = self.ui_font_family.clone();
         let modal = cx.new(|cx| QuickConnectModal::new(theme, ui_font, window, cx));
@@ -239,6 +372,9 @@ impl Workspace {
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
         let theme = self.theme.clone();
         let ui_font = self.ui_font_family.clone();
         let has_ssh = self.active_ssh_config(cx).is_some();
@@ -269,7 +405,71 @@ impl Workspace {
         cx.notify();
     }
 
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        let config = self.config.clone();
+        let schemes = self.schemes.clone();
+        let mono_fonts = available_mono_fonts(window);
+        let vault_unlocked = self.sidebar.read(cx).is_unlocked();
+        let ui_font = self.ui_font_family.clone();
+
+        let modal = cx.new(|cx| {
+            SettingsModal::new(
+                config,
+                schemes,
+                mono_fonts,
+                vault_unlocked,
+                ui_font,
+                window,
+                cx,
+            )
+        });
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _, event: &SettingsEvent, window, cx| match event {
+                SettingsEvent::Save {
+                    config,
+                    sync_folder_changed,
+                } => {
+                    this.config = config.clone();
+                    this.overlay = None;
+                    this.apply_config_live(window, cx);
+                    if *sync_folder_changed {
+                        let cfg = this.config.clone();
+                        this.sidebar.update(cx, |sb, cx| {
+                            sb.reload_from_config(cfg, cx);
+                        });
+                    }
+                    this.focus_active_terminal(window, cx);
+                    cx.notify();
+                }
+                SettingsEvent::SchemesReloaded(new_schemes) => {
+                    this.schemes = new_schemes.clone();
+                    cx.notify();
+                }
+                SettingsEvent::ImportSshConfig => {
+                    this.import_ssh_config(window, cx);
+                }
+                SettingsEvent::OpenSetupScreen => {
+                    this.show_setup_screen(window, cx);
+                }
+                SettingsEvent::Close => this.close_overlay(window, cx),
+            },
+        );
+        self.overlay = Some(ActiveOverlay::Settings {
+            view: modal,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
     fn open_sftp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
         let Some(ssh_cfg) = self.active_ssh_config(cx) else {
             return;
         };
@@ -291,6 +491,9 @@ impl Workspace {
     }
 
     fn open_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
         if !self.sidebar.read(cx).is_unlocked() {
             self.sidebar_open = true;
             cx.notify();
@@ -371,7 +574,14 @@ impl Workspace {
                 .snapshot()
                 .hosts
                 .iter()
-                .map(|h| format!("{}:{}:{}", h.hostname.to_lowercase(), h.port, h.name.to_lowercase()))
+                .map(|h| {
+                    format!(
+                        "{}:{}:{}",
+                        h.hostname.to_lowercase(),
+                        h.port,
+                        h.name.to_lowercase()
+                    )
+                })
                 .collect();
 
             let group_id = if let Some(existing) = sb
@@ -410,7 +620,10 @@ impl Workspace {
                     imported += 1;
                 }
             }
-            info!(imported, "imported hosts from ~/.ssh/config into encrypted vault");
+            info!(
+                imported,
+                "imported hosts from ~/.ssh/config into encrypted vault"
+            );
         });
         self.sidebar_open = true;
         cx.notify();
@@ -425,6 +638,7 @@ impl Workspace {
         match cmd {
             PaletteCommand::NewLocalTab => self.add_local_tab(window, cx),
             PaletteCommand::QuickConnectSsh => self.open_quick_connect(window, cx),
+            PaletteCommand::OpenSettings => self.open_settings(window, cx),
             PaletteCommand::OpenSftp => self.open_sftp(window, cx),
             PaletteCommand::OpenSnippetsAndForwards => self.open_tools(window, cx),
             PaletteCommand::ImportSshConfig => self.import_ssh_config(window, cx),
@@ -499,6 +713,8 @@ impl Workspace {
             return;
         }
         self.font_size = clamped;
+        self.config.font_size = clamped;
+        let _ = self.config.save();
         for tab in &self.tabs {
             tab.view.update(cx, |view, cx| {
                 view.set_font_size(clamped, cx);
@@ -526,6 +742,7 @@ impl Workspace {
             .username
             .clone()
             .filter(|u| !u.is_empty())
+            .or_else(|| self.config.default_ssh_user.clone())
             .unwrap_or_else(|| {
                 std::env::var("USER")
                     .or_else(|_| std::env::var("USERNAME"))
@@ -536,7 +753,11 @@ impl Workspace {
             port: profile.port,
             username,
             auth: SshAuth::Agent,
-            host_key_policy: Default::default(),
+            host_key_policy: if self.config.host_key_policy == "strict" {
+                HostKeyPolicy::Strict
+            } else {
+                HostKeyPolicy::TrustOnFirstUse
+            },
             term: "xterm-256color".to_string(),
             size: Default::default(),
         };
@@ -544,10 +765,15 @@ impl Workspace {
     }
 
     fn on_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_local_tab(window, cx);
+        if self.setup_screen.is_none() {
+            self.add_local_tab(window, cx);
+        }
     }
 
     fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
         self.sidebar_open = !self.sidebar_open;
         if !self.sidebar_open {
             self.focus_active_terminal(window, cx);
@@ -573,6 +799,14 @@ impl Workspace {
             self.close_overlay(window, cx);
         } else {
             self.open_command_palette(window, cx);
+        }
+    }
+
+    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.overlay, Some(ActiveOverlay::Settings { .. })) {
+            self.close_overlay(window, cx);
+        } else {
+            self.open_settings(window, cx);
         }
     }
 
@@ -602,7 +836,9 @@ impl Workspace {
     }
 
     fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_tab_at(self.active_tab, window, cx);
+        if self.setup_screen.is_none() {
+            self.close_tab_at(self.active_tab, window, cx);
+        }
     }
 
     fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -635,13 +871,89 @@ impl Workspace {
         self.update_font_size(DEFAULT_FONT_SIZE, cx);
     }
 
+    fn render_setup_titlebar(&self) -> impl IntoElement {
+        let theme = self.theme.clone();
+        let bar = div()
+            .id("setup-titlebar")
+            .window_control_area(WindowControlArea::Drag)
+            .flex()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .h(px(36.0))
+            .bg(theme.chrome_bg)
+            .font_family(self.ui_font_family.clone())
+            .child(div().w(px(78.0)))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child("Fjord Setup"),
+            )
+            .child(div().w(px(78.0)));
+
+        #[cfg(target_os = "windows")]
+        let bar = bar.child(self.render_windows_controls());
+
+        bar
+    }
+
+    #[cfg(target_os = "windows")]
+    fn render_windows_controls(&self) -> impl IntoElement {
+        let theme = self.theme.clone();
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .h_full()
+            .child(
+                div()
+                    .id("win-min")
+                    .window_control_area(WindowControlArea::Min)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(44.0))
+                    .h_full()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_secondary)
+                    .hover(|h| h.bg(theme.button_hover_bg).text_color(theme.text_primary))
+                    .child("—"),
+            )
+            .child(
+                div()
+                    .id("win-max")
+                    .window_control_area(WindowControlArea::Max)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(44.0))
+                    .h_full()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_secondary)
+                    .hover(|h| h.bg(theme.button_hover_bg).text_color(theme.text_primary))
+                    .child("□"),
+            )
+            .child(
+                div()
+                    .id("win-close")
+                    .window_control_area(WindowControlArea::Close)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(44.0))
+                    .h_full()
+                    .text_size(px(14.0))
+                    .text_color(theme.text_secondary)
+                    .hover(|h| h.bg(gpui::rgb(0xc42b1c)).text_color(gpui::white()))
+                    .child("×"),
+            )
+    }
+
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
         let active_idx = self.active_tab;
-        let show_zoom_badge = (self.font_size - DEFAULT_FONT_SIZE).abs() > 0.1;
-        let zoom_percent = ((self.font_size / DEFAULT_FONT_SIZE) * 100.0).round() as u32;
-        let has_active_ssh = self.active_ssh_config(cx).is_some();
-        let active_tunnels = self.forwards.active_summaries().len();
+        let minimal_tabs = theme.minimal_tabs;
 
         let tab_items: Vec<_> = self
             .tabs
@@ -671,18 +983,22 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .h(px(30.0))
+                    .h(px(tab_theme.tab_height))
                     .min_w(px(110.0))
                     .max_w(px(220.0))
                     .px(px(11.0))
-                    .rounded_t(px(7.0))
+                    .when(!minimal_tabs, |s| s.rounded_t(px(7.0)))
                     .cursor_pointer()
-                    .when(is_active, |s| {
+                    .when(is_active && !minimal_tabs, |s| {
                         s.bg(tab_theme.tab_active_bg)
                             .border_t_1()
                             .border_l_1()
                             .border_r_1()
                             .border_color(tab_theme.tab_border)
+                            .text_color(tab_theme.text_primary)
+                    })
+                    .when(is_active && minimal_tabs, |s| {
+                        s.bg(tab_theme.tab_active_bg)
                             .text_color(tab_theme.text_primary)
                     })
                     .when(!is_active, |s| {
@@ -692,7 +1008,7 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(idx, window, cx);
                     }))
-                    .when(is_active, |s| {
+                    .when(is_active && !minimal_tabs, |s| {
                         s.child(
                             div()
                                 .absolute()
@@ -701,6 +1017,17 @@ impl Workspace {
                                 .right(px(10.0))
                                 .h(px(2.0))
                                 .rounded_b(px(2.0))
+                                .bg(tab_theme.accent),
+                        )
+                    })
+                    .when(is_active && minimal_tabs, |s| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .bottom(px(0.0))
+                                .left(px(0.0))
+                                .right(px(0.0))
+                                .h(px(2.0))
                                 .bg(tab_theme.accent),
                         )
                     })
@@ -752,7 +1079,7 @@ impl Workspace {
             .flex()
             .items_end()
             .w_full()
-            .h(px(TITLEBAR_HEIGHT))
+            .h(px(theme.titlebar_height))
             .bg(theme.chrome_bg)
             .border_b_1()
             .border_color(theme.chrome_border)
@@ -780,11 +1107,11 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .ml(px(6.0))
-                    .mb(px(5.0))
-                    .w(px(26.0))
-                    .h(px(26.0))
+                    .mb(px(3.0))
+                    .w(px(24.0))
+                    .h(px(24.0))
                     .rounded(px(6.0))
-                    .text_size(px(16.0))
+                    .text_size(px(15.0))
                     .text_color(theme.text_secondary)
                     .cursor_pointer()
                     .hover(|h| {
@@ -796,213 +1123,10 @@ impl Workspace {
                     }))
                     .child("+"),
             )
-            .child(div().flex_1().h_full())
-            // Right utility bar
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .h_full()
-                    .pr(px(10.0))
-                    .when(show_zoom_badge, |s| {
-                        s.child(
-                            div()
-                                .id("zoom-reset-badge")
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(theme.tab_hover_bg)
-                                .text_size(px(11.0))
-                                .text_color(theme.text_secondary)
-                                .cursor_pointer()
-                                .hover(|h| {
-                                    h.bg(theme.button_hover_bg)
-                                        .text_color(theme.text_primary)
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.update_font_size(DEFAULT_FONT_SIZE, cx);
-                                }))
-                                .child(format!("{zoom_percent}%")),
-                        )
-                    })
-                    .when(has_active_ssh, |s| {
-                        s.child(
-                            div()
-                                .id("open-sftp-btn")
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(5.0))
-                                .bg(theme.tab_hover_bg)
-                                .border_1()
-                                .border_color(theme.tab_border)
-                                .text_size(px(11.0))
-                                .text_color(theme.text_secondary)
-                                .cursor_pointer()
-                                .hover(|h| {
-                                    h.bg(theme.button_hover_bg)
-                                        .text_color(theme.text_primary)
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_sftp(window, cx);
-                                }))
-                                .child("SFTP"),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("open-tools-btn")
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(theme.tab_hover_bg)
-                            .border_1()
-                            .border_color(theme.tab_border)
-                            .text_size(px(11.0))
-                            .text_color(theme.text_secondary)
-                            .cursor_pointer()
-                            .hover(|h| {
-                                h.bg(theme.button_hover_bg)
-                                    .text_color(theme.text_primary)
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_tools(window, cx);
-                            }))
-                            .when(active_tunnels > 0, |el| {
-                                el.child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .bg(theme.status_active),
-                                )
-                            })
-                            .child(if active_tunnels > 0 {
-                                format!("Tools ({active_tunnels})")
-                            } else {
-                                "Tools".to_string()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("toggle-sidebar-btn")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(if self.sidebar_open {
-                                theme.button_hover_bg
-                            } else {
-                                theme.tab_hover_bg
-                            })
-                            .border_1()
-                            .border_color(theme.tab_border)
-                            .text_size(px(11.0))
-                            .text_color(if self.sidebar_open {
-                                theme.text_primary
-                            } else {
-                                theme.text_secondary
-                            })
-                            .cursor_pointer()
-                            .hover(|h| {
-                                h.bg(theme.button_hover_bg)
-                                    .text_color(theme.text_primary)
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.sidebar_open = !this.sidebar_open;
-                                if !this.sidebar_open {
-                                    this.focus_active_terminal(window, cx);
-                                }
-                                cx.notify();
-                            }))
-                            .child("Hosts"),
-                    )
-                    .child(
-                        div()
-                            .id("quick-connect-ssh-btn")
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .px(px(9.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(theme.tab_hover_bg)
-                            .border_1()
-                            .border_color(theme.tab_border)
-                            .text_size(px(11.0))
-                            .text_color(theme.text_secondary)
-                            .cursor_pointer()
-                            .hover(|h| {
-                                h.bg(theme.button_hover_bg)
-                                    .text_color(theme.text_primary)
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_quick_connect(window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .bg(theme.accent),
-                            )
-                            .child("SSH"),
-                    ),
-            );
+            .child(div().flex_1().h_full());
 
         #[cfg(target_os = "windows")]
-        let titlebar = titlebar.child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .h_full()
-                .child(
-                    div()
-                        .id("win-min")
-                        .window_control_area(WindowControlArea::Min)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(44.0))
-                        .h_full()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_secondary)
-                        .hover(|h| h.bg(theme.button_hover_bg).text_color(theme.text_primary))
-                        .child("—"),
-                )
-                .child(
-                    div()
-                        .id("win-max")
-                        .window_control_area(WindowControlArea::Max)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(44.0))
-                        .h_full()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_secondary)
-                        .hover(|h| h.bg(theme.button_hover_bg).text_color(theme.text_primary))
-                        .child("□"),
-                )
-                .child(
-                    div()
-                        .id("win-close")
-                        .window_control_area(WindowControlArea::Close)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(44.0))
-                        .h_full()
-                        .text_size(px(14.0))
-                        .text_color(theme.text_secondary)
-                        .hover(|h| h.bg(gpui::rgb(0xc42b1c)).text_color(gpui::white()))
-                        .child("×"),
-                ),
-        );
+        let titlebar = titlebar.child(self.render_windows_controls());
 
         titlebar
     }
@@ -1015,6 +1139,7 @@ impl Workspace {
             }
             Some(ActiveOverlay::Sftp { view, .. }) => Some(view.clone().into_any_element()),
             Some(ActiveOverlay::Tools { view, .. }) => Some(view.clone().into_any_element()),
+            Some(ActiveOverlay::Settings { view, .. }) => Some(view.clone().into_any_element()),
             None => None,
         }
     }
@@ -1022,6 +1147,17 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(setup) = &self.setup_screen {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(self.theme.chrome_bg)
+                .child(self.render_setup_titlebar())
+                .child(div().flex_1().w_full().overflow_hidden().child(setup.view.clone()))
+                .into_any_element();
+        }
+
         let active_view = self.tabs.get(self.active_tab).map(|tab| tab.view.clone());
         let overlay = self.render_overlay();
 
@@ -1034,6 +1170,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_quick_connect))
             .on_action(cx.listener(Self::on_open_palette))
+            .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_sftp))
             .on_action(cx.listener(Self::on_open_tools))
             .on_action(cx.listener(Self::on_import_ssh_config))
@@ -1075,5 +1212,6 @@ impl Render for Workspace {
                     ),
             )
             .when_some(overlay, |root, ov| root.child(ov))
+            .into_any_element()
     }
 }

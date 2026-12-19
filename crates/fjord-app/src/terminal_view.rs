@@ -23,8 +23,6 @@ use uuid::Uuid;
 use crate::actions::{ClearTerminal, Copy, Paste, ScrollPageDown, ScrollPageUp, ScrollToBottom};
 use crate::theme::{Theme, rgb_to_hsla};
 
-const TERMINAL_PAD_X: f32 = 12.0;
-const TERMINAL_PAD_Y: f32 = 10.0;
 const LINE_HEIGHT_RATIO: f32 = 1.38;
 
 /// Events emitted by `TerminalView` up to the `Workspace`.
@@ -217,6 +215,9 @@ impl TerminalView {
             make_font(&font_family, true, true),
         ];
 
+        let pad_x = theme.terminal_pad_x;
+        let pad_y = theme.terminal_pad_y;
+
         Ok(Self {
             id: Uuid::new_v4(),
             kind,
@@ -232,7 +233,7 @@ impl TerminalView {
             cached_frame: None,
             cell_width: px(font_size * 0.6),
             line_height: px((font_size * LINE_HEIGHT_RATIO).ceil()),
-            grid_origin: point(px(TERMINAL_PAD_X), px(TERMINAL_PAD_Y)),
+            grid_origin: point(px(pad_x), px(pad_y)),
             view_origin: point(px(0.0), px(0.0)),
             context_menu: None,
             is_selecting: false,
@@ -265,6 +266,35 @@ impl TerminalView {
     pub fn set_font_size(&mut self, font_size: f32, cx: &mut Context<Self>) {
         self.font_size = font_size;
         self.cached_metrics = None;
+        self.cached_frame = None;
+        cx.notify();
+    }
+
+    pub fn set_font_family(&mut self, font_family: &SharedString, cx: &mut Context<Self>) {
+        self.cached_fonts = [
+            make_font(font_family, false, false),
+            make_font(font_family, true, false),
+            make_font(font_family, false, true),
+            make_font(font_family, true, true),
+        ];
+        self.cached_metrics = None;
+        self.cached_frame = None;
+        cx.notify();
+    }
+
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.cached_frame = None;
+        cx.notify();
+    }
+
+    pub fn set_cursor_style(&mut self, style: &str, cx: &mut Context<Self>) {
+        let shape = match style {
+            "beam" => TermCursorShape::Beam,
+            "underline" => TermCursorShape::Underline,
+            _ => TermCursorShape::Block,
+        };
+        self.terminal.set_cursor_shape(shape);
         self.cached_frame = None;
         cx.notify();
     }
@@ -716,7 +746,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let (font_size_f32, cached_metrics, fonts, palette_fg, focused) = {
+        let (font_size_f32, cached_metrics, fonts, palette_fg, pad_x, pad_y, focused) = {
             let view = self.view.read(cx);
             let focused = view.focus_handle.is_focused(window);
             (
@@ -724,6 +754,8 @@ impl Element for TerminalElement {
                 view.cached_metrics,
                 view.cached_fonts.clone(),
                 view.theme.terminal_palette.foreground,
+                view.theme.terminal_pad_x,
+                view.theme.terminal_pad_y,
                 focused,
             )
         };
@@ -752,12 +784,9 @@ impl Element for TerminalElement {
             }
         };
 
-        let origin = point(
-            bounds.origin.x + px(TERMINAL_PAD_X),
-            bounds.origin.y + px(TERMINAL_PAD_Y),
-        );
-        let inner_w = (f32::from(bounds.size.width) - TERMINAL_PAD_X * 2.0).max(0.0);
-        let inner_h = (f32::from(bounds.size.height) - TERMINAL_PAD_Y * 2.0).max(0.0);
+        let origin = point(bounds.origin.x + px(pad_x), bounds.origin.y + px(pad_y));
+        let inner_w = (f32::from(bounds.size.width) - pad_x * 2.0).max(0.0);
+        let inner_h = (f32::from(bounds.size.height) - pad_y * 2.0).max(0.0);
 
         let cols = ((inner_w / f32::from(cell_width)).floor() as u16).max(2);
         let rows = ((inner_h / f32::from(line_height)).floor() as u16).max(1);

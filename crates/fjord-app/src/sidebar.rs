@@ -10,7 +10,7 @@ use fjord_vault::{
 };
 use gpui::{
     AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    SharedString, Task, Window, div, prelude::*, px,
+    PathPromptOptions, SharedString, Task, Window, div, prelude::*, px,
 };
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -54,6 +54,7 @@ pub struct VaultSidebar {
     store: VaultStore,
     _watcher: Option<VaultWatcher>,
     _watch_task: Option<Task<()>>,
+    _browse_task: Option<Task<()>>,
 
     mode: SidebarMode,
     active_input: ActiveInput,
@@ -108,6 +109,7 @@ impl VaultSidebar {
             store,
             _watcher: None,
             _watch_task: None,
+            _browse_task: None,
             mode: SidebarMode::Browse,
             active_input: ActiveInput::None,
             collapsed_groups: HashSet::new(),
@@ -131,6 +133,41 @@ impl VaultSidebar {
 
     pub fn is_unlocked(&self) -> bool {
         self.store.is_unlocked()
+    }
+
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        cx.notify();
+    }
+
+    pub fn reload_from_config(&mut self, config: LocalAppConfig, cx: &mut Context<Self>) {
+        self._watcher = None;
+        self._watch_task = None;
+        self.sync_path_buf = config.vault_dir.to_string_lossy().into_owned();
+        self.store = VaultStore::open(&config.vault_dir);
+        if config.remember_in_keychain && self.store.exists() {
+            let _ = self.store.try_unlock_from_keychain();
+        }
+        if self.store.is_unlocked() {
+            self.start_watcher(cx);
+        }
+        self.config = config;
+        self.mode = SidebarMode::Browse;
+        self.active_input = ActiveInput::None;
+        self.error_message = None;
+        cx.emit(SidebarEvent::VaultChanged);
+        cx.notify();
+    }
+
+    pub fn save_vault_settings(
+        &mut self,
+        settings: fjord_vault::VaultSettings,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.is_unlocked() {
+            let _ = self.store.save_settings(settings);
+            cx.notify();
+        }
     }
 
     pub fn snapshot(&self) -> &VaultSnapshot {
@@ -338,6 +375,31 @@ impl VaultSidebar {
                 cx.notify();
             }
         }
+    }
+
+    fn browse_sync_folder(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Vault Sync Folder".into()),
+        });
+
+        let task = cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(chosen) = paths.into_iter().next()
+            {
+                cx.update(|cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.sync_path_buf = chosen.to_string_lossy().into_owned();
+                            this.submit_sync_folder(cx);
+                        });
+                    }
+                });
+            }
+        });
+        self._browse_task = Some(task);
     }
 
     fn submit_sync_folder(&mut self, cx: &mut Context<Self>) {
@@ -672,30 +734,64 @@ impl VaultSidebar {
                     ))
                     .child(
                         div()
-                            .id("vault-locked-sync-apply")
                             .flex()
-                            .items_center()
-                            .justify_center()
-                            .h(px(26.0))
-                            .rounded(px(5.0))
-                            .bg(theme.tab_hover_bg)
-                            .border_1()
-                            .border_color(theme.tab_border)
-                            .text_size(px(11.5))
-                            .text_color(theme.text_secondary)
-                            .cursor_pointer()
-                            .hover(|h| {
-                                h.bg(theme.button_hover_bg)
-                                    .text_color(theme.text_primary)
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.submit_sync_folder(cx);
-                                    cx.stop_propagation();
-                                }),
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("vault-locked-sync-browse")
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(26.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.tab_hover_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|h| {
+                                        h.bg(theme.button_hover_bg)
+                                            .text_color(theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.browse_sync_folder(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Browse…"),
                             )
-                            .child("Use Folder"),
+                            .child(
+                                div()
+                                    .id("vault-locked-sync-apply")
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(26.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.tab_hover_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|h| {
+                                        h.bg(theme.button_hover_bg)
+                                            .text_color(theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.submit_sync_folder(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Use Folder"),
+                            ),
                     ),
             )
     }
@@ -1213,24 +1309,58 @@ impl VaultSidebar {
                         })
                         .child(
                             div()
-                                .id("apply-sync-folder-btn")
                                 .flex()
-                                .items_center()
-                                .justify_center()
-                                .h(px(26.0))
-                                .rounded(px(5.0))
-                                .bg(theme.accent)
-                                .text_size(px(11.5))
-                                .text_color(gpui::rgb(0x0f1218))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.submit_sync_folder(cx);
-                                        cx.stop_propagation();
-                                    }),
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("browse-sync-folder-btn")
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(26.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.chrome_bg)
+                                        .border_1()
+                                        .border_color(theme.tab_border)
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_secondary)
+                                        .cursor_pointer()
+                                        .hover(|h| {
+                                            h.bg(theme.button_hover_bg)
+                                                .text_color(theme.text_primary)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.browse_sync_folder(cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Browse…"),
                                 )
-                                .child("Switch Sync Folder"),
+                                .child(
+                                    div()
+                                        .id("apply-sync-folder-btn")
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(26.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.accent)
+                                        .text_size(px(11.5))
+                                        .text_color(gpui::rgb(0x0f1218))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.submit_sync_folder(cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Switch"),
+                                ),
                         ),
                 )
             })

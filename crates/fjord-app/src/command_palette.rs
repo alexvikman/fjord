@@ -13,6 +13,7 @@ use crate::theme::Theme;
 pub enum PaletteCommand {
     NewLocalTab,
     QuickConnectSsh,
+    OpenSettings,
     OpenSftp,
     OpenSnippetsAndForwards,
     ImportSshConfig,
@@ -117,6 +118,12 @@ impl CommandPalette {
             }
         }
 
+        entries.push(PaletteEntry::new(
+            "ACTION",
+            "Open Settings",
+            "Configure themes, color schemes, fonts, vault sync, and SSH",
+            PaletteCommand::OpenSettings,
+        ));
         entries.push(PaletteEntry::new(
             "ACTION",
             "Quick Connect SSH",

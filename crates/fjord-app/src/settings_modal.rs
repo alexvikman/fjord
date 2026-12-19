@@ -1,0 +1,1511 @@
+//! Settings view overlay with Appearance (Window Theme & Terminal Color Scheme), Terminal,
+//! Vault & Sync, and SSH sections. Edits stay in a draft until the user clicks Save.
+
+use std::path::PathBuf;
+
+use fjord_ssh::agent::{AgentStatus, detect_agent_status};
+use fjord_vault::{LocalAppConfig, custom_themes_dir, expand_user_path};
+use gpui::{
+    AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    PathPromptOptions, ScrollHandle, SharedString, Task, Window, div, prelude::*, px, rgb,
+};
+
+use crate::theme::{ColorScheme, Theme, UI_THEMES, load_all_color_schemes};
+
+/// Events emitted by `SettingsModal` up to `Workspace`.
+#[derive(Debug, Clone)]
+pub enum SettingsEvent {
+    /// User clicked Save: persist and apply the updated configuration.
+    Save {
+        config: LocalAppConfig,
+        sync_folder_changed: bool,
+    },
+    SchemesReloaded(Vec<ColorScheme>),
+    ImportSshConfig,
+    OpenSetupScreen,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    Appearance,
+    Terminal,
+    Vault,
+    Ssh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveField {
+    None,
+    SyncFolder,
+    DefaultSshUser,
+}
+
+/// Interactive two-pane Settings view with explicit Save/Cancel and scrollable body.
+pub struct SettingsModal {
+    theme: Theme,
+    ui_font_family: SharedString,
+    focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
+    needs_initial_focus: bool,
+
+    section: SettingsSection,
+    active_field: ActiveField,
+    initial_vault_dir: PathBuf,
+    draft: LocalAppConfig,
+    dirty: bool,
+    schemes: Vec<ColorScheme>,
+    mono_fonts: Vec<String>,
+    agent_status: AgentStatus,
+    vault_unlocked: bool,
+
+    sync_path_buf: String,
+    default_user_buf: String,
+    status_note: Option<String>,
+    _browse_task: Option<Task<()>>,
+}
+
+impl EventEmitter<SettingsEvent> for SettingsModal {}
+
+impl Focusable for SettingsModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl SettingsModal {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config: LocalAppConfig,
+        schemes: Vec<ColorScheme>,
+        mono_fonts: Vec<String>,
+        vault_unlocked: bool,
+        ui_font_family: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let theme = Theme::compose(&config.ui_theme, &config.color_scheme, &schemes);
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        let initial_vault_dir = config.vault_dir.clone();
+        let sync_path_buf = config.vault_dir.to_string_lossy().into_owned();
+        let default_user_buf = config.default_ssh_user.clone().unwrap_or_default();
+        let agent_status = detect_agent_status();
+
+        Self {
+            theme,
+            ui_font_family,
+            focus_handle,
+            scroll_handle: ScrollHandle::new(),
+            needs_initial_focus: true,
+            section: SettingsSection::Appearance,
+            active_field: ActiveField::None,
+            initial_vault_dir,
+            draft: config,
+            dirty: false,
+            schemes,
+            mono_fonts,
+            agent_status,
+            vault_unlocked,
+            sync_path_buf,
+            default_user_buf,
+            status_note: None,
+            _browse_task: None,
+        }
+    }
+
+    fn mark_dirty(&mut self, cx: &mut Context<Self>) {
+        self.dirty = true;
+        self.status_note = None;
+        cx.notify();
+    }
+
+    fn save_all(&mut self, cx: &mut Context<Self>) {
+        let expanded = expand_user_path(&self.sync_path_buf);
+        if !expanded.as_os_str().is_empty() {
+            self.draft.vault_dir = expanded;
+        }
+
+        let trimmed_user = self.default_user_buf.trim().to_string();
+        self.draft.default_ssh_user = if trimmed_user.is_empty() {
+            None
+        } else {
+            Some(trimmed_user)
+        };
+
+        let sync_folder_changed = self.draft.vault_dir != self.initial_vault_dir;
+        let _ = self.draft.save();
+        self.dirty = false;
+
+        cx.emit(SettingsEvent::Save {
+            config: self.draft.clone(),
+            sync_folder_changed,
+        });
+    }
+
+    fn browse_sync_folder(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Vault Sync Folder".into()),
+        });
+
+        let task = cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(chosen) = paths.into_iter().next()
+            {
+                cx.update(|cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.sync_path_buf = chosen.to_string_lossy().into_owned();
+                            this.mark_dirty(cx);
+                        });
+                    }
+                });
+            }
+        });
+        self._browse_task = Some(task);
+    }
+
+    fn active_buffer_mut(&mut self) -> Option<&mut String> {
+        match self.active_field {
+            ActiveField::None => None,
+            ActiveField::SyncFolder => Some(&mut self.sync_path_buf),
+            ActiveField::DefaultSshUser => Some(&mut self.default_user_buf),
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+
+        // Cmd+S / Ctrl+S saves settings directly.
+        let is_save_shortcut = key == "s"
+            && ((cfg!(target_os = "macos") && mods.platform)
+                || (!cfg!(target_os = "macos") && mods.control));
+        if is_save_shortcut {
+            self.save_all(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        match key {
+            "escape" => {
+                cx.emit(SettingsEvent::Close);
+                cx.stop_propagation();
+                return;
+            }
+            "backspace" => {
+                if let Some(buf) = self.active_buffer_mut() {
+                    if mods.platform || mods.control {
+                        buf.clear();
+                    } else {
+                        buf.pop();
+                    }
+                    self.mark_dirty(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            _ => {}
+        }
+
+        let is_paste = key == "v"
+            && ((cfg!(target_os = "macos") && mods.platform)
+                || (!cfg!(target_os = "macos") && mods.control));
+        if is_paste {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                && let Some(buf) = self.active_buffer_mut()
+            {
+                buf.push_str(&text.replace(['\r', '\n'], ""));
+                self.mark_dirty(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if mods.platform || mods.control {
+            return;
+        }
+
+        if let Some(ch) = event.keystroke.key_char.as_deref()
+            && !ch.is_empty()
+            && !ch.chars().all(|c| c.is_control())
+            && let Some(buf) = self.active_buffer_mut()
+        {
+            buf.push_str(ch);
+            self.mark_dirty(cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn render_nav_item(
+        &self,
+        label: &'static str,
+        target: SettingsSection,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let active = self.section == target;
+        div()
+            .id(SharedString::from(format!("settings-nav-{label}")))
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(6.0))
+            .bg(if active {
+                theme.button_hover_bg
+            } else {
+                gpui::transparent_black()
+            })
+            .text_size(px(12.5))
+            .text_color(if active {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            })
+            .cursor_pointer()
+            .hover(|h| h.bg(theme.tab_hover_bg).text_color(theme.text_primary))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.section = target;
+                    this.active_field = ActiveField::None;
+                    this.scroll_handle.set_offset(gpui::point(px(0.0), px(0.0)));
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .child(label)
+            .into_any_element()
+    }
+
+    fn render_text_input(
+        &self,
+        id: &'static str,
+        value: &str,
+        placeholder: &'static str,
+        field: ActiveField,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let focused = self.active_field == field;
+        let empty = value.is_empty();
+        let display: SharedString = if empty {
+            placeholder.into()
+        } else {
+            value.to_string().into()
+        };
+
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(32.0))
+            .px(px(10.0))
+            .rounded(px(6.0))
+            .bg(theme.chrome_bg)
+            .border_1()
+            .border_color(if focused {
+                theme.accent
+            } else {
+                theme.tab_border
+            })
+            .text_size(px(12.0))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.active_field = field;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .when(focused && empty, |el| {
+                el.child(div().w(px(1.5)).h(px(14.0)).mr(px(2.0)).bg(theme.accent))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(if empty {
+                        theme.text_muted
+                    } else {
+                        theme.text_primary
+                    })
+                    .child(display),
+            )
+            .when(focused && !empty, |el| {
+                el.child(div().w(px(1.5)).h(px(14.0)).ml(px(1.0)).bg(theme.accent))
+            })
+            .into_any_element()
+    }
+
+    fn render_appearance(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let themes_dir = custom_themes_dir().to_string_lossy().into_owned();
+
+        let mut ui_rows = Vec::new();
+        for (row_idx, chunk) in UI_THEMES.chunks(3).enumerate() {
+            let mut cells = Vec::new();
+            for (col_idx, ui) in chunk.iter().enumerate() {
+                let idx = row_idx * 3 + col_idx;
+                let ui_id = ui.id.to_string();
+                let selected = self.draft.ui_theme == ui.id;
+                let t = theme.clone();
+                cells.push(
+                    div()
+                        .id(("set-ui", idx))
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(9.0))
+                        .rounded(px(7.0))
+                        .bg(if selected {
+                            t.button_hover_bg
+                        } else {
+                            t.chrome_bg
+                        })
+                        .border_1()
+                        .border_color(if selected { t.accent } else { t.tab_border })
+                        .cursor_pointer()
+                        .hover(|h| h.bg(t.tab_hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.draft.ui_theme = ui_id.clone();
+                                this.mark_dirty(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(t.text_primary)
+                                        .child(ui.name),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .w(px(10.0))
+                                                .h(px(10.0))
+                                                .rounded(px(3.0))
+                                                .bg(rgb(ui.preview_chrome))
+                                                .border_1()
+                                                .border_color(t.tab_border),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(10.0))
+                                                .h(px(10.0))
+                                                .rounded(px(3.0))
+                                                .bg(rgb(ui.preview_surface))
+                                                .border_1()
+                                                .border_color(t.tab_border),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(10.0))
+                                                .h(px(10.0))
+                                                .rounded(px(3.0))
+                                                .bg(rgb(ui.preview_accent)),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(t.text_muted)
+                                .child(ui.description),
+                        ),
+                );
+            }
+            ui_rows.push(div().flex().w_full().gap(px(8.0)).children(cells));
+        }
+
+        let mut scheme_rows = Vec::new();
+        for (row_idx, chunk) in self.schemes.chunks(3).enumerate() {
+            let mut cells = Vec::new();
+            for (col_idx, scheme) in chunk.iter().enumerate() {
+                let idx = row_idx * 3 + col_idx;
+                let scheme_id = scheme.id.clone();
+                let selected = self.draft.color_scheme == scheme.id;
+                let t = theme.clone();
+                let p = &scheme.palette;
+
+                cells.push(
+                    div()
+                        .id(("set-scheme", idx))
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(if selected {
+                            t.button_hover_bg
+                        } else {
+                            t.chrome_bg
+                        })
+                        .border_1()
+                        .border_color(if selected { t.accent } else { t.tab_border })
+                        .cursor_pointer()
+                        .hover(|h| h.bg(t.tab_hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.draft.color_scheme = scheme_id.clone();
+                                this.mark_dirty(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .h(px(22.0))
+                                .px(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(p.background.to_hex()))
+                                .border_1()
+                                .border_color(t.chrome_border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(p.foreground.to_hex()))
+                                        .child("$_"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .child(swatch_dot(p.ansi[1].to_hex()))
+                                        .child(swatch_dot(p.ansi[2].to_hex()))
+                                        .child(swatch_dot(p.ansi[3].to_hex()))
+                                        .child(swatch_dot(p.ansi[4].to_hex()))
+                                        .child(swatch_dot(p.ansi[5].to_hex()))
+                                        .child(swatch_dot(p.ansi[6].to_hex())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.text_primary)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(scheme.name.clone()),
+                                )
+                                .when(scheme.is_custom, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(9.0))
+                                            .text_color(t.accent)
+                                            .child("JSON"),
+                                    )
+                                }),
+                        ),
+                );
+            }
+            // Pad incomplete final row so cards keep exact 1/3 width.
+            while cells.len() < 3 {
+                cells.push(div().id(("set-scheme-pad", row_idx * 10 + cells.len())).flex_1());
+            }
+            scheme_rows.push(div().flex().w_full().gap(px(8.0)).children(cells));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .pb(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .child("Window Theme"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Chrome, tab bar & layout"),
+                            ),
+                    )
+                    .children(ui_rows),
+            )
+            .child(
+                div()
+                    .pt(px(12.0))
+                    .border_t_1()
+                    .border_color(theme.chrome_border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(theme.text_primary)
+                                            .child("Terminal Color Scheme"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child("Terminal background & ANSI palette"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("open-custom-themes-dir-btn")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.chrome_bg)
+                                            .border_1()
+                                            .border_color(theme.tab_border)
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(|h| {
+                                                h.bg(theme.button_hover_bg)
+                                                    .text_color(theme.text_primary)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|_, _, _, cx| {
+                                                    let dir = custom_themes_dir();
+                                                    let _ = std::fs::create_dir_all(&dir);
+                                                    cx.reveal_path(&dir);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Open Folder"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("reload-custom-themes-btn")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.chrome_bg)
+                                            .border_1()
+                                            .border_color(theme.tab_border)
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(|h| {
+                                                h.bg(theme.button_hover_bg)
+                                                    .text_color(theme.text_primary)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.schemes = load_all_color_schemes();
+                                                    this.status_note = Some(format!(
+                                                        "Loaded {} color schemes",
+                                                        this.schemes.len()
+                                                    ));
+                                                    cx.emit(SettingsEvent::SchemesReloaded(
+                                                        this.schemes.clone(),
+                                                    ));
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Reload JSON"),
+                                    ),
+                            ),
+                    )
+                    .children(scheme_rows)
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .child(format!("Custom *.json themes folder: {themes_dir}")),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_terminal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let font_size = self.draft.font_size;
+
+        let mut font_pills = Vec::new();
+        for (idx, font_name) in self.mono_fonts.iter().enumerate() {
+            let selected = self
+                .draft
+                .font_family
+                .as_deref()
+                .map(|f| f == font_name)
+                .unwrap_or(idx == 0);
+            let name_clone = font_name.clone();
+            let t = theme.clone();
+            font_pills.push(
+                div()
+                    .id(("set-font", idx))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(if selected {
+                        t.button_hover_bg
+                    } else {
+                        t.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.tab_border })
+                    .text_size(px(12.0))
+                    .text_color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.draft.font_family = Some(name_clone.clone());
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(font_name.clone()),
+            );
+        }
+
+        let cursors = [
+            ("block", "Block"),
+            ("beam", "Beam"),
+            ("underline", "Underline"),
+        ];
+        let mut cursor_pills = Vec::new();
+        for (idx, (id, label)) in cursors.into_iter().enumerate() {
+            let selected = self.draft.cursor_style == id;
+            let id_str = id.to_string();
+            let t = theme.clone();
+            cursor_pills.push(
+                div()
+                    .id(("set-cursor", idx))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(if selected {
+                        t.button_hover_bg
+                    } else {
+                        t.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.tab_border })
+                    .text_size(px(12.0))
+                    .text_color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.draft.cursor_style = id_str.clone();
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(label),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .pb(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme.text_primary)
+                            .child("Font Size"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("font-dec-btn")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.chrome_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.draft.font_size =
+                                                (this.draft.font_size - 0.5).clamp(9.0, 28.0);
+                                            this.mark_dirty(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("−"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(58.0))
+                                    .flex()
+                                    .justify_center()
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_primary)
+                                    .child(format!("{font_size:.1} px")),
+                            )
+                            .child(
+                                div()
+                                    .id("font-inc-btn")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.chrome_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.draft.font_size =
+                                                (this.draft.font_size + 0.5).clamp(9.0, 28.0);
+                                            this.mark_dirty(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("+"),
+                            )
+                            .child(
+                                div()
+                                    .id("font-reset-btn")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.chrome_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.draft.font_size = 13.5;
+                                            this.mark_dirty(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Reset"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme.text_primary)
+                            .child("Monospace Font Family"),
+                    )
+                    .child(div().flex().flex_wrap().gap(px(6.0)).children(font_pills)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme.text_primary)
+                            .child("Cursor Style"),
+                    )
+                    .child(div().flex().gap(px(8.0)).children(cursor_pills)),
+            )
+            .into_any_element()
+    }
+
+    fn render_vault(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let sync_input = self.render_text_input(
+            "settings-sync-input",
+            &self.sync_path_buf,
+            "~/Dropbox/Fjord",
+            ActiveField::SyncFolder,
+            cx,
+        );
+        let remember = self.draft.remember_in_keychain;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .pb(px(12.0))
+            .child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(if self.vault_unlocked {
+                                theme.status_active
+                            } else {
+                                rgb(0xe5c07b).into()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child(if self.vault_unlocked {
+                                "Encrypted Vault Unlocked (Argon2id + XChaCha20-Poly1305)"
+                            } else {
+                                "Vault is currently locked or not configured"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Sync Folder Path"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child(
+                                "Point this to a Dropbox, iCloud Drive, OneDrive, Syncthing, or Git folder to sync encrypted objects across macOS and Windows.",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .w_full()
+                            .child(div().flex_1().min_w_0().child(sync_input))
+                            .child(
+                                div()
+                                    .id("settings-browse-sync-btn")
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(32.0))
+                                    .px(px(11.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.chrome_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|h| {
+                                        h.bg(theme.button_hover_bg)
+                                            .text_color(theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.browse_sync_folder(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Browse…"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-remember-keychain")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.remember_in_keychain = !this.draft.remember_in_keychain;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .rounded(px(3.5))
+                            .border_1()
+                            .border_color(if remember {
+                                theme.accent
+                            } else {
+                                theme.tab_border
+                            })
+                            .bg(if remember {
+                                theme.accent
+                            } else {
+                                theme.chrome_bg
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .text_color(theme.accent_fg)
+                            .when(remember, |el| el.child("✓")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .child("Remember unlock key in OS Keychain / Credential Manager"),
+                    ),
+            )
+            .child(
+                div()
+                    .pt(px(10.0))
+                    .border_t_1()
+                    .border_color(theme.chrome_border)
+                    .flex()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("settings-import-ssh-btn")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(theme.chrome_bg)
+                            .border_1()
+                            .border_color(theme.tab_border)
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .hover(|h| {
+                                h.bg(theme.button_hover_bg)
+                                    .text_color(theme.text_primary)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.status_note =
+                                        Some("Imported hosts from ~/.ssh/config".to_string());
+                                    cx.emit(SettingsEvent::ImportSshConfig);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Import ~/.ssh/config"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-rerun-setup-btn")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(theme.chrome_bg)
+                            .border_1()
+                            .border_color(theme.tab_border)
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .hover(|h| {
+                                h.bg(theme.button_hover_bg)
+                                    .text_color(theme.text_primary)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| {
+                                    cx.emit(SettingsEvent::OpenSetupScreen);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Open Welcome & Vault Setup"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_ssh(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let user_input = self.render_text_input(
+            "settings-ssh-user-input",
+            &self.default_user_buf,
+            "Leave empty to use current OS username",
+            ActiveField::DefaultSshUser,
+            cx,
+        );
+        let strict = self.draft.host_key_policy == "strict";
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .pb(px(12.0))
+            .child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(if self.agent_status.available {
+                                        theme.status_active
+                                    } else {
+                                        rgb(0xe5c07b).into()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child(self.agent_status.label.clone()),
+                            ),
+                    )
+                    .when_some(self.agent_status.detail.clone(), |el, detail| {
+                        el.child(
+                            div()
+                                .pl(px(15.0))
+                                .text_size(px(10.5))
+                                .text_color(theme.text_muted)
+                                .child(detail),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Default SSH Username"),
+                    )
+                    .child(user_input),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Host Key Verification Policy (~/.ssh/known_hosts)"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("hk-tofu-btn")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(if !strict {
+                                        theme.button_hover_bg
+                                    } else {
+                                        theme.chrome_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if !strict {
+                                        theme.accent
+                                    } else {
+                                        theme.tab_border
+                                    })
+                                    .text_size(px(11.5))
+                                    .text_color(if !strict {
+                                        theme.text_primary
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.draft.host_key_policy = "tofu".to_string();
+                                            this.mark_dirty(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Trust on First Use (TOFU)"),
+                            )
+                            .child(
+                                div()
+                                    .id("hk-strict-btn")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(if strict {
+                                        theme.button_hover_bg
+                                    } else {
+                                        theme.chrome_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if strict {
+                                        theme.accent
+                                    } else {
+                                        theme.tab_border
+                                    })
+                                    .text_size(px(11.5))
+                                    .text_color(if strict {
+                                        theme.text_primary
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.draft.host_key_policy = "strict".to_string();
+                                            this.mark_dirty(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Strict (Known Hosts Only)"),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+fn swatch_dot(hex: u32) -> impl IntoElement {
+    div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(hex))
+}
+
+impl Render for SettingsModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.needs_initial_focus {
+            self.needs_initial_focus = false;
+            self.focus_handle.focus(window, cx);
+        }
+
+        let theme = self.theme.clone();
+        let nav_appearance = self.render_nav_item("Appearance", SettingsSection::Appearance, cx);
+        let nav_terminal = self.render_nav_item("Terminal", SettingsSection::Terminal, cx);
+        let nav_vault = self.render_nav_item("Vault & Sync", SettingsSection::Vault, cx);
+        let nav_ssh = self.render_nav_item("SSH & Agent", SettingsSection::Ssh, cx);
+
+        let body = match self.section {
+            SettingsSection::Appearance => self.render_appearance(cx),
+            SettingsSection::Terminal => self.render_terminal(cx),
+            SettingsSection::Vault => self.render_vault(cx),
+            SettingsSection::Ssh => self.render_ssh(cx),
+        };
+
+        div()
+            .id("settings-backdrop")
+            .occlude()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .bg(theme.overlay_backdrop)
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(40.0))
+            .font_family(self.ui_font_family.clone())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.emit(SettingsEvent::Close);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .id("settings-card")
+                    .occlude()
+                    .w(px(760.0))
+                    .h(px(560.0))
+                    .rounded(px(11.0))
+                    .bg(theme.tab_active_bg)
+                    .border_1()
+                    .border_color(theme.tab_border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.focus_handle.focus(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    // Header
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .border_b_1()
+                            .border_color(theme.chrome_border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(14.5))
+                                    .text_color(theme.text_primary)
+                                    .child("Settings"),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-close-btn")
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .text_size(px(14.0))
+                                    .text_color(theme.text_muted)
+                                    .cursor_pointer()
+                                    .hover(|h| {
+                                        h.bg(theme.button_hover_bg)
+                                            .text_color(theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| {
+                                            cx.emit(SettingsEvent::Close);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("×"),
+                            ),
+                    )
+                    // Two-column body with scrollable right pane
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_row()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(164.0))
+                                    .h_full()
+                                    .bg(theme.chrome_bg)
+                                    .border_r_1()
+                                    .border_color(theme.chrome_border)
+                                    .p(px(10.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(nav_appearance)
+                                    .child(nav_terminal)
+                                    .child(nav_vault)
+                                    .child(nav_ssh),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-scroll-body")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll_handle)
+                                    .p(px(18.0))
+                                    .child(body),
+                            ),
+                    )
+                    // Footer with status + explicit Cancel / Save buttons
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(16.0))
+                            .py(px(10.0))
+                            .bg(theme.chrome_bg)
+                            .border_t_1()
+                            .border_color(theme.chrome_border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .text_size(px(11.5))
+                                    .when(self.dirty, |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(rgb(0xe5c07b)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(theme.text_secondary)
+                                                .child("Unsaved changes"),
+                                        )
+                                    })
+                                    .when(!self.dirty, |el| {
+                                        el.text_color(theme.text_muted).child(
+                                            self.status_note.clone().unwrap_or_default(),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("settings-cancel-btn")
+                                            .px(px(14.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.tab_active_bg)
+                                            .border_1()
+                                            .border_color(theme.tab_border)
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(|h| {
+                                                h.bg(theme.button_hover_bg)
+                                                    .text_color(theme.text_primary)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|_, _, _, cx| {
+                                                    cx.emit(SettingsEvent::Close);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Cancel"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-save-btn")
+                                            .px(px(16.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.accent)
+                                            .text_size(px(12.0))
+                                            .text_color(theme.accent_fg)
+                                            .cursor_pointer()
+                                            .hover(|h| h.opacity(0.9))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.save_all(cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Save"),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+}

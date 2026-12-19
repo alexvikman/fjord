@@ -5,6 +5,8 @@
 mod actions;
 mod command_palette;
 mod quick_connect;
+mod settings_modal;
+mod setup_screen;
 mod sftp_modal;
 mod sidebar;
 mod terminal_view;
@@ -19,8 +21,9 @@ use gpui::{
 use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
-    ClearTerminal, CloseTab, Copy, ImportSshConfig, NewTab, NextTab, OpenCommandPalette, OpenSftp,
-    OpenTools, Paste, PrevTab, QuickConnect, Quit, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
+    ClearTerminal, CloseTab, Copy, ImportSshConfig, NewTab, NextTab, OpenCommandPalette,
+    OpenSettings, OpenSftp, OpenTools, Paste, PrevTab, QuickConnect, Quit, ToggleSidebar, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 use crate::workspace::Workspace;
 
@@ -67,17 +70,21 @@ fn configure_menus(cx: &mut App) {
     cx.set_menus(vec![
         Menu {
             name: "Fjord".into(),
-            items: vec![MenuItem::action("Quit Fjord", Quit)],
+            items: vec![
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action("Quit Fjord", Quit),
+            ],
             disabled: false,
         },
         Menu {
             name: "Shell".into(),
             items: vec![
-                MenuItem::action("New Tab", NewTab),
+                MenuItem::action("New Local Tab", NewTab),
                 MenuItem::action("Quick Connect SSH…", QuickConnect),
                 MenuItem::action("Command Palette…", OpenCommandPalette),
                 MenuItem::separator(),
-                MenuItem::action("Open SFTP File Browser…", OpenSftp),
+                MenuItem::action("SFTP File Browser…", OpenSftp),
                 MenuItem::action("Snippets & Port Forwards…", OpenTools),
                 MenuItem::action("Import ~/.ssh/config", ImportSshConfig),
                 MenuItem::separator(),

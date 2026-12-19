@@ -17,10 +17,46 @@ pub struct LocalAppConfig {
     pub vault_dir: PathBuf,
     #[serde(default = "default_true")]
     pub remember_in_keychain: bool,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default = "default_ui_theme")]
+    pub ui_theme: String,
+    #[serde(default = "default_color_scheme")]
+    pub color_scheme: String,
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
+    #[serde(default)]
+    pub font_family: Option<String>,
+    #[serde(default = "default_cursor_style")]
+    pub cursor_style: String,
+    #[serde(default = "default_host_key_policy")]
+    pub host_key_policy: String,
+    #[serde(default)]
+    pub default_ssh_user: Option<String>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_ui_theme() -> String {
+    "standard".to_string()
+}
+
+fn default_color_scheme() -> String {
+    "fjord-dark".to_string()
+}
+
+fn default_font_size() -> f32 {
+    13.5
+}
+
+fn default_cursor_style() -> String {
+    "block".to_string()
+}
+
+fn default_host_key_policy() -> String {
+    "tofu".to_string()
 }
 
 impl Default for LocalAppConfig {
@@ -28,6 +64,14 @@ impl Default for LocalAppConfig {
         Self {
             vault_dir: default_vault_dir(),
             remember_in_keychain: true,
+            onboarding_completed: false,
+            ui_theme: default_ui_theme(),
+            color_scheme: default_color_scheme(),
+            font_size: default_font_size(),
+            font_family: None,
+            cursor_style: default_cursor_style(),
+            host_key_policy: default_host_key_policy(),
+            default_ssh_user: None,
         }
     }
 }
@@ -73,6 +117,15 @@ pub fn config_file_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Fjord")
         .join("config.json")
+}
+
+/// Directory where users can drop custom JSON terminal color scheme files (`*.json`).
+pub fn custom_themes_dir() -> PathBuf {
+    dirs::config_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Fjord")
+        .join("themes")
 }
 
 /// Expand leading `~` to the user's home directory for convenient sync-folder entry.

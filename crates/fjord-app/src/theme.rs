@@ -1,17 +1,106 @@
-//! Fjord dark color theme and typography defaults.
+//! Fjord theme engine: application chrome/layout themes, built-in terminal color schemes,
+//! and custom JSON color scheme loading from `<config_dir>/Fjord/themes/*.json`.
+
+use std::fs;
+use std::path::Path;
 
 use fjord_term::{RgbColor, TerminalPalette};
+use fjord_vault::custom_themes_dir;
 use gpui::{Hsla, Window, rgb, rgba};
+use serde::Deserialize;
+use tracing::warn;
 
-/// UI chrome and terminal palette tokens.
+/// Metadata describing an application chrome/layout theme.
+#[derive(Debug, Clone)]
+pub struct UiThemeInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub preview_chrome: u32,
+    pub preview_surface: u32,
+    pub preview_accent: u32,
+}
+
+/// Built-in application layout & chrome themes.
+pub const UI_THEMES: &[UiThemeInfo] = &[
+    UiThemeInfo {
+        id: "standard",
+        name: "Standard",
+        description: "Balanced dark chrome with rounded top tabs and accent indicator",
+        preview_chrome: 0x101219,
+        preview_surface: 0x161922,
+        preview_accent: 0x5ea7f5,
+    },
+    UiThemeInfo {
+        id: "compact",
+        name: "Compact",
+        description: "Space-saving dense tab bar and tighter terminal padding",
+        preview_chrome: 0x101219,
+        preview_surface: 0x161922,
+        preview_accent: 0x5ea7f5,
+    },
+    UiThemeInfo {
+        id: "paper",
+        name: "Paper",
+        description: "Clean light interface chrome suited for bright workspaces",
+        preview_chrome: 0xe9ecf2,
+        preview_surface: 0xfafbfc,
+        preview_accent: 0x2563eb,
+    },
+    UiThemeInfo {
+        id: "relaxed",
+        name: "Relaxed",
+        description: "Soft charcoal slate chrome with gentle contrast",
+        preview_chrome: 0x1c1f26,
+        preview_surface: 0x262b34,
+        preview_accent: 0x7aa2f7,
+    },
+    UiThemeInfo {
+        id: "minimal",
+        name: "Minimal",
+        description: "Borderless monochrome obsidian chrome with crisp hairline underline",
+        preview_chrome: 0x0a0a0d,
+        preview_surface: 0x111216,
+        preview_accent: 0xe5e7eb,
+    },
+    UiThemeInfo {
+        id: "noctis",
+        name: "Noctis",
+        description: "Deep midnight-teal chrome with luminous emerald accents",
+        preview_chrome: 0x05181d,
+        preview_surface: 0x08232b,
+        preview_accent: 0x49e9a6,
+    },
+];
+
+/// A named terminal color scheme (built-in or loaded from a custom JSON file).
+#[derive(Debug, Clone)]
+pub struct ColorScheme {
+    pub id: String,
+    pub name: String,
+    pub is_custom: bool,
+    pub palette: TerminalPalette,
+}
+
+/// Complete resolved theme passed to all UI views and terminal renderers.
 #[derive(Debug, Clone)]
 pub struct Theme {
+    #[allow(dead_code)]
+    pub ui_theme_id: String,
+    #[allow(dead_code)]
+    pub color_scheme_id: String,
+    pub titlebar_height: f32,
+    pub tab_height: f32,
+    pub terminal_pad_x: f32,
+    pub terminal_pad_y: f32,
+    pub minimal_tabs: bool,
     pub chrome_bg: Hsla,
     pub tab_hover_bg: Hsla,
     pub tab_active_bg: Hsla,
     pub tab_border: Hsla,
     pub chrome_border: Hsla,
     pub accent: Hsla,
+    pub accent_fg: Hsla,
     pub text_primary: Hsla,
     pub text_secondary: Hsla,
     pub text_muted: Hsla,
@@ -19,31 +108,459 @@ pub struct Theme {
     pub status_active: Hsla,
     pub status_exited: Hsla,
     pub badge_bg: Hsla,
+    pub overlay_backdrop: Hsla,
     pub terminal_bg: Hsla,
     pub terminal_palette: TerminalPalette,
 }
 
 impl Default for Theme {
     fn default() -> Self {
-        let terminal_palette = TerminalPalette::fjord_dark();
-        Self {
-            chrome_bg: rgb(0x101219).into(),
-            tab_hover_bg: rgb(0x191d28).into(),
-            tab_active_bg: rgb(terminal_palette.background.to_hex()).into(),
-            tab_border: rgb(0x252b3b).into(),
-            chrome_border: rgb(0x1f2433).into(),
-            accent: rgb(0x5ea7f5).into(),
-            text_primary: rgb(0xe6ebf5).into(),
-            text_secondary: rgb(0x9ca6ba).into(),
-            text_muted: rgb(0x636d83).into(),
-            button_hover_bg: rgb(0x232838).into(),
-            status_active: rgb(0x57c785).into(),
-            status_exited: rgb(0x636d83).into(),
-            badge_bg: rgba(0x1f2536e6).into(),
-            terminal_bg: rgb(terminal_palette.background.to_hex()).into(),
-            terminal_palette,
+        Self::compose("standard", "fjord-dark", &builtin_color_schemes())
+    }
+}
+
+impl Theme {
+    /// Combine an application chrome theme with a terminal color scheme.
+    pub fn compose(ui_theme_id: &str, color_scheme_id: &str, schemes: &[ColorScheme]) -> Self {
+        let scheme = schemes
+            .iter()
+            .find(|s| s.id == color_scheme_id)
+            .or_else(|| schemes.first());
+
+        let terminal_palette = scheme
+            .map(|s| s.palette.clone())
+            .unwrap_or_else(TerminalPalette::fjord_dark);
+        let resolved_scheme_id = scheme
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| "fjord-dark".to_string());
+        let terminal_bg: Hsla = rgb(terminal_palette.background.to_hex()).into();
+
+        match ui_theme_id {
+            "compact" => Self {
+                ui_theme_id: "compact".to_string(),
+                color_scheme_id: resolved_scheme_id,
+                titlebar_height: 30.0,
+                tab_height: 24.0,
+                terminal_pad_x: 8.0,
+                terminal_pad_y: 6.0,
+                minimal_tabs: false,
+                chrome_bg: rgb(0x101219).into(),
+                tab_hover_bg: rgb(0x191d28).into(),
+                tab_active_bg: terminal_bg,
+                tab_border: rgb(0x252b3b).into(),
+                chrome_border: rgb(0x1f2433).into(),
+                accent: rgb(0x5ea7f5).into(),
+                accent_fg: rgb(0x0f1218).into(),
+                text_primary: rgb(0xe6ebf5).into(),
+                text_secondary: rgb(0x9ca6ba).into(),
+                text_muted: rgb(0x636d83).into(),
+                button_hover_bg: rgb(0x232838).into(),
+                status_active: rgb(0x57c785).into(),
+                status_exited: rgb(0x636d83).into(),
+                badge_bg: rgba(0x1f2536e6).into(),
+                overlay_backdrop: rgba(0x090b10b8).into(),
+                terminal_bg,
+                terminal_palette,
+            },
+            "paper" => Self {
+                ui_theme_id: "paper".to_string(),
+                color_scheme_id: resolved_scheme_id,
+                titlebar_height: 38.0,
+                tab_height: 30.0,
+                terminal_pad_x: 12.0,
+                terminal_pad_y: 10.0,
+                minimal_tabs: false,
+                chrome_bg: rgb(0xeaeef4).into(),
+                tab_hover_bg: rgb(0xdfe5ee).into(),
+                tab_active_bg: rgb(0xffffff).into(),
+                tab_border: rgb(0xcfd6e2).into(),
+                chrome_border: rgb(0xd5dce6).into(),
+                accent: rgb(0x2563eb).into(),
+                accent_fg: rgb(0xffffff).into(),
+                text_primary: rgb(0x182030).into(),
+                text_secondary: rgb(0x4b5568).into(),
+                text_muted: rgb(0x7c879b).into(),
+                button_hover_bg: rgb(0xd4dce8).into(),
+                status_active: rgb(0x16a34a).into(),
+                status_exited: rgb(0x94a3b8).into(),
+                badge_bg: rgba(0xffffffeb).into(),
+                overlay_backdrop: rgba(0x11182766).into(),
+                terminal_bg,
+                terminal_palette,
+            },
+            "relaxed" => Self {
+                ui_theme_id: "relaxed".to_string(),
+                color_scheme_id: resolved_scheme_id,
+                titlebar_height: 40.0,
+                tab_height: 31.0,
+                terminal_pad_x: 14.0,
+                terminal_pad_y: 12.0,
+                minimal_tabs: false,
+                chrome_bg: rgb(0x1c1f26).into(),
+                tab_hover_bg: rgb(0x252a34).into(),
+                tab_active_bg: rgb(0x262b34).into(),
+                tab_border: rgb(0x363d4b).into(),
+                chrome_border: rgb(0x2d3340).into(),
+                accent: rgb(0x7aa2f7).into(),
+                accent_fg: rgb(0x11141a).into(),
+                text_primary: rgb(0xebeff6).into(),
+                text_secondary: rgb(0xa6b0c3).into(),
+                text_muted: rgb(0x6f7a8f).into(),
+                button_hover_bg: rgb(0x313846).into(),
+                status_active: rgb(0x73daca).into(),
+                status_exited: rgb(0x6f7a8f).into(),
+                badge_bg: rgba(0x262b34eb).into(),
+                overlay_backdrop: rgba(0x0c0e13b8).into(),
+                terminal_bg,
+                terminal_palette,
+            },
+            "minimal" => Self {
+                ui_theme_id: "minimal".to_string(),
+                color_scheme_id: resolved_scheme_id,
+                titlebar_height: 36.0,
+                tab_height: 30.0,
+                terminal_pad_x: 12.0,
+                terminal_pad_y: 10.0,
+                minimal_tabs: true,
+                chrome_bg: rgb(0x0a0a0d).into(),
+                tab_hover_bg: rgb(0x14151a).into(),
+                tab_active_bg: rgb(0x121318).into(),
+                tab_border: rgb(0x23252e).into(),
+                chrome_border: rgb(0x1c1d24).into(),
+                accent: rgb(0xe5e7eb).into(),
+                accent_fg: rgb(0x0a0a0d).into(),
+                text_primary: rgb(0xf3f4f6).into(),
+                text_secondary: rgb(0x9ca3af).into(),
+                text_muted: rgb(0x6b7280).into(),
+                button_hover_bg: rgb(0x1f2128).into(),
+                status_active: rgb(0x34d399).into(),
+                status_exited: rgb(0x6b7280).into(),
+                badge_bg: rgba(0x14151aeb).into(),
+                overlay_backdrop: rgba(0x050507c4).into(),
+                terminal_bg,
+                terminal_palette,
+            },
+            "noctis" => Self {
+                ui_theme_id: "noctis".to_string(),
+                color_scheme_id: resolved_scheme_id,
+                titlebar_height: 38.0,
+                tab_height: 30.0,
+                terminal_pad_x: 12.0,
+                terminal_pad_y: 10.0,
+                minimal_tabs: false,
+                chrome_bg: rgb(0x04181e).into(),
+                tab_hover_bg: rgb(0x08262f).into(),
+                tab_active_bg: rgb(0x07232b).into(),
+                tab_border: rgb(0x123e4b).into(),
+                chrome_border: rgb(0x0d323d).into(),
+                accent: rgb(0x49e9a6).into(),
+                accent_fg: rgb(0x04181e).into(),
+                text_primary: rgb(0xd4f1f4).into(),
+                text_secondary: rgb(0x87b8c4).into(),
+                text_muted: rgb(0x52828f).into(),
+                button_hover_bg: rgb(0x0e3642).into(),
+                status_active: rgb(0x49e9a6).into(),
+                status_exited: rgb(0x52828f).into(),
+                badge_bg: rgba(0x07232beb).into(),
+                overlay_backdrop: rgba(0x020d11c0).into(),
+                terminal_bg,
+                terminal_palette,
+            },
+            _ => Self {
+                ui_theme_id: "standard".to_string(),
+                color_scheme_id: resolved_scheme_id,
+                titlebar_height: 38.0,
+                tab_height: 30.0,
+                terminal_pad_x: 12.0,
+                terminal_pad_y: 10.0,
+                minimal_tabs: false,
+                chrome_bg: rgb(0x101219).into(),
+                tab_hover_bg: rgb(0x191d28).into(),
+                tab_active_bg: rgb(0x161922).into(),
+                tab_border: rgb(0x252b3b).into(),
+                chrome_border: rgb(0x1f2433).into(),
+                accent: rgb(0x5ea7f5).into(),
+                accent_fg: rgb(0x0f1218).into(),
+                text_primary: rgb(0xe6ebf5).into(),
+                text_secondary: rgb(0x9ca6ba).into(),
+                text_muted: rgb(0x636d83).into(),
+                button_hover_bg: rgb(0x232838).into(),
+                status_active: rgb(0x57c785).into(),
+                status_exited: rgb(0x636d83).into(),
+                badge_bg: rgba(0x1f2536e6).into(),
+                overlay_backdrop: rgba(0x090b10b8).into(),
+                terminal_bg,
+                terminal_palette,
+            },
         }
     }
+}
+
+/// Load built-in terminal color schemes plus any custom `*.json` schemes in `<config_dir>/Fjord/themes/`.
+pub fn load_all_color_schemes() -> Vec<ColorScheme> {
+    let mut schemes = builtin_color_schemes();
+    let dir = custom_themes_dir();
+    if let Ok(custom) = load_custom_schemes_from_dir(&dir) {
+        schemes.extend(custom);
+    }
+    schemes
+}
+
+/// Curated built-in terminal color schemes.
+pub fn builtin_color_schemes() -> Vec<ColorScheme> {
+    vec![
+        ColorScheme {
+            id: "fjord-dark".to_string(),
+            name: "Fjord Dark".to_string(),
+            is_custom: false,
+            palette: TerminalPalette::fjord_dark(),
+        },
+        make_scheme(
+            "catppuccin-mocha",
+            "Catppuccin Mocha",
+            0x1e1e2e,
+            0xcdd6f4,
+            0xf5e0dc,
+            0x1e1e2e,
+            0x45475a,
+            [
+                0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de,
+                0x585b70, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xa6adc8,
+            ],
+        ),
+        make_scheme(
+            "gruvbox-dark",
+            "Gruvbox Dark",
+            0x282828,
+            0xebdbb2,
+            0xfabd2f,
+            0x282828,
+            0x504945,
+            [
+                0x282828, 0xcc241d, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0xa89984,
+                0x928374, 0xfb4934, 0xb8bb26, 0xfabd2f, 0x83a598, 0xd3869b, 0x8ec07c, 0xebdbb2,
+            ],
+        ),
+        make_scheme(
+            "nord",
+            "Nord",
+            0x2e3440,
+            0xd8dee9,
+            0x88c0d0,
+            0x2e3440,
+            0x434c5e,
+            [
+                0x3b4252, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x88c0d0, 0xe5e9f0,
+                0x4c566a, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x8fbcbb, 0xeceff4,
+            ],
+        ),
+        make_scheme(
+            "tokyo-night",
+            "Tokyo Night",
+            0x1a1b26,
+            0xc0caf5,
+            0x7aa2f7,
+            0x1a1b26,
+            0x33467c,
+            [
+                0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6,
+                0x414868, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xc0caf5,
+            ],
+        ),
+        make_scheme(
+            "dracula",
+            "Dracula",
+            0x282a36,
+            0xf8f8f2,
+            0xbd93f9,
+            0x282a36,
+            0x44475a,
+            [
+                0x21222c, 0xff5555, 0x50fa7b, 0xf1fa8c, 0xbd93f9, 0xff79c6, 0x8be9fd, 0xf8f8f2,
+                0x6272a4, 0xff6e6e, 0x69ff94, 0xffffa5, 0xd6acff, 0xff92df, 0xa4ffff, 0xffffff,
+            ],
+        ),
+        make_scheme(
+            "one-dark",
+            "One Dark",
+            0x1e2127,
+            0xabb2bf,
+            0x528bff,
+            0x1e2127,
+            0x3e4451,
+            [
+                0x1e2127, 0xe06c75, 0x98c379, 0xd19a66, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf,
+                0x5c6370, 0xe06c75, 0x98c379, 0xd19a66, 0x61afef, 0xc678dd, 0x56b6c2, 0xffffff,
+            ],
+        ),
+        make_scheme(
+            "solarized-dark",
+            "Solarized Dark",
+            0x002b36,
+            0x93a1a1,
+            0x268bd2,
+            0x002b36,
+            0x073642,
+            [
+                0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0xeee8d5,
+                0x586e75, 0xcb4b16, 0x586e75, 0x657b83, 0x839496, 0x6c71c4, 0x93a1a1, 0xfdf6e3,
+            ],
+        ),
+        make_scheme(
+            "noctis",
+            "Noctis",
+            0x052529,
+            0xb2cacd,
+            0x49e9a6,
+            0x052529,
+            0x11444c,
+            [
+                0x08353b, 0xe66533, 0x49e9a6, 0xe4b781, 0x49ace9, 0xdf769b, 0x49d6e9, 0xb2cacd,
+                0x3f6b72, 0xff7b4d, 0x6ff5bc, 0xf4ce9c, 0x70c2f5, 0xf093b4, 0x76e3f2, 0xe6f6f8,
+            ],
+        ),
+        make_scheme(
+            "paper-light",
+            "Paper Light",
+            0xfafbfc,
+            0x1f2430,
+            0x2563eb,
+            0xffffff,
+            0xdbeafe,
+            [
+                0x1f2430, 0xdc2626, 0x16a34a, 0xca8a04, 0x2563eb, 0x9333ea, 0x0891b2, 0x64748b,
+                0x475569, 0xef4444, 0x22c55e, 0xeab308, 0x3b82f6, 0xa855f7, 0x06b6d4, 0x0f172a,
+            ],
+        ),
+        make_scheme(
+            "catppuccin-latte",
+            "Catppuccin Latte",
+            0xeff1f5,
+            0x4c4f69,
+            0xdc8a78,
+            0xeff1f5,
+            0xccd0da,
+            [
+                0x5c5f77, 0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0xea76cb, 0x179299, 0xacb0be,
+                0x6c6f85, 0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0xea76cb, 0x179299, 0xbcc0cc,
+            ],
+        ),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_scheme(
+    id: &str,
+    name: &str,
+    bg: u32,
+    fg: u32,
+    cursor: u32,
+    cursor_text: u32,
+    selection_bg: u32,
+    ansi: [u32; 16],
+) -> ColorScheme {
+    ColorScheme {
+        id: id.to_string(),
+        name: name.to_string(),
+        is_custom: false,
+        palette: TerminalPalette {
+            background: RgbColor::from_hex(bg),
+            foreground: RgbColor::from_hex(fg),
+            cursor: RgbColor::from_hex(cursor),
+            cursor_text: RgbColor::from_hex(cursor_text),
+            selection_bg: RgbColor::from_hex(selection_bg),
+            ansi: ansi.map(RgbColor::from_hex),
+        },
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CustomSchemeFile {
+    name: String,
+    background: String,
+    foreground: String,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    selection: Option<String>,
+    colors: Vec<String>,
+}
+
+fn load_custom_schemes_from_dir(dir: &Path) -> Result<Vec<ColorScheme>, std::io::Error> {
+    let mut loaded = Vec::new();
+    if !dir.is_dir() {
+        return Ok(loaded);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        match parse_custom_scheme_json(&raw, &path) {
+            Ok(scheme) => loaded.push(scheme),
+            Err(err) => warn!(?path, "skipping invalid custom theme JSON: {err}"),
+        }
+    }
+    loaded.sort_by_key(|a| a.name.to_lowercase());
+    Ok(loaded)
+}
+
+fn parse_custom_scheme_json(raw: &str, path: &Path) -> Result<ColorScheme, String> {
+    let file: CustomSchemeFile =
+        serde_json::from_str(raw).map_err(|e| format!("JSON parse error: {e}"))?;
+    if file.colors.len() < 16 {
+        return Err("custom theme must define 16 ANSI colors".to_string());
+    }
+    let background = parse_hex_color(&file.background)?;
+    let foreground = parse_hex_color(&file.foreground)?;
+    let cursor = file
+        .cursor
+        .as_deref()
+        .map(parse_hex_color)
+        .transpose()?
+        .unwrap_or(foreground);
+    let selection_bg = file
+        .selection
+        .as_deref()
+        .map(parse_hex_color)
+        .transpose()?
+        .unwrap_or(RgbColor::from_hex(0x2e3b52));
+
+    let mut ansi = [RgbColor::new(0, 0, 0); 16];
+    for (i, hex) in file.colors.iter().take(16).enumerate() {
+        ansi[i] = parse_hex_color(hex)?;
+    }
+
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("custom");
+    Ok(ColorScheme {
+        id: format!("custom:{stem}"),
+        name: file.name.trim().to_string(),
+        is_custom: true,
+        palette: TerminalPalette {
+            background,
+            foreground,
+            cursor,
+            cursor_text: background,
+            selection_bg,
+            ansi,
+        },
+    })
+}
+
+fn parse_hex_color(raw: &str) -> Result<RgbColor, String> {
+    let clean = raw.trim().trim_start_matches('#');
+    if clean.len() != 6 {
+        return Err(format!("invalid hex color `{raw}`"));
+    }
+    let hex = u32::from_str_radix(clean, 16).map_err(|_| format!("invalid hex color `{raw}`"))?;
+    Ok(RgbColor::from_hex(hex))
 }
 
 /// Convert a terminal `RgbColor` into a GPUI `Hsla`.
@@ -52,38 +569,67 @@ pub fn rgb_to_hsla(color: RgbColor) -> Hsla {
     rgb(color.to_hex()).into()
 }
 
-/// Select the best available monospace font family installed on this machine.
-pub fn resolve_mono_font_family(window: &Window) -> String {
-    let available = window.text_system().all_font_names();
-    let preferred = [
-        "JetBrains Mono",
-        "JetBrainsMono Nerd Font",
-        "Fira Code",
-        "Cascadia Mono",
-        "Cascadia Code",
-        "SF Mono",
-        "Menlo",
-        "Consolas",
-        "DejaVu Sans Mono",
-    ];
+/// Curated candidate monospace font families ordered by visual crispness.
+const PREFERRED_MONO_FONTS: &[&str] = &[
+    "JetBrains Mono",
+    "JetBrainsMono Nerd Font",
+    "Fira Code",
+    "Cascadia Mono",
+    "Cascadia Code",
+    "SF Mono",
+    "Menlo",
+    "Consolas",
+    "Monaco",
+    "DejaVu Sans Mono",
+    "Courier New",
+];
 
-    for candidate in preferred {
-        if available.iter().any(|name| name == candidate) {
-            return candidate.to_string();
+/// Return all installed preferred monospace font families on this system.
+pub fn available_mono_fonts(window: &Window) -> Vec<String> {
+    let installed = window.text_system().all_font_names();
+    let mut found: Vec<String> = PREFERRED_MONO_FONTS
+        .iter()
+        .filter(|&&cand| installed.iter().any(|name| name == cand))
+        .map(|s| (*s).to_string())
+        .collect();
+    if found.is_empty() {
+        found.push(default_fallback_mono().to_string());
+    }
+    found
+}
+
+/// Select the best available monospace font family installed on this machine,
+/// respecting an optional user-configured preference.
+pub fn resolve_mono_font_family(window: &Window, preferred: Option<&str>) -> String {
+    let installed = window.text_system().all_font_names();
+    if let Some(pref) = preferred
+        && !pref.trim().is_empty()
+        && installed.iter().any(|name| name == pref)
+    {
+        return pref.to_string();
+    }
+
+    for candidate in PREFERRED_MONO_FONTS {
+        if installed.iter().any(|name| name == candidate) {
+            return (*candidate).to_string();
         }
     }
 
+    default_fallback_mono().to_string()
+}
+
+fn default_fallback_mono() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        "Menlo".to_string()
+        "Menlo"
     }
     #[cfg(target_os = "windows")]
     {
-        "Consolas".to_string()
+        "Consolas"
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        "monospace".to_string()
+        "monospace"
     }
 }
 
@@ -100,5 +646,43 @@ pub fn resolve_ui_font_family() -> &'static str {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         "sans-serif"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_custom_json_theme() {
+        let json = r##"{
+            "name": "Nordic Dusk",
+            "background": "#12151e",
+            "foreground": "#e0e6f0",
+            "cursor": "#61afef",
+            "selection": "#2a3548",
+            "colors": [
+                "#111111","#222222","#333333","#444444",
+                "#555555","#666666","#777777","#888888",
+                "#999999","#aaaaaa","#bbbbbb","#cccccc",
+                "#dddddd","#eeeeee","#f0f0f0","#ffffff"
+            ]
+        }"##;
+        let scheme = parse_custom_scheme_json(json, Path::new("nordic_dusk.json")).unwrap();
+        assert_eq!(scheme.id, "custom:nordic_dusk");
+        assert_eq!(scheme.name, "Nordic Dusk");
+        assert_eq!(scheme.palette.background, RgbColor::from_hex(0x12151e));
+        assert_eq!(scheme.palette.ansi[15], RgbColor::from_hex(0xffffff));
+    }
+
+    #[test]
+    fn composes_all_builtin_ui_themes_and_schemes() {
+        let schemes = builtin_color_schemes();
+        assert!(schemes.len() >= 10);
+        for ui in UI_THEMES {
+            let t = Theme::compose(ui.id, "tokyo-night", &schemes);
+            assert_eq!(t.ui_theme_id, ui.id);
+            assert_eq!(t.color_scheme_id, "tokyo-night");
+        }
     }
 }
