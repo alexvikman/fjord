@@ -245,12 +245,14 @@ impl VaultStore {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         host.updated_at = now_millis();
         write_object(&self.root.join(DIR_HOSTS), DIR_HOSTS, host.id, &host, key)?;
-        self.reload()
+        upsert_sorted(&mut self.snapshot.hosts, host, |h| h.id, |h| &h.name);
+        Ok(())
     }
 
     pub fn delete_host(&mut self, id: Uuid) -> Result<(), VaultError> {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
-        if let Some(mut existing) = self.snapshot.hosts.iter().find(|h| h.id == id).cloned() {
+        if let Some(pos) = self.snapshot.hosts.iter().position(|h| h.id == id) {
+            let mut existing = self.snapshot.hosts.remove(pos);
             existing.deleted = true;
             existing.updated_at = now_millis();
             write_object(
@@ -260,7 +262,6 @@ impl VaultStore {
                 &existing,
                 key,
             )?;
-            self.reload()?;
         }
         Ok(())
     }
@@ -269,12 +270,14 @@ impl VaultStore {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         group.updated_at = now_millis();
         write_object(&self.root.join(DIR_GROUPS), DIR_GROUPS, group.id, &group, key)?;
-        self.reload()
+        upsert_sorted(&mut self.snapshot.groups, group, |g| g.id, |g| &g.name);
+        Ok(())
     }
 
     pub fn delete_group(&mut self, id: Uuid) -> Result<(), VaultError> {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
-        if let Some(mut existing) = self.snapshot.groups.iter().find(|g| g.id == id).cloned() {
+        if let Some(pos) = self.snapshot.groups.iter().position(|g| g.id == id) {
+            let mut existing = self.snapshot.groups.remove(pos);
             existing.deleted = true;
             existing.updated_at = now_millis();
             write_object(
@@ -285,19 +288,13 @@ impl VaultStore {
                 key,
             )?;
             // Ungroup hosts that belonged to the deleted group.
-            let affected: Vec<HostProfile> = self
-                .snapshot
-                .hosts
-                .iter()
-                .filter(|h| h.group_id == Some(id))
-                .cloned()
-                .collect();
-            for mut host in affected {
-                host.group_id = None;
-                host.updated_at = now_millis();
-                write_object(&self.root.join(DIR_HOSTS), DIR_HOSTS, host.id, &host, key)?;
+            for host in &mut self.snapshot.hosts {
+                if host.group_id == Some(id) {
+                    host.group_id = None;
+                    host.updated_at = now_millis();
+                    write_object(&self.root.join(DIR_HOSTS), DIR_HOSTS, host.id, host, key)?;
+                }
             }
-            self.reload()?;
         }
         Ok(())
     }
@@ -312,12 +309,14 @@ impl VaultStore {
             &snippet,
             key,
         )?;
-        self.reload()
+        upsert_sorted(&mut self.snapshot.snippets, snippet, |s| s.id, |s| &s.name);
+        Ok(())
     }
 
     pub fn delete_snippet(&mut self, id: Uuid) -> Result<(), VaultError> {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
-        if let Some(mut existing) = self.snapshot.snippets.iter().find(|s| s.id == id).cloned() {
+        if let Some(pos) = self.snapshot.snippets.iter().position(|s| s.id == id) {
+            let mut existing = self.snapshot.snippets.remove(pos);
             existing.deleted = true;
             existing.updated_at = now_millis();
             write_object(
@@ -327,7 +326,6 @@ impl VaultStore {
                 &existing,
                 key,
             )?;
-            self.reload()?;
         }
         Ok(())
     }
@@ -342,12 +340,14 @@ impl VaultStore {
             &rule,
             key,
         )?;
-        self.reload()
+        upsert_sorted(&mut self.snapshot.forwards, rule, |f| f.id, |f| &f.name);
+        Ok(())
     }
 
     pub fn delete_forward(&mut self, id: Uuid) -> Result<(), VaultError> {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
-        if let Some(mut existing) = self.snapshot.forwards.iter().find(|f| f.id == id).cloned() {
+        if let Some(pos) = self.snapshot.forwards.iter().position(|f| f.id == id) {
+            let mut existing = self.snapshot.forwards.remove(pos);
             existing.deleted = true;
             existing.updated_at = now_millis();
             write_object(
@@ -357,7 +357,6 @@ impl VaultStore {
                 &existing,
                 key,
             )?;
-            self.reload()?;
         }
         Ok(())
     }
@@ -402,6 +401,20 @@ impl VaultStore {
             .map_err(|err| VaultError::Watch(err.to_string()))?;
         Ok(watcher)
     }
+}
+
+fn upsert_sorted<T, FId, FName>(items: &mut Vec<T>, item: T, id_fn: FId, name_fn: FName)
+where
+    FId: Fn(&T) -> Uuid,
+    FName: Fn(&T) -> &str,
+{
+    let target_id = id_fn(&item);
+    if let Some(existing) = items.iter_mut().find(|entry| id_fn(entry) == target_id) {
+        *existing = item;
+    } else {
+        items.push(item);
+    }
+    items.sort_by(|a, b| name_fn(a).to_lowercase().cmp(&name_fn(b).to_lowercase()));
 }
 
 fn read_meta(root: &Path) -> Result<VaultMeta, VaultError> {

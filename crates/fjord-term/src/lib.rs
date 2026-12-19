@@ -4,7 +4,7 @@ pub mod input;
 pub mod palette;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
@@ -147,6 +147,7 @@ pub struct Terminal {
     transport: Arc<dyn SessionTransport>,
     size: Mutex<SessionSize>,
     exited: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
     default_label: String,
     on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync>,
 }
@@ -219,9 +220,11 @@ impl Terminal {
 
         let term = Arc::new(Mutex::new(Term::new(term_config, &dims, proxy)));
         let exited = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(1));
 
         let reader_term = Arc::clone(&term);
         let reader_on_event = Arc::clone(&on_event);
+        let reader_gen = Arc::clone(&generation);
         let mut parser: ansi::Processor = ansi::Processor::new();
 
         let exit_flag = Arc::clone(&exited);
@@ -232,6 +235,7 @@ impl Terminal {
                 let mut locked = reader_term.lock();
                 parser.advance(&mut *locked, bytes);
             }
+            reader_gen.fetch_add(1, Ordering::Release);
             (reader_on_event)(TerminalEvent::Wakeup);
         });
 
@@ -248,9 +252,30 @@ impl Terminal {
             transport,
             size: Mutex::new(initial_size),
             exited,
+            generation,
             default_label,
             on_event,
         })
+    }
+
+    /// Monotonically increasing revision counter incremented whenever visual grid state changes.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_generation(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// O(1) check whether a non-empty text selection is currently active.
+    pub fn has_selection(&self) -> bool {
+        self.term
+            .lock()
+            .selection
+            .as_ref()
+            .is_some_and(|s| !s.is_empty())
     }
 
     /// Default label for this session before any OSC title is emitted.
@@ -273,14 +298,20 @@ impl Terminal {
         if bytes.is_empty() || self.is_exited() {
             return;
         }
+        let mut changed = false;
         {
             let mut term = self.term.lock();
             if term.grid().display_offset() > 0 {
                 term.scroll_display(Scroll::Bottom);
+                changed = true;
             }
             if term.selection.is_some() {
                 term.selection = None;
+                changed = true;
             }
+        }
+        if changed {
+            self.bump_generation();
         }
         if let Err(err) = self.transport.write(bytes) {
             debug!("write to terminal transport failed: {err}");
@@ -326,6 +357,7 @@ impl Terminal {
             screen_lines: clamped.rows as usize,
         };
         self.term.lock().resize(dims);
+        self.bump_generation();
         if let Err(err) = self.transport.resize(clamped) {
             debug!("failed to resize session transport: {err}");
         }
@@ -364,21 +396,25 @@ impl Terminal {
         }
 
         self.term.lock().scroll_display(Scroll::Delta(delta));
+        self.bump_generation();
         (self.on_event)(TerminalEvent::Wakeup);
     }
 
     pub fn scroll_page_up(&self) {
         self.term.lock().scroll_display(Scroll::PageUp);
+        self.bump_generation();
         (self.on_event)(TerminalEvent::Wakeup);
     }
 
     pub fn scroll_page_down(&self) {
         self.term.lock().scroll_display(Scroll::PageDown);
+        self.bump_generation();
         (self.on_event)(TerminalEvent::Wakeup);
     }
 
     pub fn scroll_to_bottom(&self) {
         self.term.lock().scroll_display(Scroll::Bottom);
+        self.bump_generation();
         (self.on_event)(TerminalEvent::Wakeup);
     }
 
@@ -392,6 +428,7 @@ impl Terminal {
             term.is_focused = focused;
             term.mode().contains(TermMode::FOCUS_IN_OUT)
         };
+        self.bump_generation();
         if should_report {
             let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
             let _ = self.transport.write(seq);
@@ -406,6 +443,7 @@ impl Terminal {
         let point = clamp_viewport_point(&term, col, row, display_offset);
         term.selection = Some(Selection::new(ty, point, side));
         drop(term);
+        self.bump_generation();
         (self.on_event)(TerminalEvent::Wakeup);
     }
 
@@ -418,6 +456,7 @@ impl Terminal {
             selection.update(point, side);
         }
         drop(term);
+        self.bump_generation();
         (self.on_event)(TerminalEvent::Wakeup);
     }
 
@@ -426,6 +465,7 @@ impl Terminal {
         let mut term = self.term.lock();
         if term.selection.take().is_some() {
             drop(term);
+            self.bump_generation();
             (self.on_event)(TerminalEvent::Wakeup);
         }
     }
@@ -677,6 +717,45 @@ mod tests {
         assert!(
             all_text.contains("hello-fjord"),
             "expected terminal grid to contain 'hello-fjord', got: {all_text:?}"
+        );
+    }
+
+    #[test]
+    fn high_throughput_snapshot_stays_fast() {
+        let palette = TerminalPalette::default();
+        let dims = TermDimensions {
+            columns: 120,
+            screen_lines: 40,
+        };
+        let mut term = Term::new(TermConfig::default(), &dims, alacritty_terminal::event::VoidListener);
+        let mut parser: ansi::Processor = ansi::Processor::new();
+
+        let line = b"\x1b[32m2026-12-19T19:00:00Z\x1b[0m \x1b[1;34mINFO\x1b[0m fjord::bench: streaming high throughput terminal output line 0123456789\r\n";
+        let start = Instant::now();
+        for _ in 0..5_000 {
+            parser.advance(&mut term, line);
+        }
+        let parse_elapsed = start.elapsed();
+
+        let snap_start = Instant::now();
+        for _ in 0..100 {
+            let content = term.renderable_content();
+            let mut count = 0usize;
+            for cell in content.display_iter {
+                let _ = palette.resolve(cell.cell.fg, content.colors, false);
+                count += 1;
+            }
+            assert!(count > 0);
+        }
+        let snap_elapsed = snap_start.elapsed();
+
+        assert!(
+            parse_elapsed < Duration::from_secs(2),
+            "VT parsing of 5,000 colored lines took too long: {parse_elapsed:?}"
+        );
+        assert!(
+            snap_elapsed < Duration::from_secs(2),
+            "100 full 120x40 viewport color resolutions took too long: {snap_elapsed:?}"
         );
     }
 }

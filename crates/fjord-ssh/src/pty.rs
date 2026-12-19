@@ -132,7 +132,7 @@ impl LocalPtySession {
         thread::Builder::new()
             .name(format!("fjord-pty-reader-{label}"))
             .spawn(move || {
-                let mut buf = [0u8; 16 * 1024];
+                let mut buf = vec![0u8; 64 * 1024];
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,

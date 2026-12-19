@@ -36,7 +36,33 @@ struct PaletteEntry {
     category: &'static str,
     title: String,
     subtitle: String,
+    search_key: String,
     command: PaletteCommand,
+}
+
+impl PaletteEntry {
+    fn new(
+        category: &'static str,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        command: PaletteCommand,
+    ) -> Self {
+        let title = title.into();
+        let subtitle = subtitle.into();
+        let search_key = format!(
+            "{} {} {}",
+            category.to_lowercase(),
+            title.to_lowercase(),
+            subtitle.to_lowercase()
+        );
+        Self {
+            category,
+            title,
+            subtitle,
+            search_key,
+            command,
+        }
+    }
 }
 
 /// Centered fuzzy-filterable command palette overlay.
@@ -74,85 +100,85 @@ impl CommandPalette {
 
         if let Some(snap) = vault {
             for host in &snap.hosts {
-                entries.push(PaletteEntry {
-                    category: "HOST",
-                    title: host.name.clone(),
-                    subtitle: host.display_target(),
-                    command: PaletteCommand::ConnectHost(host.clone()),
-                });
+                entries.push(PaletteEntry::new(
+                    "HOST",
+                    host.name.clone(),
+                    host.display_target(),
+                    PaletteCommand::ConnectHost(host.clone()),
+                ));
             }
             for snippet in &snap.snippets {
-                entries.push(PaletteEntry {
-                    category: "SNIPPET",
-                    title: snippet.name.clone(),
-                    subtitle: snippet.command.trim().to_string(),
-                    command: PaletteCommand::RunSnippet(snippet.clone()),
-                });
+                entries.push(PaletteEntry::new(
+                    "SNIPPET",
+                    snippet.name.clone(),
+                    snippet.command.trim().to_string(),
+                    PaletteCommand::RunSnippet(snippet.clone()),
+                ));
             }
         }
 
-        entries.push(PaletteEntry {
-            category: "ACTION",
-            title: "Quick Connect SSH".to_string(),
-            subtitle: "Connect using 1Password SSH Agent or password".to_string(),
-            command: PaletteCommand::QuickConnectSsh,
-        });
-        entries.push(PaletteEntry {
-            category: "ACTION",
-            title: "New Local Terminal Tab".to_string(),
-            subtitle: "Open a new local shell session".to_string(),
-            command: PaletteCommand::NewLocalTab,
-        });
+        entries.push(PaletteEntry::new(
+            "ACTION",
+            "Quick Connect SSH",
+            "Connect using 1Password SSH Agent or password",
+            PaletteCommand::QuickConnectSsh,
+        ));
+        entries.push(PaletteEntry::new(
+            "ACTION",
+            "New Local Terminal Tab",
+            "Open a new local shell session",
+            PaletteCommand::NewLocalTab,
+        ));
         if has_active_ssh {
-            entries.push(PaletteEntry {
-                category: "SSH",
-                title: "Open SFTP File Browser".to_string(),
-                subtitle: "Browse and download files from the active SSH server".to_string(),
-                command: PaletteCommand::OpenSftp,
-            });
+            entries.push(PaletteEntry::new(
+                "SSH",
+                "Open SFTP File Browser",
+                "Browse and download files from the active SSH server",
+                PaletteCommand::OpenSftp,
+            ));
         }
-        entries.push(PaletteEntry {
-            category: "VAULT",
-            title: "Snippets & Port Forwards".to_string(),
-            subtitle: "Manage encrypted snippets and SSH port-forwarding tunnels".to_string(),
-            command: PaletteCommand::OpenSnippetsAndForwards,
-        });
-        entries.push(PaletteEntry {
-            category: "VAULT",
-            title: "Import ~/.ssh/config".to_string(),
-            subtitle: "Import host definitions from OpenSSH config into your vault".to_string(),
-            command: PaletteCommand::ImportSshConfig,
-        });
-        entries.push(PaletteEntry {
-            category: "VIEW",
-            title: "Toggle Hosts Sidebar".to_string(),
-            subtitle: "Show or hide the encrypted hosts panel".to_string(),
-            command: PaletteCommand::ToggleSidebar,
-        });
-        entries.push(PaletteEntry {
-            category: "SHELL",
-            title: "Clear Terminal".to_string(),
-            subtitle: "Redraw the active terminal prompt".to_string(),
-            command: PaletteCommand::ClearTerminal,
-        });
-        entries.push(PaletteEntry {
-            category: "VIEW",
-            title: "Zoom In".to_string(),
-            subtitle: "Increase terminal font size".to_string(),
-            command: PaletteCommand::ZoomIn,
-        });
-        entries.push(PaletteEntry {
-            category: "VIEW",
-            title: "Zoom Out".to_string(),
-            subtitle: "Decrease terminal font size".to_string(),
-            command: PaletteCommand::ZoomOut,
-        });
-        entries.push(PaletteEntry {
-            category: "VIEW",
-            title: "Reset Font Zoom".to_string(),
-            subtitle: "Restore default terminal font size".to_string(),
-            command: PaletteCommand::ZoomReset,
-        });
+        entries.push(PaletteEntry::new(
+            "VAULT",
+            "Snippets & Port Forwards",
+            "Manage encrypted snippets and SSH port-forwarding tunnels",
+            PaletteCommand::OpenSnippetsAndForwards,
+        ));
+        entries.push(PaletteEntry::new(
+            "VAULT",
+            "Import ~/.ssh/config",
+            "Import host definitions from OpenSSH config into your vault",
+            PaletteCommand::ImportSshConfig,
+        ));
+        entries.push(PaletteEntry::new(
+            "VIEW",
+            "Toggle Hosts Sidebar",
+            "Show or hide the encrypted hosts panel",
+            PaletteCommand::ToggleSidebar,
+        ));
+        entries.push(PaletteEntry::new(
+            "SHELL",
+            "Clear Terminal",
+            "Redraw the active terminal prompt",
+            PaletteCommand::ClearTerminal,
+        ));
+        entries.push(PaletteEntry::new(
+            "VIEW",
+            "Zoom In",
+            "Increase terminal font size",
+            PaletteCommand::ZoomIn,
+        ));
+        entries.push(PaletteEntry::new(
+            "VIEW",
+            "Zoom Out",
+            "Decrease terminal font size",
+            PaletteCommand::ZoomOut,
+        ));
+        entries.push(PaletteEntry::new(
+            "VIEW",
+            "Reset Font Zoom",
+            "Restore default terminal font size",
+            PaletteCommand::ZoomReset,
+        ));
 
         Self {
             theme,
@@ -174,15 +200,7 @@ impl CommandPalette {
         self.entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| {
-                let hay = format!(
-                    "{} {} {}",
-                    entry.category.to_lowercase(),
-                    entry.title.to_lowercase(),
-                    entry.subtitle.to_lowercase()
-                );
-                terms.iter().all(|term| hay.contains(term))
-            })
+            .filter(|(_, entry)| terms.iter().all(|term| entry.search_key.contains(term)))
             .map(|(idx, _)| idx)
             .take(12)
             .collect()
@@ -271,6 +289,7 @@ impl Render for CommandPalette {
 
         let theme = self.theme.clone();
         let indices = self.filtered_indices();
+        let has_results = !indices.is_empty();
         let selected = self.selected_idx.min(indices.len().saturating_sub(1));
         let query_empty = self.query.is_empty();
         let query_text: SharedString = self.query.clone().into();
@@ -425,7 +444,7 @@ impl Render for CommandPalette {
                             .flex_col()
                             .gap(px(2.0))
                             .children(rows)
-                            .when(self.filtered_indices().is_empty(), |el| {
+                            .when(!has_results, |el| {
                                 el.child(
                                     div()
                                         .px(px(12.0))

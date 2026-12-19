@@ -1,5 +1,7 @@
 //! GPU-accelerated GPUI view and custom `Element` for rendering a `fjord_term::Terminal`.
 
+use std::sync::Arc;
+
 use fjord_ssh::pty::LocalPtyConfig;
 use fjord_ssh::ssh::SshConfig;
 use fjord_ssh::{SessionExit, SessionSize};
@@ -40,6 +42,15 @@ pub enum SessionKind {
     Ssh,
 }
 
+struct CachedFrame {
+    generation: u64,
+    cols: u16,
+    rows: u16,
+    font_size_bits: u32,
+    snapshot: Arc<RenderSnapshot>,
+    chunks: Arc<Vec<ShapedChunk>>,
+}
+
 /// Interactive GPUI entity owning one terminal session.
 pub struct TerminalView {
     id: Uuid,
@@ -50,8 +61,10 @@ pub struct TerminalView {
     exited: Option<SessionExit>,
     focus_handle: FocusHandle,
     theme: Theme,
-    font_family: SharedString,
     font_size: f32,
+    cached_fonts: [Font; 4],
+    cached_metrics: Option<(u32, Pixels, Pixels)>,
+    cached_frame: Option<CachedFrame>,
     cell_width: Pixels,
     line_height: Pixels,
     grid_origin: Point<Pixels>,
@@ -191,6 +204,13 @@ impl TerminalView {
             }
         });
 
+        let cached_fonts = [
+            make_font(&font_family, false, false),
+            make_font(&font_family, true, false),
+            make_font(&font_family, false, true),
+            make_font(&font_family, true, true),
+        ];
+
         Ok(Self {
             id: Uuid::new_v4(),
             kind,
@@ -200,8 +220,10 @@ impl TerminalView {
             exited: None,
             focus_handle,
             theme,
-            font_family,
             font_size,
+            cached_fonts,
+            cached_metrics: None,
+            cached_frame: None,
             cell_width: px(font_size * 0.6),
             line_height: px((font_size * LINE_HEIGHT_RATIO).ceil()),
             grid_origin: point(px(TERMINAL_PAD_X), px(TERMINAL_PAD_Y)),
@@ -236,6 +258,8 @@ impl TerminalView {
 
     pub fn set_font_size(&mut self, font_size: f32, cx: &mut Context<Self>) {
         self.font_size = font_size;
+        self.cached_metrics = None;
+        self.cached_frame = None;
         cx.notify();
     }
 
@@ -246,24 +270,6 @@ impl TerminalView {
 
     pub fn send_text(&self, text: &str) {
         self.terminal.write_bytes(text.as_bytes());
-    }
-
-    fn base_font(&self, bold: bool, italic: bool) -> Font {
-        Font {
-            family: self.font_family.clone(),
-            features: Default::default(),
-            fallbacks: None,
-            weight: if bold {
-                FontWeight::BOLD
-            } else {
-                FontWeight::NORMAL
-            },
-            style: if italic {
-                FontStyle::Italic
-            } else {
-                FontStyle::Normal
-            },
-        }
     }
 
     fn pixel_to_cell(&self, position: Point<Pixels>) -> (usize, usize, CellSide) {
@@ -463,7 +469,7 @@ impl Render for TerminalView {
         let display_offset = self.display_offset;
         let exited = self.exited;
         let context_menu = self.context_menu;
-        let has_selection = self.terminal.selection_text().is_some();
+        let has_selection = context_menu.is_some() && self.terminal.has_selection();
         let entity = cx.entity().clone();
 
         div()
@@ -666,8 +672,8 @@ struct TerminalPrepaint {
     origin: Point<Pixels>,
     cell_width: Pixels,
     line_height: Pixels,
-    snapshot: RenderSnapshot,
-    chunks: Vec<ShapedChunk>,
+    snapshot: Arc<RenderSnapshot>,
+    chunks: Arc<Vec<ShapedChunk>>,
 }
 
 impl Element for TerminalElement {
@@ -704,35 +710,41 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let (font_size_f32, regular_font, bold_font, italic_font, bold_italic_font, palette, focused) = {
+        let (font_size_f32, cached_metrics, fonts, palette_fg, focused) = {
             let view = self.view.read(cx);
             let focused = view.focus_handle.is_focused(window);
             (
                 view.font_size,
-                view.base_font(false, false),
-                view.base_font(true, false),
-                view.base_font(false, true),
-                view.base_font(true, true),
-                view.theme.terminal_palette.clone(),
+                view.cached_metrics,
+                view.cached_fonts.clone(),
+                view.theme.terminal_palette.foreground,
                 focused,
             )
         };
 
+        let font_size_bits = font_size_f32.to_bits();
         let font_size = px(font_size_f32);
-        let measure_run = TextRun {
-            len: 1,
-            font: regular_font.clone(),
-            color: rgb_to_hsla(palette.foreground),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
+
+        let (cell_width, line_height) = match cached_metrics {
+            Some((bits, cw, lh)) if bits == font_size_bits => (cw, lh),
+            _ => {
+                let measure_run = TextRun {
+                    len: 1,
+                    font: fonts[0].clone(),
+                    color: rgb_to_hsla(palette_fg),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped_m =
+                    window
+                        .text_system()
+                        .shape_line("M".into(), font_size, &[measure_run], None);
+                let cw = shaped_m.width.max(px(4.0));
+                let lh = px((font_size_f32 * LINE_HEIGHT_RATIO).ceil()).max(px(10.0));
+                (cw, lh)
+            }
         };
-        let shaped_m =
-            window
-                .text_system()
-                .shape_line("M".into(), font_size, &[measure_run], None);
-        let cell_width = shaped_m.width.max(px(4.0));
-        let line_height = px((font_size_f32 * LINE_HEIGHT_RATIO).ceil()).max(px(10.0));
 
         let origin = point(
             bounds.origin.x + px(TERMINAL_PAD_X),
@@ -744,7 +756,8 @@ impl Element for TerminalElement {
         let cols = ((inner_w / f32::from(cell_width)).floor() as u16).max(2);
         let rows = ((inner_h / f32::from(line_height)).floor() as u16).max(1);
 
-        let snapshot = self.view.update(cx, |view, _| {
+        let cache_hit = self.view.update(cx, |view, _| {
+            view.cached_metrics = Some((font_size_bits, cell_width, line_height));
             view.cell_width = cell_width;
             view.line_height = line_height;
             view.view_origin = bounds.origin;
@@ -756,28 +769,60 @@ impl Element for TerminalElement {
                 inner_w.round().clamp(0.0, u16::MAX as f32) as u16,
                 inner_h.round().clamp(0.0, u16::MAX as f32) as u16,
             ));
-            let snap = view.terminal.snapshot(&palette);
-            view.display_offset = snap.display_offset;
-            snap
+
+            let revision = view.terminal.generation();
+            if let Some(cached) = &view.cached_frame {
+                if cached.generation == revision
+                    && cached.cols == cols
+                    && cached.rows == rows
+                    && cached.font_size_bits == font_size_bits
+                {
+                    return Some((Arc::clone(&cached.snapshot), Arc::clone(&cached.chunks)));
+                }
+            }
+            None
         });
 
-        let mut chunks = Vec::new();
-        for (row_idx, row_cells) in snapshot.lines.iter().enumerate() {
-            if row_cells.is_empty() {
-                continue;
+        let (snapshot, chunks) = if let Some(hit) = cache_hit {
+            hit
+        } else {
+            let (revision, snap) = self.view.update(cx, |view, _| {
+                let revision = view.terminal.generation();
+                let snap = view.terminal.snapshot(&view.theme.terminal_palette);
+                view.display_offset = snap.display_offset;
+                (revision, Arc::new(snap))
+            });
+
+            let mut shaped = Vec::with_capacity(snap.rows * 2);
+            for (row_idx, row_cells) in snap.lines.iter().enumerate() {
+                if row_cells.is_empty() {
+                    continue;
+                }
+                shape_row_chunks(
+                    row_idx,
+                    row_cells,
+                    font_size,
+                    &fonts[0],
+                    &fonts[1],
+                    &fonts[2],
+                    &fonts[3],
+                    window,
+                    &mut shaped,
+                );
             }
-            shape_row_chunks(
-                row_idx,
-                row_cells,
-                font_size,
-                &regular_font,
-                &bold_font,
-                &italic_font,
-                &bold_italic_font,
-                window,
-                &mut chunks,
-            );
-        }
+            let shaped = Arc::new(shaped);
+            self.view.update(cx, |view, _| {
+                view.cached_frame = Some(CachedFrame {
+                    generation: revision,
+                    cols,
+                    rows,
+                    font_size_bits,
+                    snapshot: Arc::clone(&snap),
+                    chunks: Arc::clone(&shaped),
+                });
+            });
+            (snap, shaped)
+        };
 
         TerminalPrepaint {
             origin,
@@ -798,7 +843,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let palette = self.view.read(cx).theme.terminal_palette.clone();
+        let cursor_color = rgb_to_hsla(self.view.read(cx).theme.terminal_palette.cursor);
         let origin = prepaint.origin;
         let cell_w = prepaint.cell_width;
         let line_h = prepaint.line_height;
@@ -825,13 +870,13 @@ impl Element for TerminalElement {
                 let y = origin.y + line_h * cursor.row as f32;
                 window.paint_quad(fill(
                     Bounds::new(point(x, y), size(cell_w, line_h)),
-                    rgb_to_hsla(palette.cursor),
+                    cursor_color,
                 ));
             }
         }
 
         // Paint shaped text runs.
-        for chunk in &prepaint.chunks {
+        for chunk in prepaint.chunks.iter() {
             let x = origin.x + cell_w * chunk.start_col as f32;
             let y = origin.y + line_h * chunk.row as f32;
             let _ = chunk
@@ -843,7 +888,6 @@ impl Element for TerminalElement {
         if let Some(cursor) = cursor {
             let x = origin.x + cell_w * cursor.col as f32;
             let y = origin.y + line_h * cursor.row as f32;
-            let cursor_color = rgb_to_hsla(palette.cursor);
 
             match cursor.shape {
                 TermCursorShape::Block if !cursor.focused => {
@@ -881,6 +925,24 @@ impl Element for TerminalElement {
                 TermCursorShape::Block | TermCursorShape::Hidden => {}
             }
         }
+    }
+}
+
+fn make_font(family: &SharedString, bold: bool, italic: bool) -> Font {
+    Font {
+        family: family.clone(),
+        features: Default::default(),
+        fallbacks: None,
+        weight: if bold {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        },
+        style: if italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        },
     }
 }
 
