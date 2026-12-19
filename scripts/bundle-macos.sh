@@ -180,7 +180,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
     <key>CFBundleIconFile</key>
     <string>Fjord</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.fjord.terminal</string>
+    <string>io.github.alexvikman.fjord</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
