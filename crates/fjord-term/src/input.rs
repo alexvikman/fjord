@@ -109,14 +109,13 @@ pub fn encode_key(
     }
 
     // Handle Control + single ASCII character.
-    if modifiers.control {
-        if let Some(ctrl_byte) = encode_control_char(key, modifiers.shift) {
+    if modifiers.control
+        && let Some(ctrl_byte) = encode_control_char(key, modifiers.shift) {
             if modifiers.alt {
                 return Some(vec![0x1b, ctrl_byte]);
             }
             return Some(vec![ctrl_byte]);
         }
-    }
 
     // Handle Alt/Option + key when OS didn't synthesize a composed character (e.g. Option as Meta).
     if modifiers.alt {
@@ -149,11 +148,10 @@ pub fn encode_key(
     }
 
     // Normal text input.
-    if let Some(text) = key_char {
-        if !text.is_empty() {
+    if let Some(text) = key_char
+        && !text.is_empty() {
             return Some(text.as_bytes().to_vec());
         }
-    }
 
     if !modifiers.has_term_modifier() && key.len() == 1 {
         return Some(key.as_bytes().to_vec());

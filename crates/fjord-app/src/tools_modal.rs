@@ -255,14 +255,13 @@ impl ToolsModal {
             return;
         }
 
-        if let Some(ch) = event.keystroke.key_char.as_deref() {
-            if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
+        if let Some(ch) = event.keystroke.key_char.as_deref()
+            && !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
                 self.active_buffer_mut().push_str(ch);
                 self.error = None;
                 cx.notify();
                 cx.stop_propagation();
             }
-        }
     }
 
     fn render_field(

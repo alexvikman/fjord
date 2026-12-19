@@ -99,15 +99,55 @@ pub fn upload_file_blocking(
     runtime().block_on(upload_file(config, &local_path, &remote_path))
 }
 
-/// Sanitize a remote filename so downloading cannot escape `dest_dir` via `..` or path separators.
+/// Sanitize a remote filename so downloading cannot escape `dest_dir` via `..`,
+/// path separators, NUL bytes, or Windows reserved device names.
 pub fn sanitize_download_name(remote_path: &str) -> Result<String, String> {
     let candidate = remote_path
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
         .trim();
-    if candidate.is_empty() || candidate == "." || candidate == ".." || candidate.contains('\0') {
+    if candidate.is_empty()
+        || candidate == "."
+        || candidate == ".."
+        || candidate.contains('\0')
+        || candidate.ends_with('.')
+    {
         return Err("Refusing unsafe remote filename".to_string());
+    }
+
+    let upper_stem = candidate
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let is_windows_reserved = matches!(
+        upper_stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_windows_reserved {
+        return Err("Refusing Windows reserved device filename".to_string());
     }
     Ok(candidate.to_string())
 }
@@ -150,16 +190,18 @@ pub async fn list_directory(config: SshConfig, remote_path: &str) -> Result<Sftp
     let handle = client.opendir(&canonical).await?;
 
     let mut entries = Vec::new();
-    loop {
-        match client.readdir(&handle).await? {
-            Some(batch) => {
-                for entry in batch {
-                    if entry.name != "." && entry.name != ".." {
-                        entries.push(entry);
-                    }
+    const MAX_DIR_ENTRIES: usize = 50_000;
+    while let Some(batch) = client.readdir(&handle).await? {
+        for entry in batch {
+            if entry.name != "." && entry.name != ".." {
+                entries.push(entry);
+                if entries.len() >= MAX_DIR_ENTRIES {
+                    break;
                 }
             }
-            None => break,
+        }
+        if entries.len() >= MAX_DIR_ENTRIES {
+            break;
         }
     }
     let _ = client.close_handle(&handle).await;
@@ -185,6 +227,12 @@ pub async fn download_file(
     std::fs::create_dir_all(dest_dir)
         .map_err(|e| format!("Could not create download directory: {e}"))?;
     let dest_path = dest_dir.join(safe_name);
+
+    // Refuse to follow/overwrite a pre-existing symlink in the download directory.
+    if let Ok(meta) = std::fs::symlink_metadata(&dest_path)
+        && meta.file_type().is_symlink() {
+            return Err("Refusing to overwrite symlink at download destination".to_string());
+        }
 
     let mut client = open_sftp(&config).await?;
     let handle = client.open_file(remote_path, SSH_FXF_READ).await?;
@@ -525,6 +573,9 @@ impl<'a> PacketReader<'a> {
 
     fn bytes(&mut self) -> Result<Vec<u8>, String> {
         let len = self.u32()? as usize;
+        if len > MAX_SFTP_PACKET {
+            return Err(format!("SFTP field exceeds maximum packet length: {len}"));
+        }
         Ok(self.take(len)?.to_vec())
     }
 
@@ -575,5 +626,7 @@ mod tests {
         assert!(sanitize_download_name(".").is_err());
         assert!(sanitize_download_name("").is_err());
         assert!(sanitize_download_name("bad\0name").is_err());
+        assert!(sanitize_download_name("/tmp/CON.txt").is_err());
+        assert!(sanitize_download_name("/tmp/NUL").is_err());
     }
 }

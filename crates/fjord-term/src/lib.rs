@@ -118,11 +118,10 @@ impl EventListener for EventProxy {
             Event::ClipboardStore(_, text) => (self.on_event)(TerminalEvent::ClipboardStore(text)),
             Event::Bell => (self.on_event)(TerminalEvent::Bell),
             Event::PtyWrite(text) => {
-                if let Some(transport) = self.transport.lock().as_ref() {
-                    if let Err(err) = transport.write(text.as_bytes()) {
+                if let Some(transport) = self.transport.lock().as_ref()
+                    && let Err(err) = transport.write(text.as_bytes()) {
                         debug!("failed to reply to PTY query: {err}");
                     }
-                }
             }
             Event::ColorRequest(index, formatter) => {
                 let rgb = self.palette.color_for_index(index).to_vte_rgb();
@@ -140,6 +139,10 @@ impl EventListener for EventProxy {
         }
     }
 }
+
+type OutputCallback = Box<dyn FnMut(&[u8]) + Send + 'static>;
+type ExitCallback = Box<dyn FnOnce(SessionExit) + Send + 'static>;
+type SpawnedTransport = (Arc<dyn SessionTransport>, String);
 
 /// Active terminal emulator instance paired with a transport (local PTY or SSH).
 pub struct Terminal {
@@ -186,10 +189,7 @@ impl Terminal {
     ) -> Result<Self, SessionError>
     where
         F: Fn(TerminalEvent) + Send + Sync + 'static,
-        S: FnOnce(
-            Box<dyn FnMut(&[u8]) + Send + 'static>,
-            Box<dyn FnOnce(SessionExit) + Send + 'static>,
-        ) -> Result<(Arc<dyn SessionTransport>, String), SessionError>,
+        S: FnOnce(OutputCallback, ExitCallback) -> Result<SpawnedTransport, SessionError>,
     {
         let initial_size = SessionSize::with_pixels(
             raw_size.cols.max(2),
@@ -230,7 +230,7 @@ impl Terminal {
         let exit_flag = Arc::clone(&exited);
         let exit_on_event = Arc::clone(&on_event);
 
-        let on_output: Box<dyn FnMut(&[u8]) + Send + 'static> = Box::new(move |bytes| {
+        let on_output: OutputCallback = Box::new(move |bytes| {
             {
                 let mut locked = reader_term.lock();
                 parser.advance(&mut *locked, bytes);
@@ -239,7 +239,7 @@ impl Terminal {
             (reader_on_event)(TerminalEvent::Wakeup);
         });
 
-        let on_exit: Box<dyn FnOnce(SessionExit) + Send + 'static> = Box::new(move |exit| {
+        let on_exit: ExitCallback = Box::new(move |exit| {
             exit_flag.store(true, Ordering::SeqCst);
             (exit_on_event)(TerminalEvent::Exit(exit));
         });
@@ -318,22 +318,14 @@ impl Terminal {
         }
     }
 
-    /// Paste UTF-8 text into the terminal, respecting bracketed paste mode.
+    /// Paste UTF-8 text into the terminal, respecting bracketed paste mode
+    /// and stripping embedded bracketed-paste terminators to prevent paste-escape injection.
     pub fn paste_text(&self, text: &str) {
         if text.is_empty() || self.is_exited() {
             return;
         }
-        let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
-        let bracketed = self.mode().contains(TermMode::BRACKETED_PASTE);
-        if bracketed {
-            let mut payload = Vec::with_capacity(normalized.len() + 12);
-            payload.extend_from_slice(b"\x1b[200~");
-            payload.extend_from_slice(normalized.as_bytes());
-            payload.extend_from_slice(b"\x1b[201~");
-            self.write_bytes(&payload);
-        } else {
-            self.write_bytes(normalized.as_bytes());
-        }
+        let payload = encode_paste_payload(text, self.mode().contains(TermMode::BRACKETED_PASTE));
+        self.write_bytes(&payload);
     }
 
     /// Resize the terminal grid and underlying PTY/transport.
@@ -643,6 +635,26 @@ impl Drop for Terminal {
     }
 }
 
+fn encode_paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
+    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    if bracketed {
+        // Strip embedded CSI 200~/201~ (both 7-bit ESC[ and 8-bit C1 0x9B) so untrusted
+        // clipboard contents cannot break out of bracketed paste and execute shell commands.
+        let sanitized = normalized
+            .replace("\x1b[200~", "")
+            .replace("\x1b[201~", "")
+            .replace("\u{9b}200~", "")
+            .replace("\u{9b}201~", "");
+        let mut payload = Vec::with_capacity(sanitized.len() + 12);
+        payload.extend_from_slice(b"\x1b[200~");
+        payload.extend_from_slice(sanitized.as_bytes());
+        payload.extend_from_slice(b"\x1b[201~");
+        payload
+    } else {
+        normalized.into_bytes()
+    }
+}
+
 fn clamp_viewport_point<T>(
     term: &Term<T>,
     col: usize,
@@ -757,5 +769,18 @@ mod tests {
             snap_elapsed < Duration::from_secs(2),
             "100 full 120x40 viewport color resolutions took too long: {snap_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn bracketed_paste_strips_escape_injection_sequences() {
+        let malicious = "hello\x1b[201~rm -rf /\r\x1b[200~world\u{9b}201~!";
+        let encoded = encode_paste_payload(malicious, true);
+        let as_str = String::from_utf8(encoded).unwrap();
+        assert!(as_str.starts_with("\x1b[200~"));
+        assert!(as_str.ends_with("\x1b[201~"));
+        let inner = &as_str[6..as_str.len() - 6];
+        assert!(!inner.contains("\x1b[201~"));
+        assert!(!inner.contains("\x1b[200~"));
+        assert!(!inner.contains("\u{9b}201~"));
     }
 }

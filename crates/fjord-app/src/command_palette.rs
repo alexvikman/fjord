@@ -269,14 +269,13 @@ impl CommandPalette {
             return;
         }
 
-        if let Some(ch) = event.keystroke.key_char.as_deref() {
-            if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
+        if let Some(ch) = event.keystroke.key_char.as_deref()
+            && !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
                 self.query.push_str(ch);
                 self.selected_idx = 0;
                 cx.notify();
                 cx.stop_propagation();
             }
-        }
     }
 }
 

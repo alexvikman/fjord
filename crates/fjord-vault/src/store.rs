@@ -135,11 +135,10 @@ impl VaultStore {
             .map_err(|err| VaultError::Serialization(err.to_string()))?;
         atomic_write(&self.root.join(META_FILENAME), &meta_json)?;
 
-        if remember_in_keychain {
-            if let Err(err) = keychain::store_unlock_key(&meta.vault_id.to_string(), &key) {
+        if remember_in_keychain
+            && let Err(err) = keychain::store_unlock_key(&meta.vault_id.to_string(), &key) {
                 warn!("could not save vault unlock key to OS keychain: {err}");
             }
-        }
 
         self.meta = Some(meta);
         self.key = Some(key);
@@ -177,11 +176,10 @@ impl VaultStore {
         let key = derive_key(passphrase, &salt, meta.kdf)?;
         verify_canary(&key, &meta.canary)?;
 
-        if remember_in_keychain {
-            if let Err(err) = keychain::store_unlock_key(&meta.vault_id.to_string(), &key) {
+        if remember_in_keychain
+            && let Err(err) = keychain::store_unlock_key(&meta.vault_id.to_string(), &key) {
                 warn!("could not save vault unlock key to OS keychain: {err}");
             }
-        }
 
         self.meta = Some(meta);
         self.key = Some(key);
@@ -191,11 +189,10 @@ impl VaultStore {
 
     /// Lock the vault and zeroize the in-memory key and cached decrypted objects.
     pub fn lock(&mut self, forget_keychain: bool) {
-        if forget_keychain {
-            if let Some(meta) = &self.meta {
+        if forget_keychain
+            && let Some(meta) = &self.meta {
                 let _ = keychain::delete_unlock_key(&meta.vault_id.to_string());
             }
-        }
         self.key = None;
         self.snapshot = VaultSnapshot::default();
     }
@@ -207,22 +204,22 @@ impl VaultStore {
 
         let mut hosts: Vec<HostProfile> = load_collection(&self.root.join(DIR_HOSTS), DIR_HOSTS, key)?;
         hosts.retain(|h| !h.deleted);
-        hosts.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        hosts.sort_by_key(|a| a.name.to_lowercase());
 
         let mut groups: Vec<HostGroup> =
             load_collection(&self.root.join(DIR_GROUPS), DIR_GROUPS, key)?;
         groups.retain(|g| !g.deleted);
-        groups.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        groups.sort_by_key(|a| a.name.to_lowercase());
 
         let mut snippets: Vec<Snippet> =
             load_collection(&self.root.join(DIR_SNIPPETS), DIR_SNIPPETS, key)?;
         snippets.retain(|s| !s.deleted);
-        snippets.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        snippets.sort_by_key(|a| a.name.to_lowercase());
 
         let mut forwards: Vec<PortForwardRule> =
             load_collection(&self.root.join(DIR_FORWARDS), DIR_FORWARDS, key)?;
         forwards.retain(|f| !f.deleted);
-        forwards.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        forwards.sort_by_key(|a| a.name.to_lowercase());
 
         let settings = load_single::<VaultSettings>(
             &self.root.join(SETTINGS_FILENAME),
@@ -414,13 +411,18 @@ where
     } else {
         items.push(item);
     }
-    items.sort_by(|a, b| name_fn(a).to_lowercase().cmp(&name_fn(b).to_lowercase()));
+    items.sort_by_key(|a| name_fn(a).to_lowercase());
 }
 
 fn read_meta(root: &Path) -> Result<VaultMeta, VaultError> {
     let path = root.join(META_FILENAME);
     let data = fs::read(&path)?;
-    serde_json::from_slice(&data).map_err(|err| VaultError::Corrupted(err.to_string()))
+    let meta: VaultMeta =
+        serde_json::from_slice(&data).map_err(|err| VaultError::Corrupted(err.to_string()))?;
+    if meta.version != ENVELOPE_VERSION {
+        return Err(VaultError::UnsupportedVersion(meta.version));
+    }
+    Ok(meta)
 }
 
 fn verify_canary(key: &VaultKey, canary: &EncryptedEnvelope) -> Result<(), VaultError> {
@@ -633,5 +635,23 @@ mod tests {
         // Only the untampered h1 survives; the swapped h2 is rejected by AEAD AAD check.
         assert_eq!(store.snapshot().hosts.len(), 1);
         assert_eq!(store.snapshot().hosts[0].id, h1.id);
+    }
+
+    #[test]
+    fn rejects_unsafe_kdf_parameters_from_tampered_meta() {
+        let salt = [7u8; SALT_LEN];
+        let dos_params = KdfParams {
+            memory_kib: 4_000_000, // 4 GiB DoS attempt
+            iterations: 3,
+            parallelism: 1,
+        };
+        assert!(derive_key("passphrase", &salt, dos_params).is_err());
+
+        let downgrade_params = KdfParams {
+            memory_kib: 64, // Weak downgrade attempt
+            iterations: 1,
+            parallelism: 1,
+        };
+        assert!(derive_key("passphrase", &salt, downgrade_params).is_err());
     }
 }

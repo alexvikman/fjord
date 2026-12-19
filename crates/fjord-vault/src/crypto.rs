@@ -79,6 +79,35 @@ impl Default for KdfParams {
 }
 
 impl KdfParams {
+    /// Validate KDF parameters against safe security & DoS bounds before running Argon2id.
+    pub fn validate(self) -> Result<(), VaultError> {
+        #[cfg(test)]
+        let min_mem = 1024;
+        #[cfg(not(test))]
+        let min_mem = 16_384; // >= 16 MiB in production
+
+        const MAX_MEM_KIB: u32 = 524_288; // <= 512 MiB to prevent DoS from tampered sync metadata
+        if !(min_mem..=MAX_MEM_KIB).contains(&self.memory_kib) {
+            return Err(VaultError::Crypto(format!(
+                "unsafe Argon2id memory parameter: {} KiB",
+                self.memory_kib
+            )));
+        }
+        if !(1..=20).contains(&self.iterations) {
+            return Err(VaultError::Crypto(format!(
+                "unsafe Argon2id iteration count: {}",
+                self.iterations
+            )));
+        }
+        if !(1..=16).contains(&self.parallelism) {
+            return Err(VaultError::Crypto(format!(
+                "unsafe Argon2id parallelism: {}",
+                self.parallelism
+            )));
+        }
+        Ok(())
+    }
+
     /// Fast parameters for unit tests only.
     #[cfg(test)]
     pub fn fast_for_tests() -> Self {
@@ -111,6 +140,7 @@ pub fn derive_key(
     salt: &[u8; SALT_LEN],
     params: KdfParams,
 ) -> Result<VaultKey, VaultError> {
+    params.validate()?;
     let argon_params = Params::new(
         params.memory_kib,
         params.iterations,

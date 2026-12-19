@@ -77,8 +77,8 @@ pub fn discover_agent_endpoints() -> Vec<AgentEndpoint> {
             }
         }
 
-        if let Ok(sock) = std::env::var("SSH_AUTH_SOCK") {
-            if !sock.is_empty()
+        if let Ok(sock) = std::env::var("SSH_AUTH_SOCK")
+            && !sock.is_empty()
                 && PathBuf::from(&sock).exists()
                 && !endpoints.iter().any(|ep| ep.address == sock)
             {
@@ -92,7 +92,6 @@ pub fn discover_agent_endpoints() -> Vec<AgentEndpoint> {
                     address: sock,
                 });
             }
-        }
     }
 
     #[cfg(target_os = "windows")]

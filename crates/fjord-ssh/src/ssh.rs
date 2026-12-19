@@ -13,6 +13,7 @@ use russh::{ChannelMsg, Disconnect};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+use zeroize::Zeroizing;
 
 use crate::agent::{connect_agent, discover_agent_endpoints};
 use crate::{SessionError, SessionExit, SessionSize, SessionTransport};
@@ -42,15 +43,38 @@ pub enum HostKeyPolicy {
 }
 
 /// Authentication strategy for an SSH connection.
-#[derive(Debug, Clone, Default)]
+///
+/// Passwords are stored in `Zeroizing<String>` and redacted from `Debug` output so
+/// secrets are never written to logs and are scrubbed from memory on drop.
+#[derive(Clone, Default)]
 pub enum SshAuth {
     /// Authenticate using discovered SSH agents (1Password first, then `$SSH_AUTH_SOCK`).
     #[default]
     Agent,
     /// Try SSH agents first; if no agent key succeeds and a password is provided, try password auth.
-    AgentOrPassword(String),
+    AgentOrPassword(Zeroizing<String>),
     /// Authenticate with password only.
-    Password(String),
+    Password(Zeroizing<String>),
+}
+
+impl SshAuth {
+    pub fn agent_or_password(password: String) -> Self {
+        Self::AgentOrPassword(Zeroizing::new(password))
+    }
+
+    pub fn password(password: String) -> Self {
+        Self::Password(Zeroizing::new(password))
+    }
+}
+
+impl fmt::Debug for SshAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SshAuth::Agent => f.write_str("SshAuth::Agent"),
+            SshAuth::AgentOrPassword(_) => f.write_str("SshAuth::AgentOrPassword([REDACTED])"),
+            SshAuth::Password(_) => f.write_str("SshAuth::Password([REDACTED])"),
+        }
+    }
 }
 
 /// Connection parameters for spawning a native SSH session.
@@ -128,14 +152,13 @@ fn parse_host_port(input: &str) -> Result<(String, u16), String> {
     }
 
     // If there is exactly one colon, treat the suffix as port; multiple colons indicate raw IPv6.
-    if input.matches(':').count() == 1 {
-        if let Some((host, port_str)) = input.rsplit_once(':') {
+    if input.matches(':').count() == 1
+        && let Some((host, port_str)) = input.rsplit_once(':') {
             let port = port_str
                 .parse::<u16>()
                 .map_err(|_| format!("Invalid port: {port_str}"))?;
             return Ok((host.to_string(), port));
         }
-    }
 
     Ok((input.to_string(), 22))
 }
@@ -299,13 +322,26 @@ impl Handler for FjordClientHandler {
                 ));
                 Ok(false)
             }
-            Err(err) => {
-                warn!("known_hosts check error: {err}");
-                if self.policy == HostKeyPolicy::TrustOnFirstUse {
-                    Ok(true)
+            Err(russh::keys::Error::IO(io_err))
+                if io_err.kind() == std::io::ErrorKind::NotFound
+                    && self.policy == HostKeyPolicy::TrustOnFirstUse =>
+            {
+                if let Err(err) = known_hosts::learn_known_hosts(&self.host, self.port, &pubkey) {
+                    warn!("failed to create known_hosts entry: {err}");
                 } else {
-                    Ok(false)
+                    let _ = self.status_tx.send(format!(
+                        "\x1b[2mTrusted new host key ({alg} {fingerprint}) and added to ~/.ssh/known_hosts.\x1b[0m\r\n"
+                    ));
                 }
+                Ok(true)
+            }
+            Err(err) => {
+                // Fail closed on unexpected known_hosts parse/permission errors.
+                warn!("known_hosts check error (failing closed): {err}");
+                let _ = self.status_tx.send(format!(
+                    "\x1b[31mHost key verification failed due to known_hosts error: {err}\x1b[0m\r\n"
+                ));
+                Ok(false)
             }
         }
     }
@@ -736,5 +772,14 @@ mod tests {
     fn rejects_empty_or_invalid_ports() {
         assert!(SshConfig::parse_target("   ").is_err());
         assert!(SshConfig::parse_target("user@host:notaport").is_err());
+    }
+
+    #[test]
+    fn redacts_passwords_in_debug_output() {
+        let mut cfg = SshConfig::parse_target("alice@example.com").unwrap();
+        cfg.auth = SshAuth::agent_or_password("super-secret-password-123".to_string());
+        let formatted = format!("{cfg:?}");
+        assert!(!formatted.contains("super-secret-password-123"));
+        assert!(formatted.contains("[REDACTED]"));
     }
 }

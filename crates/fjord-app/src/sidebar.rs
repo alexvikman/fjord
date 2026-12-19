@@ -14,6 +14,7 @@ use gpui::{
 };
 use tracing::{debug, warn};
 use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::theme::Theme;
 
@@ -75,6 +76,12 @@ impl EventEmitter<SidebarEvent> for VaultSidebar {}
 impl Focusable for VaultSidebar {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+impl Drop for VaultSidebar {
+    fn drop(&mut self) {
+        self.passphrase_buf.zeroize();
     }
 }
 
@@ -236,7 +243,7 @@ impl VaultSidebar {
     }
 
     fn submit_unlock_or_init(&mut self, cx: &mut Context<Self>) {
-        let pass = self.passphrase_buf.clone();
+        let pass = Zeroizing::new(std::mem::take(&mut self.passphrase_buf));
         let remember = self.config.remember_in_keychain;
 
         let result = if self.store.exists() {
@@ -244,9 +251,7 @@ impl VaultSidebar {
         } else {
             self.store.initialize(&pass, remember)
         };
-
-        // Scrub passphrase buffer immediately after use.
-        self.passphrase_buf.clear();
+        drop(pass);
 
         match result {
             Ok(()) => {
@@ -448,16 +453,14 @@ impl VaultSidebar {
             return;
         }
 
-        if let Some(ch) = event.keystroke.key_char.as_deref() {
-            if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
-                if let Some(buf) = self.active_buffer_mut() {
+        if let Some(ch) = event.keystroke.key_char.as_deref()
+            && !ch.is_empty() && !ch.chars().all(|c| c.is_control())
+                && let Some(buf) = self.active_buffer_mut() {
                     buf.push_str(ch);
                     self.error_message = None;
                     cx.notify();
                     cx.stop_propagation();
                 }
-            }
-        }
     }
 
     fn render_input_box(

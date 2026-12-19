@@ -167,7 +167,13 @@ impl TerminalView {
                                     needs_redraw = true;
                                 }
                                 TerminalEvent::Title(new_title) => {
-                                    let trimmed = new_title.trim();
+                                    // Strip control chars and bound length from untrusted remote OSC titles.
+                                    let sanitized: String = new_title
+                                        .chars()
+                                        .filter(|c| !c.is_control())
+                                        .take(128)
+                                        .collect();
+                                    let trimmed = sanitized.trim();
                                     if !trimmed.is_empty() {
                                         this.title = trimmed.to_string().into();
                                         cx.emit(TerminalViewEvent::TitleChanged);
@@ -771,15 +777,14 @@ impl Element for TerminalElement {
             ));
 
             let revision = view.terminal.generation();
-            if let Some(cached) = &view.cached_frame {
-                if cached.generation == revision
+            if let Some(cached) = &view.cached_frame
+                && cached.generation == revision
                     && cached.cols == cols
                     && cached.rows == rows
                     && cached.font_size_bits == font_size_bits
                 {
                     return Some((Arc::clone(&cached.snapshot), Arc::clone(&cached.chunks)));
                 }
-            }
             None
         });
 
@@ -864,8 +869,8 @@ impl Element for TerminalElement {
 
         // Paint cursor beneath text when filled block, or on top for beam/underline/hollow.
         let cursor = prepaint.snapshot.cursor;
-        if let Some(cursor) = cursor {
-            if cursor.focused && cursor.shape == TermCursorShape::Block {
+        if let Some(cursor) = cursor
+            && cursor.focused && cursor.shape == TermCursorShape::Block {
                 let x = origin.x + cell_w * cursor.col as f32;
                 let y = origin.y + line_h * cursor.row as f32;
                 window.paint_quad(fill(
@@ -873,7 +878,6 @@ impl Element for TerminalElement {
                     cursor_color,
                 ));
             }
-        }
 
         // Paint shaped text runs.
         for chunk in prepaint.chunks.iter() {

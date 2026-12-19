@@ -82,11 +82,10 @@ pub fn expand_user_path(raw: &str) -> PathBuf {
         if let Some(home) = dirs::home_dir() {
             return home.join(rest);
         }
-    } else if trimmed == "~" {
-        if let Some(home) = dirs::home_dir() {
+    } else if trimmed == "~"
+        && let Some(home) = dirs::home_dir() {
             return home;
         }
-    }
     PathBuf::from(trimmed)
 }
 

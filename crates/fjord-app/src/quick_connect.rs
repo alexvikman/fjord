@@ -6,6 +6,7 @@ use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, SharedString,
     Window, div, prelude::*, px, rgba,
 };
+use zeroize::Zeroize;
 
 use crate::theme::Theme;
 
@@ -40,6 +41,12 @@ impl EventEmitter<QuickConnectEvent> for QuickConnectModal {}
 impl Focusable for QuickConnectModal {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+impl Drop for QuickConnectModal {
+    fn drop(&mut self) {
+        self.password.zeroize();
     }
 }
 
@@ -78,7 +85,8 @@ impl QuickConnectModal {
         match SshConfig::parse_target(&self.target) {
             Ok(mut config) => {
                 if !self.password.is_empty() {
-                    config.auth = SshAuth::AgentOrPassword(self.password.clone());
+                    let pwd = std::mem::take(&mut self.password);
+                    config.auth = SshAuth::agent_or_password(pwd);
                 } else {
                     config.auth = SshAuth::Agent;
                 }

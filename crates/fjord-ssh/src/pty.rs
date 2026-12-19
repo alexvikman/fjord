@@ -14,6 +14,7 @@ use crate::{SessionError, SessionExit, SessionSize, SessionTransport};
 
 /// Configuration for spawning a local interactive shell inside a PTY.
 #[derive(Debug, Clone)]
+#[derive(Default)]
 pub struct LocalPtyConfig {
     /// Explicit shell executable path. When `None`, the platform default shell is used.
     pub program: Option<String>,
@@ -27,17 +28,6 @@ pub struct LocalPtyConfig {
     pub size: SessionSize,
 }
 
-impl Default for LocalPtyConfig {
-    fn default() -> Self {
-        Self {
-            program: None,
-            args: None,
-            cwd: None,
-            env: Vec::new(),
-            size: SessionSize::default(),
-        }
-    }
-}
 
 /// A running local PTY session.
 pub struct LocalPtySession {

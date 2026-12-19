@@ -106,27 +106,23 @@ pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
                 flush(current.take(), &mut results, &mut seen_aliases);
             }
             "hostname" => {
-                if let Some(block) = current.as_mut() {
-                    if block.hostname.is_none() {
+                if let Some(block) = current.as_mut()
+                    && block.hostname.is_none() {
                         block.hostname = Some(value.trim_matches('"').to_string());
                     }
-                }
             }
             "user" => {
-                if let Some(block) = current.as_mut() {
-                    if block.user.is_none() {
+                if let Some(block) = current.as_mut()
+                    && block.user.is_none() {
                         block.user = Some(value.trim_matches('"').to_string());
                     }
-                }
             }
             "port" => {
-                if let Some(block) = current.as_mut() {
-                    if block.port.is_none() {
-                        if let Ok(port) = value.trim_matches('"').parse::<u16>() {
+                if let Some(block) = current.as_mut()
+                    && block.port.is_none()
+                        && let Ok(port) = value.trim_matches('"').parse::<u16>() {
                             block.port = Some(port);
                         }
-                    }
-                }
             }
             _ => {}
         }

@@ -21,3 +21,4 @@ gpui_platform = { workspace = true, features = ["font-kit"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+zeroize.workspace = true

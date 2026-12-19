@@ -53,6 +53,12 @@ impl PortForwardManager {
 
     /// Start a local port forward (`127.0.0.1:bind_port -> target_host:target_port` via SSH).
     pub fn start_local(&self, spec: LocalForwardSpec) -> Result<(), String> {
+        if spec.bind_port == 0 || spec.target_port == 0 {
+            return Err("Bind port and target port must be non-zero".to_string());
+        }
+        if spec.target_host.trim().is_empty() {
+            return Err("Target host cannot be empty".to_string());
+        }
         if self.tunnels.lock().contains_key(&spec.id) {
             return Ok(());
         }
@@ -164,11 +170,10 @@ impl PortForwardManager {
 
     /// Stop an active tunnel by ID.
     pub fn stop(&self, id: &str) {
-        if let Some(mut running) = self.tunnels.lock().remove(id) {
-            if let Some(tx) = running.cancel_tx.take() {
+        if let Some(mut running) = self.tunnels.lock().remove(id)
+            && let Some(tx) = running.cancel_tx.take() {
                 let _ = tx.send(());
             }
-        }
     }
 
     /// Stop all active tunnels cleanly.
