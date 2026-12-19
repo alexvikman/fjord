@@ -18,7 +18,11 @@ const SSH_FXP_READ: u8 = 5;
 const SSH_FXP_WRITE: u8 = 6;
 const SSH_FXP_OPENDIR: u8 = 11;
 const SSH_FXP_READDIR: u8 = 12;
+const SSH_FXP_REMOVE: u8 = 13;
+const SSH_FXP_MKDIR: u8 = 14;
+const SSH_FXP_RMDIR: u8 = 15;
 const SSH_FXP_REALPATH: u8 = 16;
+const SSH_FXP_RENAME: u8 = 18;
 const SSH_FXP_STATUS: u8 = 101;
 const SSH_FXP_HANDLE: u8 = 102;
 const SSH_FXP_DATA: u8 = 103;
@@ -105,6 +109,46 @@ pub fn upload_file_blocking(
     remote_path: String,
 ) -> Result<(), String> {
     runtime().block_on(upload_file(config, &local_path, &remote_path))
+}
+
+/// Create a remote directory over SFTP.
+pub fn create_directory_blocking(config: SshConfig, remote_path: String) -> Result<(), String> {
+    runtime().block_on(create_directory(config, &remote_path))
+}
+
+/// Rename or move a remote file or directory over SFTP.
+pub fn rename_entry_blocking(
+    config: SshConfig,
+    old_path: String,
+    new_path: String,
+) -> Result<(), String> {
+    runtime().block_on(rename_entry(config, &old_path, &new_path))
+}
+
+/// Delete a remote file (`SSH_FXP_REMOVE`) or empty directory (`SSH_FXP_RMDIR`) over SFTP.
+pub fn delete_entry_blocking(
+    config: SshConfig,
+    remote_path: String,
+    is_dir: bool,
+) -> Result<(), String> {
+    runtime().block_on(delete_entry(config, &remote_path, is_dir))
+}
+
+/// Validate a single remote file or folder name entered by the user (for mkdir/rename/upload).
+pub fn validate_remote_entry_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() || name == "." || name == ".." {
+        return Err("Name cannot be empty, '.', or '..'".to_string());
+    }
+    if name.len() > 255 {
+        return Err("Name is too long (max 255 bytes)".to_string());
+    }
+    if name.contains(['/', '\\', '\0'])
+        || name.chars().any(|c| c.is_control() || is_bidi_override(c))
+    {
+        return Err("Name contains invalid path or control characters".to_string());
+    }
+    Ok(name.to_string())
 }
 
 /// Sanitize a remote filename so downloading cannot escape `dest_dir` via `..`,
@@ -350,6 +394,33 @@ pub async fn upload_file(
     Ok(())
 }
 
+pub async fn create_directory(config: SshConfig, remote_path: &str) -> Result<(), String> {
+    let mut client = open_sftp(&config).await?;
+    client.mkdir(remote_path).await
+}
+
+pub async fn rename_entry(
+    config: SshConfig,
+    old_path: &str,
+    new_path: &str,
+) -> Result<(), String> {
+    let mut client = open_sftp(&config).await?;
+    client.rename(old_path, new_path).await
+}
+
+pub async fn delete_entry(
+    config: SshConfig,
+    remote_path: &str,
+    is_dir: bool,
+) -> Result<(), String> {
+    let mut client = open_sftp(&config).await?;
+    if is_dir {
+        client.rmdir(remote_path).await
+    } else {
+        client.remove(remote_path).await
+    }
+}
+
 struct SftpClient {
     _session: russh::client::Handle<crate::ssh::FjordClientHandler>,
     stream: russh::ChannelStream<russh::client::Msg>,
@@ -591,6 +662,67 @@ impl SftpClient {
         Err(format!("Unexpected SFTP write packet: {ptype}"))
     }
 
+    async fn expect_ok_status(&mut self, id: u32, op_name: &str) -> Result<(), String> {
+        let reply = self.read_packet().await?;
+        let mut rd = PacketReader::new(&reply);
+        let ptype = rd.u8()?;
+        let rid = rd.u32()?;
+        if rid != id {
+            return Err("Mismatched SFTP response ID".to_string());
+        }
+        if ptype == SSH_FXP_STATUS {
+            let code = rd.u32()?;
+            if code == SSH_FX_OK {
+                return Ok(());
+            }
+            let msg = rd.string().unwrap_or_else(|_| format!("status {code}"));
+            return Err(format!("SFTP {op_name} error ({code}): {msg}"));
+        }
+        Err(format!("Unexpected SFTP {op_name} packet: {ptype}"))
+    }
+
+    async fn mkdir(&mut self, path: &str) -> Result<(), String> {
+        let id = self.take_id();
+        let mut pkt = Vec::new();
+        pkt.push(SSH_FXP_MKDIR);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_str(&mut pkt, path);
+        pkt.extend_from_slice(&0u32.to_be_bytes()); // empty ATTRS
+        self.write_packet(&pkt).await?;
+        self.expect_ok_status(id, "mkdir").await
+    }
+
+    async fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), String> {
+        let id = self.take_id();
+        let mut pkt = Vec::new();
+        pkt.push(SSH_FXP_RENAME);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_str(&mut pkt, old_path);
+        put_str(&mut pkt, new_path);
+        self.write_packet(&pkt).await?;
+        self.expect_ok_status(id, "rename").await
+    }
+
+    async fn remove(&mut self, path: &str) -> Result<(), String> {
+        let id = self.take_id();
+        let mut pkt = Vec::new();
+        pkt.push(SSH_FXP_REMOVE);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_str(&mut pkt, path);
+        self.write_packet(&pkt).await?;
+        self.expect_ok_status(id, "remove").await
+    }
+
+    async fn rmdir(&mut self, path: &str) -> Result<(), String> {
+        let id = self.take_id();
+        let mut pkt = Vec::new();
+        pkt.push(SSH_FXP_RMDIR);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_str(&mut pkt, path);
+        self.write_packet(&pkt).await?;
+        self.expect_ok_status(id, "rmdir").await
+    }
+
     async fn close_handle(&mut self, handle: &[u8]) -> Result<(), String> {
         let id = self.take_id();
         let mut pkt = Vec::new();
@@ -733,5 +865,17 @@ mod tests {
         assert_eq!(std::fs::read(&existing).unwrap(), b"original");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_remote_entry_names_for_mkdir_and_rename() {
+        assert_eq!(validate_remote_entry_name("logs-2026").unwrap(), "logs-2026");
+        assert!(validate_remote_entry_name("").is_err());
+        assert!(validate_remote_entry_name(".").is_err());
+        assert!(validate_remote_entry_name("..").is_err());
+        assert!(validate_remote_entry_name("a/b").is_err());
+        assert!(validate_remote_entry_name(r"a\b").is_err());
+        assert!(validate_remote_entry_name("bad\0name").is_err());
+        assert!(validate_remote_entry_name("rtl\u{202e}txt").is_err());
     }
 }
