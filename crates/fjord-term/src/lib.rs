@@ -4,11 +4,13 @@ pub mod input;
 pub mod palette;
 mod protocol;
 
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alacritty_terminal::Term;
-use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -240,6 +242,7 @@ struct EventProxy {
     on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync>,
     transport: Arc<Mutex<Option<Arc<dyn SessionTransport>>>>,
     palette: Arc<TerminalPalette>,
+    size: Arc<Mutex<SessionSize>>,
 }
 
 impl EventListener for EventProxy {
@@ -280,10 +283,27 @@ impl EventListener for EventProxy {
                     let _ = transport.write(response.as_bytes());
                 }
             }
+            Event::TextAreaSizeRequest(formatter) => {
+                let sz = *self.size.lock();
+                let cols = sz.cols.max(1);
+                let rows = sz.rows.max(1);
+                let cell_width = (sz.pixel_width / cols).max(1);
+                let cell_height = (sz.pixel_height / rows).max(1);
+                let response = formatter(WindowSize {
+                    num_lines: rows,
+                    num_cols: cols,
+                    cell_width,
+                    cell_height,
+                });
+                if response.len() <= MAX_PTY_WRITE_REPLY_BYTES
+                    && let Some(transport) = self.transport.lock().as_ref()
+                {
+                    let _ = transport.write(response.as_bytes());
+                }
+            }
             Event::MouseCursorDirty
             | Event::CursorBlinkingChange
             | Event::ClipboardLoad(_, _)
-            | Event::TextAreaSizeRequest(_)
             | Event::Exit
             | Event::ChildExit(_) => {}
         }
@@ -294,13 +314,20 @@ type OutputCallback = Box<dyn FnMut(&[u8]) + Send + 'static>;
 type ExitCallback = Box<dyn FnOnce(SessionExit) + Send + 'static>;
 type SpawnedTransport = (Arc<dyn SessionTransport>, String);
 
+const MAX_PROMPT_MARKS: usize = 512;
+
 /// Active terminal emulator instance paired with a transport (local PTY or SSH).
 pub struct Terminal {
     term: Arc<Mutex<Term<EventProxy>>>,
     transport: Arc<dyn SessionTransport>,
-    size: Mutex<SessionSize>,
+    size: Arc<Mutex<SessionSize>>,
     scrollback_lines: Mutex<usize>,
     cursor_shape: Mutex<CursorShape>,
+    current_working_dir: Arc<Mutex<Option<PathBuf>>>,
+    prompt_marks: Arc<Mutex<VecDeque<i32>>>,
+    command_running: Arc<AtomicBool>,
+    color_scheme_reporting: Arc<AtomicBool>,
+    is_dark_theme: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     wakeup_pending: Arc<AtomicBool>,
@@ -355,11 +382,18 @@ impl Terminal {
         let transport_slot: Arc<Mutex<Option<Arc<dyn SessionTransport>>>> =
             Arc::new(Mutex::new(None));
         let palette = Arc::new(TerminalPalette::default());
+        let size = Arc::new(Mutex::new(initial_size));
+        let current_working_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let prompt_marks: Arc<Mutex<VecDeque<i32>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let command_running = Arc::new(AtomicBool::new(false));
+        let color_scheme_reporting = Arc::new(AtomicBool::new(false));
+        let is_dark_theme = Arc::new(AtomicBool::new(true));
 
         let proxy = EventProxy {
             on_event: Arc::clone(&on_event),
             transport: Arc::clone(&transport_slot),
             palette,
+            size: Arc::clone(&size),
         };
 
         let term_config = TermConfig {
@@ -381,8 +415,14 @@ impl Terminal {
         let reader_gen = Arc::clone(&generation);
         let reader_wakeup = Arc::clone(&wakeup_pending);
         let reader_transport = Arc::clone(&transport_slot);
+        let reader_cwd = Arc::clone(&current_working_dir);
+        let reader_prompts = Arc::clone(&prompt_marks);
+        let reader_cmd_running = Arc::clone(&command_running);
         let mut parser: ansi::Processor = ansi::Processor::new();
-        let mut interceptor = protocol::ProtocolInterceptor::new();
+        let mut interceptor = protocol::ProtocolInterceptor::new(
+            Arc::clone(&color_scheme_reporting),
+            Arc::clone(&is_dark_theme),
+        );
 
         let exit_flag = Arc::clone(&exited);
         let exit_on_event = Arc::clone(&on_event);
@@ -396,10 +436,69 @@ impl Terminal {
                     let _ = t.write(reply);
                 }
             }
-            {
-                let mut locked = reader_term.lock();
-                parser.advance(&mut *locked, bytes);
+            if let Some(cwd) = scan.cwd {
+                *reader_cwd.lock() = Some(cwd);
             }
+
+            let (scrolled_lines, cursor_line, min_history_line) = {
+                let mut locked = reader_term.lock();
+                let was_alt = locked.mode().contains(TermMode::ALT_SCREEN);
+                let prev_history = locked.history_size();
+                let prev_cursor_line = locked.grid().cursor.point.line.0;
+                let screen_lines = locked.screen_lines() as i32;
+
+                parser.advance(&mut *locked, bytes);
+
+                let is_alt = locked.mode().contains(TermMode::ALT_SCREEN);
+                let new_history = locked.history_size();
+                let new_cursor_line = locked.grid().cursor.point.line.0;
+
+                let scrolled = if !was_alt && !is_alt {
+                    if new_history > prev_history {
+                        (new_history - prev_history) as i32
+                    } else if new_history > 0 && new_history == prev_history {
+                        let newlines = bytes.iter().filter(|&&b| b == b'\n').count() as i32;
+                        (prev_cursor_line + newlines - (screen_lines - 1)).max(0)
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                (scrolled, new_cursor_line, -(new_history as i32))
+            };
+
+            if scrolled_lines > 0 || !scan.prompt_events.is_empty() {
+                let mut marks = reader_prompts.lock();
+                if scrolled_lines > 0 {
+                    for m in marks.iter_mut() {
+                        *m -= scrolled_lines;
+                    }
+                    while marks.front().is_some_and(|&m| m < min_history_line) {
+                        marks.pop_front();
+                    }
+                }
+                for ev in scan.prompt_events {
+                    match ev {
+                        protocol::PromptMarkEvent::PromptStart => {
+                            reader_cmd_running.store(false, Ordering::Release);
+                            if marks.back().copied() != Some(cursor_line) {
+                                if marks.len() >= MAX_PROMPT_MARKS {
+                                    marks.pop_front();
+                                }
+                                marks.push_back(cursor_line);
+                            }
+                        }
+                        protocol::PromptMarkEvent::CommandStart => {
+                            reader_cmd_running.store(true, Ordering::Release);
+                        }
+                        protocol::PromptMarkEvent::CommandEnd => {
+                            reader_cmd_running.store(false, Ordering::Release);
+                        }
+                    }
+                }
+            }
+
             if !scan.suppress_wakeup {
                 reader_gen.fetch_add(1, Ordering::Release);
                 // Coalesce bursty reader wakeups so heavy output floods don't hammer the UI channel.
@@ -420,9 +519,14 @@ impl Terminal {
         Ok(Self {
             term,
             transport,
-            size: Mutex::new(initial_size),
+            size,
             scrollback_lines: Mutex::new(10_000),
             cursor_shape: Mutex::new(CursorShape::Block),
+            current_working_dir,
+            prompt_marks,
+            command_running,
+            color_scheme_reporting,
+            is_dark_theme,
             exited,
             generation,
             wakeup_pending,
@@ -653,6 +757,64 @@ impl Terminal {
         self.term.lock().scroll_display(Scroll::Bottom);
         self.bump_generation();
         (self.on_event)(TerminalEvent::Wakeup);
+    }
+
+    /// Latest local working directory reported by the shell via `OSC 7`, if it exists locally.
+    pub fn current_working_dir(&self) -> Option<PathBuf> {
+        self.current_working_dir
+            .lock()
+            .clone()
+            .filter(|p| p.is_dir())
+    }
+
+    /// Returns `true` if shell integration (`OSC 133;C`) reports a foreground command is running.
+    pub fn is_command_running(&self) -> bool {
+        self.command_running.load(Ordering::Acquire)
+    }
+
+    /// Update the terminal's active light/dark theme flag and push a `DEC 2031` (`CSI ? 997 n`)
+    /// notification to the PTY if the running application subscribed via `CSI ? 2031 h`.
+    pub fn set_dark_theme(&self, is_dark: bool) {
+        let prev = self.is_dark_theme.swap(is_dark, Ordering::AcqRel);
+        if prev != is_dark
+            && !self.is_exited()
+            && self.color_scheme_reporting.load(Ordering::Acquire)
+        {
+            let _ = self
+                .transport
+                .write(protocol::format_color_scheme_report(is_dark));
+        }
+    }
+
+    /// Scroll to the previous shell prompt mark recorded via `OSC 133;A`.
+    pub fn scroll_to_prev_prompt(&self) {
+        let current_top = {
+            let term = self.term.lock();
+            -(term.grid().display_offset() as i32)
+        };
+        let target = {
+            let marks = self.prompt_marks.lock();
+            marks.iter().rev().copied().find(|&m| m < current_top)
+        };
+        if let Some(line) = target {
+            self.scroll_to_line(line);
+        }
+    }
+
+    /// Scroll to the next shell prompt mark recorded via `OSC 133;A` (or bottom if none newer).
+    pub fn scroll_to_next_prompt(&self) {
+        let current_top = {
+            let term = self.term.lock();
+            -(term.grid().display_offset() as i32)
+        };
+        let target = {
+            let marks = self.prompt_marks.lock();
+            marks.iter().copied().find(|&m| m > current_top)
+        };
+        match target {
+            Some(line) => self.scroll_to_line(line),
+            None => self.scroll_to_bottom(),
+        }
     }
 
     /// Scroll the viewport so grid `line` (negative = scrollback history) is centered if possible.
@@ -1530,6 +1692,7 @@ mod tests {
             on_event: Arc::new(move |ev| sink.lock().push(ev)),
             transport: Arc::new(Mutex::new(None)),
             palette: Arc::new(TerminalPalette::default()),
+            size: Arc::new(Mutex::new(SessionSize::default())),
         };
 
         // Small OSC 52 write succeeds.

@@ -380,8 +380,18 @@ impl Workspace {
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
         let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
+        let working_dir = self
+            .active_pane_view()
+            .and_then(|v| v.read(cx).current_working_dir());
 
-        match TerminalView::spawn_local_entity(font_config, theme, &cursor_style, scrollback, cx) {
+        match TerminalView::spawn_local_entity(
+            font_config,
+            theme,
+            &cursor_style,
+            scrollback,
+            working_dir,
+            cx,
+        ) {
             Ok(created) => self.register_tab(created, window, cx),
             Err(err) => {
                 error!("failed to spawn local PTY terminal: {err}");
@@ -454,8 +464,18 @@ impl Workspace {
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
         let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
+        let working_dir = self
+            .active_pane_view()
+            .and_then(|v| v.read(cx).current_working_dir());
 
-        match TerminalView::spawn_local_entity(font_config, theme, &cursor_style, scrollback, cx) {
+        match TerminalView::spawn_local_entity(
+            font_config,
+            theme,
+            &cursor_style,
+            scrollback,
+            working_dir,
+            cx,
+        ) {
             Ok(created) => self.attach_split_pane(axis, created, window, cx),
             Err(err) => {
                 error!("failed to spawn local split pane: {err}");

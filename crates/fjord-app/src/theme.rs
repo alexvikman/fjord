@@ -128,6 +128,13 @@ impl Default for Theme {
 }
 
 impl Theme {
+    /// Returns `true` when the active terminal color scheme is dark (relative luminance < 0.5).
+    pub fn is_dark(&self) -> bool {
+        let bg = self.terminal_palette.background;
+        let luma = 0.2126 * bg.r as f32 + 0.7152 * bg.g as f32 + 0.0722 * bg.b as f32;
+        luma < 128.0
+    }
+
     /// Elevated surface color for modal dialogs so they stand out clearly against pitch-black terminals.
     pub fn modal_bg(&self) -> Hsla {
         match self.ui_theme_id.as_str() {

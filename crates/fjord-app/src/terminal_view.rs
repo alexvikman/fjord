@@ -21,7 +21,10 @@ use gpui::{
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::actions::{ClearTerminal, Copy, Paste, ScrollPageDown, ScrollPageUp, ScrollToBottom};
+use crate::actions::{
+    ClearTerminal, Copy, NextPrompt, Paste, PrevPrompt, ScrollPageDown, ScrollPageUp,
+    ScrollToBottom,
+};
 use crate::theme::{Theme, rgb_to_hsla};
 
 /// Typography & crisp rendering configuration for a terminal view.
@@ -164,10 +167,16 @@ impl TerminalView {
         theme: Theme,
         cursor_style: &str,
         scrollback_lines: usize,
+        working_dir: Option<std::path::PathBuf>,
         cx: &mut App,
     ) -> anyhow::Result<Entity<Self>> {
         let (tx, rx) = async_channel::bounded::<TerminalEvent>(512);
-        let terminal = Terminal::spawn_local(LocalPtyConfig::default(), make_event_sink(tx))?;
+        let pty_cfg = LocalPtyConfig {
+            cwd: working_dir,
+            ..LocalPtyConfig::default()
+        };
+        let terminal = Terminal::spawn_local(pty_cfg, make_event_sink(tx))?;
+        terminal.set_dark_theme(theme.is_dark());
         let cursor = cursor_style.to_string();
         Ok(cx.new(|cx| {
             let mut view = Self::from_terminal(
@@ -203,6 +212,7 @@ impl TerminalView {
         let saved_cfg = config.without_password();
         let (tx, rx) = async_channel::bounded::<TerminalEvent>(512);
         let terminal = Terminal::spawn_ssh(config, make_event_sink(tx))?;
+        terminal.set_dark_theme(theme.is_dark());
         let cursor = cursor_style.to_string();
         Ok(cx.new(|cx| {
             let mut view = Self::from_terminal(
@@ -367,6 +377,15 @@ impl TerminalView {
         self.exited.is_some()
     }
 
+    /// Latest local working directory reported via `OSC 7` (for local sessions only).
+    pub fn current_working_dir(&self) -> Option<std::path::PathBuf> {
+        if self.kind == SessionKind::Local {
+            self.terminal.current_working_dir()
+        } else {
+            None
+        }
+    }
+
     pub fn set_font_size(&mut self, font_size: f32, cx: &mut Context<Self>) {
         self.font_config.size = font_size;
         self.cached_metrics = None;
@@ -383,6 +402,7 @@ impl TerminalView {
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.terminal.set_dark_theme(theme.is_dark());
         self.theme = theme;
         self.cached_frame = None;
         cx.notify();
@@ -1134,6 +1154,16 @@ impl TerminalView {
         self.terminal.scroll_to_bottom();
         cx.notify();
     }
+
+    fn prev_prompt(&mut self, _: &PrevPrompt, _window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal.scroll_to_prev_prompt();
+        cx.notify();
+    }
+
+    fn next_prompt(&mut self, _: &NextPrompt, _window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal.scroll_to_next_prompt();
+        cx.notify();
+    }
 }
 
 impl Render for TerminalView {
@@ -1167,6 +1197,8 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::scroll_page_up))
             .on_action(cx.listener(Self::scroll_page_down))
             .on_action(cx.listener(Self::scroll_to_bottom))
+            .on_action(cx.listener(Self::prev_prompt))
+            .on_action(cx.listener(Self::next_prompt))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_mouse_down))
