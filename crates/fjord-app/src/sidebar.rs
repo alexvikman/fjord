@@ -58,6 +58,8 @@ pub struct VaultSidebar {
 
     mode: SidebarMode,
     active_input: ActiveInput,
+    needs_focus_on_open: bool,
+    selected_host_idx: usize,
     collapsed_groups: HashSet<Uuid>,
 
     // Form buffers
@@ -112,6 +114,8 @@ impl VaultSidebar {
             _browse_task: None,
             mode: SidebarMode::Browse,
             active_input: ActiveInput::None,
+            needs_focus_on_open: false,
+            selected_host_idx: 0,
             collapsed_groups: HashSet::new(),
             passphrase_buf: String::new(),
             search_buf: String::new(),
@@ -133,6 +137,125 @@ impl VaultSidebar {
 
     pub fn is_unlocked(&self) -> bool {
         self.store.is_unlocked()
+    }
+
+    /// Focus the sidebar search box (or vault passphrase box if locked) when opened via `Cmd+B`.
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mode = SidebarMode::Browse;
+        self.selected_host_idx = 0;
+        self.error_message = None;
+        self.active_input = if self.store.is_unlocked() {
+            ActiveInput::Search
+        } else {
+            ActiveInput::Passphrase
+        };
+        self.needs_focus_on_open = true;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn host_matches_query(h: &HostProfile, query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        h.name.to_lowercase().contains(query)
+            || h.hostname.to_lowercase().contains(query)
+            || h.username
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains(query)
+            || h.tags.iter().any(|t| t.to_lowercase().contains(query))
+            || h.notes.to_lowercase().contains(query)
+    }
+
+    /// Ordered list of currently visible hosts matching the search query (groups first, then ungrouped).
+    fn visible_hosts(&self) -> Vec<HostProfile> {
+        if !self.store.is_unlocked() {
+            return Vec::new();
+        }
+        let snap = self.store.snapshot();
+        let query = self.search_buf.trim().to_lowercase();
+        let mut out = Vec::new();
+
+        for group in &snap.groups {
+            let collapsed = self.collapsed_groups.contains(&group.id);
+            if collapsed && query.is_empty() {
+                continue;
+            }
+            for h in snap
+                .hosts
+                .iter()
+                .filter(|h| h.group_id == Some(group.id) && Self::host_matches_query(h, &query))
+            {
+                out.push(h.clone());
+            }
+        }
+        for h in snap
+            .hosts
+            .iter()
+            .filter(|h| h.group_id.is_none() && Self::host_matches_query(h, &query))
+        {
+            out.push(h.clone());
+        }
+        out
+    }
+
+    pub fn vault_exists(&self) -> bool {
+        self.store.exists()
+    }
+
+    pub fn vault_dir(&self) -> std::path::PathBuf {
+        self.store.root().to_path_buf()
+    }
+
+    pub fn unlock_with_passphrase(
+        &mut self,
+        passphrase: &str,
+        remember_in_keychain: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.store
+            .unlock_with_passphrase(passphrase, remember_in_keychain)
+            .map_err(|e| e.to_string())?;
+        self.config.remember_in_keychain = remember_in_keychain;
+        let _ = self.config.save();
+        self.start_watcher(cx);
+        cx.emit(SidebarEvent::VaultChanged);
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn create_with_passphrase(
+        &mut self,
+        passphrase: &str,
+        remember_in_keychain: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.store
+            .initialize(passphrase, remember_in_keychain)
+            .map_err(|e| e.to_string())?;
+        self.config.remember_in_keychain = remember_in_keychain;
+        self.config.onboarding_completed = true;
+        let _ = self.config.save();
+        self.start_watcher(cx);
+        cx.emit(SidebarEvent::VaultChanged);
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn delete_host(&mut self, id: Uuid, cx: &mut Context<Self>) -> Result<(), String> {
+        self.store.delete_host(id).map_err(|e| e.to_string())?;
+        cx.emit(SidebarEvent::VaultChanged);
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn delete_group(&mut self, id: Uuid, cx: &mut Context<Self>) -> Result<(), String> {
+        self.store.delete_group(id).map_err(|e| e.to_string())?;
+        cx.emit(SidebarEvent::VaultChanged);
+        cx.notify();
+        Ok(())
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -441,12 +564,55 @@ impl VaultSidebar {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+
+        // Allow arrow-key host navigation and Enter-to-connect in Browse mode (both while
+        // typing in Search and when the sidebar itself has focus).
+        if self.store.is_unlocked()
+            && self.mode == SidebarMode::Browse
+            && matches!(self.active_input, ActiveInput::Search | ActiveInput::None)
+        {
+            match key {
+                "down" => {
+                    let hosts = self.visible_hosts();
+                    if !hosts.is_empty() {
+                        self.selected_host_idx = (self.selected_host_idx + 1) % hosts.len();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" => {
+                    let hosts = self.visible_hosts();
+                    if !hosts.is_empty() {
+                        self.selected_host_idx = if self.selected_host_idx == 0 {
+                            hosts.len() - 1
+                        } else {
+                            self.selected_host_idx - 1
+                        };
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" => {
+                    let hosts = self.visible_hosts();
+                    if let Some(host) = hosts.get(self.selected_host_idx).cloned() {
+                        self.active_input = ActiveInput::None;
+                        cx.emit(SidebarEvent::ConnectHost(host));
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         if self.active_input == ActiveInput::None {
             return;
         }
-
-        let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
 
         match key {
             "escape" => {
@@ -481,11 +647,15 @@ impl VaultSidebar {
                 }
             }
             "backspace" => {
+                let is_search = self.active_input == ActiveInput::Search;
                 if let Some(buf) = self.active_buffer_mut() {
                     if mods.platform || mods.control {
                         buf.zeroize();
                     } else {
                         buf.pop();
+                    }
+                    if is_search {
+                        self.selected_host_idx = 0;
                     }
                     self.error_message = None;
                     cx.notify();
@@ -502,8 +672,12 @@ impl VaultSidebar {
         if is_paste {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let single_line = text.replace(['\r', '\n'], "");
+                let is_search = self.active_input == ActiveInput::Search;
                 if let Some(buf) = self.active_buffer_mut() {
                     buf.push_str(&single_line);
+                    if is_search {
+                        self.selected_host_idx = 0;
+                    }
                     self.error_message = None;
                     cx.notify();
                 }
@@ -516,10 +690,14 @@ impl VaultSidebar {
             return;
         }
 
+        let is_search = self.active_input == ActiveInput::Search;
         if let Some(ch) = event.keystroke.key_char.as_deref()
             && !ch.is_empty() && !ch.chars().all(|c| c.is_control())
                 && let Some(buf) = self.active_buffer_mut() {
                     buf.push_str(ch);
+                    if is_search {
+                        self.selected_host_idx = 0;
+                    }
                     self.error_message = None;
                     cx.notify();
                     cx.stop_propagation();
@@ -797,7 +975,12 @@ impl VaultSidebar {
             )
     }
 
-    fn render_host_row(&self, host: &HostProfile, cx: &mut Context<Self>) -> AnyElement {
+    fn render_host_row(
+        &self,
+        host: &HostProfile,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = self.theme.clone();
         let host_clone = host.clone();
         let host_id = host.id;
@@ -813,6 +996,17 @@ impl VaultSidebar {
             .px(px(8.0))
             .py(px(6.0))
             .rounded(px(6.0))
+            .bg(if selected {
+                theme.button_hover_bg
+            } else {
+                gpui::transparent_black()
+            })
+            .border_1()
+            .border_color(if selected {
+                theme.accent
+            } else {
+                gpui::transparent_black()
+            })
             .cursor_pointer()
             .hover(|h| h.bg(theme.tab_hover_bg))
             .on_mouse_down(
@@ -890,23 +1084,23 @@ impl VaultSidebar {
             .into_any_element()
     }
 
-    fn render_unlocked_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_unlocked_view(&self, is_focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
         let snap = self.store.snapshot();
         let query = self.search_buf.trim().to_lowercase();
-
-        let matches_query = |h: &HostProfile| -> bool {
-            if query.is_empty() {
-                return true;
-            }
-            h.name.to_lowercase().contains(&query)
-                || h.hostname.to_lowercase().contains(&query)
-                || h.username
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .contains(&query)
+        let visible_hosts = self.visible_hosts();
+        let selected_host_id = if (is_focused || self.active_input == ActiveInput::Search)
+            && self.mode == SidebarMode::Browse
+        {
+            let clamped = self
+                .selected_host_idx
+                .min(visible_hosts.len().saturating_sub(1));
+            visible_hosts.get(clamped).map(|h| h.id)
+        } else {
+            None
         };
+
+        let matches_query = |h: &HostProfile| -> bool { Self::host_matches_query(h, &query) };
 
         let mut group_sections = Vec::new();
         for group in &snap.groups {
@@ -994,10 +1188,10 @@ impl VaultSidebar {
                         ),
                 );
 
-            if !collapsed {
+            if !collapsed || !query.is_empty() {
                 let mut rows = Vec::with_capacity(group_hosts.len());
                 for h in &group_hosts {
-                    rows.push(self.render_host_row(h, cx));
+                    rows.push(self.render_host_row(h, selected_host_id == Some(h.id), cx));
                 }
                 section = section.child(div().pl(px(8.0)).flex().flex_col().gap(px(2.0)).children(rows));
             }
@@ -1010,7 +1204,7 @@ impl VaultSidebar {
             .iter()
             .filter(|h| h.group_id.is_none() && matches_query(h))
         {
-            ungrouped_rows.push(self.render_host_row(h, cx));
+            ungrouped_rows.push(self.render_host_row(h, selected_host_id == Some(h.id), cx));
         }
 
         let snippet_rows: Vec<_> = snap
@@ -1132,6 +1326,7 @@ impl VaultSidebar {
                                             this._watcher = None;
                                             this._watch_task = None;
                                             this.store.lock(false);
+                                            fjord_ssh::ssh::clear_pooled_sessions();
                                             this.mode = SidebarMode::Browse;
                                             this.active_input = ActiveInput::Passphrase;
                                             cx.emit(SidebarEvent::VaultChanged);
@@ -1489,9 +1684,15 @@ impl VaultSidebar {
 }
 
 impl Render for VaultSidebar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.needs_focus_on_open {
+            self.needs_focus_on_open = false;
+            self.focus_handle.focus(window, cx);
+        }
+
         let theme = self.theme.clone();
         let unlocked = self.store.is_unlocked();
+        let is_focused = self.focus_handle.is_focused(window);
 
         div()
             .id("vault-sidebar")
@@ -1505,6 +1706,6 @@ impl Render for VaultSidebar {
             .border_color(theme.chrome_border)
             .font_family(self.ui_font_family.clone())
             .when(!unlocked, |el| el.child(self.render_locked_view(cx)))
-            .when(unlocked, |el| el.child(self.render_unlocked_view(cx)))
+            .when(unlocked, |el| el.child(self.render_unlocked_view(is_focused, cx)))
     }
 }

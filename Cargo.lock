@@ -1642,6 +1642,7 @@ name = "fjord-ssh"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "parking_lot",
  "portable-pty",
  "russh",

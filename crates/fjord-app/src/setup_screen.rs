@@ -21,7 +21,6 @@ pub enum SetupEvent {
     /// User completed or skipped onboarding; transition into the main terminal workspace.
     Complete {
         config: LocalAppConfig,
-        vault_unlocked: bool,
     },
 }
 
@@ -173,7 +172,6 @@ impl SetupScreen {
                 self.error = None;
                 cx.emit(SetupEvent::Complete {
                     config: self.config.clone(),
-                    vault_unlocked: true,
                 });
             }
             Err(err) => {
@@ -190,7 +188,6 @@ impl SetupScreen {
         let _ = self.config.save();
         cx.emit(SetupEvent::Complete {
             config: self.config.clone(),
-            vault_unlocked: false,
         });
     }
 

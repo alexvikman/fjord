@@ -655,9 +655,10 @@ async fn download_file_with_client(
 
                         // If a server returned a short chunk mid-file, drain remaining in-flight
                         // replies and resume cleanly from `written_offset` so no gap can occur.
+                        // Propagate any transport/ordering error so a persistent SftpSession is never desynced.
                         if bytes.len() < CHUNK_SIZE && !in_flight.is_empty() {
                             while let Some((drain_id, _)) = in_flight.pop_front() {
-                                let _ = client.recv_read_response(drain_id).await;
+                                client.recv_read_response(drain_id).await?;
                             }
                             next_request_offset = written_offset;
                         }
@@ -665,7 +666,7 @@ async fn download_file_with_client(
                 }
                 _ => {
                     while let Some((drain_id, _)) = in_flight.pop_front() {
-                        let _ = client.recv_read_response(drain_id).await;
+                        client.recv_read_response(drain_id).await?;
                     }
                     break;
                 }
@@ -675,13 +676,53 @@ async fn download_file_with_client(
     }
     .await;
 
-    let _ = client.close_handle(&handle).await;
+    let skip_close = copy_res.as_ref().is_err_and(|e| is_transport_error(e));
+    if !skip_close {
+        let _ = client.close_handle(&handle).await;
+    }
     if let Err(err) = copy_res {
         drop(writer);
         let _ = tokio::fs::remove_file(&dest_path).await;
         return Err(err);
     }
     Ok(dest_path)
+}
+
+/// Open a local regular file for upload without following symlinks (eliminates TOCTOU symlink races).
+async fn open_regular_file_nofollow(local_path: &Path) -> Result<tokio::fs::File, String> {
+    let lmeta = tokio::fs::symlink_metadata(local_path)
+        .await
+        .map_err(|e| format!("Could not inspect {}: {e}", local_path.display()))?;
+    if !lmeta.file_type().is_file() {
+        return Err("Refusing to upload symlink or non-regular file".to_string());
+    }
+
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let file = opts
+        .open(local_path)
+        .await
+        .map_err(|e| format!("Could not open {}: {e}", local_path.display()))?;
+    let fmeta = file
+        .metadata()
+        .await
+        .map_err(|e| format!("Could not stat {}: {e}", local_path.display()))?;
+    if !fmeta.file_type().is_file() {
+        return Err("Refusing to upload symlink or non-regular file".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return Err("Local file changed while opening for upload".to_string());
+        }
+    }
+    Ok(file)
 }
 
 pub async fn upload_file(
@@ -698,15 +739,7 @@ async fn upload_file_with_client(
     local_path: &Path,
     remote_path: &str,
 ) -> Result<(), String> {
-    let lmeta = tokio::fs::symlink_metadata(local_path)
-        .await
-        .map_err(|e| format!("Could not inspect {}: {e}", local_path.display()))?;
-    if !lmeta.file_type().is_file() {
-        return Err("Refusing to upload symlink or non-regular file".to_string());
-    }
-    let file = tokio::fs::File::open(local_path)
-        .await
-        .map_err(|e| format!("Could not open {}: {e}", local_path.display()))?;
+    let file = open_regular_file_nofollow(local_path).await?;
     let mut reader = BufReader::with_capacity(LOCAL_IO_BUF_BYTES, file);
 
     let handle = client
@@ -751,7 +784,10 @@ async fn upload_file_with_client(
     }
     .await;
 
-    let _ = client.close_handle(&handle).await;
+    let skip_close = transfer_res.as_ref().is_err_and(|e| is_transport_error(e));
+    if !skip_close {
+        let _ = client.close_handle(&handle).await;
+    }
     transfer_res
 }
 
@@ -1250,5 +1286,23 @@ mod tests {
         assert!(validate_remote_entry_name(r"a\b").is_err());
         assert!(validate_remote_entry_name("bad\0name").is_err());
         assert!(validate_remote_entry_name("rtl\u{202e}txt").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_for_sftp_upload() {
+        let dir = std::env::temp_dir().join(format!("fjord-sftp-upload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let real = dir.join("real.txt");
+        let link = dir.join("link.txt");
+        std::fs::write(&real, b"hello").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(runtime().block_on(open_regular_file_nofollow(&real)).is_ok());
+        assert!(runtime().block_on(open_regular_file_nofollow(&link)).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

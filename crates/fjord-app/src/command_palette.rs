@@ -12,6 +12,7 @@ use crate::theme::Theme;
 #[derive(Debug, Clone)]
 pub enum PaletteCommand {
     NewLocalTab,
+    OpenConnectionManager,
     QuickConnectSsh,
     SplitRight,
     SplitDown,
@@ -125,6 +126,12 @@ impl CommandPalette {
             }
         }
 
+        entries.push(PaletteEntry::new(
+            "ACTION",
+            "Connection Manager",
+            "Browse, save, edit, and organize SSH connections",
+            PaletteCommand::OpenConnectionManager,
+        ));
         entries.push(PaletteEntry::new(
             "ACTION",
             "Open Settings",
@@ -442,8 +449,8 @@ impl Render for CommandPalette {
             .font_family(self.ui_font_family.clone())
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|_, _, _, cx| {
-                    cx.emit(PaletteEvent::Cancel);
+                cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
                     cx.stop_propagation();
                 }),
             )
@@ -453,9 +460,10 @@ impl Render for CommandPalette {
                     .occlude()
                     .w(px(520.0))
                     .rounded(px(10.0))
-                    .bg(theme.tab_active_bg)
+                    .bg(theme.modal_bg())
                     .border_1()
-                    .border_color(theme.tab_border)
+                    .border_color(theme.modal_border())
+                    .shadow_lg()
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -471,25 +479,60 @@ impl Render for CommandPalette {
                         div()
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap(px(8.0))
                             .h(px(44.0))
                             .px(px(14.0))
                             .border_b_1()
-                            .border_color(theme.chrome_border)
+                            .border_color(theme.modal_border())
                             .text_size(px(13.5))
-                            .child(div().text_color(theme.accent).child("⌘"))
-                            .when(query_empty, |el| {
-                                el.child(div().w(px(1.5)).h(px(16.0)).bg(theme.accent))
-                                    .child(
-                                        div()
-                                            .text_color(theme.text_muted)
-                                            .child("Type a host, snippet, or command..."),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .child(div().text_color(theme.accent).child("⌘"))
+                                    .when(query_empty, |el| {
+                                        el.child(div().w(px(1.5)).h(px(16.0)).bg(theme.accent))
+                                            .child(
+                                                div()
+                                                    .text_color(theme.text_muted)
+                                                    .child("Type a host, snippet, or command..."),
+                                            )
+                                    })
+                                    .when(!query_empty, |el| {
+                                        el.child(
+                                            div()
+                                                .text_color(theme.text_primary)
+                                                .child(query_text),
+                                        )
+                                        .child(div().w(px(1.5)).h(px(16.0)).bg(theme.accent))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("palette-close-btn")
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_muted)
+                                    .cursor_pointer()
+                                    .hover(|h| {
+                                        h.bg(theme.button_hover_bg)
+                                            .text_color(theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| {
+                                            cx.emit(PaletteEvent::Cancel);
+                                            cx.stop_propagation();
+                                        }),
                                     )
-                            })
-                            .when(!query_empty, |el| {
-                                el.child(div().text_color(theme.text_primary).child(query_text))
-                                    .child(div().w(px(1.5)).h(px(16.0)).bg(theme.accent))
-                            }),
+                                    .child("×"),
+                            ),
                     )
                     // Results list
                     .child(

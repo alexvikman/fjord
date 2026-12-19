@@ -1378,6 +1378,67 @@ impl SettingsModal {
                     )
                     .child(div().flex().gap(px(8.0)).children(scrollback_pills)),
             )
+            // Confirm before closing active sessions
+            .child({
+                let confirm_quit = self.draft.confirm_before_quit;
+                div()
+                    .id("settings-confirm-quit-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .cursor_pointer()
+                    .hover(|h| h.border_color(theme.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.confirm_before_quit = !this.draft.confirm_before_quit;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Confirm before quitting"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Prompt before quitting Fjord or closing a window with active sessions"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if confirm_quit {
+                                theme.accent
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if confirm_quit {
+                                theme.accent_fg
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(if confirm_quit { "On" } else { "Off" }),
+                    )
+            })
             .into_any_element()
     }
 
@@ -1798,8 +1859,8 @@ impl Render for SettingsModal {
             .font_family(self.ui_font_family.clone())
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|_, _, _, cx| {
-                    cx.emit(SettingsEvent::Close);
+                cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
                     cx.stop_propagation();
                 }),
             )
@@ -1810,9 +1871,10 @@ impl Render for SettingsModal {
                     .w(px(760.0))
                     .h(px(560.0))
                     .rounded(px(11.0))
-                    .bg(theme.tab_active_bg)
+                    .bg(theme.modal_bg())
                     .border_1()
-                    .border_color(theme.tab_border)
+                    .border_color(theme.modal_border())
+                    .shadow_lg()
                     .overflow_hidden()
                     .flex()
                     .flex_col()

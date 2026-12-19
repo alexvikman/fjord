@@ -23,6 +23,8 @@ pub struct HostProfile {
     pub username: Option<String>,
     pub group_id: Option<Uuid>,
     #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
     pub notes: String,
     #[serde(default)]
     pub updated_at: u64,
@@ -45,6 +47,7 @@ impl HostProfile {
             port,
             username,
             group_id,
+            tags: Vec::new(),
             notes: String::new(),
             updated_at: now_millis(),
             deleted: false,

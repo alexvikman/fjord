@@ -38,7 +38,8 @@ pub(crate) fn runtime() -> &'static Runtime {
 
 const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(150);
-const POOL_IDLE_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_HAPPY_EYEBALLS_ADDRS: usize = 8;
+const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 const MAX_POOLED_HOSTS: usize = 32;
 const MAX_CACHED_KEY_HINTS: usize = 256;
 
@@ -76,7 +77,7 @@ fn pool_key_for(config: &SshConfig) -> Option<PoolKey> {
     // so mismatched credentials can never reuse an existing connection.
     match config.auth {
         SshAuth::Agent | SshAuth::AgentOrPassword(_) => Some(PoolKey {
-            host: config.host.clone(),
+            host: config.host.to_ascii_lowercase(),
             port: config.port,
             username: config.username.clone(),
             host_key_policy: config.host_key_policy,
@@ -133,6 +134,30 @@ pub(crate) fn evict_pooled_handle(key: &PoolKey, expected_id: u64) {
     let mut pool = ssh_pool().lock();
     if pool.get(key).is_some_and(|e| e.id == expected_id) {
         pool.remove(key);
+    }
+}
+
+/// Clear all pooled SSH connections and cached key hints (for example, when locking the vault).
+///
+/// Active terminal/SFTP/forward channels continue running until closed, while idle handles are
+/// disconnected immediately and no future connection can reuse them without re-authenticating.
+pub fn clear_pooled_sessions() {
+    let drained: Vec<Arc<Handle<FjordClientHandler>>> = {
+        let mut pool = ssh_pool().lock();
+        pool.drain().map(|(_, entry)| entry.handle).collect()
+    };
+    last_key_cache().lock().clear();
+
+    if !drained.is_empty() {
+        runtime().spawn(async move {
+            for handle in drained {
+                if Arc::strong_count(&handle) == 1 && !handle.is_closed() {
+                    let _ = handle
+                        .disconnect(Disconnect::ByApplication, "", "en")
+                        .await;
+                }
+            }
+        });
     }
 }
 
@@ -650,7 +675,9 @@ async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> Result<TcpStream, 
         .await
         .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
         .collect();
-    let addrs = interleave_addrs(resolved);
+    let mut addrs = interleave_addrs(resolved);
+    // Bound concurrent/staggered TCP fan-out against malicious DNS RRsets.
+    addrs.truncate(MAX_HAPPY_EYEBALLS_ADDRS);
     if addrs.is_empty() {
         return Err(format!("No addresses resolved for {host}"));
     }
@@ -1064,13 +1091,16 @@ fn cache_key_hint(host: &str, port: u16, username: &str, fp: String) {
     if cache.len() >= MAX_CACHED_KEY_HINTS {
         cache.clear();
     }
-    cache.insert((host.to_string(), port, username.to_string()), fp);
+    cache.insert(
+        (host.to_ascii_lowercase(), port, username.to_string()),
+        fp,
+    );
 }
 
 fn lookup_key_hint(host: &str, port: u16, username: &str) -> Option<String> {
     last_key_cache()
         .lock()
-        .get(&(host.to_string(), port, username.to_string()))
+        .get(&(host.to_ascii_lowercase(), port, username.to_string()))
         .cloned()
 }
 
@@ -1364,10 +1394,24 @@ mod tests {
 
     #[test]
     fn excludes_password_only_auth_from_connection_pool() {
-        let mut cfg = SshConfig::parse_target("alice@example.com").unwrap();
-        assert!(pool_key_for(&cfg).is_some());
+        let mut cfg = SshConfig::parse_target("alice@Example.COM").unwrap();
+        let key_upper = pool_key_for(&cfg).expect("agent auth should be poolable");
+        let cfg_lower = SshConfig::parse_target("alice@example.com").unwrap();
+        let key_lower = pool_key_for(&cfg_lower).expect("agent auth should be poolable");
+        assert_eq!(key_upper, key_lower);
 
         cfg.auth = SshAuth::password("secret".to_string());
         assert!(pool_key_for(&cfg).is_none());
+    }
+
+    #[test]
+    fn clear_pooled_sessions_scrubs_cached_key_hints() {
+        cache_key_hint("Prod.Example.com", 22, "deploy", "SHA256:testfp".to_string());
+        assert_eq!(
+            lookup_key_hint("prod.example.com", 22, "deploy").as_deref(),
+            Some("SHA256:testfp")
+        );
+        clear_pooled_sessions();
+        assert!(lookup_key_hint("prod.example.com", 22, "deploy").is_none());
     }
 }

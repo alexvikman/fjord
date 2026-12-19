@@ -128,6 +128,51 @@ impl Default for Theme {
 }
 
 impl Theme {
+    /// Elevated surface color for modal dialogs so they stand out clearly against pitch-black terminals.
+    pub fn modal_bg(&self) -> Hsla {
+        match self.ui_theme_id.as_str() {
+            "obsidian" | "minimal" => rgb(0x161820).into(),
+            "paper" => rgb(0xffffff).into(),
+            _ => self.tab_active_bg,
+        }
+    }
+
+    /// Secondary recessed rail / header background inside modal dialogs.
+    pub fn modal_sidebar_bg(&self) -> Hsla {
+        match self.ui_theme_id.as_str() {
+            "obsidian" | "minimal" => rgb(0x11131a).into(),
+            "paper" => rgb(0xf2f5f9).into(),
+            _ => self.chrome_bg,
+        }
+    }
+
+    /// Card / row background inside modal dialogs.
+    pub fn modal_card_bg(&self) -> Hsla {
+        match self.ui_theme_id.as_str() {
+            "obsidian" | "minimal" => rgb(0x1e212c).into(),
+            "paper" => rgb(0xf7f9fc).into(),
+            _ => self.tab_hover_bg,
+        }
+    }
+
+    /// Input field background inside modal dialogs.
+    pub fn modal_input_bg(&self) -> Hsla {
+        match self.ui_theme_id.as_str() {
+            "obsidian" | "minimal" => rgb(0x0d0f14).into(),
+            "paper" => rgb(0xffffff).into(),
+            _ => self.chrome_bg,
+        }
+    }
+
+    /// Crisp border color separating modal dialogs and controls from dark backgrounds.
+    pub fn modal_border(&self) -> Hsla {
+        match self.ui_theme_id.as_str() {
+            "obsidian" | "minimal" => rgb(0x343a49).into(),
+            "paper" => rgb(0xcbd5e1).into(),
+            _ => self.tab_border,
+        }
+    }
+
     /// Combine an application chrome theme with a terminal color scheme.
     pub fn compose(ui_theme_id: &str, color_scheme_id: &str, schemes: &[ColorScheme]) -> Self {
         let scheme = schemes

@@ -39,6 +39,8 @@ pub struct LocalAppConfig {
     pub font_ligatures: bool,
     #[serde(default = "default_scrollback_lines")]
     pub scrollback_lines: usize,
+    #[serde(default = "default_true")]
+    pub confirm_before_quit: bool,
     #[serde(default = "default_cursor_style")]
     pub cursor_style: String,
     #[serde(default = "default_host_key_policy")]
@@ -97,6 +99,7 @@ impl Default for LocalAppConfig {
             font_weight: default_font_weight(),
             font_ligatures: false,
             scrollback_lines: default_scrollback_lines(),
+            confirm_before_quit: true,
             cursor_style: default_cursor_style(),
             host_key_policy: default_host_key_policy(),
             default_ssh_user: None,

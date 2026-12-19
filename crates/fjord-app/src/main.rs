@@ -4,6 +4,7 @@
 
 mod actions;
 mod command_palette;
+mod connection_manager;
 mod pane_tree;
 mod quick_connect;
 mod settings_modal;
@@ -23,9 +24,9 @@ use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
     ClearTerminal, ClosePane, CloseTab, Copy, Find, FocusNextPane, FocusPrevPane, ImportSshConfig,
-    NewTab, NextTab, OpenCommandPalette, OpenSettings, OpenSftp, OpenTools, Paste, PrevTab,
-    QuickConnect, Quit, SplitDown, SplitRight, SplitRightSsh, ToggleSidebar, ZoomIn, ZoomOut,
-    ZoomReset,
+    NewTab, NextTab, OpenCommandPalette, OpenConnectionManager, OpenSettings, OpenSftp, OpenTools,
+    Paste, PrevTab, QuickConnect, Quit, SplitDown, SplitRight, SplitRightSsh, ToggleSidebar,
+    ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::workspace::Workspace;
 
@@ -83,6 +84,7 @@ fn configure_menus(cx: &mut App) {
             name: "Shell".into(),
             items: vec![
                 MenuItem::action("New Local Tab", NewTab),
+                MenuItem::action("Connection Manager…", OpenConnectionManager),
                 MenuItem::action("Quick Connect SSH…", QuickConnect),
                 MenuItem::action("Command Palette…", OpenCommandPalette),
                 MenuItem::separator(),

@@ -1,0 +1,2242 @@
+//! Dedicated Connection Manager modal: organize, search, create, edit, and launch saved SSH hosts.
+
+use std::collections::HashMap;
+
+use fjord_ssh::ssh::{sanitize_terminal_text, validate_ssh_host, validate_ssh_username};
+use fjord_vault::{HostGroup, HostProfile};
+use gpui::{
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, KeyDownEvent,
+    MouseButton, SharedString, Window, div, prelude::*, px, rgb, rgba,
+};
+use uuid::Uuid;
+use zeroize::Zeroize;
+
+use crate::sidebar::VaultSidebar;
+use crate::theme::Theme;
+
+/// Events emitted by `ConnectionManagerModal` up to `Workspace`.
+#[derive(Debug, Clone)]
+pub enum ConnectionManagerEvent {
+    Connect(HostProfile),
+    SplitRight(HostProfile),
+    OpenSftp(HostProfile),
+    ImportSshConfig,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupFilter {
+    All,
+    Ungrouped,
+    Group(Uuid),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ManagerView {
+    List,
+    Editor { editing_id: Option<Uuid> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveField {
+    None,
+    Search,
+    VaultPassphrase,
+    NewGroup,
+    EditName,
+    EditHostname,
+    EditPort,
+    EditUsername,
+    EditTags,
+    EditNotes,
+}
+
+/// Interactive Connection Manager overlay backed by Fjord's encrypted Vault.
+pub struct ConnectionManagerModal {
+    theme: Theme,
+    ui_font_family: SharedString,
+    focus_handle: FocusHandle,
+    needs_initial_focus: bool,
+    sidebar: Entity<VaultSidebar>,
+
+    view: ManagerView,
+    group_filter: GroupFilter,
+    active_field: ActiveField,
+    selected_idx: usize,
+    confirm_delete_host: Option<Uuid>,
+    confirm_delete_group: Option<Uuid>,
+    adding_group: bool,
+
+    // Unlock / create vault buffers
+    passphrase_buf: String,
+    remember_in_keychain: bool,
+
+    // List & group buffers
+    search_buf: String,
+    new_group_buf: String,
+
+    // Connection editor buffers
+    edit_name: String,
+    edit_hostname: String,
+    edit_port: String,
+    edit_username: String,
+    edit_group_id: Option<Uuid>,
+    edit_tags: String,
+    edit_notes: String,
+
+    status: Option<String>,
+    error: Option<String>,
+}
+
+impl EventEmitter<ConnectionManagerEvent> for ConnectionManagerModal {}
+
+impl Focusable for ConnectionManagerModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Drop for ConnectionManagerModal {
+    fn drop(&mut self) {
+        self.passphrase_buf.zeroize();
+    }
+}
+
+impl ConnectionManagerModal {
+    pub fn new(
+        sidebar: Entity<VaultSidebar>,
+        theme: Theme,
+        ui_font_family: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        let unlocked = sidebar.read(cx).is_unlocked();
+
+        Self {
+            theme,
+            ui_font_family,
+            focus_handle,
+            needs_initial_focus: true,
+            sidebar,
+            view: ManagerView::List,
+            group_filter: GroupFilter::All,
+            active_field: if unlocked {
+                ActiveField::None
+            } else {
+                ActiveField::VaultPassphrase
+            },
+            selected_idx: 0,
+            confirm_delete_host: None,
+            confirm_delete_group: None,
+            adding_group: false,
+            passphrase_buf: String::new(),
+            remember_in_keychain: true,
+            search_buf: String::new(),
+            new_group_buf: String::new(),
+            edit_name: String::new(),
+            edit_hostname: String::new(),
+            edit_port: "22".to_string(),
+            edit_username: String::new(),
+            edit_group_id: None,
+            edit_tags: String::new(),
+            edit_notes: String::new(),
+            status: None,
+            error: None,
+        }
+    }
+
+    /// Show a feedback banner (for example after importing `~/.ssh/config`).
+    pub fn set_status(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.status = Some(msg);
+        self.error = None;
+        cx.notify();
+    }
+
+    fn filtered_hosts(&self, cx: &App) -> Vec<HostProfile> {
+        let sb = self.sidebar.read(cx);
+        if !sb.is_unlocked() {
+            return Vec::new();
+        }
+        let query = self.search_buf.trim().to_ascii_lowercase();
+        let mut hosts: Vec<HostProfile> = sb
+            .snapshot()
+            .hosts
+            .iter()
+            .filter(|h| match self.group_filter {
+                GroupFilter::All => true,
+                GroupFilter::Ungrouped => h.group_id.is_none(),
+                GroupFilter::Group(gid) => h.group_id == Some(gid),
+            })
+            .filter(|h| {
+                if query.is_empty() {
+                    return true;
+                }
+                h.name.to_ascii_lowercase().contains(&query)
+                    || h.hostname.to_ascii_lowercase().contains(&query)
+                    || h.username
+                        .as_deref()
+                        .is_some_and(|u| u.to_ascii_lowercase().contains(&query))
+                    || h.notes.to_ascii_lowercase().contains(&query)
+                    || h.tags
+                        .iter()
+                        .any(|t| t.to_ascii_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect();
+        hosts.sort_by_cached_key(|h| h.name.to_ascii_lowercase());
+        hosts
+    }
+
+    fn open_new_editor(&mut self, cx: &mut Context<Self>) {
+        self.view = ManagerView::Editor { editing_id: None };
+        self.active_field = ActiveField::EditName;
+        self.confirm_delete_host = None;
+        self.edit_name.clear();
+        self.edit_hostname.clear();
+        self.edit_port = "22".to_string();
+        self.edit_username.clear();
+        self.edit_group_id = match self.group_filter {
+            GroupFilter::Group(gid) => Some(gid),
+            _ => None,
+        };
+        self.edit_tags.clear();
+        self.edit_notes.clear();
+        self.error = None;
+        self.status = None;
+        cx.notify();
+    }
+
+    fn open_edit_editor(&mut self, host: &HostProfile, cx: &mut Context<Self>) {
+        self.view = ManagerView::Editor {
+            editing_id: Some(host.id),
+        };
+        self.active_field = ActiveField::EditName;
+        self.confirm_delete_host = None;
+        self.edit_name = host.name.clone();
+        self.edit_hostname = host.hostname.clone();
+        self.edit_port = host.port.to_string();
+        self.edit_username = host.username.clone().unwrap_or_default();
+        self.edit_group_id = host.group_id;
+        self.edit_tags = host.tags.join(", ");
+        self.edit_notes = host.notes.clone();
+        self.error = None;
+        self.status = None;
+        cx.notify();
+    }
+
+    fn save_editor(&mut self, and_connect: bool, cx: &mut Context<Self>) {
+        let hostname = self.edit_hostname.trim().to_string();
+        if let Err(err) = validate_ssh_host(&hostname) {
+            self.error = Some(err);
+            self.active_field = ActiveField::EditHostname;
+            cx.notify();
+            return;
+        }
+
+        let port_str = self.edit_port.trim();
+        let port = if port_str.is_empty() {
+            22u16
+        } else {
+            match port_str.parse::<u16>() {
+                Ok(p) if p > 0 => p,
+                _ => {
+                    self.error = Some("Port must be a number between 1 and 65535".to_string());
+                    self.active_field = ActiveField::EditPort;
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        let username_trimmed = self.edit_username.trim();
+        let username = if username_trimmed.is_empty() {
+            None
+        } else {
+            if let Err(err) = validate_ssh_username(username_trimmed) {
+                self.error = Some(err);
+                self.active_field = ActiveField::EditUsername;
+                cx.notify();
+                return;
+            }
+            Some(username_trimmed.to_string())
+        };
+
+        let name = if self.edit_name.trim().is_empty() {
+            hostname.clone()
+        } else {
+            sanitize_terminal_text(self.edit_name.trim())
+        };
+
+        let tags: Vec<String> = self
+            .edit_tags
+            .split(',')
+            .map(|t| sanitize_terminal_text(t.trim()))
+            .filter(|t| !t.is_empty())
+            .take(12)
+            .collect();
+        let notes = sanitize_terminal_text(self.edit_notes.trim());
+
+        let editing_id = match self.view {
+            ManagerView::Editor { editing_id } => editing_id,
+            ManagerView::List => None,
+        };
+
+        let profile = HostProfile {
+            id: editing_id.unwrap_or_else(Uuid::new_v4),
+            name: name.clone(),
+            hostname,
+            port,
+            username,
+            group_id: self.edit_group_id,
+            tags,
+            notes,
+            updated_at: 0,
+            deleted: false,
+        };
+
+        let res = self
+            .sidebar
+            .update(cx, |sb, cx| sb.save_host(profile.clone(), cx));
+        match res {
+            Ok(()) => {
+                self.error = None;
+                self.view = ManagerView::List;
+                self.active_field = ActiveField::None;
+                self.status = Some(if editing_id.is_some() {
+                    format!("Updated connection `{name}`")
+                } else {
+                    format!("Saved connection `{name}`")
+                });
+                if and_connect {
+                    cx.emit(ConnectionManagerEvent::Connect(profile));
+                }
+                cx.notify();
+            }
+            Err(err) => {
+                self.error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    fn submit_vault_passphrase(&mut self, cx: &mut Context<Self>) {
+        let passphrase = std::mem::take(&mut self.passphrase_buf);
+        let remember = self.remember_in_keychain;
+        let exists = self.sidebar.read(cx).vault_exists();
+
+        let res = self.sidebar.update(cx, |sb, cx| {
+            if exists {
+                sb.unlock_with_passphrase(&passphrase, remember, cx)
+            } else {
+                sb.create_with_passphrase(&passphrase, remember, cx)
+            }
+        });
+        drop(passphrase);
+
+        match res {
+            Ok(()) => {
+                self.error = None;
+                self.active_field = ActiveField::None;
+                self.status = Some(if exists {
+                    "Encrypted vault unlocked".to_string()
+                } else {
+                    "Encrypted vault created".to_string()
+                });
+                cx.notify();
+            }
+            Err(err) => {
+                self.error = Some(err);
+                self.active_field = ActiveField::VaultPassphrase;
+                cx.notify();
+            }
+        }
+    }
+
+    fn submit_new_group(&mut self, cx: &mut Context<Self>) {
+        let name = sanitize_terminal_text(self.new_group_buf.trim());
+        if name.is_empty() {
+            self.error = Some("Enter a group name".to_string());
+            cx.notify();
+            return;
+        }
+        let group = HostGroup::new(name.clone(), None);
+        let group_id = group.id;
+        let res = self.sidebar.update(cx, |sb, cx| sb.save_group(group, cx));
+        match res {
+            Ok(()) => {
+                self.new_group_buf.clear();
+                self.adding_group = false;
+                self.group_filter = GroupFilter::Group(group_id);
+                self.active_field = ActiveField::None;
+                self.status = Some(format!("Created group `{name}`"));
+                self.error = None;
+                cx.notify();
+            }
+            Err(err) => {
+                self.error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    fn active_buffer_mut(&mut self) -> Option<&mut String> {
+        match self.active_field {
+            ActiveField::None => None,
+            ActiveField::Search => Some(&mut self.search_buf),
+            ActiveField::VaultPassphrase => Some(&mut self.passphrase_buf),
+            ActiveField::NewGroup => Some(&mut self.new_group_buf),
+            ActiveField::EditName => Some(&mut self.edit_name),
+            ActiveField::EditHostname => Some(&mut self.edit_hostname),
+            ActiveField::EditPort => Some(&mut self.edit_port),
+            ActiveField::EditUsername => Some(&mut self.edit_username),
+            ActiveField::EditTags => Some(&mut self.edit_tags),
+            ActiveField::EditNotes => Some(&mut self.edit_notes),
+        }
+    }
+
+    fn cycle_editor_field(&mut self, forward: bool) {
+        const ORDER: [ActiveField; 6] = [
+            ActiveField::EditName,
+            ActiveField::EditHostname,
+            ActiveField::EditPort,
+            ActiveField::EditUsername,
+            ActiveField::EditTags,
+            ActiveField::EditNotes,
+        ];
+        let idx = ORDER
+            .iter()
+            .position(|&f| f == self.active_field)
+            .unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % ORDER.len()
+        } else if idx == 0 {
+            ORDER.len() - 1
+        } else {
+            idx - 1
+        };
+        self.active_field = ORDER[next];
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let unlocked = self.sidebar.read(cx).is_unlocked();
+
+        match key {
+            "escape" => {
+                if self.adding_group {
+                    self.adding_group = false;
+                    self.new_group_buf.clear();
+                    self.active_field = ActiveField::None;
+                    cx.notify();
+                } else if matches!(self.view, ManagerView::Editor { .. }) {
+                    self.view = ManagerView::List;
+                    self.active_field = ActiveField::None;
+                    self.error = None;
+                    cx.notify();
+                } else if self.active_field == ActiveField::Search {
+                    self.active_field = ActiveField::None;
+                    cx.notify();
+                } else if self.confirm_delete_host.is_some() || self.confirm_delete_group.is_some()
+                {
+                    self.confirm_delete_host = None;
+                    self.confirm_delete_group = None;
+                    cx.notify();
+                } else {
+                    self.passphrase_buf.zeroize();
+                    cx.emit(ConnectionManagerEvent::Close);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            "enter" => {
+                if !unlocked {
+                    self.submit_vault_passphrase(cx);
+                } else if self.adding_group && self.active_field == ActiveField::NewGroup {
+                    self.submit_new_group(cx);
+                } else if matches!(self.view, ManagerView::Editor { .. }) {
+                    self.save_editor(mods.platform || mods.control, cx);
+                } else {
+                    let hosts = self.filtered_hosts(cx);
+                    if let Some(host) = hosts.get(self.selected_idx).cloned() {
+                        if mods.platform || mods.control {
+                            cx.emit(ConnectionManagerEvent::SplitRight(host));
+                        } else {
+                            cx.emit(ConnectionManagerEvent::Connect(host));
+                        }
+                    }
+                }
+                cx.stop_propagation();
+                return;
+            }
+            "tab" if unlocked && matches!(self.view, ManagerView::Editor { .. }) => {
+                self.cycle_editor_field(!mods.shift);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            "down" if unlocked && matches!(self.view, ManagerView::List) && !self.adding_group => {
+                let len = self.filtered_hosts(cx).len();
+                if len > 0 {
+                    self.selected_idx = (self.selected_idx + 1) % len;
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+            "up" if unlocked && matches!(self.view, ManagerView::List) && !self.adding_group => {
+                let len = self.filtered_hosts(cx).len();
+                if len > 0 {
+                    self.selected_idx = if self.selected_idx == 0 {
+                        len - 1
+                    } else {
+                        self.selected_idx - 1
+                    };
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+            "backspace" => {
+                if let Some(buf) = self.active_buffer_mut() {
+                    if mods.platform || mods.control {
+                        buf.zeroize();
+                    } else {
+                        buf.pop();
+                    }
+                    if self.active_field == ActiveField::Search {
+                        self.selected_idx = 0;
+                    }
+                    self.error = None;
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+            _ => {}
+        }
+
+        // Paste (Cmd+V / Ctrl+V)
+        let is_paste = key == "v"
+            && ((cfg!(target_os = "macos") && mods.platform)
+                || (!cfg!(target_os = "macos") && mods.control));
+        if is_paste {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let clean = text.replace(['\r', '\n'], "");
+                let is_port_field = self.active_field == ActiveField::EditPort;
+                let is_search_field = self.active_field == ActiveField::Search;
+                if let Some(buf) = self.active_buffer_mut() {
+                    if is_port_field {
+                        buf.extend(clean.chars().filter(|c| c.is_ascii_digit()).take(5));
+                    } else {
+                        buf.push_str(&clean);
+                    }
+                    if is_search_field {
+                        self.selected_idx = 0;
+                    }
+                    self.error = None;
+                    cx.notify();
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if mods.control && key == "u" {
+            if let Some(buf) = self.active_buffer_mut() {
+                buf.zeroize();
+                if self.active_field == ActiveField::Search {
+                    self.selected_idx = 0;
+                }
+                self.error = None;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if mods.platform || mods.control {
+            return;
+        }
+
+        let input_str: Option<String> = if let Some(ch) = event.keystroke.key_char.as_deref() {
+            if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
+                Some(ch.to_string())
+            } else {
+                None
+            }
+        } else if !mods.alt && key.len() == 1 {
+            Some(if mods.shift {
+                key.to_ascii_uppercase()
+            } else {
+                key.to_string()
+            })
+        } else {
+            None
+        };
+
+        if let Some(ch) = input_str {
+            // Press '/' in list view when no input is focused to jump into search.
+            if unlocked
+                && matches!(self.view, ManagerView::List)
+                && self.active_field == ActiveField::None
+                && ch == "/"
+            {
+                self.active_field = ActiveField::Search;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+
+            let is_port_field = self.active_field == ActiveField::EditPort;
+            let is_search_field = self.active_field == ActiveField::Search;
+            if let Some(buf) = self.active_buffer_mut() {
+                if is_port_field {
+                    for c in ch.chars().filter(|c| c.is_ascii_digit()) {
+                        if buf.len() < 5 {
+                            buf.push(c);
+                        }
+                    }
+                } else {
+                    buf.push_str(&ch);
+                }
+                if is_search_field {
+                    self.selected_idx = 0;
+                }
+                self.error = None;
+                cx.notify();
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    fn render_input_field(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        value: &str,
+        placeholder: &'static str,
+        field: ActiveField,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = &self.theme;
+        let active = self.active_field == field;
+        let masked = field == ActiveField::VaultPassphrase;
+        let display = if value.is_empty() {
+            placeholder.to_string()
+        } else if masked {
+            "•".repeat(value.chars().count())
+        } else {
+            value.to_string()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_secondary)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(theme.modal_input_bg())
+                    .border_1()
+                    .border_color(if active {
+                        theme.accent
+                    } else {
+                        theme.modal_border()
+                    })
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.active_field = field;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(if value.is_empty() {
+                                theme.text_muted
+                            } else {
+                                theme.text_primary
+                            })
+                            .whitespace_nowrap()
+                            .child(if active && !value.is_empty() {
+                                format!("{display}|")
+                            } else if active {
+                                format!("|{display}")
+                            } else {
+                                display
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_locked_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let sb = self.sidebar.read(cx);
+        let exists = sb.vault_exists();
+        let vault_path = sb.vault_dir().to_string_lossy().into_owned();
+        let remember = self.remember_in_keychain;
+
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .flex_1()
+            .px(px(40.0))
+            .gap(px(14.0))
+            .child(
+                div()
+                    .w(px(420.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .text_color(theme.text_primary)
+                            .child(if exists {
+                                "Unlock Encrypted Connection Vault"
+                            } else {
+                                "Create Encrypted Connection Vault"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child(if exists {
+                                format!(
+                                    "Enter your master passphrase to unlock saved SSH hosts in {vault_path}."
+                                )
+                            } else {
+                                format!(
+                                    "Saved connections are stored end-to-end encrypted (one file per host for conflict-free sync) in {vault_path}."
+                                )
+                            }),
+                    )
+                    .child(self.render_input_field(
+                        "conn-mgr-vault-pass",
+                        "Master Passphrase",
+                        &self.passphrase_buf,
+                        if exists {
+                            "Enter master passphrase"
+                        } else {
+                            "Choose a master passphrase (min 8 chars)"
+                        },
+                        ActiveField::VaultPassphrase,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("conn-mgr-keychain-toggle")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.remember_in_keychain = !this.remember_in_keychain;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .rounded(px(3.0))
+                                    .border_1()
+                                    .border_color(if remember {
+                                        theme.accent
+                                    } else {
+                                        theme.chrome_border
+                                    })
+                                    .bg(if remember {
+                                        theme.accent
+                                    } else {
+                                        theme.chrome_bg
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(0x0b0e14))
+                                    .child(if remember { "✓" } else { "" }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(if cfg!(target_os = "macos") {
+                                        "Remember unlock key in macOS Keychain"
+                                    } else {
+                                        "Remember unlock key in OS Credential Manager"
+                                    }),
+                            ),
+                    )
+                    .when_some(self.error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(0xe06c75))
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .pt(px(4.0))
+                            .child(
+                                div()
+                                    .id("conn-mgr-unlock-btn")
+                                    .px(px(16.0))
+                                    .h(px(32.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.accent)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(0x0b0e14))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.submit_vault_passphrase(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(if exists {
+                                        "Unlock Vault"
+                                    } else {
+                                        "Create Vault"
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_editor(&self, groups: &[HostGroup], cx: &mut Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let is_editing = matches!(
+            self.view,
+            ManagerView::Editor {
+                editing_id: Some(_)
+            }
+        );
+
+        let selected_group_name = self
+            .edit_group_id
+            .and_then(|gid| groups.iter().find(|g| g.id == gid))
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| "None (Ungrouped)".to_string());
+
+        let group_ids: Vec<Option<Uuid>> = std::iter::once(None)
+            .chain(groups.iter().map(|g| Some(g.id)))
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(18.0))
+                    .py(px(12.0))
+                    .border_b_1()
+                    .border_color(theme.modal_border())
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .text_color(theme.text_primary)
+                            .child(if is_editing {
+                                "Edit Connection"
+                            } else {
+                                "New SSH Connection"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("conn-editor-back")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(theme.tab_hover_bg)
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .hover(|h| h.bg(theme.button_hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.view = ManagerView::List;
+                                    this.active_field = ActiveField::None;
+                                    this.error = None;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Back to list"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("conn-editor-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .p(px(18.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(self.render_input_field(
+                        "conn-edit-name",
+                        "Display Name",
+                        &self.edit_name,
+                        "e.g. Production API (optional — defaults to hostname)",
+                        ActiveField::EditName,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(10.0))
+                            .child(div().flex_1().child(self.render_input_field(
+                                "conn-edit-host",
+                                "Hostname or IP *",
+                                &self.edit_hostname,
+                                "prod.example.com or 10.0.0.5",
+                                ActiveField::EditHostname,
+                                cx,
+                            )))
+                            .child(div().w(px(110.0)).child(self.render_input_field(
+                                "conn-edit-port",
+                                "Port",
+                                &self.edit_port,
+                                "22",
+                                ActiveField::EditPort,
+                                cx,
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(10.0))
+                            .child(div().flex_1().child(self.render_input_field(
+                                "conn-edit-user",
+                                "Username",
+                                &self.edit_username,
+                                "root / deploy (defaults to system user)",
+                                ActiveField::EditUsername,
+                                cx,
+                            )))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_secondary)
+                                            .child("Group (click to cycle)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("conn-edit-group-cycle")
+                                            .h(px(32.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.modal_input_bg())
+                                            .border_1()
+                                            .border_color(theme.modal_border())
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .cursor_pointer()
+                                            .hover(|h| h.border_color(theme.accent))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.active_field = ActiveField::None;
+                                                    let cur = group_ids
+                                                        .iter()
+                                                        .position(|g| *g == this.edit_group_id)
+                                                        .unwrap_or(0);
+                                                    let next = (cur + 1) % group_ids.len();
+                                                    this.edit_group_id = group_ids[next];
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(theme.text_primary)
+                                                    .child(selected_group_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child("▾"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(self.render_input_field(
+                        "conn-edit-tags",
+                        "Tags (comma-separated)",
+                        &self.edit_tags,
+                        "e.g. prod, eu-west, db",
+                        ActiveField::EditTags,
+                        cx,
+                    ))
+                    .child(self.render_input_field(
+                        "conn-edit-notes",
+                        "Notes",
+                        &self.edit_notes,
+                        "Optional description or reminder",
+                        ActiveField::EditNotes,
+                        cx,
+                    ))
+                    .when_some(self.error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(0xe06c75))
+                                .child(err),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(18.0))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_color(theme.modal_border())
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("Tab next field · Enter save · Cmd+Enter save & connect"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("conn-editor-cancel")
+                                    .px(px(12.0))
+                                    .h(px(30.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.tab_hover_bg)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|h| h.bg(theme.button_hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.view = ManagerView::List;
+                                            this.active_field = ActiveField::None;
+                                            this.error = None;
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("conn-editor-save")
+                                    .px(px(14.0))
+                                    .h(px(30.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.tab_hover_bg)
+                                    .border_1()
+                                    .border_color(theme.accent)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .hover(|h| h.bg(theme.button_hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.save_editor(false, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Save"),
+                            )
+                            .child(
+                                div()
+                                    .id("conn-editor-save-connect")
+                                    .px(px(14.0))
+                                    .h(px(30.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.accent)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(0x0b0e14))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.save_editor(true, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Save & Connect"),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for ConnectionManagerModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.needs_initial_focus {
+            self.needs_initial_focus = false;
+            self.focus_handle.focus(window, cx);
+        }
+
+        let theme = self.theme.clone();
+        let ui_font = self.ui_font_family.clone();
+        let unlocked = self.sidebar.read(cx).is_unlocked();
+
+        let (all_hosts, groups) = if unlocked {
+            let snap = self.sidebar.read(cx).snapshot();
+            (snap.hosts.clone(), snap.groups.clone())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let group_names: HashMap<Uuid, String> = groups
+            .iter()
+            .map(|g| (g.id, g.name.clone()))
+            .collect();
+
+        let total_count = all_hosts.len();
+        let ungrouped_count = all_hosts.iter().filter(|h| h.group_id.is_none()).count();
+        let mut group_counts: HashMap<Uuid, usize> = HashMap::new();
+        for h in &all_hosts {
+            if let Some(gid) = h.group_id {
+                *group_counts.entry(gid).or_insert(0) += 1;
+            }
+        }
+
+        let filtered = self.filtered_hosts(cx);
+        if !filtered.is_empty() && self.selected_idx >= filtered.len() {
+            self.selected_idx = filtered.len() - 1;
+        } else if filtered.is_empty() {
+            self.selected_idx = 0;
+        }
+
+        let body: AnyElement = if !unlocked {
+            self.render_locked_state(cx)
+        } else {
+            // Left group rail
+            let mut group_rows: Vec<AnyElement> = Vec::new();
+
+            let all_selected = self.group_filter == GroupFilter::All;
+            group_rows.push(
+                div()
+                    .id("conn-group-all")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(if all_selected {
+                        theme.button_hover_bg
+                    } else {
+                        Hsla::from(rgba(0x00000000))
+                    })
+                    .text_size(px(12.0))
+                    .text_color(if all_selected {
+                        theme.text_primary
+                    } else {
+                        theme.text_secondary
+                    })
+                    .cursor_pointer()
+                    .hover(|h| h.bg(theme.button_hover_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.group_filter = GroupFilter::All;
+                            this.view = ManagerView::List;
+                            this.active_field = ActiveField::None;
+                            this.selected_idx = 0;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("All Connections")
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .child(total_count.to_string()),
+                    )
+                    .into_any_element(),
+            );
+
+            if ungrouped_count > 0 || !groups.is_empty() {
+                let ungrouped_selected = self.group_filter == GroupFilter::Ungrouped;
+                group_rows.push(
+                    div()
+                        .id("conn-group-ungrouped")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(if ungrouped_selected {
+                            theme.button_hover_bg
+                        } else {
+                            Hsla::from(rgba(0x00000000))
+                        })
+                        .text_size(px(12.0))
+                        .text_color(if ungrouped_selected {
+                            theme.text_primary
+                        } else {
+                            theme.text_secondary
+                        })
+                        .cursor_pointer()
+                        .hover(|h| h.bg(theme.button_hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.group_filter = GroupFilter::Ungrouped;
+                                this.view = ManagerView::List;
+                                this.active_field = ActiveField::None;
+                                this.selected_idx = 0;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child("Ungrouped")
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme.text_muted)
+                                .child(ungrouped_count.to_string()),
+                        )
+                        .into_any_element(),
+                );
+            }
+
+            for (idx, group) in groups.iter().enumerate() {
+                let gid = group.id;
+                let gname = group.name.clone();
+                let count = group_counts.get(&gid).copied().unwrap_or(0);
+                let is_sel = self.group_filter == GroupFilter::Group(gid);
+                let confirming = self.confirm_delete_group == Some(gid);
+
+                group_rows.push(
+                    div()
+                        .id(("conn-group-item", idx))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(if is_sel {
+                            theme.button_hover_bg
+                        } else {
+                            Hsla::from(rgba(0x00000000))
+                        })
+                        .text_size(px(12.0))
+                        .text_color(if is_sel {
+                            theme.text_primary
+                        } else {
+                            theme.text_secondary
+                        })
+                        .cursor_pointer()
+                        .hover(|h| h.bg(theme.button_hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.group_filter = GroupFilter::Group(gid);
+                                this.view = ManagerView::List;
+                                this.active_field = ActiveField::None;
+                                this.selected_idx = 0;
+                                this.confirm_delete_group = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(gname),
+                        )
+                        .child(if confirming {
+                            div()
+                                .id(("conn-group-del-confirm", idx))
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(0xe06c75))
+                                .text_size(px(10.0))
+                                .text_color(rgb(0x0b0e14))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let _ = this
+                                            .sidebar
+                                            .update(cx, |sb, cx| sb.delete_group(gid, cx));
+                                        if this.group_filter == GroupFilter::Group(gid) {
+                                            this.group_filter = GroupFilter::All;
+                                        }
+                                        this.confirm_delete_group = None;
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Del?")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_muted)
+                                        .child(count.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .id(("conn-group-del", idx))
+                                        .px(px(3.0))
+                                        .rounded(px(3.0))
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_muted)
+                                        .hover(|h| h.text_color(rgb(0xe06c75)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.confirm_delete_group = Some(gid);
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("×"),
+                                )
+                                .into_any_element()
+                        })
+                        .into_any_element(),
+                );
+            }
+
+            let left_rail = div()
+                .w(px(210.0))
+                .h_full()
+                .flex()
+                .flex_col()
+                .border_r_1()
+                .border_color(theme.modal_border())
+                .bg(theme.modal_sidebar_bg())
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .pt(px(12.0))
+                        .pb(px(6.0))
+                        .text_size(px(10.5))
+                        .text_color(theme.text_muted)
+                        .child("GROUPS"),
+                )
+                .child(
+                    div()
+                        .id("conn-groups-scroll")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .px(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .children(group_rows),
+                )
+                .when(self.adding_group, |el| {
+                    let active = self.active_field == ActiveField::NewGroup;
+                    let g_display = if self.new_group_buf.is_empty() {
+                        "Group name…".to_string()
+                    } else {
+                        self.new_group_buf.clone()
+                    };
+                    el.child(
+                        div()
+                            .p(px(8.0))
+                            .border_t_1()
+                            .border_color(theme.modal_border())
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("conn-new-group-input")
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.modal_input_bg())
+                                    .border_1()
+                                    .border_color(if active {
+                                        theme.accent
+                                    } else {
+                                        theme.modal_border()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.5))
+                                    .text_color(if self.new_group_buf.is_empty() {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_field = ActiveField::NewGroup;
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(if active && !self.new_group_buf.is_empty() {
+                                        format!("{g_display}|")
+                                    } else if active {
+                                        format!("|{g_display}")
+                                    } else {
+                                        g_display
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("conn-new-group-save")
+                                            .flex_1()
+                                            .h(px(24.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.accent)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(0x0b0e14))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.submit_new_group(cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Add"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("conn-new-group-cancel")
+                                            .px(px(8.0))
+                                            .h(px(24.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.tab_hover_bg)
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_secondary)
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.adding_group = false;
+                                                    this.new_group_buf.clear();
+                                                    this.active_field = ActiveField::None;
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Cancel"),
+                                    ),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .p(px(8.0))
+                        .border_t_1()
+                        .border_color(theme.modal_border())
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("conn-add-group-btn")
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(5.0))
+                                .bg(theme.tab_hover_bg)
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .hover(|h| {
+                                    h.bg(theme.button_hover_bg)
+                                        .text_color(theme.text_primary)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.adding_group = true;
+                                        this.active_field = ActiveField::NewGroup;
+                                        this.error = None;
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("+ New Group"),
+                        )
+                        .child(
+                            div()
+                                .id("conn-import-ssh-config")
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(5.0))
+                                .bg(theme.tab_hover_bg)
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .hover(|h| {
+                                    h.bg(theme.button_hover_bg)
+                                        .text_color(theme.text_primary)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| {
+                                        cx.emit(ConnectionManagerEvent::ImportSshConfig);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Import ~/.ssh/config"),
+                        ),
+                );
+
+            let right_panel: AnyElement = match &self.view {
+                ManagerView::Editor { .. } => self.render_editor(&groups, cx),
+                ManagerView::List => {
+                    let search_active = self.active_field == ActiveField::Search;
+                    let search_display = if self.search_buf.is_empty() {
+                        "Search connections, hostname, user, or tag…".to_string()
+                    } else {
+                        self.search_buf.clone()
+                    };
+
+                    let mut rows: Vec<AnyElement> = Vec::with_capacity(filtered.len());
+                    for (idx, host) in filtered.iter().enumerate() {
+                        let is_selected = idx == self.selected_idx;
+                        let confirming_del = self.confirm_delete_host == Some(host.id);
+                        let host_connect = host.clone();
+                        let host_split = host.clone();
+                        let host_sftp = host.clone();
+                        let host_edit = host.clone();
+                        let host_id = host.id;
+                        let group_badge = host
+                            .group_id
+                            .and_then(|gid| group_names.get(&gid))
+                            .cloned();
+
+                        rows.push(
+                            div()
+                                .id(("conn-host-row", idx))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .px(px(12.0))
+                                .py(px(10.0))
+                                .rounded(px(7.0))
+                                .bg(if is_selected {
+                                    theme.button_hover_bg
+                                } else {
+                                    theme.modal_card_bg()
+                                })
+                                .border_1()
+                                .border_color(if is_selected {
+                                    theme.accent
+                                } else {
+                                    theme.modal_border()
+                                })
+                                .cursor_pointer()
+                                .hover(|h| h.bg(theme.button_hover_bg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        this.selected_idx = idx;
+                                        this.active_field = ActiveField::None;
+                                        if ev.click_count >= 2 {
+                                            cx.emit(ConnectionManagerEvent::Connect(
+                                                host_connect.clone(),
+                                            ));
+                                        }
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .w(px(7.0))
+                                                        .h(px(7.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(theme.accent),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.0))
+                                                        .text_color(theme.text_primary)
+                                                        .whitespace_nowrap()
+                                                        .child(host.name.clone()),
+                                                )
+                                                .when_some(group_badge, |el, gname| {
+                                                    el.child(
+                                                        div()
+                                                            .px(px(6.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(theme.tab_hover_bg)
+                                                            .text_size(px(10.0))
+                                                            .text_color(theme.text_secondary)
+                                                            .whitespace_nowrap()
+                                                            .child(gname),
+                                                    )
+                                                })
+                                                .children(host.tags.iter().take(4).map(|tag| {
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .border_1()
+                                                        .border_color(theme.modal_border())
+                                                        .text_size(px(10.0))
+                                                        .text_color(theme.text_muted)
+                                                        .whitespace_nowrap()
+                                                        .child(format!("#{tag}"))
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(theme.text_secondary)
+                                                        .whitespace_nowrap()
+                                                        .child(host.display_target()),
+                                                )
+                                                .when(!host.notes.is_empty(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(theme.text_muted)
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_ellipsis()
+                                                            .child(format!("· {}", host.notes)),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(if confirming_del {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .id(("conn-host-del-yes", idx))
+                                                .px(px(8.0))
+                                                .h(px(26.0))
+                                                .rounded(px(5.0))
+                                                .bg(rgb(0xe06c75))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(0x0b0e14))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        let _ = this.sidebar.update(cx, |sb, cx| {
+                                                            sb.delete_host(host_id, cx)
+                                                        });
+                                                        this.confirm_delete_host = None;
+                                                        this.status =
+                                                            Some("Connection deleted".to_string());
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Confirm Delete"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("conn-host-del-no", idx))
+                                                .px(px(8.0))
+                                                .h(px(26.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.tab_hover_bg)
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_secondary)
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.confirm_delete_host = None;
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Cancel"),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    let host_connect_btn = host.clone();
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .id(("conn-btn-connect", idx))
+                                                .px(px(9.0))
+                                                .h(px(26.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.accent)
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(0x0b0e14))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(ConnectionManagerEvent::Connect(
+                                                            host_connect_btn.clone(),
+                                                        ));
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Connect"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("conn-btn-split", idx))
+                                                .px(px(7.0))
+                                                .h(px(26.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.tab_hover_bg)
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(|h| {
+                                                    h.bg(theme.button_hover_bg)
+                                                        .text_color(theme.text_primary)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(
+                                                            ConnectionManagerEvent::SplitRight(
+                                                                host_split.clone(),
+                                                            ),
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Split"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("conn-btn-sftp", idx))
+                                                .px(px(7.0))
+                                                .h(px(26.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.tab_hover_bg)
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(|h| {
+                                                    h.bg(theme.button_hover_bg)
+                                                        .text_color(theme.text_primary)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(ConnectionManagerEvent::OpenSftp(
+                                                            host_sftp.clone(),
+                                                        ));
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("SFTP"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("conn-btn-edit", idx))
+                                                .px(px(7.0))
+                                                .h(px(26.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.tab_hover_bg)
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(|h| {
+                                                    h.bg(theme.button_hover_bg)
+                                                        .text_color(theme.text_primary)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.open_edit_editor(&host_edit, cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Edit"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("conn-btn-del", idx))
+                                                .px(px(7.0))
+                                                .h(px(26.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.tab_hover_bg)
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .cursor_pointer()
+                                                .hover(|h| h.text_color(rgb(0xe06c75)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.confirm_delete_host = Some(host_id);
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("×"),
+                                        )
+                                        .into_any_element()
+                                })
+                                .into_any_element(),
+                        );
+                    }
+
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .border_b_1()
+                                .border_color(theme.modal_border())
+                                .child(
+                                    div()
+                                        .id("conn-search-box")
+                                        .flex_1()
+                                        .h(px(32.0))
+                                        .px(px(10.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.modal_input_bg())
+                                        .border_1()
+                                        .border_color(if search_active {
+                                            theme.accent
+                                        } else {
+                                            theme.modal_border()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .cursor_text()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.active_field = ActiveField::Search;
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(if self.search_buf.is_empty() {
+                                                    theme.text_muted
+                                                } else {
+                                                    theme.text_primary
+                                                })
+                                                .whitespace_nowrap()
+                                                .child(if search_active && !self.search_buf.is_empty() {
+                                                    format!("{search_display}|")
+                                                } else if search_active {
+                                                    format!("|{search_display}")
+                                                } else {
+                                                    search_display
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("conn-new-host-btn")
+                                        .px(px(12.0))
+                                        .h(px(32.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.accent)
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(0x0b0e14))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.open_new_editor(cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("+ New Connection"),
+                                ),
+                        )
+                        .child(if rows.is_empty() {
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(10.0))
+                                .px(px(24.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .text_color(theme.text_secondary)
+                                        .child(if self.search_buf.is_empty() {
+                                            "No saved connections yet"
+                                        } else {
+                                            "No connections match your search"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child("Save SSH hosts encrypted in your sync vault, or import from ~/.ssh/config."),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(8.0))
+                                        .pt(px(4.0))
+                                        .child(
+                                            div()
+                                                .id("conn-empty-new")
+                                                .px(px(12.0))
+                                                .h(px(30.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.accent)
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(12.0))
+                                                .text_color(rgb(0x0b0e14))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.open_new_editor(cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("+ New Connection"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("conn-empty-import")
+                                                .px(px(12.0))
+                                                .h(px(30.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.tab_hover_bg)
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(|h| h.bg(theme.button_hover_bg))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|_, _, _, cx| {
+                                                        cx.emit(
+                                                            ConnectionManagerEvent::ImportSshConfig,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Import ~/.ssh/config"),
+                                        ),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("conn-mgr-hosts-scroll")
+                                .flex_1()
+                                .overflow_y_scroll()
+                                .p(px(12.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(7.0))
+                                .children(rows)
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(14.0))
+                                .py(px(8.0))
+                                .border_t_1()
+                                .border_color(theme.modal_border())
+                                .text_size(px(11.0))
+                                .child(
+                                    div()
+                                        .text_color(if self.error.is_some() {
+                                            Hsla::from(rgb(0xe06c75))
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .child(
+                                            self.error
+                                                .clone()
+                                                .or_else(|| self.status.clone())
+                                                .unwrap_or_else(|| {
+                                                    "↑↓ select · / search · Enter connect · Cmd+Enter split · Double-click connect"
+                                                        .to_string()
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme.text_muted)
+                                        .child(format!("{} shown", filtered.len())),
+                                ),
+                        )
+                        .into_any_element()
+                }
+            };
+
+            div()
+                .flex()
+                .flex_1()
+                .overflow_hidden()
+                .child(left_rail)
+                .child(right_panel)
+                .into_any_element()
+        };
+
+        div()
+            .id("conn-mgr-backdrop")
+            .occlude()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    if this.active_field != ActiveField::None {
+                        this.active_field = ActiveField::None;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .absolute()
+            .inset_0()
+            .bg(theme.overlay_backdrop)
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family(ui_font)
+            .child(
+                div()
+                    .id("conn-mgr-card")
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.focus_handle.focus(window, cx);
+                            if this.active_field != ActiveField::None {
+                                this.active_field = ActiveField::None;
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .w(px(860.0))
+                    .h(px(580.0))
+                    .max_w(px(940.0))
+                    .max_h(px(640.0))
+                    .rounded(px(10.0))
+                    .bg(theme.modal_bg())
+                    .border_1()
+                    .border_color(theme.modal_border())
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    // Modal title bar
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(16.0))
+                            .py(px(11.0))
+                            .border_b_1()
+                            .border_color(theme.modal_border())
+                            .bg(theme.modal_sidebar_bg())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .text_color(theme.text_primary)
+                                            .child("Connection Manager"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.modal_card_bg())
+                                            .border_1()
+                                            .border_color(theme.modal_border())
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_secondary)
+                                            .child(if unlocked {
+                                                format!("Encrypted Vault · {total_count} saved")
+                                            } else {
+                                                "Vault Locked".to_string()
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("conn-mgr-close")
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .text_size(px(14.0))
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|h| {
+                                        h.bg(theme.button_hover_bg)
+                                            .text_color(theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.passphrase_buf.zeroize();
+                                            cx.emit(ConnectionManagerEvent::Close);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("×"),
+                            ),
+                    )
+                    .child(body),
+            )
+    }
+}

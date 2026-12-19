@@ -10,18 +10,21 @@ use fjord_ssh::ssh_config::load_default_ssh_config;
 use fjord_vault::{HostGroup, HostProfile, LocalAppConfig, VaultSettings, VaultStore};
 use gpui::{
     AnyElement, App, Context, CursorStyle, Entity, MouseButton, MouseMoveEvent, MouseUpEvent,
-    SharedString, Subscription, Window, WindowControlArea, div, prelude::*, px,
+    PromptButton, PromptLevel, SharedString, Subscription, Window, WindowControlArea, div,
+    prelude::*, px,
 };
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::actions::{
     ClosePane, CloseTab, Find, FocusNextPane, FocusPrevPane, ImportSshConfig, NewTab, NextTab,
-    OpenCommandPalette, OpenSettings, OpenSftp, OpenTools, PrevTab, QuickConnect, SelectTab1,
-    SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8,
-    SelectTab9, SplitDown, SplitRight, SplitRightSsh, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
+    OpenCommandPalette, OpenConnectionManager, OpenSettings, OpenSftp, OpenTools, PrevTab,
+    QuickConnect, Quit, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6,
+    SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight, SplitRightSsh, ToggleSidebar,
+    ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::command_palette::{CommandPalette, PaletteCommand, PaletteEvent};
+use crate::connection_manager::{ConnectionManagerEvent, ConnectionManagerModal};
 use crate::pane_tree::{PaneNode, SplitAxis};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
 use crate::settings_modal::{SettingsEvent, SettingsModal};
@@ -86,6 +89,10 @@ struct ActiveSetup {
 }
 
 enum ActiveOverlay {
+    ConnectionManager {
+        view: Entity<ConnectionManagerModal>,
+        _sub: Subscription,
+    },
     QuickConnect {
         view: Entity<QuickConnectModal>,
         _sub: Subscription,
@@ -126,6 +133,8 @@ pub struct Workspace {
     overlay: Option<ActiveOverlay>,
     split_drag: Option<SplitDrag>,
     quick_connect_split: Option<SplitAxis>,
+    quit_prompt_open: bool,
+    confirmed_close: bool,
 }
 
 impl Workspace {
@@ -144,7 +153,6 @@ impl Workspace {
         let sidebar_theme = theme.clone();
         let sidebar_font = ui_font_family.clone();
         let sidebar = cx.new(|cx| VaultSidebar::new(sidebar_theme, sidebar_font, cx));
-        let sidebar_unlocked = sidebar.read(cx).is_unlocked();
 
         let sidebar_subscription = cx.subscribe_in(
             &sidebar,
@@ -177,13 +185,23 @@ impl Workspace {
             active_tab: 0,
             sidebar,
             _sidebar_subscription: sidebar_subscription,
-            sidebar_open: sidebar_unlocked,
+            sidebar_open: false,
             forwards: Arc::new(PortForwardManager::new()),
             setup_screen: None,
             overlay: None,
             split_drag: None,
             quick_connect_split: None,
+            quit_prompt_open: false,
+            confirmed_close: false,
         };
+
+        let weak_self = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(entity) = weak_self.upgrade() else {
+                return true;
+            };
+            entity.update(cx, |this, cx| this.handle_window_should_close(window, cx))
+        });
 
         if needs_setup {
             workspace.show_setup_screen(window, cx);
@@ -212,17 +230,14 @@ impl Workspace {
                     this.config.color_scheme = color_scheme_id.clone();
                     this.apply_config_live(window, cx);
                 }
-                SetupEvent::Complete {
-                    config,
-                    vault_unlocked,
-                } => {
+                SetupEvent::Complete { config } => {
                     this.config = config.clone();
                     this.setup_screen = None;
                     this.apply_config_live(window, cx);
                     this.sidebar.update(cx, |sb, cx| {
                         sb.reload_from_config(config.clone(), cx);
                     });
-                    this.sidebar_open = *vault_unlocked && this.sidebar.read(cx).is_unlocked();
+                    this.sidebar_open = false;
                     if this.tabs.is_empty() {
                         this.add_local_tab(window, cx);
                     } else {
@@ -573,14 +588,14 @@ impl Workspace {
         };
         let tab = &mut self.tabs[tab_idx];
         let Some(root) = tab.root.take() else {
-            self.close_tab_at(tab_idx, window, cx);
+            self.close_tab_at(tab_idx, false, window, cx);
             return;
         };
 
         let (remaining, next_focus) = root.remove_pane(pane_id);
         match remaining {
             None => {
-                self.close_tab_at(tab_idx, window, cx);
+                self.close_tab_at(tab_idx, false, window, cx);
             }
             Some(new_root) => {
                 let focus_id = next_focus.unwrap_or_else(|| new_root.first_leaf_id());
@@ -612,6 +627,70 @@ impl Workspace {
         cx.notify();
     }
 
+    fn open_connection_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        let sidebar = self.sidebar.clone();
+        let theme = self.theme.clone();
+        let ui_font = self.ui_font_family.clone();
+        let modal = cx.new(|cx| ConnectionManagerModal::new(sidebar, theme, ui_font, window, cx));
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            |this, modal_entity, event: &ConnectionManagerEvent, window, cx| match event {
+                ConnectionManagerEvent::Connect(profile) => {
+                    let profile = profile.clone();
+                    this.overlay = None;
+                    this.connect_saved_host(&profile, window, cx);
+                }
+                ConnectionManagerEvent::SplitRight(profile) => {
+                    let config = this.ssh_config_for_host(profile);
+                    this.overlay = None;
+                    this.split_active_pane_ssh(SplitAxis::Vertical, config, window, cx);
+                }
+                ConnectionManagerEvent::OpenSftp(profile) => {
+                    let config = this.ssh_config_for_host(profile);
+                    this.open_sftp_for_config(config, window, cx);
+                }
+                ConnectionManagerEvent::ImportSshConfig => {
+                    match this.import_ssh_config_into_vault(cx) {
+                        Ok(0) => {
+                            modal_entity.update(cx, |m, cx| {
+                                m.set_status(
+                                    "All ~/.ssh/config hosts are already imported".to_string(),
+                                    cx,
+                                );
+                            });
+                        }
+                        Ok(count) => {
+                            modal_entity.update(cx, |m, cx| {
+                                m.set_status(
+                                    format!(
+                                        "Imported {count} host{} from ~/.ssh/config",
+                                        if count == 1 { "" } else { "s" }
+                                    ),
+                                    cx,
+                                );
+                            });
+                        }
+                        Err(err) => {
+                            modal_entity.update(cx, |m, cx| {
+                                m.set_status(err, cx);
+                            });
+                        }
+                    }
+                }
+                ConnectionManagerEvent::Close => this.close_overlay(window, cx),
+            },
+        );
+        self.overlay = Some(ActiveOverlay::ConnectionManager {
+            view: modal,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
     fn open_quick_connect(
         &mut self,
         split_axis: Option<SplitAxis>,
@@ -622,21 +701,36 @@ impl Workspace {
             return;
         }
         self.quick_connect_split = split_axis;
+        let can_save = self.sidebar.read(cx).is_unlocked();
         let theme = self.theme.clone();
         let ui_font = self.ui_font_family.clone();
-        let modal = cx.new(|cx| QuickConnectModal::new(theme, ui_font, window, cx));
+        let modal = cx.new(|cx| QuickConnectModal::new(can_save, theme, ui_font, window, cx));
         let sub = cx.subscribe_in(
             &modal,
             window,
             |this, _, event: &QuickConnectEvent, window, cx| match event {
-                QuickConnectEvent::Connect(config) => {
+                QuickConnectEvent::Connect { config, save_as } => {
                     let config = config.clone();
+                    if let Some(name) = save_as {
+                        let profile = HostProfile::new(
+                            name.clone(),
+                            config.host.clone(),
+                            config.port,
+                            Some(config.username.clone()),
+                            None,
+                        );
+                        let _ = this.sidebar.update(cx, |sb, cx| sb.save_host(profile, cx));
+                    }
                     let target_split = this.quick_connect_split.take();
                     this.overlay = None;
                     match target_split {
                         Some(axis) => this.split_active_pane_ssh(axis, config, window, cx),
                         None => this.add_ssh_tab(config, window, cx),
                     }
+                }
+                QuickConnectEvent::OpenConnectionManager => {
+                    this.quick_connect_split = None;
+                    this.open_connection_manager(window, cx);
                 }
                 QuickConnectEvent::Cancel => {
                     this.quick_connect_split = None;
@@ -755,6 +849,15 @@ impl Workspace {
         let Some(ssh_cfg) = self.active_ssh_config(cx) else {
             return;
         };
+        self.open_sftp_for_config(ssh_cfg, window, cx);
+    }
+
+    fn open_sftp_for_config(
+        &mut self,
+        ssh_cfg: SshConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let theme = self.theme.clone();
         let ui_font = self.ui_font_family.clone();
         let modal = cx.new(|cx| SftpModal::new(ssh_cfg, theme, ui_font, window, cx));
@@ -777,8 +880,7 @@ impl Workspace {
             return;
         }
         if !self.sidebar.read(cx).is_unlocked() {
-            self.sidebar_open = true;
-            cx.notify();
+            self.open_connection_manager(window, cx);
             return;
         }
         let theme = self.theme.clone();
@@ -834,24 +936,16 @@ impl Workspace {
         cx.notify();
     }
 
-    fn import_ssh_config(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn import_ssh_config_into_vault(&mut self, cx: &mut Context<Self>) -> Result<usize, String> {
         if !self.sidebar.read(cx).is_unlocked() {
-            self.sidebar_open = true;
-            cx.notify();
-            return;
+            return Err("Unlock the vault first to import ~/.ssh/config".to_string());
         }
-        let entries = match load_default_ssh_config() {
-            Ok(list) => list,
-            Err(err) => {
-                warn!("~/.ssh/config import skipped: {err}");
-                return;
-            }
-        };
+        let entries = load_default_ssh_config()?;
         if entries.is_empty() {
-            return;
+            return Ok(0);
         }
 
-        self.sidebar.update(cx, |sb, cx| {
+        let imported = self.sidebar.update(cx, |sb, cx| {
             let existing_keys: HashSet<String> = sb
                 .snapshot()
                 .hosts
@@ -906,9 +1000,24 @@ impl Workspace {
                 imported,
                 "imported hosts from ~/.ssh/config into encrypted vault"
             );
+            imported
         });
-        self.sidebar_open = true;
-        cx.notify();
+        Ok(imported)
+    }
+
+    fn import_ssh_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sidebar.read(cx).is_unlocked() {
+            self.open_connection_manager(window, cx);
+            return;
+        }
+        match self.import_ssh_config_into_vault(cx) {
+            Ok(_) => {
+                self.open_connection_manager(window, cx);
+            }
+            Err(err) => {
+                warn!("~/.ssh/config import skipped: {err}");
+            }
+        }
     }
 
     fn execute_palette_command(
@@ -919,6 +1028,7 @@ impl Workspace {
     ) {
         match cmd {
             PaletteCommand::NewLocalTab => self.add_local_tab(window, cx),
+            PaletteCommand::OpenConnectionManager => self.open_connection_manager(window, cx),
             PaletteCommand::QuickConnectSsh => self.open_quick_connect(None, window, cx),
             PaletteCommand::SplitRight => {
                 self.split_active_pane_local(SplitAxis::Vertical, window, cx);
@@ -938,7 +1048,11 @@ impl Workspace {
             PaletteCommand::ImportSshConfig => self.import_ssh_config(window, cx),
             PaletteCommand::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
-                self.focus_active_terminal(window, cx);
+                if self.sidebar_open {
+                    self.sidebar.update(cx, |sb, cx| sb.focus_search(window, cx));
+                } else {
+                    self.focus_active_terminal(window, cx);
+                }
                 cx.notify();
             }
             PaletteCommand::FindInTerminal => {
@@ -974,13 +1088,106 @@ impl Workspace {
         cx.notify();
     }
 
-    fn close_tab_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn has_active_sessions(&self, cx: &App) -> bool {
+        let mut active = false;
+        for tab in &self.tabs {
+            tab.for_each_view(&mut |view| {
+                if !view.read(cx).is_exited() {
+                    active = true;
+                }
+            });
+            if active {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn handle_window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.confirmed_close
+            || !self.config.confirm_before_quit
+            || !self.has_active_sessions(cx)
+        {
+            return true;
+        }
+        self.prompt_confirm_quit(false, window, cx);
+        false
+    }
+
+    fn prompt_confirm_quit(
+        &mut self,
+        quit_app: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quit_prompt_open {
+            return;
+        }
+        self.quit_prompt_open = true;
+
+        let rx = window.prompt(
+            PromptLevel::Warning,
+            "Quit Fjord?",
+            Some("All sessions will be closed."),
+            &[PromptButton::ok("OK"), PromptButton::cancel("Cancel")],
+            cx,
+        );
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let answer = rx.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.quit_prompt_open = false;
+                if matches!(answer, Ok(0)) {
+                    this.confirmed_close = true;
+                    if quit_app {
+                        cx.quit();
+                    } else {
+                        window.remove_window();
+                    }
+                } else {
+                    this.focus_active_terminal(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirmed_close
+            || !self.config.confirm_before_quit
+            || !self.has_active_sessions(cx)
+        {
+            self.confirmed_close = true;
+            cx.quit();
+            return;
+        }
+        self.prompt_confirm_quit(true, window, cx);
+    }
+
+    fn close_tab_at(
+        &mut self,
+        index: usize,
+        confirm_if_last: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if index >= self.tabs.len() {
             return;
         }
+        if self.tabs.len() == 1
+            && confirm_if_last
+            && self.config.confirm_before_quit
+            && !self.confirmed_close
+            && self.has_active_sessions(cx)
+        {
+            self.prompt_confirm_quit(false, window, cx);
+            return;
+        }
+
         self.tabs.remove(index);
 
         if self.tabs.is_empty() {
+            self.confirmed_close = true;
             window.remove_window();
             return;
         }
@@ -998,7 +1205,7 @@ impl Workspace {
 
     fn close_tab_by_id(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(idx) = self.tabs.iter().position(|tab| tab.id == id) {
-            self.close_tab_at(idx, window, cx);
+            self.close_tab_at(idx, true, window, cx);
         }
     }
 
@@ -1029,12 +1236,7 @@ impl Workspace {
         }
     }
 
-    fn connect_saved_host(
-        &mut self,
-        profile: &HostProfile,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn ssh_config_for_host(&self, profile: &HostProfile) -> SshConfig {
         let username = profile
             .username
             .clone()
@@ -1045,7 +1247,7 @@ impl Workspace {
                     .or_else(|_| std::env::var("USERNAME"))
                     .unwrap_or_else(|_| "root".to_string())
             });
-        let config = SshConfig {
+        SshConfig {
             host: profile.hostname.clone(),
             port: profile.port,
             username,
@@ -1057,8 +1259,30 @@ impl Workspace {
             },
             term: "xterm-256color".to_string(),
             size: Default::default(),
-        };
+        }
+    }
+
+    fn connect_saved_host(
+        &mut self,
+        profile: &HostProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let config = self.ssh_config_for_host(profile);
         self.add_ssh_tab(config, window, cx);
+    }
+
+    fn on_open_connection_manager(
+        &mut self,
+        _: &OpenConnectionManager,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.overlay, Some(ActiveOverlay::ConnectionManager { .. })) {
+            self.close_overlay(window, cx);
+        } else {
+            self.open_connection_manager(window, cx);
+        }
     }
 
     fn on_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -1072,7 +1296,9 @@ impl Workspace {
             return;
         }
         self.sidebar_open = !self.sidebar_open;
-        if !self.sidebar_open {
+        if self.sidebar_open {
+            self.sidebar.update(cx, |sb, cx| sb.focus_search(window, cx));
+        } else {
             self.focus_active_terminal(window, cx);
         }
         cx.notify();
@@ -1202,7 +1428,7 @@ impl Workspace {
             {
                 self.close_active_pane(window, cx);
             } else {
-                self.close_tab_at(self.active_tab, window, cx);
+                self.close_tab_at(self.active_tab, true, window, cx);
             }
         }
     }
@@ -1757,6 +1983,9 @@ impl Workspace {
 
     fn render_overlay(&self) -> Option<AnyElement> {
         match &self.overlay {
+            Some(ActiveOverlay::ConnectionManager { view, .. }) => {
+                Some(view.clone().into_any_element())
+            }
             Some(ActiveOverlay::QuickConnect { view, .. }) => Some(view.clone().into_any_element()),
             Some(ActiveOverlay::CommandPalette { view, .. }) => {
                 Some(view.clone().into_any_element())
@@ -1814,6 +2043,7 @@ impl Render for Workspace {
             .on_mouse_move(cx.listener(Self::on_split_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_split_mouse_up))
             .on_action(cx.listener(Self::on_new_tab))
+            .on_action(cx.listener(Self::on_open_connection_manager))
             .on_action(cx.listener(Self::on_quick_connect))
             .on_action(cx.listener(Self::on_split_right))
             .on_action(cx.listener(Self::on_split_down))
@@ -1829,6 +2059,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_import_ssh_config))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_close_tab))
+            .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
             .on_action(cx.listener(|this, _: &SelectTab1, w, cx| this.select_tab(0, w, cx)))

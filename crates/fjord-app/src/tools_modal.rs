@@ -610,8 +610,8 @@ impl Render for ToolsModal {
             .font_family(self.ui_font_family.clone())
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|_, _, _, cx| {
-                    cx.emit(ToolsModalEvent::Close);
+                cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
                     cx.stop_propagation();
                 }),
             )
@@ -621,9 +621,10 @@ impl Render for ToolsModal {
                     .occlude()
                     .w(px(540.0))
                     .rounded(px(10.0))
-                    .bg(theme.tab_active_bg)
+                    .bg(theme.modal_bg())
                     .border_1()
-                    .border_color(theme.tab_border)
+                    .border_color(theme.modal_border())
+                    .shadow_lg()
                     .overflow_hidden()
                     .flex()
                     .flex_col()

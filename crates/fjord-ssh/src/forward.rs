@@ -14,6 +14,7 @@ use crate::ssh::{SshConfig, acquire_pooled_session, runtime, validate_ssh_host};
 
 const MAX_CONCURRENT_FORWARD_CONNS: usize = 256;
 const FORWARD_START_TIMEOUT: Duration = Duration::from_secs(20);
+const FORWARD_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const FORWARD_COPY_BUF_BYTES: usize = 64 * 1024;
 
 /// Returns `true` if `host` refers strictly to the local loopback interface.
@@ -165,16 +166,18 @@ impl PortForwardManager {
                                 let target_host = target_host.clone();
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    match session
-                                        .channel_open_direct_tcpip(
+                                    match tokio::time::timeout(
+                                        FORWARD_CHANNEL_OPEN_TIMEOUT,
+                                        session.channel_open_direct_tcpip(
                                             target_host,
                                             target_port as u32,
                                             peer.ip().to_string(),
                                             peer.port() as u32,
-                                        )
-                                        .await
+                                        ),
+                                    )
+                                    .await
                                     {
-                                        Ok(channel) => {
+                                        Ok(Ok(channel)) => {
                                             let mut stream = channel.into_stream();
                                             let _ = tokio::io::copy_bidirectional_with_sizes(
                                                 &mut inbound,
@@ -184,8 +187,11 @@ impl PortForwardManager {
                                             )
                                             .await;
                                         }
-                                        Err(err) => {
+                                        Ok(Err(err)) => {
                                             warn!("direct-tcpip channel failed: {err}");
+                                        }
+                                        Err(_) => {
+                                            warn!("direct-tcpip channel open timed out");
                                         }
                                     }
                                 });
