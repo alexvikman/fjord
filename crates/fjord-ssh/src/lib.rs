@@ -3,7 +3,9 @@
 //! Provides a unified transport abstraction for both local PTY shells and
 //! future native SSH sessions.
 
+pub mod agent;
 pub mod pty;
+pub mod ssh;
 
 use std::fmt;
 use thiserror::Error;

@@ -15,6 +15,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, TermMode, point_to_viewport, viewport_to_point};
 use alacritty_terminal::vte::ansi::{self, CursorShape};
 use fjord_ssh::pty::{LocalPtyConfig, LocalPtySession};
+use fjord_ssh::ssh::{SshConfig, SshSession};
 use fjord_ssh::{SessionError, SessionExit, SessionSize, SessionTransport};
 use parking_lot::Mutex;
 use tracing::debug;
@@ -156,11 +157,44 @@ impl Terminal {
     where
         F: Fn(TerminalEvent) + Send + Sync + 'static,
     {
+        let initial_size = config.size;
+        Self::spawn_with(initial_size, on_event, move |on_output, on_exit| {
+            let session = LocalPtySession::spawn(config, on_output, on_exit)?;
+            let label = session.label();
+            Ok((session as Arc<dyn SessionTransport>, label))
+        })
+    }
+
+    /// Spawn a new native Rust SSH terminal session (with 1Password / SSH agent support).
+    pub fn spawn_ssh<F>(config: SshConfig, on_event: F) -> Result<Self, SessionError>
+    where
+        F: Fn(TerminalEvent) + Send + Sync + 'static,
+    {
+        let initial_size = config.size;
+        Self::spawn_with(initial_size, on_event, move |on_output, on_exit| {
+            let session = SshSession::spawn(config, on_output, on_exit)?;
+            let label = session.label();
+            Ok((session as Arc<dyn SessionTransport>, label))
+        })
+    }
+
+    fn spawn_with<F, S>(
+        raw_size: SessionSize,
+        on_event: F,
+        spawn_transport: S,
+    ) -> Result<Self, SessionError>
+    where
+        F: Fn(TerminalEvent) + Send + Sync + 'static,
+        S: FnOnce(
+            Box<dyn FnMut(&[u8]) + Send + 'static>,
+            Box<dyn FnOnce(SessionExit) + Send + 'static>,
+        ) -> Result<(Arc<dyn SessionTransport>, String), SessionError>,
+    {
         let initial_size = SessionSize::with_pixels(
-            config.size.cols.max(2),
-            config.size.rows.max(1),
-            config.size.pixel_width,
-            config.size.pixel_height,
+            raw_size.cols.max(2),
+            raw_size.rows.max(1),
+            raw_size.pixel_width,
+            raw_size.pixel_height,
         );
 
         let on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync> = Arc::new(on_event);
@@ -193,23 +227,20 @@ impl Terminal {
         let exit_flag = Arc::clone(&exited);
         let exit_on_event = Arc::clone(&on_event);
 
-        let pty_session = LocalPtySession::spawn(
-            config,
-            move |bytes| {
-                {
-                    let mut locked = reader_term.lock();
-                    parser.advance(&mut *locked, bytes);
-                }
-                (reader_on_event)(TerminalEvent::Wakeup);
-            },
-            move |exit| {
-                exit_flag.store(true, Ordering::SeqCst);
-                (exit_on_event)(TerminalEvent::Exit(exit));
-            },
-        )?;
+        let on_output: Box<dyn FnMut(&[u8]) + Send + 'static> = Box::new(move |bytes| {
+            {
+                let mut locked = reader_term.lock();
+                parser.advance(&mut *locked, bytes);
+            }
+            (reader_on_event)(TerminalEvent::Wakeup);
+        });
 
-        let default_label = pty_session.label();
-        let transport: Arc<dyn SessionTransport> = pty_session;
+        let on_exit: Box<dyn FnOnce(SessionExit) + Send + 'static> = Box::new(move |exit| {
+            exit_flag.store(true, Ordering::SeqCst);
+            (exit_on_event)(TerminalEvent::Exit(exit));
+        });
+
+        let (transport, default_label) = spawn_transport(on_output, on_exit)?;
         *transport_slot.lock() = Some(Arc::clone(&transport));
 
         Ok(Self {

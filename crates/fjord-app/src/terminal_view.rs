@@ -1,6 +1,7 @@
 //! GPU-accelerated GPUI view and custom `Element` for rendering a `fjord_term::Terminal`.
 
 use fjord_ssh::pty::LocalPtyConfig;
+use fjord_ssh::ssh::SshConfig;
 use fjord_ssh::{SessionExit, SessionSize};
 use fjord_term::{
     CellSide, KeyModifiers, RenderCell, RenderSnapshot, TermCursorShape, TermSelectionType,
@@ -32,9 +33,17 @@ pub enum TerminalViewEvent {
     RequestClose,
 }
 
+/// Visual session transport type for tab styling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionKind {
+    Local,
+    Ssh,
+}
+
 /// Interactive GPUI entity owning one terminal session.
 pub struct TerminalView {
     id: Uuid,
+    kind: SessionKind,
     terminal: Terminal,
     title: SharedString,
     exited: Option<SessionExit>,
@@ -67,15 +76,44 @@ impl TerminalView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<Self> {
+        Self::spawn_with(SessionKind::Local, font_family, font_size, theme, cx, |cb| {
+            Terminal::spawn_local(LocalPtyConfig::default(), cb)
+        })
+    }
+
+    /// Spawn a new native SSH terminal view.
+    pub fn spawn_ssh(
+        config: SshConfig,
+        font_family: SharedString,
+        font_size: f32,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Self> {
+        Self::spawn_with(SessionKind::Ssh, font_family, font_size, theme, cx, |cb| {
+            Terminal::spawn_ssh(config, cb)
+        })
+    }
+
+    fn spawn_with<F>(
+        kind: SessionKind,
+        font_family: SharedString,
+        font_size: f32,
+        theme: Theme,
+        cx: &mut Context<Self>,
+        spawn_term: F,
+    ) -> anyhow::Result<Self>
+    where
+        F: FnOnce(Box<dyn Fn(TerminalEvent) + Send + Sync>) -> Result<Terminal, fjord_ssh::SessionError>,
+    {
         let (tx, rx) = async_channel::bounded::<TerminalEvent>(512);
-        let terminal = Terminal::spawn_local(LocalPtyConfig::default(), move |event| {
+        let terminal = spawn_term(Box::new(move |event| {
             // Wakeup bursts can safely coalesce when the channel is already full.
             if matches!(event, TerminalEvent::Wakeup) {
                 let _ = tx.try_send(event);
             } else if tx.try_send(event).is_err() {
                 warn!("terminal event channel saturated; dropping non-wakeup event");
             }
-        })?;
+        }))?;
 
         let initial_title: SharedString = terminal.default_label().to_string().into();
         let focus_handle = cx.focus_handle();
@@ -138,6 +176,7 @@ impl TerminalView {
 
         Ok(Self {
             id: Uuid::new_v4(),
+            kind,
             terminal,
             title: initial_title,
             exited: None,
@@ -157,6 +196,10 @@ impl TerminalView {
 
     pub fn id(&self) -> Uuid {
         self.id
+    }
+
+    pub fn kind(&self) -> SessionKind {
+        self.kind
     }
 
     pub fn title(&self) -> SharedString {

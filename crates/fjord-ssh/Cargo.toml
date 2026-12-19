@@ -9,5 +9,7 @@ repository.workspace = true
 anyhow.workspace = true
 parking_lot.workspace = true
 portable-pty.workspace = true
+russh.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true

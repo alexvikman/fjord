@@ -3,6 +3,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod actions;
+mod quick_connect;
 mod terminal_view;
 mod theme;
 mod workspace;
@@ -14,8 +15,8 @@ use gpui::{
 use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
-    ClearTerminal, CloseTab, Copy, NewTab, NextTab, Paste, PrevTab, Quit, ZoomIn, ZoomOut,
-    ZoomReset,
+    ClearTerminal, CloseTab, Copy, NewTab, NextTab, Paste, PrevTab, QuickConnect, Quit, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 use crate::workspace::Workspace;
 
@@ -69,6 +70,7 @@ fn configure_menus(cx: &mut App) {
             name: "Shell".into(),
             items: vec![
                 MenuItem::action("New Tab", NewTab),
+                MenuItem::action("Quick Connect SSH…", QuickConnect),
                 MenuItem::action("Close Tab", CloseTab),
                 MenuItem::separator(),
                 MenuItem::action("Next Tab", NextTab),

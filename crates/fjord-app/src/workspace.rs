@@ -1,5 +1,6 @@
 //! Top-level Fjord window workspace: integrated titlebar, tab strip, and active terminal.
 
+use fjord_ssh::ssh::SshConfig;
 use gpui::{
     App, Context, Entity, SharedString, Subscription, Window, WindowControlArea, div, prelude::*,
     px,
@@ -8,10 +9,12 @@ use tracing::error;
 use uuid::Uuid;
 
 use crate::actions::{
-    CloseTab, NewTab, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
-    SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, ZoomIn, ZoomOut, ZoomReset,
+    CloseTab, NewTab, NextTab, PrevTab, QuickConnect, SelectTab1, SelectTab2, SelectTab3,
+    SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, ZoomIn, ZoomOut,
+    ZoomReset,
 };
-use crate::terminal_view::{TerminalView, TerminalViewEvent};
+use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
+use crate::terminal_view::{SessionKind, TerminalView, TerminalViewEvent};
 use crate::theme::{Theme, resolve_mono_font_family, resolve_ui_font_family};
 
 const DEFAULT_FONT_SIZE: f32 = 13.5;
@@ -25,7 +28,12 @@ struct Tab {
     _subscription: Subscription,
 }
 
-/// Main window view hosting the tab bar and active terminal viewport.
+struct ActiveModal {
+    view: Entity<QuickConnectModal>,
+    _subscription: Subscription,
+}
+
+/// Main window view hosting the tab bar, active terminal viewport, and overlays.
 pub struct Workspace {
     theme: Theme,
     mono_font_family: SharedString,
@@ -33,6 +41,7 @@ pub struct Workspace {
     font_size: f32,
     tabs: Vec<Tab>,
     active_tab: usize,
+    quick_connect: Option<ActiveModal>,
 }
 
 impl Workspace {
@@ -48,6 +57,7 @@ impl Workspace {
             font_size: DEFAULT_FONT_SIZE,
             tabs: Vec::new(),
             active_tab: 0,
+            quick_connect: None,
         };
 
         workspace.add_local_tab(window, cx);
@@ -65,7 +75,31 @@ impl Workspace {
                 panic!("failed to spawn local PTY terminal: {err}");
             })
         });
+        self.register_tab(created, window, cx);
+    }
 
+    fn add_ssh_tab(&mut self, config: SshConfig, window: &mut Window, cx: &mut Context<Self>) {
+        let font_family = self.mono_font_family.clone();
+        let font_size = self.font_size;
+        let theme = self.theme.clone();
+
+        let created = cx.new(|cx| {
+            TerminalView::spawn_ssh(config, font_family, font_size, theme, cx).unwrap_or_else(
+                |err| {
+                    error!("failed to spawn SSH terminal: {err}");
+                    panic!("failed to spawn SSH terminal: {err}");
+                },
+            )
+        });
+        self.register_tab(created, window, cx);
+    }
+
+    fn register_tab(
+        &mut self,
+        created: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let tab_id = created.read(cx).id();
         let subscription = cx.subscribe_in(
             &created,
@@ -89,6 +123,36 @@ impl Workspace {
         self.active_tab = self.tabs.len() - 1;
         created.update(cx, |view, cx| view.focus(window, cx));
         self.sync_window_title(window, cx);
+        cx.notify();
+    }
+
+    fn open_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let theme = self.theme.clone();
+        let ui_font = self.ui_font_family.clone();
+        let modal = cx.new(|cx| QuickConnectModal::new(theme, ui_font, window, cx));
+        let subscription = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _, event: &QuickConnectEvent, window, cx| match event {
+                QuickConnectEvent::Connect(config) => {
+                    let config = config.clone();
+                    this.quick_connect = None;
+                    this.add_ssh_tab(config, window, cx);
+                }
+                QuickConnectEvent::Cancel => {
+                    this.quick_connect = None;
+                    if let Some(tab) = this.tabs.get(this.active_tab) {
+                        tab.view.update(cx, |view, cx| view.focus(window, cx));
+                    }
+                    cx.notify();
+                }
+            },
+        );
+
+        self.quick_connect = Some(ActiveModal {
+            view: modal,
+            _subscription: subscription,
+        });
         cx.notify();
     }
 
@@ -161,6 +225,18 @@ impl Workspace {
         self.add_local_tab(window, cx);
     }
 
+    fn on_quick_connect(&mut self, _: &QuickConnect, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_connect.is_some() {
+            self.quick_connect = None;
+            if let Some(tab) = self.tabs.get(self.active_tab) {
+                tab.view.update(cx, |view, cx| view.focus(window, cx));
+            }
+            cx.notify();
+        } else {
+            self.open_quick_connect(window, cx);
+        }
+    }
+
     fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         self.close_tab_at(self.active_tab, window, cx);
     }
@@ -210,12 +286,16 @@ impl Workspace {
                 let view_ref = tab.view.read(cx);
                 let title = view_ref.title();
                 let is_exited = view_ref.is_exited();
+                let kind = view_ref.kind();
                 let tab_id = tab.id;
                 let tab_theme = theme.clone();
                 let dot_color = if is_exited {
                     theme.status_exited
                 } else {
-                    theme.status_active
+                    match kind {
+                        SessionKind::Local => theme.status_active,
+                        SessionKind::Ssh => theme.accent,
+                    }
                 };
 
                 div()
@@ -359,7 +439,7 @@ impl Workspace {
             )
             // Draggable spacer
             .child(div().flex_1().h_full())
-            // Right utility area (zoom indicator + subtle brand pill)
+            // Right utility area (zoom indicator + Quick Connect SSH button)
             .child(
                 div()
                     .flex_none()
@@ -391,9 +471,34 @@ impl Workspace {
                     })
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_muted)
-                            .child("Fjord"),
+                            .id("quick-connect-ssh-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(9.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(theme.tab_hover_bg)
+                            .border_1()
+                            .border_color(theme.tab_border)
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .hover(|h| {
+                                h.bg(theme.button_hover_bg)
+                                    .text_color(theme.text_primary)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_quick_connect(window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme.accent),
+                            )
+                            .child("SSH"),
                     ),
             );
 
@@ -456,13 +561,16 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_view = self.tabs.get(self.active_tab).map(|tab| tab.view.clone());
+        let modal_view = self.quick_connect.as_ref().map(|m| m.view.clone());
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
             .bg(self.theme.terminal_bg)
             .on_action(cx.listener(Self::on_new_tab))
+            .on_action(cx.listener(Self::on_quick_connect))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
@@ -490,5 +598,6 @@ impl Render for Workspace {
                     .overflow_hidden()
                     .when_some(active_view, |container, view| container.child(view)),
             )
+            .when_some(modal_view, |root, modal| root.child(modal))
     }
 }
