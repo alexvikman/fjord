@@ -135,6 +135,16 @@ impl Theme {
         luma < 128.0
     }
 
+    /// Subtle 1px outer window hairline border for non-macOS platforms (macOS draws its native
+    /// continuous-corner bezel automatically via `sync_native_window_appearance`).
+    pub fn window_border(&self) -> Hsla {
+        if self.is_dark() {
+            rgba(0xffffff28).into()
+        } else {
+            rgba(0x0000001f).into()
+        }
+    }
+
     /// Elevated surface color for modal dialogs so they stand out clearly against pitch-black terminals.
     pub fn modal_bg(&self) -> Hsla {
         match self.ui_theme_id.as_str() {
@@ -812,6 +822,47 @@ pub fn resolve_ui_font_family() -> &'static str {
         "sans-serif"
     }
 }
+
+/// Sync the native macOS `NSWindow` appearance (`DarkAqua` / `Aqua`) with Fjord's active theme.
+///
+/// On macOS, matching the native window appearance instructs WindowServer/AppKit to render the
+/// system's crisp 1px outer hairline bezel along the exact continuous window corner curve — even
+/// when macOS itself is in Light Mode — and keeps native alerts/shadows aligned with the theme.
+#[cfg(target_os = "macos")]
+pub fn sync_native_window_appearance(window: &Window, is_dark: bool) {
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+        NSView,
+    };
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: `gpui_platform_macos` returns a live `NSView` pointer valid for the duration of
+    // the borrowed `WindowHandle` on the main AppKit thread.
+    let ns_view: &NSView = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
+    let Some(ns_window) = ns_view.window() else {
+        return;
+    };
+    let name = unsafe {
+        if is_dark {
+            NSAppearanceNameDarkAqua
+        } else {
+            NSAppearanceNameAqua
+        }
+    };
+    if let Some(appearance) = NSAppearance::appearanceNamed(name) {
+        ns_window.setAppearance(Some(&appearance));
+    }
+}
+
+/// No-op on non-macOS platforms (Windows/Linux render a 1px hairline border in `Workspace::render`).
+#[cfg(not(target_os = "macos"))]
+pub fn sync_native_window_appearance(_window: &Window, _is_dark: bool) {}
 
 #[cfg(test)]
 mod tests {

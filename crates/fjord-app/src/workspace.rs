@@ -35,6 +35,7 @@ use crate::terminal_view::{SessionKind, TerminalFontConfig, TerminalView, Termin
 use crate::theme::{
     ColorScheme, Theme, all_installed_fonts, available_mono_fonts, load_all_color_schemes,
     resolve_mono_font_family, resolve_startup_mono_font_family, resolve_ui_font_family,
+    sync_native_window_appearance,
 };
 use crate::tools_modal::{ToolsModal, ToolsModalEvent};
 
@@ -203,6 +204,8 @@ impl Workspace {
             entity.update(cx, |this, cx| this.handle_window_should_close(window, cx))
         });
 
+        sync_native_window_appearance(window, workspace.theme.is_dark());
+
         if needs_setup {
             workspace.show_setup_screen(window, cx);
         } else {
@@ -268,6 +271,7 @@ impl Workspace {
             &self.config.color_scheme,
             &self.schemes,
         );
+        sync_native_window_appearance(window, self.theme.is_dark());
         self.font_size = self.config.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         self.mono_font_family =
             resolve_mono_font_family(window, self.config.font_family.as_deref()).into();
@@ -2020,12 +2024,21 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_fullscreen = window.is_fullscreen();
+        // On macOS, WindowServer draws the native 1px continuous-corner window rim automatically
+        // via `sync_native_window_appearance`; draw a clean 1px fallback border on other OSes.
+        let draw_manual_border = !cfg!(target_os = "macos") && !is_fullscreen;
+        let window_border = self.theme.window_border();
+
         if let Some(setup) = &self.setup_screen {
             return div()
                 .flex()
                 .flex_col()
                 .size_full()
                 .bg(self.theme.chrome_bg)
+                .when(draw_manual_border, |el| {
+                    el.border_1().border_color(window_border).overflow_hidden()
+                })
                 .child(self.render_setup_titlebar())
                 .child(div().flex_1().w_full().overflow_hidden().child(setup.view.clone()))
                 .into_any_element();
@@ -2037,8 +2050,10 @@ impl Render for Workspace {
         } else {
             0.0
         };
-        let pane_avail_w = (f32::from(viewport.width) - sidebar_w).max(200.0);
-        let pane_avail_h = (f32::from(viewport.height) - self.theme.titlebar_height).max(120.0);
+        let border_inset = if draw_manual_border { 2.0 } else { 0.0 };
+        let pane_avail_w = (f32::from(viewport.width) - sidebar_w - border_inset).max(200.0);
+        let pane_avail_h =
+            (f32::from(viewport.height) - self.theme.titlebar_height - border_inset).max(120.0);
 
         let active_pane_tree = self.tabs.get(self.active_tab).and_then(|tab| {
             tab.root.as_ref().map(|root| {
@@ -2060,6 +2075,9 @@ impl Render for Workspace {
             .flex_col()
             .size_full()
             .bg(self.theme.terminal_bg)
+            .when(draw_manual_border, |el| {
+                el.border_1().border_color(window_border).overflow_hidden()
+            })
             .on_mouse_move(cx.listener(Self::on_split_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_split_mouse_up))
             .on_action(cx.listener(Self::on_new_tab))
