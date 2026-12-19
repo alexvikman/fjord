@@ -63,9 +63,12 @@ fn snap_px(value: Pixels, scale_factor: f32) -> Pixels {
 /// Events emitted by `TerminalView` up to the `Workspace`.
 #[derive(Debug, Clone)]
 pub enum TerminalViewEvent {
+    Focused,
     TitleChanged,
     Exited,
     RequestClose,
+    SplitRight,
+    SplitDown,
 }
 
 /// Visual session transport type for tab styling.
@@ -427,6 +430,7 @@ impl TerminalView {
         self.focus_handle.focus(window, cx);
         self.terminal.set_focused(true);
         self.context_menu = None;
+        cx.emit(TerminalViewEvent::Focused);
 
         if event.button != MouseButton::Left {
             return;
@@ -452,6 +456,7 @@ impl TerminalView {
     ) {
         self.focus_handle.focus(window, cx);
         self.terminal.set_focused(true);
+        cx.emit(TerminalViewEvent::Focused);
         let local = point(
             (event.position.x - self.view_origin.x).max(px(4.0)),
             (event.position.y - self.view_origin.y).max(px(4.0)),
@@ -664,6 +669,70 @@ impl Render for TerminalView {
                                     }),
                                 )
                                 .child("Clear Terminal"),
+                        )
+                        .child(
+                            div()
+                                .my(px(2.0))
+                                .h(px(1.0))
+                                .w_full()
+                                .bg(menu_theme.chrome_border),
+                        )
+                        .child(
+                            div()
+                                .id("ctx-split-right")
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .text_color(menu_theme.text_primary)
+                                .cursor_pointer()
+                                .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.context_menu = None;
+                                        cx.emit(TerminalViewEvent::SplitRight);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Split Right"),
+                        )
+                        .child(
+                            div()
+                                .id("ctx-split-down")
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .text_color(menu_theme.text_primary)
+                                .cursor_pointer()
+                                .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.context_menu = None;
+                                        cx.emit(TerminalViewEvent::SplitDown);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Split Down"),
+                        )
+                        .child(
+                            div()
+                                .id("ctx-close-pane")
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .text_color(menu_theme.text_secondary)
+                                .cursor_pointer()
+                                .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.context_menu = None;
+                                        cx.emit(TerminalViewEvent::RequestClose);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Close Pane"),
                         )
                         .child(
                             div()

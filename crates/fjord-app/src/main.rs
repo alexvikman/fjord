@@ -4,6 +4,7 @@
 
 mod actions;
 mod command_palette;
+mod pane_tree;
 mod quick_connect;
 mod settings_modal;
 mod setup_screen;
@@ -21,9 +22,10 @@ use gpui::{
 use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
-    ClearTerminal, CloseTab, Copy, ImportSshConfig, NewTab, NextTab, OpenCommandPalette,
-    OpenSettings, OpenSftp, OpenTools, Paste, PrevTab, QuickConnect, Quit, ToggleSidebar, ZoomIn,
-    ZoomOut, ZoomReset,
+    ClearTerminal, ClosePane, CloseTab, Copy, FocusNextPane, FocusPrevPane, ImportSshConfig,
+    NewTab, NextTab, OpenCommandPalette, OpenSettings, OpenSftp, OpenTools, Paste, PrevTab,
+    QuickConnect, Quit, SplitDown, SplitRight, SplitRightSsh, ToggleSidebar, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 use crate::workspace::Workspace;
 
@@ -83,6 +85,13 @@ fn configure_menus(cx: &mut App) {
                 MenuItem::action("New Local Tab", NewTab),
                 MenuItem::action("Quick Connect SSH…", QuickConnect),
                 MenuItem::action("Command Palette…", OpenCommandPalette),
+                MenuItem::separator(),
+                MenuItem::action("Split Vertically (Right)", SplitRight),
+                MenuItem::action("Split Horizontally (Down)", SplitDown),
+                MenuItem::action("Split Right with SSH…", SplitRightSsh),
+                MenuItem::action("Next Pane", FocusNextPane),
+                MenuItem::action("Previous Pane", FocusPrevPane),
+                MenuItem::action("Close Pane", ClosePane),
                 MenuItem::separator(),
                 MenuItem::action("SFTP File Browser…", OpenSftp),
                 MenuItem::action("Snippets & Port Forwards…", OpenTools),

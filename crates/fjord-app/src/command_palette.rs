@@ -13,6 +13,12 @@ use crate::theme::Theme;
 pub enum PaletteCommand {
     NewLocalTab,
     QuickConnectSsh,
+    SplitRight,
+    SplitDown,
+    SplitRightSsh,
+    FocusNextPane,
+    FocusPrevPane,
+    ClosePane,
     OpenSettings,
     OpenSftp,
     OpenSnippetsAndForwards,
@@ -135,6 +141,42 @@ impl CommandPalette {
             "New Local Terminal Tab",
             "Open a new local shell session",
             PaletteCommand::NewLocalTab,
+        ));
+        entries.push(PaletteEntry::new(
+            "PANE",
+            "Split Pane Right (Vertical)",
+            "Open a local shell side-by-side in the current tab",
+            PaletteCommand::SplitRight,
+        ));
+        entries.push(PaletteEntry::new(
+            "PANE",
+            "Split Pane Down (Horizontal)",
+            "Open a local shell stacked below in the current tab",
+            PaletteCommand::SplitDown,
+        ));
+        entries.push(PaletteEntry::new(
+            "PANE",
+            "Split Pane Right with SSH…",
+            "Connect to an SSH server in a side-by-side split pane",
+            PaletteCommand::SplitRightSsh,
+        ));
+        entries.push(PaletteEntry::new(
+            "PANE",
+            "Focus Next Pane",
+            "Switch keyboard focus to the next split pane",
+            PaletteCommand::FocusNextPane,
+        ));
+        entries.push(PaletteEntry::new(
+            "PANE",
+            "Focus Previous Pane",
+            "Switch keyboard focus to the previous split pane",
+            PaletteCommand::FocusPrevPane,
+        ));
+        entries.push(PaletteEntry::new(
+            "PANE",
+            "Close Active Pane",
+            "Close the focused split pane (or tab if only one pane remains)",
+            PaletteCommand::ClosePane,
         ));
         if has_active_ssh {
             entries.push(PaletteEntry::new(

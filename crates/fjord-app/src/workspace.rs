@@ -9,18 +9,20 @@ use fjord_ssh::ssh::{HostKeyPolicy, SshAuth, SshConfig};
 use fjord_ssh::ssh_config::load_default_ssh_config;
 use fjord_vault::{HostGroup, HostProfile, LocalAppConfig, VaultSettings, VaultStore};
 use gpui::{
-    AnyElement, App, Context, Entity, SharedString, Subscription, Window, WindowControlArea, div,
-    prelude::*, px,
+    AnyElement, App, Context, CursorStyle, Entity, MouseButton, MouseMoveEvent, MouseUpEvent,
+    SharedString, Subscription, Window, WindowControlArea, div, prelude::*, px,
 };
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::actions::{
-    CloseTab, ImportSshConfig, NewTab, NextTab, OpenCommandPalette, OpenSettings, OpenSftp,
-    OpenTools, PrevTab, QuickConnect, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5,
-    SelectTab6, SelectTab7, SelectTab8, SelectTab9, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
+    ClosePane, CloseTab, FocusNextPane, FocusPrevPane, ImportSshConfig, NewTab, NextTab,
+    OpenCommandPalette, OpenSettings, OpenSftp, OpenTools, PrevTab, QuickConnect, SelectTab1,
+    SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8,
+    SelectTab9, SplitDown, SplitRight, SplitRightSsh, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::command_palette::{CommandPalette, PaletteCommand, PaletteEvent};
+use crate::pane_tree::{PaneNode, SplitAxis};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
 use crate::settings_modal::{SettingsEvent, SettingsModal};
 use crate::setup_screen::{SetupEvent, SetupScreen};
@@ -36,11 +38,46 @@ use crate::tools_modal::{ToolsModal, ToolsModalEvent};
 const DEFAULT_FONT_SIZE: f32 = 13.0;
 const MIN_FONT_SIZE: f32 = 8.0;
 const MAX_FONT_SIZE: f32 = 32.0;
+const SIDEBAR_WIDTH_PX: f32 = 260.0;
+const SPLITTER_THICKNESS_PX: f32 = 5.0;
+
+struct PaneEntry {
+    view: Entity<TerminalView>,
+    _subscription: Subscription,
+}
 
 struct Tab {
     id: Uuid,
-    view: Entity<TerminalView>,
-    _subscription: Subscription,
+    root: Option<PaneNode<PaneEntry>>,
+    active_pane: Uuid,
+}
+
+impl Tab {
+    fn active_view(&self) -> Option<&Entity<TerminalView>> {
+        let root = self.root.as_ref()?;
+        root.find(self.active_pane)
+            .map(|p| &p.view)
+            .or_else(|| root.find(root.first_leaf_id()).map(|p| &p.view))
+    }
+
+    fn pane_count(&self) -> usize {
+        self.root.as_ref().map_or(0, PaneNode::pane_count)
+    }
+
+    fn for_each_view(&self, f: &mut impl FnMut(&Entity<TerminalView>)) {
+        if let Some(root) = &self.root {
+            root.for_each_leaf(&mut |_, entry| f(&entry.view));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SplitDrag {
+    split_id: Uuid,
+    axis: SplitAxis,
+    start_pos: f32,
+    start_ratio: f32,
+    extent: f32,
 }
 
 struct ActiveSetup {
@@ -87,6 +124,8 @@ pub struct Workspace {
     forwards: Arc<PortForwardManager>,
     setup_screen: Option<ActiveSetup>,
     overlay: Option<ActiveOverlay>,
+    split_drag: Option<SplitDrag>,
+    quick_connect_split: Option<SplitAxis>,
 }
 
 impl Workspace {
@@ -141,6 +180,8 @@ impl Workspace {
             forwards: Arc::new(PortForwardManager::new()),
             setup_screen: None,
             overlay: None,
+            split_drag: None,
+            quick_connect_split: None,
         };
 
         if needs_setup {
@@ -239,39 +280,80 @@ impl Workspace {
         });
 
         for tab in &self.tabs {
-            tab.view.update(cx, |view, cx| {
-                view.set_theme(new_theme.clone(), cx);
-                view.set_font_config(new_font_cfg.clone(), cx);
-                view.set_cursor_style(&cursor_style, cx);
+            tab.for_each_view(&mut |view_entity| {
+                view_entity.update(cx, |view, cx| {
+                    view.set_theme(new_theme.clone(), cx);
+                    view.set_font_config(new_font_cfg.clone(), cx);
+                    view.set_cursor_style(&cursor_style, cx);
+                });
             });
         }
         cx.notify();
     }
 
+    fn active_pane_view(&self) -> Option<Entity<TerminalView>> {
+        self.tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.active_view().cloned())
+    }
+
     fn focus_active_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(self.active_tab) {
-            tab.view.update(cx, |view, cx| view.focus(window, cx));
+        if let Some(view) = self.active_pane_view() {
+            view.update(cx, |view, cx| view.focus(window, cx));
         }
     }
 
     fn active_ssh_config(&self, cx: &App) -> Option<SshConfig> {
-        self.tabs
-            .get(self.active_tab)
-            .and_then(|tab| tab.view.read(cx).ssh_config().cloned())
+        self.active_pane_view()
+            .and_then(|view| view.read(cx).ssh_config().cloned())
     }
 
     fn run_snippet_text(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(self.active_tab) {
+        if let Some(view) = self.active_pane_view() {
             let payload = if command.ends_with('\n') || command.ends_with('\r') {
                 command.to_string()
             } else {
                 format!("{command}\r")
             };
-            tab.view.update(cx, |view, cx| {
+            view.update(cx, |view, cx| {
                 view.send_text(&payload);
                 view.focus(window, cx);
             });
         }
+    }
+
+    fn subscribe_pane(
+        &self,
+        tab_id: Uuid,
+        pane_id: Uuid,
+        view: &Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(
+            view,
+            window,
+            move |this, _entity, event: &TerminalViewEvent, window, cx| match event {
+                TerminalViewEvent::Focused => {
+                    this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                }
+                TerminalViewEvent::TitleChanged | TerminalViewEvent::Exited => {
+                    this.sync_window_title(window, cx);
+                    cx.notify();
+                }
+                TerminalViewEvent::RequestClose => {
+                    this.close_pane_by_id(tab_id, pane_id, window, cx);
+                }
+                TerminalViewEvent::SplitRight => {
+                    this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                    this.split_active_pane_local(SplitAxis::Vertical, window, cx);
+                }
+                TerminalViewEvent::SplitDown => {
+                    this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                    this.split_active_pane_local(SplitAxis::Horizontal, window, cx);
+                }
+            },
+        )
     }
 
     fn add_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -309,30 +391,197 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tab_id = created.read(cx).id();
-        let subscription = cx.subscribe_in(
-            &created,
-            window,
-            move |this, _entity, event: &TerminalViewEvent, window, cx| match event {
-                TerminalViewEvent::TitleChanged | TerminalViewEvent::Exited => {
-                    this.sync_window_title(window, cx);
-                    cx.notify();
-                }
-                TerminalViewEvent::RequestClose => {
-                    this.close_tab_by_id(tab_id, window, cx);
-                }
-            },
-        );
+        let tab_id = Uuid::new_v4();
+        let pane_id = created.read(cx).id();
+        let subscription = self.subscribe_pane(tab_id, pane_id, &created, window, cx);
 
         self.tabs.push(Tab {
             id: tab_id,
-            view: created.clone(),
-            _subscription: subscription,
+            root: Some(PaneNode::new_leaf(
+                pane_id,
+                PaneEntry {
+                    view: created.clone(),
+                    _subscription: subscription,
+                },
+            )),
+            active_pane: pane_id,
         });
         self.active_tab = self.tabs.len() - 1;
         created.update(cx, |view, cx| view.focus(window, cx));
         self.sync_window_title(window, cx);
         cx.notify();
+    }
+
+    fn split_active_pane_local(
+        &mut self,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.is_empty() {
+            self.add_local_tab(window, cx);
+            return;
+        }
+        let font_config = self.current_font_config();
+        let theme = self.theme.clone();
+        let cursor_style = self.config.cursor_style.clone();
+
+        match TerminalView::spawn_local_entity(font_config, theme, &cursor_style, cx) {
+            Ok(created) => self.attach_split_pane(axis, created, window, cx),
+            Err(err) => {
+                error!("failed to spawn local split pane: {err}");
+            }
+        }
+    }
+
+    fn split_active_pane_ssh(
+        &mut self,
+        axis: SplitAxis,
+        mut config: SshConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.is_empty() {
+            self.add_ssh_tab(config, window, cx);
+            return;
+        }
+        if self.config.host_key_policy == "strict" {
+            config.host_key_policy = HostKeyPolicy::Strict;
+        }
+        let font_config = self.current_font_config();
+        let theme = self.theme.clone();
+        let cursor_style = self.config.cursor_style.clone();
+
+        match TerminalView::spawn_ssh_entity(config, font_config, theme, &cursor_style, cx) {
+            Ok(created) => self.attach_split_pane(axis, created, window, cx),
+            Err(err) => {
+                error!("failed to spawn SSH split pane: {err}");
+            }
+        }
+    }
+
+    fn attach_split_pane(
+        &mut self,
+        axis: SplitAxis,
+        created: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_id) = self.tabs.get(self.active_tab).map(|t| t.id) else {
+            self.register_tab(created, window, cx);
+            return;
+        };
+        let new_pane_id = created.read(cx).id();
+        let subscription = self.subscribe_pane(tab_id, new_pane_id, &created, window, cx);
+
+        if let Some(tab) = self.tabs.get_mut(self.active_tab)
+            && let Some(root) = tab.root.take()
+        {
+            let target = tab.active_pane;
+            let (updated_root, did_split) = root.split_pane(
+                target,
+                axis,
+                new_pane_id,
+                PaneEntry {
+                    view: created.clone(),
+                    _subscription: subscription,
+                },
+            );
+            tab.root = Some(updated_root);
+            if did_split {
+                tab.active_pane = new_pane_id;
+            }
+        }
+
+        created.update(cx, |view, cx| view.focus(window, cx));
+        self.sync_window_title(window, cx);
+        cx.notify();
+    }
+
+    fn focus_pane_by_id(
+        &mut self,
+        tab_id: Uuid,
+        pane_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let changed = self.active_tab != tab_idx || self.tabs[tab_idx].active_pane != pane_id;
+        self.active_tab = tab_idx;
+        self.tabs[tab_idx].active_pane = pane_id;
+        if changed {
+            self.sync_window_title(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn cycle_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let Some(root) = tab.root.as_ref() else {
+            return;
+        };
+        let next_id = if forward {
+            root.next_leaf_id(tab.active_pane)
+        } else {
+            root.prev_leaf_id(tab.active_pane)
+        };
+        if let Some(next_id) = next_id {
+            tab.active_pane = next_id;
+            if let Some(entry) = root.find(next_id) {
+                entry.view.update(cx, |view, cx| view.focus(window, cx));
+            }
+            self.sync_window_title(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn close_pane_by_id(
+        &mut self,
+        tab_id: Uuid,
+        pane_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let tab = &mut self.tabs[tab_idx];
+        let Some(root) = tab.root.take() else {
+            self.close_tab_at(tab_idx, window, cx);
+            return;
+        };
+
+        let (remaining, next_focus) = root.remove_pane(pane_id);
+        match remaining {
+            None => {
+                self.close_tab_at(tab_idx, window, cx);
+            }
+            Some(new_root) => {
+                let focus_id = next_focus.unwrap_or_else(|| new_root.first_leaf_id());
+                let focus_view = new_root.find(focus_id).map(|e| e.view.clone());
+                tab.root = Some(new_root);
+                tab.active_pane = focus_id;
+                if tab_idx == self.active_tab {
+                    if let Some(view) = focus_view {
+                        view.update(cx, |v, cx| v.focus(window, cx));
+                    }
+                    self.sync_window_title(window, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn close_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            let tab_id = tab.id;
+            let pane_id = tab.active_pane;
+            self.close_pane_by_id(tab_id, pane_id, window, cx);
+        }
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -341,10 +590,16 @@ impl Workspace {
         cx.notify();
     }
 
-    fn open_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_quick_connect(
+        &mut self,
+        split_axis: Option<SplitAxis>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.setup_screen.is_some() {
             return;
         }
+        self.quick_connect_split = split_axis;
         let theme = self.theme.clone();
         let ui_font = self.ui_font_family.clone();
         let modal = cx.new(|cx| QuickConnectModal::new(theme, ui_font, window, cx));
@@ -354,10 +609,15 @@ impl Workspace {
             |this, _, event: &QuickConnectEvent, window, cx| match event {
                 QuickConnectEvent::Connect(config) => {
                     let config = config.clone();
+                    let target_split = this.quick_connect_split.take();
                     this.overlay = None;
-                    this.add_ssh_tab(config, window, cx);
+                    match target_split {
+                        Some(axis) => this.split_active_pane_ssh(axis, config, window, cx),
+                        None => this.add_ssh_tab(config, window, cx),
+                    }
                 }
                 QuickConnectEvent::Cancel => {
+                    this.quick_connect_split = None;
                     this.close_overlay(window, cx);
                 }
             },
@@ -637,7 +897,19 @@ impl Workspace {
     ) {
         match cmd {
             PaletteCommand::NewLocalTab => self.add_local_tab(window, cx),
-            PaletteCommand::QuickConnectSsh => self.open_quick_connect(window, cx),
+            PaletteCommand::QuickConnectSsh => self.open_quick_connect(None, window, cx),
+            PaletteCommand::SplitRight => {
+                self.split_active_pane_local(SplitAxis::Vertical, window, cx);
+            }
+            PaletteCommand::SplitDown => {
+                self.split_active_pane_local(SplitAxis::Horizontal, window, cx);
+            }
+            PaletteCommand::SplitRightSsh => {
+                self.open_quick_connect(Some(SplitAxis::Vertical), window, cx);
+            }
+            PaletteCommand::FocusNextPane => self.cycle_pane(true, window, cx),
+            PaletteCommand::FocusPrevPane => self.cycle_pane(false, window, cx),
+            PaletteCommand::ClosePane => self.close_active_pane(window, cx),
             PaletteCommand::OpenSettings => self.open_settings(window, cx),
             PaletteCommand::OpenSftp => self.open_sftp(window, cx),
             PaletteCommand::OpenSnippetsAndForwards => self.open_tools(window, cx),
@@ -648,8 +920,8 @@ impl Workspace {
                 cx.notify();
             }
             PaletteCommand::ClearTerminal => {
-                if let Some(tab) = self.tabs.get(self.active_tab) {
-                    tab.view.update(cx, |v, cx| {
+                if let Some(view) = self.active_pane_view() {
+                    view.update(cx, |v, cx| {
                         v.send_text("\x0c");
                         v.focus(window, cx);
                     });
@@ -670,9 +942,7 @@ impl Workspace {
             return;
         }
         self.active_tab = index;
-        self.tabs[index]
-            .view
-            .update(cx, |view, cx| view.focus(window, cx));
+        self.focus_active_terminal(window, cx);
         self.sync_window_title(window, cx);
         cx.notify();
     }
@@ -694,9 +964,7 @@ impl Workspace {
             self.active_tab -= 1;
         }
 
-        self.tabs[self.active_tab]
-            .view
-            .update(cx, |view, cx| view.focus(window, cx));
+        self.focus_active_terminal(window, cx);
         self.sync_window_title(window, cx);
         cx.notify();
     }
@@ -716,16 +984,18 @@ impl Workspace {
         self.config.font_size = clamped;
         let _ = self.config.save();
         for tab in &self.tabs {
-            tab.view.update(cx, |view, cx| {
-                view.set_font_size(clamped, cx);
+            tab.for_each_view(&mut |view_entity| {
+                view_entity.update(cx, |view, cx| {
+                    view.set_font_size(clamped, cx);
+                });
             });
         }
         cx.notify();
     }
 
     fn sync_window_title(&self, window: &mut Window, cx: &App) {
-        if let Some(tab) = self.tabs.get(self.active_tab) {
-            let title = tab.view.read(cx).title();
+        if let Some(view) = self.active_pane_view() {
+            let title = view.read(cx).title();
             window.set_window_title(&format!("{title} — Fjord"));
         } else {
             window.set_window_title("Fjord");
@@ -785,7 +1055,58 @@ impl Workspace {
         if matches!(self.overlay, Some(ActiveOverlay::QuickConnect { .. })) {
             self.close_overlay(window, cx);
         } else {
-            self.open_quick_connect(window, cx);
+            self.open_quick_connect(None, window, cx);
+        }
+    }
+
+    fn on_split_right(&mut self, _: &SplitRight, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.split_active_pane_local(SplitAxis::Vertical, window, cx);
+        }
+    }
+
+    fn on_split_down(&mut self, _: &SplitDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.split_active_pane_local(SplitAxis::Horizontal, window, cx);
+        }
+    }
+
+    fn on_split_right_ssh(
+        &mut self,
+        _: &SplitRightSsh,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.setup_screen.is_none() {
+            self.open_quick_connect(Some(SplitAxis::Vertical), window, cx);
+        }
+    }
+
+    fn on_focus_next_pane(
+        &mut self,
+        _: &FocusNextPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.cycle_pane(true, window, cx);
+        }
+    }
+
+    fn on_focus_prev_pane(
+        &mut self,
+        _: &FocusPrevPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.cycle_pane(false, window, cx);
+        }
+    }
+
+    fn on_close_pane(&mut self, _: &ClosePane, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_none() {
+            self.close_active_pane(window, cx);
         }
     }
 
@@ -837,7 +1158,54 @@ impl Workspace {
 
     fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.setup_screen.is_none() {
-            self.close_tab_at(self.active_tab, window, cx);
+            // If the active tab has multiple split panes, Cmd+W closes the active pane first.
+            if self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|t| t.pane_count() > 1)
+            {
+                self.close_active_pane(window, cx);
+            } else {
+                self.close_tab_at(self.active_tab, window, cx);
+            }
+        }
+    }
+
+    fn on_split_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.split_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.split_drag = None;
+            return;
+        }
+        let current_pos = match drag.axis {
+            SplitAxis::Vertical => f32::from(event.position.x),
+            SplitAxis::Horizontal => f32::from(event.position.y),
+        };
+        let delta = current_pos - drag.start_pos;
+        let new_ratio = drag.start_ratio + delta / drag.extent.max(100.0);
+        if let Some(tab) = self.tabs.get_mut(self.active_tab)
+            && let Some(root) = tab.root.as_mut()
+            && root.set_ratio(drag.split_id, new_ratio)
+        {
+            cx.notify();
+        }
+    }
+
+    fn on_split_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.split_drag.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -961,10 +1329,13 @@ impl Workspace {
             .enumerate()
             .map(|(idx, tab)| {
                 let is_active = idx == active_idx;
-                let view_ref = tab.view.read(cx);
-                let title = view_ref.title();
-                let is_exited = view_ref.is_exited();
-                let kind = view_ref.kind();
+                let pane_count = tab.pane_count();
+                let (title, is_exited, kind) = if let Some(view_entity) = tab.active_view() {
+                    let view_ref = view_entity.read(cx);
+                    (view_ref.title(), view_ref.is_exited(), view_ref.kind())
+                } else {
+                    ("Terminal".into(), false, SessionKind::Local)
+                };
                 let tab_id = tab.id;
                 let tab_theme = theme.clone();
                 let dot_color = if is_exited {
@@ -1048,6 +1419,21 @@ impl Workspace {
                             .text_size(px(12.0))
                             .child(title),
                     )
+                    .when(pane_count > 1, |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(3.5))
+                                .bg(tab_theme.chrome_bg)
+                                .border_1()
+                                .border_color(tab_theme.tab_border)
+                                .text_size(px(9.5))
+                                .text_color(tab_theme.text_muted)
+                                .child(format!("{pane_count}")),
+                        )
+                    })
                     .child(
                         div()
                             .id(("tab-close", tab_id.as_u128() as usize))
@@ -1131,6 +1517,208 @@ impl Workspace {
         titlebar
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_pane_node(
+        &self,
+        node: &PaneNode<PaneEntry>,
+        active_pane: Uuid,
+        multi_pane: bool,
+        avail_w: f32,
+        avail_h: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            PaneNode::Leaf { id, value } => {
+                let is_active = *id == active_pane;
+                let border_color = if is_active {
+                    self.theme.accent
+                } else {
+                    self.theme.chrome_border
+                };
+                div()
+                    .id(("pane-leaf", id.as_u128() as usize))
+                    .size_full()
+                    .overflow_hidden()
+                    .when(multi_pane, |el| el.border_1().border_color(border_color))
+                    .child(value.view.clone())
+                    .into_any_element()
+            }
+            PaneNode::Split {
+                split_id,
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let split_id = *split_id;
+                let axis = *axis;
+                let ratio = *ratio;
+                let is_dragging = self
+                    .split_drag
+                    .is_some_and(|d| d.split_id == split_id);
+                let handle_bg = if is_dragging {
+                    self.theme.accent
+                } else {
+                    self.theme.chrome_border
+                };
+                let hover_bg = self.theme.accent;
+
+                match axis {
+                    SplitAxis::Vertical => {
+                        let usable_w = (avail_w - SPLITTER_THICKNESS_PX).max(40.0);
+                        let first_w = (usable_w * ratio).round().max(20.0);
+                        let second_w = (usable_w - first_w).max(20.0);
+                        let first_el = self.render_pane_node(
+                            first,
+                            active_pane,
+                            multi_pane,
+                            first_w,
+                            avail_h,
+                            cx,
+                        );
+                        let second_el = self.render_pane_node(
+                            second,
+                            active_pane,
+                            multi_pane,
+                            second_w,
+                            avail_h,
+                            cx,
+                        );
+
+                        div()
+                            .flex()
+                            .flex_row()
+                            .size_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(first_w))
+                                    .h_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(first_el),
+                            )
+                            .child(
+                                div()
+                                    .id(("splitter", split_id.as_u128() as usize))
+                                    .flex_none()
+                                    .w(px(SPLITTER_THICKNESS_PX))
+                                    .h_full()
+                                    .bg(self.theme.chrome_bg)
+                                    .cursor(CursorStyle::ResizeLeftRight)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(move |h| h.bg(hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                                            this.split_drag = Some(SplitDrag {
+                                                split_id,
+                                                axis: SplitAxis::Vertical,
+                                                start_pos: f32::from(event.position.x),
+                                                start_ratio: ratio,
+                                                extent: usable_w,
+                                            });
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(div().w(px(1.0)).h_full().bg(handle_bg)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(second_el),
+                            )
+                            .into_any_element()
+                    }
+                    SplitAxis::Horizontal => {
+                        let usable_h = (avail_h - SPLITTER_THICKNESS_PX).max(40.0);
+                        let first_h = (usable_h * ratio).round().max(20.0);
+                        let second_h = (usable_h - first_h).max(20.0);
+                        let first_el = self.render_pane_node(
+                            first,
+                            active_pane,
+                            multi_pane,
+                            avail_w,
+                            first_h,
+                            cx,
+                        );
+                        let second_el = self.render_pane_node(
+                            second,
+                            active_pane,
+                            multi_pane,
+                            avail_w,
+                            second_h,
+                            cx,
+                        );
+
+                        div()
+                            .flex()
+                            .flex_col()
+                            .size_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .h(px(first_h))
+                                    .w_full()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .child(first_el),
+                            )
+                            .child(
+                                div()
+                                    .id(("splitter", split_id.as_u128() as usize))
+                                    .flex_none()
+                                    .h(px(SPLITTER_THICKNESS_PX))
+                                    .w_full()
+                                    .bg(self.theme.chrome_bg)
+                                    .cursor(CursorStyle::ResizeUpDown)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(move |h| h.bg(hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                                            this.split_drag = Some(SplitDrag {
+                                                split_id,
+                                                axis: SplitAxis::Horizontal,
+                                                start_pos: f32::from(event.position.y),
+                                                start_ratio: ratio,
+                                                extent: usable_h,
+                                            });
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(div().h(px(1.0)).w_full().bg(handle_bg)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .w_full()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .child(second_el),
+                            )
+                            .into_any_element()
+                    }
+                }
+            }
+        }
+    }
+
     fn render_overlay(&self) -> Option<AnyElement> {
         match &self.overlay {
             Some(ActiveOverlay::QuickConnect { view, .. }) => Some(view.clone().into_any_element()),
@@ -1146,7 +1734,7 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(setup) = &self.setup_screen {
             return div()
                 .flex()
@@ -1158,7 +1746,27 @@ impl Render for Workspace {
                 .into_any_element();
         }
 
-        let active_view = self.tabs.get(self.active_tab).map(|tab| tab.view.clone());
+        let viewport = window.viewport_size();
+        let sidebar_w = if self.sidebar_open {
+            SIDEBAR_WIDTH_PX
+        } else {
+            0.0
+        };
+        let pane_avail_w = (f32::from(viewport.width) - sidebar_w).max(200.0);
+        let pane_avail_h = (f32::from(viewport.height) - self.theme.titlebar_height).max(120.0);
+
+        let active_pane_tree = self.tabs.get(self.active_tab).and_then(|tab| {
+            tab.root.as_ref().map(|root| {
+                self.render_pane_node(
+                    root,
+                    tab.active_pane,
+                    tab.pane_count() > 1,
+                    pane_avail_w,
+                    pane_avail_h,
+                    cx,
+                )
+            })
+        });
         let overlay = self.render_overlay();
 
         div()
@@ -1167,8 +1775,16 @@ impl Render for Workspace {
             .flex_col()
             .size_full()
             .bg(self.theme.terminal_bg)
+            .on_mouse_move(cx.listener(Self::on_split_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_split_mouse_up))
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_quick_connect))
+            .on_action(cx.listener(Self::on_split_right))
+            .on_action(cx.listener(Self::on_split_down))
+            .on_action(cx.listener(Self::on_split_right_ssh))
+            .on_action(cx.listener(Self::on_focus_next_pane))
+            .on_action(cx.listener(Self::on_focus_prev_pane))
+            .on_action(cx.listener(Self::on_close_pane))
             .on_action(cx.listener(Self::on_open_palette))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_sftp))
@@ -1199,6 +1815,7 @@ impl Render for Workspace {
                 div()
                     .flex_1()
                     .w_full()
+                    .min_h_0()
                     .flex()
                     .flex_row()
                     .overflow_hidden()
@@ -1206,9 +1823,10 @@ impl Render for Workspace {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .h_full()
                             .overflow_hidden()
-                            .when_some(active_view, |container, view| container.child(view)),
+                            .when_some(active_pane_tree, |container, tree| container.child(tree)),
                     ),
             )
             .when_some(overlay, |root, ov| root.child(ov))
