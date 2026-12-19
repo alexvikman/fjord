@@ -823,6 +823,25 @@ pub fn resolve_ui_font_family() -> &'static str {
     }
 }
 
+/// Named host/tab environment color presets (`(id, label, hex)`).
+pub const HOST_COLOR_PRESETS: &[(&str, &str, u32)] = &[
+    ("red", "Prod", 0xe06c75),
+    ("amber", "Staging", 0xf0a040),
+    ("green", "Dev", 0x4cc38a),
+    ("blue", "Blue", 0x61afef),
+    ("purple", "Purple", 0xc678dd),
+    ("cyan", "Cyan", 0x56b6c2),
+];
+
+/// Map a stored host/tab color preset name to its RGB hex value.
+pub fn host_color_hex(name: Option<&str>) -> Option<u32> {
+    let key = name?;
+    HOST_COLOR_PRESETS
+        .iter()
+        .find(|(id, _, _)| id.eq_ignore_ascii_case(key))
+        .map(|(_, _, hex)| *hex)
+}
+
 /// Sync the native macOS `NSWindow` appearance (`DarkAqua` / `Aqua`) with Fjord's active theme.
 ///
 /// On macOS, matching the native window appearance instructs WindowServer/AppKit to render the

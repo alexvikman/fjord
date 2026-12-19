@@ -7,9 +7,9 @@ use fjord_ssh::pty::LocalPtyConfig;
 use fjord_ssh::ssh::{SshConfig, sanitize_terminal_text};
 use fjord_ssh::{SessionExit, SessionSize};
 use fjord_term::{
-    CellSide, KeyModifiers, MouseButton as TermMouseButton, MouseEventKind, RenderCell,
-    RenderSnapshot, SearchMatch, TermCursorShape, TermSelectionType, Terminal, TerminalEvent,
-    UnderlineKind, UnderlineSpan, UrlMatch, encode_key,
+    CellSide, KeyModifiers, MouseButton as TermMouseButton, MouseEventKind, ProgressState,
+    RenderCell, RenderSnapshot, SearchMatch, TermCursorShape, TermSelectionType, Terminal,
+    TerminalEvent, TerminalNotification, UnderlineKind, UnderlineSpan, UrlMatch, encode_key,
 };
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges, Element,
@@ -72,8 +72,15 @@ pub enum TerminalViewEvent {
     TitleChanged,
     Exited,
     RequestClose,
+    RequestReconnect,
+    RequestExportScrollback,
     SplitRight,
     SplitDown,
+    Bell,
+    ProgressChanged(ProgressState),
+    Notification(TerminalNotification),
+    BroadcastBytes(Vec<u8>),
+    BroadcastPaste(String),
 }
 
 /// Visual session transport type for tab styling.
@@ -138,6 +145,8 @@ pub struct TerminalView {
     search_matches: Vec<SearchMatch>,
     search_active_idx: usize,
     search_error: Option<String>,
+    broadcast_enabled: bool,
+    progress: ProgressState,
     _event_task: Task<()>,
 }
 
@@ -290,7 +299,16 @@ impl TerminalView {
                                 TerminalEvent::ClipboardStore(text) => {
                                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                                 }
-                                TerminalEvent::Bell => {}
+                                TerminalEvent::Bell => {
+                                    cx.emit(TerminalViewEvent::Bell);
+                                }
+                                TerminalEvent::Progress(progress) => {
+                                    this.progress = progress;
+                                    cx.emit(TerminalViewEvent::ProgressChanged(progress));
+                                }
+                                TerminalEvent::Notification(note) => {
+                                    cx.emit(TerminalViewEvent::Notification(note));
+                                }
                                 TerminalEvent::Exit(exit) => {
                                     this.exited = Some(exit);
                                     let keep_open_for_ssh_error =
@@ -359,6 +377,8 @@ impl TerminalView {
             search_matches: Vec::new(),
             search_active_idx: 0,
             search_error: None,
+            broadcast_enabled: false,
+            progress: ProgressState::None,
             _event_task: event_task,
         }
     }
@@ -381,6 +401,26 @@ impl TerminalView {
 
     pub fn is_exited(&self) -> bool {
         self.exited.is_some()
+    }
+
+    pub fn set_broadcast_enabled(&mut self, enabled: bool) {
+        self.broadcast_enabled = enabled;
+    }
+
+    pub fn write_broadcast_bytes(&self, bytes: &[u8]) {
+        if self.exited.is_none() {
+            self.terminal.write_bytes(bytes);
+        }
+    }
+
+    pub fn write_broadcast_paste(&self, text: &str) {
+        if self.exited.is_none() {
+            self.terminal.paste_text(text);
+        }
+    }
+
+    pub fn export_scrollback_text(&self) -> String {
+        self.terminal.export_scrollback_text()
     }
 
     /// Latest local working directory reported via `OSC 7` (for local sessions only).
@@ -853,9 +893,16 @@ impl TerminalView {
         }
 
         if self.exited.is_some() {
-            if event.keystroke.key == "enter" || event.keystroke.key == "escape" {
+            if self.kind == SessionKind::Ssh
+                && event.keystroke.key.eq_ignore_ascii_case("r")
+                && !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.control
+            {
+                cx.emit(TerminalViewEvent::RequestReconnect);
+            } else if event.keystroke.key == "enter" || event.keystroke.key == "escape" {
                 cx.emit(TerminalViewEvent::RequestClose);
             }
+            cx.stop_propagation();
             return;
         }
 
@@ -874,6 +921,9 @@ impl TerminalView {
             mode,
         ) {
             self.terminal.write_bytes(&bytes);
+            if self.broadcast_enabled {
+                cx.emit(TerminalViewEvent::BroadcastBytes(bytes));
+            }
             cx.stop_propagation();
         }
     }
@@ -1126,6 +1176,9 @@ impl TerminalView {
     fn paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.terminal.paste_text(&text);
+            if self.broadcast_enabled {
+                cx.emit(TerminalViewEvent::BroadcastPaste(text));
+            }
             cx.notify();
         }
     }
@@ -1378,6 +1431,25 @@ impl Render for TerminalView {
                                     }),
                                 )
                                 .child("Scroll to Bottom"),
+                        )
+                        .child(
+                            div()
+                                .id("ctx-export-log")
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .text_color(menu_theme.text_secondary)
+                                .cursor_pointer()
+                                .hover(|h| h.bg(menu_theme.button_hover_bg).text_color(menu_theme.text_primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.context_menu = None;
+                                        cx.emit(TerminalViewEvent::RequestExportScrollback);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Export Scrollback…"),
                         ),
                 )
             })
@@ -1434,6 +1506,12 @@ impl Render for TerminalView {
                 )
             })
             .when_some(exited, |this, exit| {
+                let can_reconnect = self.kind == SessionKind::Ssh && self.ssh_config.is_some();
+                let msg = if can_reconnect {
+                    format!("Session {exit}. Press R to reconnect or Enter to close.")
+                } else {
+                    format!("Session {exit}. Press Enter to close.")
+                };
                 this.child(
                     div()
                         .absolute()
@@ -1449,22 +1527,46 @@ impl Render for TerminalView {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.0))
                         .text_size(px(12.0))
                         .text_color(theme.text_secondary)
-                        .child(format!("Session {exit}. Press Enter to close."))
+                        .child(msg)
                         .child(
                             div()
-                                .id("close-exited-tab")
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(theme.button_hover_bg)
-                                .text_color(theme.text_primary)
-                                .cursor_pointer()
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.emit(TerminalViewEvent::RequestClose);
-                                }))
-                                .child("Close"),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .when(can_reconnect, |el| {
+                                    el.child(
+                                        div()
+                                            .id("reconnect-exited-tab")
+                                            .px(px(10.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.accent)
+                                            .text_color(rgb(0x0b0e14))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.emit(TerminalViewEvent::RequestReconnect);
+                                            }))
+                                            .child("Reconnect"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("close-exited-tab")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme.button_hover_bg)
+                                        .text_color(theme.text_primary)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.emit(TerminalViewEvent::RequestClose);
+                                        }))
+                                        .child("Close"),
+                                ),
                         ),
                 )
             })

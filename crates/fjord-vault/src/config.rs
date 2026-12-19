@@ -4,6 +4,7 @@
 //! or `~/Dropbox/Fjord`) and Windows (e.g. `C:\Users\...\Dropbox\Fjord`) to sync the same
 //! encrypted vault folder seamlessly.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -47,6 +48,12 @@ pub struct LocalAppConfig {
     pub host_key_policy: String,
     #[serde(default)]
     pub default_ssh_user: Option<String>,
+    /// SSH keepalive interval in seconds (`0` disables keepalives).
+    #[serde(default = "default_ssh_keepalive_secs")]
+    pub ssh_keepalive_secs: u16,
+    /// Custom user keybinding overrides (`action_id -> GPUI keystroke string`).
+    #[serde(default)]
+    pub keybindings: BTreeMap<String, String>,
 }
 
 fn default_true() -> bool {
@@ -85,6 +92,10 @@ fn default_host_key_policy() -> String {
     "tofu".to_string()
 }
 
+fn default_ssh_keepalive_secs() -> u16 {
+    30
+}
+
 impl Default for LocalAppConfig {
     fn default() -> Self {
         Self {
@@ -103,6 +114,8 @@ impl Default for LocalAppConfig {
             cursor_style: default_cursor_style(),
             host_key_policy: default_host_key_policy(),
             default_ssh_user: None,
+            ssh_keepalive_secs: default_ssh_keepalive_secs(),
+            keybindings: BTreeMap::new(),
         }
     }
 }

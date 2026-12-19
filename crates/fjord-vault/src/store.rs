@@ -264,6 +264,9 @@ impl VaultStore {
             existing.port = 0;
             existing.username = None;
             existing.group_id = None;
+            existing.tags.clear();
+            existing.color = None;
+            existing.jump_host_id = None;
             existing.notes.clear();
             existing.deleted = true;
             existing.updated_at = now_millis();

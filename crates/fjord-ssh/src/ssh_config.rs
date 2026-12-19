@@ -17,6 +17,7 @@ pub struct ImportedSshHost {
     pub hostname: String,
     pub port: u16,
     pub username: Option<String>,
+    pub proxy_jump: Option<String>,
 }
 
 /// Default location of the user's OpenSSH config (`~/.ssh/config`).
@@ -93,6 +94,7 @@ struct BlockState {
     hostname: Option<String>,
     user: Option<String>,
     port: Option<u16>,
+    proxy_jump: Option<String>,
 }
 
 /// Parse OpenSSH config text into concrete (non-wildcard) host definitions.
@@ -134,11 +136,16 @@ pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
                 .user
                 .clone()
                 .filter(|u| validate_ssh_username(u).is_ok());
+            let proxy_jump = block
+                .proxy_jump
+                .clone()
+                .filter(|pj| !pj.eq_ignore_ascii_case("none") && !pj.trim().is_empty());
             results.push(ImportedSshHost {
                 alias,
                 hostname,
                 port,
                 username,
+                proxy_jump,
             });
         }
     };
@@ -186,6 +193,16 @@ pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
                         && let Ok(port) = value.trim_matches('"').parse::<u16>() {
                             block.port = Some(port);
                         }
+            }
+            "proxyjump" => {
+                if let Some(block) = current.as_mut()
+                    && block.proxy_jump.is_none()
+                {
+                    let trimmed = value.trim_matches('"').trim();
+                    if !trimmed.is_empty() && !trimmed.chars().any(|c| c.is_control()) {
+                        block.proxy_jump = Some(trimmed.to_string());
+                    }
+                }
             }
             _ => {}
         }
@@ -235,6 +252,7 @@ Host prod-api
     HostName 10.20.30.40
     User deploy
     Port 2222
+    ProxyJump bastion.example.com
 
 Host staging=backup
     HostName=staging.internal
@@ -249,6 +267,7 @@ Host web-* !web-bad
         assert_eq!(hosts[0].hostname, "10.20.30.40");
         assert_eq!(hosts[0].username.as_deref(), Some("deploy"));
         assert_eq!(hosts[0].port, 2222);
+        assert_eq!(hosts[0].proxy_jump.as_deref(), Some("bastion.example.com"));
 
         assert_eq!(hosts[1].alias, "staging=backup");
         assert_eq!(hosts[1].hostname, "staging.internal");

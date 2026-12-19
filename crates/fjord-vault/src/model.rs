@@ -24,6 +24,12 @@ pub struct HostProfile {
     pub group_id: Option<Uuid>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Optional color tag name (e.g. `"red"`, `"amber"`, `"green"`, `"blue"`, `"purple"`, `"cyan"`).
+    #[serde(default)]
+    pub color: Option<String>,
+    /// Optional bastion / jump host UUID from this vault (`ProxyJump`).
+    #[serde(default)]
+    pub jump_host_id: Option<Uuid>,
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
@@ -48,6 +54,8 @@ impl HostProfile {
             username,
             group_id,
             tags: Vec::new(),
+            color: None,
+            jump_host_id: None,
             notes: String::new(),
             updated_at: now_millis(),
             deleted: false,

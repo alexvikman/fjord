@@ -10,6 +10,7 @@ use gpui::{
     PathPromptOptions, ScrollHandle, SharedString, Task, Window, div, prelude::*, px, rgb,
 };
 
+use crate::actions::{KEYBINDING_SPECS, display_keystroke, format_recorded_keystroke};
 use crate::terminal_view::parse_font_weight;
 use crate::theme::{ColorScheme, Theme, UI_THEMES, load_all_color_schemes};
 
@@ -18,7 +19,7 @@ use crate::theme::{ColorScheme, Theme, UI_THEMES, load_all_color_schemes};
 pub enum SettingsEvent {
     /// User clicked Save: persist and apply the updated configuration.
     Save {
-        config: LocalAppConfig,
+        config: Box<LocalAppConfig>,
         sync_folder_changed: bool,
     },
     SchemesReloaded(Vec<ColorScheme>),
@@ -31,6 +32,7 @@ pub enum SettingsEvent {
 enum SettingsSection {
     Appearance,
     Terminal,
+    Keybindings,
     Vault,
     Ssh,
 }
@@ -65,6 +67,7 @@ pub struct SettingsModal {
     custom_font_buf: String,
     sync_path_buf: String,
     default_user_buf: String,
+    recording_keybinding: Option<&'static str>,
     status_note: Option<String>,
     _browse_task: Option<Task<()>>,
 }
@@ -117,6 +120,7 @@ impl SettingsModal {
             custom_font_buf,
             sync_path_buf,
             default_user_buf,
+            recording_keybinding: None,
             status_note: None,
             _browse_task: None,
         }
@@ -153,7 +157,7 @@ impl SettingsModal {
         self.dirty = false;
 
         cx.emit(SettingsEvent::Save {
-            config: self.draft.clone(),
+            config: Box::new(self.draft.clone()),
             sync_folder_changed,
         });
     }
@@ -195,6 +199,34 @@ impl SettingsModal {
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+
+        if let Some(action_id) = self.recording_keybinding {
+            if key == "escape" && !mods.platform && !mods.control && !mods.alt {
+                self.recording_keybinding = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if let Some(recorded) = format_recorded_keystroke(event) {
+                if let Some(spec) = KEYBINDING_SPECS.iter().find(|s| s.id == action_id) {
+                    if recorded == spec.default_key() {
+                        self.draft.keybindings.remove(action_id);
+                    } else {
+                        self.draft.keybindings.insert(action_id.to_string(), recorded);
+                    }
+                    self.recording_keybinding = None;
+                    self.mark_dirty(cx);
+                }
+            } else {
+                self.status_note = Some(
+                    "Include Cmd/Ctrl/Option (or use a function key) for custom shortcuts."
+                        .to_string(),
+                );
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
 
         // Cmd+S / Ctrl+S saves settings directly.
         let is_save_shortcut = key == "s"
@@ -287,6 +319,7 @@ impl SettingsModal {
                 cx.listener(move |this, _, _, cx| {
                     this.section = target;
                     this.active_field = ActiveField::None;
+                    this.recording_keybinding = None;
                     this.scroll_handle.set_offset(gpui::point(px(0.0), px(0.0)));
                     cx.notify();
                     cx.stop_propagation();
@@ -1813,7 +1846,289 @@ impl SettingsModal {
                             ),
                     ),
             )
+            // SSH Keepalive interval
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .child("SSH Keepalive Interval"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("Sends periodic SSH keepalive probes to prevent idle VPN/NAT disconnects."),
+                    )
+                    .child({
+                        let current = self.draft.ssh_keepalive_secs;
+                        let presets: &[(u16, &str)] = &[
+                            (0, "Off"),
+                            (15, "15s"),
+                            (30, "30s"),
+                            (60, "60s"),
+                            (120, "120s"),
+                        ];
+                        let mut row = div().flex().flex_row().flex_wrap().gap(px(6.0));
+                        for &(secs, label) in presets {
+                            let active = current == secs;
+                            row = row.child(
+                                div()
+                                    .id(SharedString::from(format!("ssh-keepalive-{secs}")))
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(if active {
+                                        theme.tab_active_bg
+                                    } else {
+                                        theme.badge_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        theme.accent
+                                    } else {
+                                        theme.chrome_border
+                                    })
+                                    .text_size(px(11.5))
+                                    .text_color(if active {
+                                        theme.text_primary
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.draft.ssh_keepalive_secs = secs;
+                                            this.mark_dirty(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(label),
+                            );
+                        }
+                        row
+                    }),
+            )
             .into_any_element()
+    }
+
+    fn render_keybindings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let has_overrides = !self.draft.keybindings.is_empty();
+        let recording = self.recording_keybinding;
+
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Keyboard Shortcuts"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Click Record, press a key combo with Cmd/Ctrl/Option, then click Save."),
+                            ),
+                    )
+                    .when(has_overrides, |el| {
+                        el.child(
+                            div()
+                                .id("kb-reset-all")
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .bg(theme.badge_bg)
+                                .border_1()
+                                .border_color(theme.chrome_border)
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .hover(|h| h.bg(theme.button_hover_bg).text_color(theme.text_primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.draft.keybindings.clear();
+                                        this.recording_keybinding = None;
+                                        this.mark_dirty(cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Reset All"),
+                        )
+                    }),
+            );
+
+        let categories = ["Window & Tabs", "Panes", "SSH & Tools", "Terminal"];
+        for cat in categories {
+            let mut section = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .pt(px(4.0))
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(cat),
+                );
+
+            for spec in KEYBINDING_SPECS.iter().filter(|s| s.category == cat) {
+                let spec_id = spec.id;
+                let is_recording = recording == Some(spec_id);
+                let is_custom = self.draft.keybindings.contains_key(spec_id);
+                let effective = spec.effective_key(&self.draft.keybindings);
+                let display = if is_recording {
+                    "Press shortcut… (Esc to cancel)".to_string()
+                } else {
+                    display_keystroke(effective)
+                };
+
+                section = section.child(
+                    div()
+                        .id(SharedString::from(format!("kb-row-{spec_id}")))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(if is_recording {
+                            theme.tab_active_bg
+                        } else {
+                            theme.modal_card_bg()
+                        })
+                        .border_1()
+                        .border_color(if is_recording {
+                            theme.accent
+                        } else {
+                            theme.chrome_border
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_primary)
+                                        .child(spec.label),
+                                )
+                                .when(is_custom, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .bg(theme.badge_bg)
+                                            .text_size(px(9.5))
+                                            .text_color(theme.accent)
+                                            .child("Custom"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("kb-record-{spec_id}")))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(if is_recording {
+                                            theme.accent
+                                        } else {
+                                            theme.badge_bg
+                                        })
+                                        .border_1()
+                                        .border_color(if is_recording {
+                                            theme.accent
+                                        } else {
+                                            theme.chrome_border
+                                        })
+                                        .text_size(px(11.0))
+                                        .text_color(if is_recording {
+                                            rgb(0x0b0e14).into()
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.active_field = ActiveField::None;
+                                                if this.recording_keybinding == Some(spec_id) {
+                                                    this.recording_keybinding = None;
+                                                } else {
+                                                    this.recording_keybinding = Some(spec_id);
+                                                }
+                                                this.focus_handle.focus(window, cx);
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(display),
+                                )
+                                .when(is_custom && !is_recording, |el| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!("kb-reset-{spec_id}")))
+                                            .px(px(6.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .cursor_pointer()
+                                            .hover(|h| {
+                                                h.bg(theme.button_hover_bg)
+                                                    .text_color(theme.text_primary)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.draft.keybindings.remove(spec_id);
+                                                    this.mark_dirty(cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Reset"),
+                                    )
+                                }),
+                        ),
+                );
+            }
+
+            container = container.child(section);
+        }
+
+        container.into_any_element()
     }
 }
 
@@ -1831,12 +2146,14 @@ impl Render for SettingsModal {
         let theme = self.theme.clone();
         let nav_appearance = self.render_nav_item("Appearance", SettingsSection::Appearance, cx);
         let nav_terminal = self.render_nav_item("Terminal", SettingsSection::Terminal, cx);
+        let nav_keybindings = self.render_nav_item("Keybindings", SettingsSection::Keybindings, cx);
         let nav_vault = self.render_nav_item("Vault & Sync", SettingsSection::Vault, cx);
         let nav_ssh = self.render_nav_item("SSH & Agent", SettingsSection::Ssh, cx);
 
         let body = match self.section {
             SettingsSection::Appearance => self.render_appearance(cx),
             SettingsSection::Terminal => self.render_terminal(cx),
+            SettingsSection::Keybindings => self.render_keybindings(cx),
             SettingsSection::Vault => self.render_vault(cx),
             SettingsSection::Ssh => self.render_ssh(cx),
         };
@@ -1947,6 +2264,7 @@ impl Render for SettingsModal {
                                     .gap(px(4.0))
                                     .child(nav_appearance)
                                     .child(nav_terminal)
+                                    .child(nav_keybindings)
                                     .child(nav_vault)
                                     .child(nav_ssh),
                             )

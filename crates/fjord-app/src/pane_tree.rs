@@ -91,6 +91,25 @@ impl<T> PaneNode<T> {
         }
     }
 
+    /// Replace an existing leaf in-place (preserving its exact split position and ratio).
+    pub fn replace_leaf(&mut self, old_id: Uuid, new_id: Uuid, new_value: T) -> bool {
+        match self {
+            Self::Leaf { id, value } if *id == old_id => {
+                *id = new_id;
+                *value = new_value;
+                true
+            }
+            Self::Leaf { .. } => false,
+            Self::Split { first, second, .. } => {
+                if first.find(old_id).is_some() {
+                    first.replace_leaf(old_id, new_id, new_value)
+                } else {
+                    second.replace_leaf(old_id, new_id, new_value)
+                }
+            }
+        }
+    }
+
     /// Return the next leaf ID after `current` (wrapping around).
     pub fn next_leaf_id(&self, current: Uuid) -> Option<Uuid> {
         let ids = self.leaf_ids();

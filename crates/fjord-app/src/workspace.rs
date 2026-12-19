@@ -4,25 +4,28 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use fjord_ssh::forward::PortForwardManager;
 use fjord_ssh::ssh::{HostKeyPolicy, SshAuth, SshConfig};
-use fjord_ssh::ssh_config::load_default_ssh_config;
+use fjord_ssh::ssh_config::{ImportedSshHost, load_default_ssh_config};
+use fjord_term::{ProgressState, TerminalNotification};
 use fjord_vault::{HostGroup, HostProfile, LocalAppConfig, VaultSettings, VaultStore};
 use gpui::{
-    AnyElement, App, Context, CursorStyle, Entity, MouseButton, MouseMoveEvent, MouseUpEvent,
-    PromptButton, PromptLevel, SharedString, Subscription, Task, Window, WindowControlArea, div,
-    prelude::*, px,
+    AnyElement, App, Context, CursorStyle, Entity, FocusHandle, KeyDownEvent, MouseButton,
+    MouseMoveEvent, MouseUpEvent, PromptButton, PromptLevel, SharedString, Subscription, Task,
+    Window, WindowControlArea, div, prelude::*, px, relative, rgb,
 };
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::actions::{
-    ClosePane, CloseTab, Find, FocusNextPane, FocusPrevPane, ImportSshConfig, NewTab, NextTab,
-    OpenCommandPalette, OpenConnectionManager, OpenSettings, OpenSftp, OpenTools, PrevTab,
-    QuickConnect, Quit, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6,
-    SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight, SplitRightSsh, ToggleSidebar,
-    ZoomIn, ZoomOut, ZoomReset,
+    ClosePane, CloseTab, ExportScrollback, Find, FocusNextPane, FocusPrevPane, ImportSshConfig,
+    MoveTabLeft, MoveTabRight, NewTab, NewWindow, NextTab, OpenCommandPalette,
+    OpenConnectionManager, OpenSettings, OpenSftp, OpenTools, PrevTab, QuickConnect, Quit,
+    RenameTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7,
+    SelectTab8, SelectTab9, SplitDown, SplitRight, SplitRightSsh, ToggleBroadcastInput,
+    TogglePaneZoom, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset, bind_keys_with_overrides,
 };
 use crate::command_palette::{CommandPalette, PaletteCommand, PaletteEvent};
 use crate::connection_manager::{ConnectionManagerEvent, ConnectionManagerModal};
@@ -35,9 +38,9 @@ use crate::sftp_modal::{SftpModal, SftpModalEvent};
 use crate::sidebar::{SidebarEvent, VaultSidebar};
 use crate::terminal_view::{SessionKind, TerminalFontConfig, TerminalView, TerminalViewEvent};
 use crate::theme::{
-    ColorScheme, Theme, all_installed_fonts, available_mono_fonts, load_all_color_schemes,
-    resolve_mono_font_family, resolve_startup_mono_font_family, resolve_ui_font_family,
-    sync_native_window_appearance,
+    ColorScheme, Theme, all_installed_fonts, available_mono_fonts, host_color_hex,
+    load_all_color_schemes, resolve_mono_font_family, resolve_startup_mono_font_family,
+    resolve_ui_font_family, sync_native_window_appearance,
 };
 use crate::tools_modal::{ToolsModal, ToolsModalEvent};
 
@@ -56,6 +59,12 @@ struct Tab {
     id: Uuid,
     root: Option<PaneNode<PaneEntry>>,
     active_pane: Uuid,
+    custom_title: Option<String>,
+    color_tag: Option<String>,
+    zoomed_pane: Option<Uuid>,
+    broadcast_input: bool,
+    has_bell: bool,
+    progress: ProgressState,
 }
 
 impl Tab {
@@ -138,6 +147,11 @@ pub struct Workspace {
     quick_connect_split: Option<SplitAxis>,
     quit_prompt_open: bool,
     confirmed_close: bool,
+    renaming_tab: Option<(Uuid, String)>,
+    rename_focus_handle: FocusHandle,
+    dragging_tab: Option<Uuid>,
+    last_notification_at: Option<Instant>,
+    _export_task: Option<Task<()>>,
     _ipc_server: Option<IpcServerHandle>,
     _ipc_task: Task<()>,
 }
@@ -224,6 +238,11 @@ impl Workspace {
             quick_connect_split: None,
             quit_prompt_open: false,
             confirmed_close: false,
+            renaming_tab: None,
+            rename_focus_handle: cx.focus_handle(),
+            dragging_tab: None,
+            last_notification_at: None,
+            _export_task: None,
             _ipc_server: ipc_server,
             _ipc_task: ipc_task,
         };
@@ -411,6 +430,13 @@ impl Workspace {
                 TerminalViewEvent::RequestClose => {
                     this.close_pane_by_id(tab_id, pane_id, window, cx);
                 }
+                TerminalViewEvent::RequestReconnect => {
+                    this.reconnect_pane_by_id(tab_id, pane_id, window, cx);
+                }
+                TerminalViewEvent::RequestExportScrollback => {
+                    this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                    this.export_active_scrollback(window, cx);
+                }
                 TerminalViewEvent::SplitRight => {
                     this.focus_pane_by_id(tab_id, pane_id, window, cx);
                     this.split_active_pane_local(SplitAxis::Vertical, window, cx);
@@ -418,6 +444,35 @@ impl Workspace {
                 TerminalViewEvent::SplitDown => {
                     this.focus_pane_by_id(tab_id, pane_id, window, cx);
                     this.split_active_pane_local(SplitAxis::Horizontal, window, cx);
+                }
+                TerminalViewEvent::Bell => {
+                    if let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id)
+                        && tab_idx != this.active_tab
+                    {
+                        this.tabs[tab_idx].has_bell = true;
+                        cx.notify();
+                    }
+                }
+                TerminalViewEvent::ProgressChanged(progress) => {
+                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.progress = *progress;
+                        cx.notify();
+                    }
+                }
+                TerminalViewEvent::Notification(note) => {
+                    if let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id)
+                        && tab_idx != this.active_tab
+                    {
+                        this.tabs[tab_idx].has_bell = true;
+                        cx.notify();
+                    }
+                    this.handle_terminal_notification(note, window);
+                }
+                TerminalViewEvent::BroadcastBytes(bytes) => {
+                    this.forward_broadcast_bytes(tab_id, pane_id, bytes, cx);
+                }
+                TerminalViewEvent::BroadcastPaste(text) => {
+                    this.forward_broadcast_paste(tab_id, pane_id, text, cx);
                 }
             },
         )
@@ -457,10 +512,22 @@ impl Workspace {
         }
     }
 
-    fn add_ssh_tab(&mut self, mut config: SshConfig, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_ssh_tab(&mut self, config: SshConfig, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_ssh_tab_styled(config, None, None, window, cx);
+    }
+
+    fn add_ssh_tab_styled(
+        &mut self,
+        mut config: SshConfig,
+        custom_title: Option<String>,
+        color_tag: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.config.host_key_policy == "strict" {
             config.host_key_policy = HostKeyPolicy::Strict;
         }
+        config.keepalive_interval_secs = self.config.ssh_keepalive_secs;
         let font_config = self.current_font_config();
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
@@ -474,7 +541,7 @@ impl Workspace {
             scrollback,
             cx,
         ) {
-            Ok(created) => self.register_tab(created, window, cx),
+            Ok(created) => self.register_tab_styled(created, custom_title, color_tag, window, cx),
             Err(err) => {
                 error!("failed to spawn SSH terminal: {err}");
             }
@@ -484,6 +551,17 @@ impl Workspace {
     fn register_tab(
         &mut self,
         created: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.register_tab_styled(created, None, None, window, cx);
+    }
+
+    fn register_tab_styled(
+        &mut self,
+        created: Entity<TerminalView>,
+        custom_title: Option<String>,
+        color_tag: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -501,6 +579,12 @@ impl Workspace {
                 },
             )),
             active_pane: pane_id,
+            custom_title,
+            color_tag,
+            zoomed_pane: None,
+            broadcast_input: false,
+            has_bell: false,
+            progress: ProgressState::None,
         });
         self.active_tab = self.tabs.len() - 1;
         created.update(cx, |view, cx| view.focus(window, cx));
@@ -566,6 +650,7 @@ impl Workspace {
         if self.config.host_key_policy == "strict" {
             config.host_key_policy = HostKeyPolicy::Strict;
         }
+        config.keepalive_interval_secs = self.config.ssh_keepalive_secs;
         let font_config = self.current_font_config();
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
@@ -616,6 +701,10 @@ impl Workspace {
             tab.root = Some(updated_root);
             if did_split {
                 tab.active_pane = new_pane_id;
+                // Unzoom when opening a new split so the newly created pane is visible.
+                tab.zoomed_pane = None;
+                let broadcast = tab.broadcast_input;
+                created.update(cx, |view, _| view.set_broadcast_enabled(broadcast));
             }
         }
 
@@ -689,8 +778,18 @@ impl Workspace {
             Some(new_root) => {
                 let focus_id = next_focus.unwrap_or_else(|| new_root.first_leaf_id());
                 let focus_view = new_root.find(focus_id).map(|e| e.view.clone());
+                let remaining_count = new_root.pane_count();
                 tab.root = Some(new_root);
                 tab.active_pane = focus_id;
+                if tab.zoomed_pane == Some(pane_id) || remaining_count <= 1 {
+                    tab.zoomed_pane = None;
+                }
+                if remaining_count <= 1 && tab.broadcast_input {
+                    tab.broadcast_input = false;
+                    tab.for_each_view(&mut |v| {
+                        v.update(cx, |view, _| view.set_broadcast_enabled(false));
+                    });
+                }
                 if tab_idx == self.active_tab {
                     if let Some(view) = focus_view {
                         view.update(cx, |v, cx| v.focus(window, cx));
@@ -734,12 +833,12 @@ impl Workspace {
                     this.connect_saved_host(&profile, window, cx);
                 }
                 ConnectionManagerEvent::SplitRight(profile) => {
-                    let config = this.ssh_config_for_host(profile);
+                    let config = this.ssh_config_for_host(profile, cx);
                     this.overlay = None;
                     this.split_active_pane_ssh(SplitAxis::Vertical, config, window, cx);
                 }
                 ConnectionManagerEvent::OpenSftp(profile) => {
-                    let config = this.ssh_config_for_host(profile);
+                    let config = this.ssh_config_for_host(profile, cx);
                     this.open_sftp_for_config(config, window, cx);
                 }
                 ConnectionManagerEvent::ImportSshConfig => {
@@ -899,8 +998,9 @@ impl Workspace {
                     config,
                     sync_folder_changed,
                 } => {
-                    this.config = config.clone();
+                    this.config = (**config).clone();
                     this.overlay = None;
+                    bind_keys_with_overrides(cx, &this.config.keybindings);
                     this.apply_config_live(window, cx);
                     if *sync_folder_changed {
                         let cfg = this.config.clone();
@@ -1117,6 +1217,9 @@ impl Workspace {
     ) {
         match cmd {
             PaletteCommand::NewLocalTab => self.add_local_tab(window, cx),
+            PaletteCommand::NewWindow => {
+                window.dispatch_action(Box::new(NewWindow), cx);
+            }
             PaletteCommand::OpenConnectionManager => self.open_connection_manager(window, cx),
             PaletteCommand::QuickConnectSsh => self.open_quick_connect(None, window, cx),
             PaletteCommand::SplitRight => {
@@ -1128,9 +1231,12 @@ impl Workspace {
             PaletteCommand::SplitRightSsh => {
                 self.open_quick_connect(Some(SplitAxis::Vertical), window, cx);
             }
+            PaletteCommand::TogglePaneZoom => self.toggle_pane_zoom(window, cx),
+            PaletteCommand::ToggleBroadcastInput => self.toggle_broadcast_input(cx),
             PaletteCommand::FocusNextPane => self.cycle_pane(true, window, cx),
             PaletteCommand::FocusPrevPane => self.cycle_pane(false, window, cx),
             PaletteCommand::ClosePane => self.close_active_pane(window, cx),
+            PaletteCommand::RenameTab => self.start_rename_active_tab(window, cx),
             PaletteCommand::OpenSettings => self.open_settings(window, cx),
             PaletteCommand::OpenSftp => self.open_sftp(window, cx),
             PaletteCommand::OpenSnippetsAndForwards => self.open_tools(window, cx),
@@ -1157,6 +1263,7 @@ impl Workspace {
                     });
                 }
             }
+            PaletteCommand::ExportScrollback => self.export_active_scrollback(window, cx),
             PaletteCommand::ZoomIn => self.update_font_size(self.font_size + 1.0, cx),
             PaletteCommand::ZoomOut => self.update_font_size(self.font_size - 1.0, cx),
             PaletteCommand::ZoomReset => self.update_font_size(DEFAULT_FONT_SIZE, cx),
@@ -1172,6 +1279,7 @@ impl Workspace {
             return;
         }
         self.active_tab = index;
+        self.tabs[index].has_bell = false;
         self.focus_active_terminal(window, cx);
         self.sync_window_title(window, cx);
         cx.notify();
@@ -1325,7 +1433,20 @@ impl Workspace {
         }
     }
 
-    fn ssh_config_for_host(&self, profile: &HostProfile) -> SshConfig {
+    fn ssh_config_for_host(&self, profile: &HostProfile, cx: &App) -> SshConfig {
+        let hosts = &self.sidebar.read(cx).snapshot().hosts;
+        let mut visited = HashSet::new();
+        self.build_ssh_config_for_host(profile, hosts, &mut visited, 0)
+    }
+
+    fn build_ssh_config_for_host(
+        &self,
+        profile: &HostProfile,
+        all_hosts: &[HostProfile],
+        visited: &mut HashSet<Uuid>,
+        depth: usize,
+    ) -> SshConfig {
+        visited.insert(profile.id);
         let username = profile
             .username
             .clone()
@@ -1336,6 +1457,22 @@ impl Workspace {
                     .or_else(|_| std::env::var("USERNAME"))
                     .unwrap_or_else(|_| "root".to_string())
             });
+        let jump_host = if depth < 4 {
+            profile
+                .jump_host_id
+                .filter(|jid| !visited.contains(jid))
+                .and_then(|jid| all_hosts.iter().find(|h| h.id == jid))
+                .map(|jump_profile| {
+                    Box::new(self.build_ssh_config_for_host(
+                        jump_profile,
+                        all_hosts,
+                        visited,
+                        depth + 1,
+                    ))
+                })
+        } else {
+            None
+        };
         SshConfig {
             host: profile.hostname.clone(),
             port: profile.port,
@@ -1348,6 +1485,8 @@ impl Workspace {
             },
             term: "xterm-256color".to_string(),
             size: Default::default(),
+            keepalive_interval_secs: self.config.ssh_keepalive_secs,
+            jump_host,
         }
     }
 
@@ -1357,8 +1496,74 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let config = self.ssh_config_for_host(profile);
-        self.add_ssh_tab(config, window, cx);
+        let config = self.ssh_config_for_host(profile, cx);
+        let color_tag = profile.color.clone();
+        self.add_ssh_tab_styled(config, None, color_tag, window, cx);
+    }
+
+    fn build_imported_ssh_config(
+        &self,
+        entry: &ImportedSshHost,
+        all_entries: &[ImportedSshHost],
+        depth: usize,
+    ) -> Result<SshConfig, String> {
+        let default_user = self
+            .config
+            .default_ssh_user
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let username = entry
+            .username
+            .clone()
+            .or_else(|| default_user.map(ToString::to_string))
+            .or_else(|| {
+                std::env::var("USER")
+                    .or_else(|_| std::env::var("USERNAME"))
+                    .ok()
+            })
+            .unwrap_or_else(|| "root".to_string());
+
+        let jump_host = if depth < 4 {
+            entry.proxy_jump.as_deref().and_then(|pj| {
+                let first_hop = pj.split(',').next()?.trim();
+                if let Some(hop_entry) = all_entries
+                    .iter()
+                    .find(|e| e.alias.eq_ignore_ascii_case(first_hop))
+                {
+                    self.build_imported_ssh_config(hop_entry, all_entries, depth + 1)
+                        .ok()
+                        .map(Box::new)
+                } else {
+                    let mut parsed = SshConfig::parse_target(first_hop).ok()?;
+                    parsed.keepalive_interval_secs = self.config.ssh_keepalive_secs;
+                    if self.config.host_key_policy == "strict" {
+                        parsed.host_key_policy = HostKeyPolicy::Strict;
+                    }
+                    Some(Box::new(parsed))
+                }
+            })
+        } else {
+            None
+        };
+
+        let cfg = SshConfig {
+            host: entry.hostname.clone(),
+            port: entry.port,
+            username,
+            auth: SshAuth::Agent,
+            host_key_policy: if self.config.host_key_policy == "strict" {
+                HostKeyPolicy::Strict
+            } else {
+                HostKeyPolicy::TrustOnFirstUse
+            },
+            term: "xterm-256color".to_string(),
+            size: Default::default(),
+            keepalive_interval_secs: self.config.ssh_keepalive_secs,
+            jump_host,
+        };
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     fn resolve_ipc_ssh_config(&self, target: &str, cx: &Context<Self>) -> Result<SshConfig, String> {
@@ -1374,7 +1579,7 @@ impl Workspace {
                     .is_some_and(|u| format!("{u}@{}", h.hostname).eq_ignore_ascii_case(query))
                 || h.hostname.eq_ignore_ascii_case(query)
         }) {
-            return Ok(self.ssh_config_for_host(profile));
+            return Ok(self.ssh_config_for_host(profile, cx));
         }
 
         let default_user = self
@@ -1384,34 +1589,16 @@ impl Workspace {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        // 2. Fall back to `~/.ssh/config` aliases (exact case-insensitive match).
+        // 2. Fall back to `~/.ssh/config` aliases (including `ProxyJump` chains).
         if let Ok(entries) = load_default_ssh_config()
-            && let Some(entry) = entries.into_iter().find(|e| e.alias.eq_ignore_ascii_case(query))
+            && let Some(entry) = entries.iter().find(|e| e.alias.eq_ignore_ascii_case(query))
         {
-            let username = entry
-                .username
-                .or_else(|| default_user.map(ToString::to_string))
-                .or_else(|| std::env::var("USER").or_else(|_| std::env::var("USERNAME")).ok())
-                .unwrap_or_else(|| "root".to_string());
-            let cfg = SshConfig {
-                host: entry.hostname,
-                port: entry.port,
-                username,
-                auth: SshAuth::Agent,
-                host_key_policy: if self.config.host_key_policy == "strict" {
-                    HostKeyPolicy::Strict
-                } else {
-                    HostKeyPolicy::TrustOnFirstUse
-                },
-                term: "xterm-256color".to_string(),
-                size: Default::default(),
-            };
-            cfg.validate()?;
-            return Ok(cfg);
+            return self.build_imported_ssh_config(entry, &entries, 0);
         }
 
         // 3. Direct `user@host[:port]` or hostname target (authenticates via SSH Agent).
         let mut cfg = SshConfig::parse_target(query)?;
+        cfg.keepalive_interval_secs = self.config.ssh_keepalive_secs;
         if !query.contains('@')
             && let Some(user) = default_user
         {
@@ -1422,6 +1609,331 @@ impl Workspace {
             cfg.host_key_policy = HostKeyPolicy::Strict;
         }
         Ok(cfg)
+    }
+
+    fn toggle_pane_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() || self.overlay.is_some() {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        if tab.pane_count() <= 1 {
+            tab.zoomed_pane = None;
+            return;
+        }
+        if tab.zoomed_pane.is_some() {
+            tab.zoomed_pane = None;
+        } else {
+            tab.zoomed_pane = Some(tab.active_pane);
+        }
+        self.focus_active_terminal(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_broadcast_input(&mut self, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() || self.overlay.is_some() {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        if tab.pane_count() <= 1 && !tab.broadcast_input {
+            return;
+        }
+        let next = !tab.broadcast_input;
+        tab.broadcast_input = next;
+        tab.for_each_view(&mut |view| {
+            view.update(cx, |v, _| v.set_broadcast_enabled(next));
+        });
+        cx.notify();
+    }
+
+    fn forward_broadcast_bytes(
+        &self,
+        tab_id: Uuid,
+        source_pane_id: Uuid,
+        bytes: &[u8],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id && t.broadcast_input) else {
+            return;
+        };
+        if let Some(root) = &tab.root {
+            root.for_each_leaf(&mut |pane_id, entry| {
+                if pane_id != source_pane_id {
+                    entry.view.read(cx).write_broadcast_bytes(bytes);
+                }
+            });
+        }
+    }
+
+    fn forward_broadcast_paste(
+        &self,
+        tab_id: Uuid,
+        source_pane_id: Uuid,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id && t.broadcast_input) else {
+            return;
+        };
+        if let Some(root) = &tab.root {
+            root.for_each_leaf(&mut |pane_id, entry| {
+                if pane_id != source_pane_id {
+                    entry.view.read(cx).write_broadcast_paste(text);
+                }
+            });
+        }
+    }
+
+    fn reconnect_pane_by_id(
+        &mut self,
+        tab_id: Uuid,
+        pane_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let ssh_config = self.tabs[tab_idx]
+            .root
+            .as_ref()
+            .and_then(|r| r.find(pane_id))
+            .and_then(|entry| entry.view.read(cx).ssh_config().cloned());
+        let Some(mut ssh_cfg) = ssh_config else {
+            return;
+        };
+        ssh_cfg.keepalive_interval_secs = self.config.ssh_keepalive_secs;
+        let font_config = self.current_font_config();
+        let theme = self.theme.clone();
+        let cursor_style = self.config.cursor_style.clone();
+        let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
+
+        let Ok(created) = TerminalView::spawn_ssh_entity(
+            ssh_cfg,
+            font_config,
+            theme,
+            &cursor_style,
+            scrollback,
+            cx,
+        ) else {
+            error!("failed to spawn reconnected SSH session");
+            return;
+        };
+
+        let new_pane_id = created.read(cx).id();
+        let broadcast = self.tabs[tab_idx].broadcast_input;
+        created.update(cx, |v, _| v.set_broadcast_enabled(broadcast));
+        let sub = self.subscribe_pane(tab_id, new_pane_id, &created, window, cx);
+
+        if let Some(root) = self.tabs[tab_idx].root.as_mut()
+            && root.replace_leaf(
+                pane_id,
+                new_pane_id,
+                PaneEntry {
+                    view: created.clone(),
+                    _subscription: sub,
+                },
+            )
+        {
+            if self.tabs[tab_idx].active_pane == pane_id {
+                self.tabs[tab_idx].active_pane = new_pane_id;
+            }
+            if self.tabs[tab_idx].zoomed_pane == Some(pane_id) {
+                self.tabs[tab_idx].zoomed_pane = Some(new_pane_id);
+            }
+            if tab_idx == self.active_tab {
+                created.update(cx, |v, cx| v.focus(window, cx));
+            }
+            self.sync_window_title(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn export_active_scrollback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.active_pane_view() else {
+            return;
+        };
+        let transcript = view.read(cx).export_scrollback_text();
+        let default_dir = dirs::desktop_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let default_name = format!("fjord-session-{unix_secs}.log");
+        let receiver = cx.prompt_for_new_path(&default_dir, Some(&default_name));
+        let task = window.spawn(cx, async move |_cx| {
+            let Ok(Ok(Some(dest_path))) = receiver.await else {
+                return;
+            };
+            if let Ok(meta) = std::fs::symlink_metadata(&dest_path)
+                && meta.file_type().is_symlink()
+            {
+                warn!("Refusing to export scrollback over a symlink");
+                return;
+            }
+            if let Err(err) = std::fs::write(&dest_path, transcript.as_bytes()) {
+                warn!(path = %dest_path.display(), "Failed to write exported scrollback: {err}");
+            } else {
+                info!(path = %dest_path.display(), "Exported terminal scrollback log");
+            }
+        });
+        self._export_task = Some(task);
+    }
+
+    fn handle_terminal_notification(&mut self, note: &TerminalNotification, window: &Window) {
+        if window.is_window_active() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.last_notification_at
+            && now.saturating_duration_since(prev) < Duration::from_secs(2)
+        {
+            return;
+        }
+        self.last_notification_at = Some(now);
+
+        let title = note
+            .title
+            .clone()
+            .unwrap_or_else(|| "Fjord".to_string());
+        let body = note.body.clone();
+
+        std::thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = std::process::Command::new("osascript")
+                    .args([
+                        "-e",
+                        "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run",
+                        "--",
+                        &body,
+                        &title,
+                    ])
+                    .output();
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (title, body);
+            }
+        });
+    }
+
+    fn start_rename_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            let tab_id = tab.id;
+            self.start_rename_tab(tab_id, window, cx);
+        }
+    }
+
+    fn start_rename_tab(&mut self, tab_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let initial = tab
+            .custom_title
+            .clone()
+            .or_else(|| tab.active_view().map(|v| v.read(cx).title().to_string()))
+            .unwrap_or_default();
+        self.renaming_tab = Some((tab_id, initial));
+        self.rename_focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn commit_rename_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((tab_id, raw)) = self.renaming_tab.take() {
+            let trimmed = raw.trim().to_string();
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.custom_title = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.chars().take(64).collect())
+                };
+            }
+            self.sync_window_title(window, cx);
+            self.focus_active_terminal(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_rename_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        match key {
+            "enter" => {
+                self.commit_rename_tab(window, cx);
+                cx.stop_propagation();
+            }
+            "escape" => {
+                self.renaming_tab = None;
+                self.focus_active_terminal(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "backspace" => {
+                if let Some((_, ref mut buf)) = self.renaming_tab {
+                    if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
+                        buf.clear();
+                    } else {
+                        buf.pop();
+                    }
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            _ => {
+                if !event.keystroke.modifiers.platform
+                    && !event.keystroke.modifiers.control
+                    && let Some(ch) = event.keystroke.key_char.as_deref()
+                    && !ch.is_empty()
+                    && !ch.chars().all(|c| c.is_control())
+                    && let Some((_, ref mut buf)) = self.renaming_tab
+                    && buf.chars().count() < 64
+                {
+                    buf.push_str(ch);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
+        }
+    }
+
+    fn move_tab_by(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let target = (self.active_tab as isize + delta).clamp(0, self.tabs.len() as isize - 1) as usize;
+        if target != self.active_tab {
+            self.tabs.swap(self.active_tab, target);
+            self.active_tab = target;
+            cx.notify();
+        }
+    }
+
+    fn reorder_tab_to(&mut self, dragged_id: Uuid, target_idx: usize, cx: &mut Context<Self>) {
+        let Some(from_idx) = self.tabs.iter().position(|t| t.id == dragged_id) else {
+            return;
+        };
+        if from_idx == target_idx || target_idx >= self.tabs.len() {
+            return;
+        }
+        let active_id = self.tabs.get(self.active_tab).map(|t| t.id);
+        let tab = self.tabs.remove(from_idx);
+        self.tabs.insert(target_idx, tab);
+        if let Some(aid) = active_id
+            && let Some(new_active) = self.tabs.iter().position(|t| t.id == aid)
+        {
+            self.active_tab = new_active;
+        }
+        cx.notify();
     }
 
     fn handle_ipc_command(
@@ -1586,6 +2098,53 @@ impl Workspace {
         }
     }
 
+    fn on_toggle_pane_zoom(
+        &mut self,
+        _: &TogglePaneZoom,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_pane_zoom(window, cx);
+    }
+
+    fn on_toggle_broadcast_input(
+        &mut self,
+        _: &ToggleBroadcastInput,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_broadcast_input(cx);
+    }
+
+    fn on_rename_tab(&mut self, _: &RenameTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.start_rename_active_tab(window, cx);
+        }
+    }
+
+    fn on_move_tab_left(&mut self, _: &MoveTabLeft, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.move_tab_by(-1, cx);
+        }
+    }
+
+    fn on_move_tab_right(&mut self, _: &MoveTabRight, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.move_tab_by(1, cx);
+        }
+    }
+
+    fn on_export_scrollback(
+        &mut self,
+        _: &ExportScrollback,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.export_active_scrollback(window, cx);
+        }
+    }
+
     fn on_open_palette(
         &mut self,
         _: &OpenCommandPalette,
@@ -1680,7 +2239,14 @@ impl Workspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut changed = false;
         if self.split_drag.take().is_some() {
+            changed = true;
+        }
+        if self.dragging_tab.take().is_some() {
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -1798,6 +2364,14 @@ impl Workspace {
         let theme = self.theme.clone();
         let active_idx = self.active_tab;
         let minimal_tabs = theme.minimal_tabs;
+        let active_zoomed = self
+            .tabs
+            .get(active_idx)
+            .is_some_and(|t| t.zoomed_pane.is_some());
+        let active_broadcast = self
+            .tabs
+            .get(active_idx)
+            .is_some_and(|t| t.broadcast_input);
 
         let tab_items: Vec<_> = self
             .tabs
@@ -1806,21 +2380,49 @@ impl Workspace {
             .map(|(idx, tab)| {
                 let is_active = idx == active_idx;
                 let pane_count = tab.pane_count();
-                let (title, is_exited, kind) = if let Some(view_entity) = tab.active_view() {
+                let (auto_title, is_exited, kind) = if let Some(view_entity) = tab.active_view() {
                     let view_ref = view_entity.read(cx);
                     (view_ref.title(), view_ref.is_exited(), view_ref.kind())
                 } else {
                     ("Terminal".into(), false, SessionKind::Local)
                 };
+                let title: SharedString = tab
+                    .custom_title
+                    .clone()
+                    .map(SharedString::from)
+                    .unwrap_or(auto_title);
                 let tab_id = tab.id;
                 let tab_theme = theme.clone();
+                let is_renaming = self
+                    .renaming_tab
+                    .as_ref()
+                    .is_some_and(|(rid, _)| *rid == tab_id);
+                let rename_buf = self
+                    .renaming_tab
+                    .as_ref()
+                    .filter(|(rid, _)| *rid == tab_id)
+                    .map(|(_, buf)| buf.clone())
+                    .unwrap_or_default();
+                let is_bell = !is_active && tab.has_bell;
+                let tab_progress = tab.progress;
                 let dot_color = if is_exited {
                     theme.status_exited
+                } else if is_bell {
+                    rgb(0xf0a040).into()
+                } else if let Some(hex) = host_color_hex(tab.color_tag.as_deref()) {
+                    rgb(hex).into()
                 } else {
                     match kind {
                         SessionKind::Local => theme.status_active,
                         SessionKind::Ssh => theme.accent,
                     }
+                };
+                let progress_bar = match tab_progress {
+                    ProgressState::None => None,
+                    ProgressState::Normal(pct) => Some((pct.max(4) as f32 / 100.0, tab_theme.accent)),
+                    ProgressState::Error(pct) => Some((pct.max(10) as f32 / 100.0, rgb(0xe06c75).into())),
+                    ProgressState::Indeterminate => Some((0.45, tab_theme.accent)),
+                    ProgressState::Paused(pct) => Some((pct.max(4) as f32 / 100.0, rgb(0xf0a040).into())),
                 };
 
                 div()
@@ -1852,8 +2454,27 @@ impl Workspace {
                         s.text_color(tab_theme.text_secondary)
                             .hover(|h| h.bg(tab_theme.tab_hover_bg).text_color(tab_theme.text_primary))
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_tab(idx, window, cx);
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            if event.click_count >= 2 {
+                                this.dragging_tab = None;
+                                this.select_tab(idx, window, cx);
+                                this.start_rename_tab(tab_id, window, cx);
+                            } else {
+                                this.dragging_tab = Some(tab_id);
+                                this.select_tab(idx, window, cx);
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                        if event.pressed_button == Some(MouseButton::Left)
+                            && let Some(dragged_id) = this.dragging_tab
+                            && dragged_id != tab_id
+                        {
+                            this.reorder_tab_to(dragged_id, idx, cx);
+                        }
                     }))
                     .when(is_active && !minimal_tabs, |s| {
                         s.child(
@@ -1867,7 +2488,7 @@ impl Workspace {
                                 .bg(tab_theme.accent),
                         )
                     })
-                    .when(is_active && minimal_tabs, |s| {
+                    .when(is_active && minimal_tabs && progress_bar.is_none(), |s| {
                         s.child(
                             div()
                                 .absolute()
@@ -1878,6 +2499,17 @@ impl Workspace {
                                 .bg(tab_theme.accent),
                         )
                     })
+                    .when_some(progress_bar, |s, (fraction, color)| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .bottom(px(0.0))
+                                .left(px(0.0))
+                                .w(relative(fraction))
+                                .h(px(2.5))
+                                .bg(color),
+                        )
+                    })
                     .child(
                         div()
                             .flex_none()
@@ -1886,15 +2518,34 @@ impl Workspace {
                             .rounded_full()
                             .bg(dot_color),
                     )
-                    .child(
+                    .child(if is_renaming {
+                        div()
+                            .id(("tab-rename-input", tab_id.as_u128() as usize))
+                            .track_focus(&self.rename_focus_handle)
+                            .on_key_down(cx.listener(Self::on_rename_key_down))
+                            .flex_1()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(tab_theme.chrome_bg)
+                            .border_1()
+                            .border_color(tab_theme.accent)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
+                            .text_color(tab_theme.text_primary)
+                            .child(format!("{rename_buf}|"))
+                            .into_any_element()
+                    } else {
                         div()
                             .flex_1()
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_size(px(12.0))
-                            .child(title),
-                    )
+                            .child(title)
+                            .into_any_element()
+                    })
                     .when(pane_count > 1, |el| {
                         el.child(
                             div()
@@ -1926,10 +2577,14 @@ impl Workspace {
                                 h.bg(tab_theme.button_hover_bg)
                                     .text_color(tab_theme.text_primary)
                             })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.close_tab_by_id(tab_id, window, cx);
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.dragging_tab = None;
+                                    this.close_tab_by_id(tab_id, window, cx);
+                                }),
+                            )
                             .child("×"),
                     )
             })
@@ -1985,7 +2640,65 @@ impl Workspace {
                     }))
                     .child("+"),
             )
-            .child(div().flex_1().h_full());
+            .child(div().flex_1().h_full())
+            .when(active_zoomed || active_broadcast, |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .mr(px(10.0))
+                        .mb(px(6.0))
+                        .when(active_zoomed, |row| {
+                            row.child(
+                                div()
+                                    .id("status-pill-zoomed")
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.badge_bg)
+                                    .border_1()
+                                    .border_color(theme.accent)
+                                    .text_size(px(10.0))
+                                    .text_color(theme.accent)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.toggle_pane_zoom(window, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("ZOOMED"),
+                            )
+                        })
+                        .when(active_broadcast, |row| {
+                            row.child(
+                                div()
+                                    .id("status-pill-broadcast")
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x4a2a0a))
+                                    .border_1()
+                                    .border_color(rgb(0xf0a040))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(0xffc069))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toggle_broadcast_input(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("BROADCAST ALL"),
+                            )
+                        }),
+                )
+            });
 
         #[cfg(target_os = "windows")]
         let titlebar = titlebar.child(self.render_windows_controls());
@@ -1999,6 +2712,7 @@ impl Workspace {
         node: &PaneNode<PaneEntry>,
         active_pane: Uuid,
         multi_pane: bool,
+        broadcast_active: bool,
         avail_w: f32,
         avail_h: f32,
         cx: &mut Context<Self>,
@@ -2006,7 +2720,9 @@ impl Workspace {
         match node {
             PaneNode::Leaf { id, value } => {
                 let is_active = *id == active_pane;
-                let border_color = if is_active {
+                let border_color = if broadcast_active {
+                    rgb(0xf0a040).into()
+                } else if is_active {
                     self.theme.accent
                 } else {
                     self.theme.chrome_border
@@ -2048,6 +2764,7 @@ impl Workspace {
                             first,
                             active_pane,
                             multi_pane,
+                            broadcast_active,
                             first_w,
                             avail_h,
                             cx,
@@ -2056,6 +2773,7 @@ impl Workspace {
                             second,
                             active_pane,
                             multi_pane,
+                            broadcast_active,
                             second_w,
                             avail_h,
                             cx,
@@ -2123,6 +2841,7 @@ impl Workspace {
                             first,
                             active_pane,
                             multi_pane,
+                            broadcast_active,
                             avail_w,
                             first_h,
                             cx,
@@ -2131,6 +2850,7 @@ impl Workspace {
                             second,
                             active_pane,
                             multi_pane,
+                            broadcast_active,
                             avail_w,
                             second_h,
                             cx,
@@ -2247,10 +2967,28 @@ impl Render for Workspace {
 
         let active_pane_tree = self.tabs.get(self.active_tab).and_then(|tab| {
             tab.root.as_ref().map(|root| {
+                if let Some(zoomed_id) = tab.zoomed_pane
+                    && let Some(entry) = root.find(zoomed_id)
+                {
+                    let border_color = if tab.broadcast_input {
+                        rgb(0xf0a040).into()
+                    } else {
+                        self.theme.accent
+                    };
+                    return div()
+                        .id(("pane-zoomed", zoomed_id.as_u128() as usize))
+                        .size_full()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(border_color)
+                        .child(entry.view.clone())
+                        .into_any_element();
+                }
                 self.render_pane_node(
                     root,
                     tab.active_pane,
                     tab.pane_count() > 1,
+                    tab.broadcast_input,
                     pane_avail_w,
                     pane_avail_h,
                     cx,
@@ -2276,9 +3014,15 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_split_right))
             .on_action(cx.listener(Self::on_split_down))
             .on_action(cx.listener(Self::on_split_right_ssh))
+            .on_action(cx.listener(Self::on_toggle_pane_zoom))
+            .on_action(cx.listener(Self::on_toggle_broadcast_input))
             .on_action(cx.listener(Self::on_focus_next_pane))
             .on_action(cx.listener(Self::on_focus_prev_pane))
             .on_action(cx.listener(Self::on_close_pane))
+            .on_action(cx.listener(Self::on_rename_tab))
+            .on_action(cx.listener(Self::on_move_tab_left))
+            .on_action(cx.listener(Self::on_move_tab_right))
+            .on_action(cx.listener(Self::on_export_scrollback))
             .on_action(cx.listener(Self::on_find))
             .on_action(cx.listener(Self::on_open_palette))
             .on_action(cx.listener(Self::on_open_settings))

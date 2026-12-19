@@ -15,7 +15,9 @@ Fjord is organized as a Cargo workspace:
 
 - **100% Native GPU Rendering**: Built with GPUI using Metal and CoreText on macOS (with native `NSWindow` dark/light appearance sync for crisp continuous-corner window bezels) and Direct3D 11 + DirectWrite on Windows — fast startup, low memory footprint, and pixel-snapped crisp typography.
 - **Modern Terminal Protocol Support**:
-  - **Tabs & Recursive Split Panes**: Mix local shells and SSH sessions in the same tab with draggable split handles, keyboard pane navigation, and immediate pane/tab close on interactive shell exit (`Ctrl+D` / `exit`).
+  - **Tabs & Recursive Split Panes**: Mix local shells and SSH sessions in the same tab with draggable split handles, **Pane Zoom** (`Cmd+Shift+Enter` / `Ctrl+Shift+Enter`), **Broadcast Input** to all panes in a tab (`Cmd+Shift+I` / `Ctrl+Shift+I`), **Multi-Window** (`Cmd+N` / `Ctrl+Shift+N`), inline tab renaming (double-click or `Cmd+Shift+R`), drag-and-drop tab reordering, host environment color tags, and immediate pane/tab close on interactive shell exit (`Ctrl+D` / `exit`).
+  - **Progress Bars, Bell Badges & Background Notifications**: Supports `OSC 9;4` tab progress bars (normal, error, indeterminate, paused), inactive-tab bell indicators, and native OS desktop notifications (`OSC 9` / `OSC 777`) when Fjord is in the background.
+  - **Scrollback Export**: Save full terminal scrollback transcripts to `.log`/`.txt` via `Cmd+Shift+E` / `Ctrl+Alt+E` or the right-click context menu.
   - **Mouse & Keyboard Protocols**: SGR (`DEC 1006`) and legacy X10 mouse reporting (hold `Shift` to bypass for local selection/context menu), plus extended `CSI u` keyboard reporting (`DISAMBIGUATE_ESC_CODES` / `REPORT_ALL_KEYS_AS_ESC`).
   - **Synchronized Output (`DEC 2026`)**: Eliminates tearing and partial frames in full-screen terminal applications, guarded by a 150 ms watchdog timer.
   - **Styled & Colored Underlines (`CSI 4:1..5 m`, `CSI 58 m`)**: Single, double, GPU-rendered curly undercurl, dotted, and dashed underlines with custom underline colors.
@@ -25,7 +27,7 @@ Fjord is organized as a Cargo workspace:
   - **GPU Inline Graphics (`APC G`)**: Bounded inline image protocol (`a=q/t/T/p/d`, chunked Base64, PNG/RGBA/RGB + zlib) rendered directly on the GPU with an LRU cache and automatic VRAM cleanup.
 - **High-Performance SSH & 1Password SSH Agent**:
   - Speaks directly to 1Password's SSH agent on macOS (`~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock`) and Windows (`\\.\pipe\openssh-ssh-agent`), triggering Touch ID / Windows Hello natively with no external bridge tools.
-  - Per-host SSH connection pooling/multiplexing (with 60 s idle TTL and automatic scrub on vault lock), Happy Eyeballs IPv6/IPv4 connection racing, cached per-host agent key prioritization, and pipelined PTY + shell open.
+  - Per-host SSH connection pooling/multiplexing (with 60 s idle TTL and automatic scrub on vault lock), Happy Eyeballs IPv6/IPv4 connection racing, cached per-host agent key prioritization, pipelined PTY + shell open, multi-hop **Jump Host / Bastion (`ProxyJump`)** tunneling in pure Rust (`direct-tcpip`), configurable **SSH Keepalive**, and one-key **Reconnect** (`R`) on connection failures.
 - **Connection Manager, Encrypted Vault & Conflict-Free Sync**:
   - Dedicated **Connection Manager** (`Cmd+O` / `Ctrl+Shift+O`) for saved hosts, groups, tags, search, Quick Connect with Save to Connection Manager, and one-click Connect / Split / SFTP actions, plus a keyboard-navigable sidebar (`Cmd+B` auto-focuses search with `Up`/`Down`/`Enter` host launching).
   - End-to-end encrypted file-per-object vault (`Argon2id` + `XChaCha20-Poly1305`) with atomic writes and live file watching so you can sync via Dropbox, iCloud Drive, OneDrive, Syncthing, or Git without conflicts. Optional unlock key storage uses macOS Keychain and Windows Credential Manager.
@@ -34,7 +36,7 @@ Fjord is organized as a Cargo workspace:
   - Persistent pipelined SFTP browser (scrollable directory view, downloads, multi-file upload & drag-and-drop, create folder, rename, confirmed delete).
   - Encrypted snippets, live loopback SSH port-forwarding tunnels, `~/.ssh/config` import, and right-click terminal context menu.
 - **First-Run Setup, Settings & Theme Engine**:
-  - Guided onboarding on first launch, Settings view (`Cmd+,` / `Ctrl+,`) with explicit Save, configurable scrollback history, optional native OS close/quit confirmation (`Confirm before quitting`), typography controls (font family, size, line height, weight, ligatures, live preview), 7 application themes (`Obsidian` default, `Standard`, `Compact`, `Paper`, `Relaxed`, `Minimal`, `Noctis`), 12 terminal color schemes (`Pitch Black` default, `Fjord Dark`, `Catppuccin Mocha/Latte`, `Gruvbox Dark`, `Nord`, `Tokyo Night`, `Dracula`, `One Dark`, `Solarized Dark`, `Noctis`, `Paper Light`), plus custom JSON color schemes in `<config_dir>/Fjord/themes/`.
+  - Guided onboarding on first launch, Settings view (`Cmd+,` / `Ctrl+,`) with explicit Save, **editable keyboard shortcuts** (Settings → Keybindings with live shortcut recording and one-click reset), configurable scrollback history and SSH keepalive, optional native OS close/quit confirmation (`Confirm before quitting`), typography controls (font family, size, line height, weight, ligatures, live preview), 7 application themes (`Obsidian` default, `Standard`, `Compact`, `Paper`, `Relaxed`, `Minimal`, `Noctis`), 12 terminal color schemes (`Pitch Black` default, `Fjord Dark`, `Catppuccin Mocha/Latte`, `Gruvbox Dark`, `Nord`, `Tokyo Night`, `Dracula`, `One Dark`, `Solarized Dark`, `Noctis`, `Paper Light`), plus custom JSON color schemes in `<config_dir>/Fjord/themes/`.
 - **CLI, `fjord://` URL Scheme & Local IPC Control**:
   - Automate tabs, splits, SSH/SFTP sessions, and window focus from shell scripts, launchers, or OS automation tools without spawning duplicate windows.
 
@@ -89,12 +91,17 @@ Supported `fjord://` URL forms:
 | Connection Manager | `Cmd+O` | `Ctrl+Shift+O` |
 | Settings | `Cmd+,` | `Ctrl+,` |
 | New Local Tab | `Cmd+T` | `Ctrl+Shift+T` |
+| New Window | `Cmd+N` | `Ctrl+Shift+N` |
 | Quick Connect SSH | `Cmd+Shift+S` | `Ctrl+Shift+S` |
 | Split Vertically (Right) | `Cmd+D` | `Ctrl+Shift+D` |
 | Split Horizontally (Down) | `Cmd+Shift+D` | `Ctrl+Shift+E` |
 | Split Right with SSH | `Cmd+Option+D` | `Ctrl+Alt+D` |
+| Zoom / Unzoom Active Pane | `Cmd+Shift+Enter` | `Ctrl+Shift+Enter` |
+| Toggle Broadcast Input (All Panes) | `Cmd+Shift+I` | `Ctrl+Shift+I` |
 | Next / Previous Pane | `Cmd+Option+Arrows`, `Cmd+]` / `Cmd+[` | `Ctrl+Alt+Arrows`, `Alt+]` / `Alt+[` |
 | Jump to Prev / Next Prompt (`OSC 133`) | `Cmd+Shift+Up` / `Cmd+Shift+Down` | `Ctrl+Shift+Up` / `Ctrl+Shift+Down` |
+| Rename Active Tab | `Cmd+Shift+R` (or double-click tab) | `Ctrl+Alt+R` (or double-click tab) |
+| Export Scrollback Log | `Cmd+Shift+E` | `Ctrl+Alt+E` |
 | Find in Terminal | `Cmd+F` | `Ctrl+Shift+F` |
 | Open Link in Browser | `Cmd+Click` | `Ctrl+Click` |
 | Clear Terminal | `Cmd+Shift+K` | — |
@@ -133,3 +140,15 @@ cargo build --release -p fjord-app
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+### Native Packaging (macOS `.app` & Windows)
+
+- **macOS (`dist/Fjord.app` with icon & `fjord://` URL registration):**
+  ```bash
+  ./scripts/bundle-macos.sh             # Build release dist/Fjord.app
+  ./scripts/bundle-macos.sh --install   # Install to /Applications/Fjord.app + ~/.local/bin/fjord
+  ```
+- **Windows (`dist/Fjord-Windows/fjord.exe` + per-user `fjord://` registration):**
+  ```powershell
+  .\scripts\package-windows.ps1 -RegisterUrlScheme
+  ```

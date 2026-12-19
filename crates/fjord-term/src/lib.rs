@@ -66,6 +66,7 @@ pub use input::{
     is_mouse_reporting_mode,
 };
 pub use palette::{RgbColor, TerminalPalette};
+pub use protocol::{ProgressState, TerminalNotification};
 
 /// Events forwarded from the terminal engine to the UI layer.
 #[derive(Debug, Clone)]
@@ -75,6 +76,8 @@ pub enum TerminalEvent {
     ResetTitle,
     ClipboardStore(String),
     Bell,
+    Progress(ProgressState),
+    Notification(TerminalNotification),
     Exit(SessionExit),
 }
 
@@ -446,6 +449,12 @@ impl Terminal {
             }
             if let Some(cwd) = scan.cwd {
                 *reader_cwd.lock() = Some(cwd);
+            }
+            if let Some(progress) = scan.progress {
+                (reader_on_event)(TerminalEvent::Progress(progress));
+            }
+            for note in scan.notifications {
+                (reader_on_event)(TerminalEvent::Notification(note));
             }
 
             let (scrolled_lines, cursor_line, cursor_col, min_history_line, screen_cols) = {
@@ -819,6 +828,45 @@ impl Terminal {
         self.term.lock().scroll_display(Scroll::Bottom);
         self.bump_generation();
         (self.on_event)(TerminalEvent::Wakeup);
+    }
+
+    /// Export the entire scrollback history plus visible screen as plain UTF-8 text.
+    pub fn export_scrollback_text(&self) -> String {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let history = grid.history_size() as i32;
+        let screen_lines = grid.screen_lines() as i32;
+        let cols = grid.columns();
+
+        let mut lines: Vec<String> = Vec::with_capacity((history + screen_lines).max(0) as usize);
+        let mut row_buf = String::with_capacity(cols);
+
+        for line_idx in -history..screen_lines {
+            row_buf.clear();
+            let row = &grid[Line(line_idx)];
+            for col in 0..cols {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                row_buf.push(cell.c);
+                if let Some(zerowidth) = cell.zerowidth() {
+                    for &zw in zerowidth {
+                        row_buf.push(zw);
+                    }
+                }
+            }
+            lines.push(row_buf.trim_end().to_string());
+        }
+
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        let mut out = lines.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out
     }
 
     /// Latest local working directory reported by the shell via `OSC 7`, if it exists locally.

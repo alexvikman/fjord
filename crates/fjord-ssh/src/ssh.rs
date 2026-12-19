@@ -42,6 +42,7 @@ const MAX_HAPPY_EYEBALLS_ADDRS: usize = 8;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 const MAX_POOLED_HOSTS: usize = 32;
 const MAX_CACHED_KEY_HINTS: usize = 256;
+const MAX_JUMP_HOPS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PoolKey {
@@ -49,6 +50,7 @@ pub(crate) struct PoolKey {
     port: u16,
     username: String,
     host_key_policy: HostKeyPolicy,
+    jump_chain: Option<String>,
 }
 
 struct PooledEntry {
@@ -81,6 +83,7 @@ fn pool_key_for(config: &SshConfig) -> Option<PoolKey> {
             port: config.port,
             username: config.username.clone(),
             host_key_policy: config.host_key_policy,
+            jump_chain: config.jump_chain_key(),
         }),
         SshAuth::Password(_) => None,
     }
@@ -244,6 +247,10 @@ pub struct SshConfig {
     pub host_key_policy: HostKeyPolicy,
     pub term: String,
     pub size: SessionSize,
+    /// SSH keepalive interval in seconds (`0` disables keepalives).
+    pub keepalive_interval_secs: u16,
+    /// Optional bastion / jump host (`ProxyJump`) to tunnel this SSH connection through.
+    pub jump_host: Option<Box<SshConfig>>,
 }
 
 /// Strip control characters (including ANSI/OSC escapes) and Unicode Bidi overrides
@@ -309,14 +316,48 @@ pub fn validate_ssh_username(username: &str) -> Result<(), String> {
 }
 
 impl SshConfig {
-    /// Validate host, port, and username fields before initiating any network connection.
+    /// Validate host, port, username, and any configured jump-host chain before connecting.
     pub fn validate(&self) -> Result<(), String> {
-        validate_ssh_host(&self.host)?;
-        validate_ssh_username(&self.username)?;
-        if self.port == 0 {
-            return Err("Port must be between 1 and 65535".to_string());
+        let mut cursor = Some(self);
+        let mut hops = 0usize;
+        while let Some(cfg) = cursor {
+            if hops > MAX_JUMP_HOPS {
+                return Err(format!(
+                    "SSH jump host chain exceeds maximum depth of {MAX_JUMP_HOPS} hops"
+                ));
+            }
+            validate_ssh_host(&cfg.host)?;
+            validate_ssh_username(&cfg.username)?;
+            if cfg.port == 0 {
+                return Err("Port must be between 1 and 65535".to_string());
+            }
+            cursor = cfg.jump_host.as_deref();
+            hops += 1;
         }
         Ok(())
+    }
+
+    fn jump_chain_key(&self) -> Option<String> {
+        let mut jump = self.jump_host.as_deref()?;
+        let mut parts = Vec::new();
+        let mut hops = 0usize;
+        loop {
+            parts.push(format!(
+                "{}@{}:{}",
+                jump.username,
+                jump.host.to_ascii_lowercase(),
+                jump.port
+            ));
+            hops += 1;
+            if hops >= MAX_JUMP_HOPS {
+                break;
+            }
+            match jump.jump_host.as_deref() {
+                Some(next) => jump = next,
+                None => break,
+            }
+        }
+        Some(parts.join(","))
     }
 
     /// Return a copy of this configuration with any plaintext password stripped (retaining agent auth).
@@ -329,6 +370,11 @@ impl SshConfig {
             host_key_policy: self.host_key_policy,
             term: self.term.clone(),
             size: self.size,
+            keepalive_interval_secs: self.keepalive_interval_secs,
+            jump_host: self
+                .jump_host
+                .as_deref()
+                .map(|j| Box::new(j.without_password())),
         }
     }
 
@@ -360,6 +406,8 @@ impl SshConfig {
             host_key_policy: HostKeyPolicy::TrustOnFirstUse,
             term: "xterm-256color".to_string(),
             size: SessionSize::default(),
+            keepalive_interval_secs: 30,
+            jump_host: None,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -499,6 +547,8 @@ pub(crate) struct FjordClientHandler {
     pub(crate) port: u16,
     pub(crate) policy: HostKeyPolicy,
     pub(crate) status_tx: mpsc::UnboundedSender<String>,
+    /// Keeps any underlying bastion/jump SSH session alive for the lifetime of this session.
+    pub(crate) _jump_session: Option<Box<Handle<FjordClientHandler>>>,
 }
 
 #[derive(Debug)]
@@ -629,10 +679,15 @@ impl Handler for FjordClientHandler {
     }
 }
 
-fn build_client_config() -> Arc<client::Config> {
+fn build_client_config(keepalive_interval_secs: u16) -> Arc<client::Config> {
+    let keepalive_interval = if keepalive_interval_secs > 0 {
+        Some(Duration::from_secs(keepalive_interval_secs as u64))
+    } else {
+        None
+    };
     let mut client_cfg = client::Config {
         inactivity_timeout: Some(Duration::from_secs(60 * 60)),
-        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_interval,
         keepalive_max: 3,
         nodelay: true,
         channel_buffer_size: 256,
@@ -743,44 +798,125 @@ where
     F: FnMut(&[u8]),
 {
     config.validate()?;
-    let (status_tx, mut status_rx) = mpsc::unbounded_channel::<String>();
-    let client_cfg = build_client_config();
-    let handler = FjordClientHandler {
-        host: config.host.clone(),
-        port: config.port,
-        policy: config.host_key_policy,
-        status_tx,
-    };
 
-    let connect_result = tokio::time::timeout(SSH_CONNECT_TIMEOUT, async {
-        let tcp = connect_tcp_happy_eyeballs(&config.host, config.port).await?;
-        client::connect_stream(client_cfg, tcp, handler)
-            .await
-            .map_err(|err| err.to_string())
-    })
-    .await;
+    // Collect the hop chain from outermost bastion to final target (max MAX_JUMP_HOPS + 1).
+    let mut chain: Vec<&SshConfig> = Vec::with_capacity(2);
+    let mut cursor = Some(config);
+    while let Some(hop) = cursor {
+        chain.push(hop);
+        cursor = hop.jump_host.as_deref();
+    }
+    chain.reverse();
 
-    while let Ok(msg) = status_rx.try_recv() {
-        emit_line(on_output, &msg);
+    let mut current_session: Option<Handle<FjordClientHandler>> = None;
+    let mut all_used_agent = true;
+
+    for (idx, hop) in chain.iter().enumerate() {
+        let is_jump = idx + 1 < chain.len();
+        if is_jump {
+            let hop_label = sanitize_terminal_text(&hop.display_target());
+            emit_line(
+                on_output,
+                &format!("\x1b[36m[Fjord]\x1b[0m Tunneling via jump host \x1b[1m{hop_label}\x1b[0m...\r\n"),
+            );
+        }
+
+        let (status_tx, mut status_rx) = mpsc::unbounded_channel::<String>();
+        let client_cfg = build_client_config(hop.keepalive_interval_secs);
+
+        let connect_result = match current_session.take() {
+            None => {
+                let handler = FjordClientHandler {
+                    host: hop.host.clone(),
+                    port: hop.port,
+                    policy: hop.host_key_policy,
+                    status_tx,
+                    _jump_session: None,
+                };
+                tokio::time::timeout(SSH_CONNECT_TIMEOUT, async {
+                    let tcp = connect_tcp_happy_eyeballs(&hop.host, hop.port).await?;
+                    client::connect_stream(client_cfg, tcp, handler)
+                        .await
+                        .map_err(|err| err.to_string())
+                })
+                .await
+            }
+            Some(prev_session) => {
+                let direct_ch = tokio::time::timeout(
+                    SSH_CONNECT_TIMEOUT,
+                    prev_session.channel_open_direct_tcpip(
+                        hop.host.clone(),
+                        hop.port as u32,
+                        "127.0.0.1".to_string(),
+                        0,
+                    ),
+                )
+                .await;
+                match direct_ch {
+                    Ok(Ok(channel)) => {
+                        let handler = FjordClientHandler {
+                            host: hop.host.clone(),
+                            port: hop.port,
+                            policy: hop.host_key_policy,
+                            status_tx,
+                            _jump_session: Some(Box::new(prev_session)),
+                        };
+                        let stream = channel.into_stream();
+                        tokio::time::timeout(SSH_CONNECT_TIMEOUT, async {
+                            client::connect_stream(client_cfg, stream, handler)
+                                .await
+                                .map_err(|err| err.to_string())
+                        })
+                        .await
+                    }
+                    Ok(Err(err)) => {
+                        let _ = prev_session
+                            .disconnect(Disconnect::ByApplication, "", "en")
+                            .await;
+                        return Err(format!(
+                            "Jump host direct-tcpip forward to {}:{} failed: {err}",
+                            hop.host, hop.port
+                        ));
+                    }
+                    Err(_) => {
+                        let _ = prev_session
+                            .disconnect(Disconnect::ByApplication, "", "en")
+                            .await;
+                        return Err(format!(
+                            "Jump host forward to {}:{} timed out after 15 seconds.",
+                            hop.host, hop.port
+                        ));
+                    }
+                }
+            }
+        };
+
+        while let Ok(msg) = status_rx.try_recv() {
+            emit_line(on_output, &msg);
+        }
+
+        let mut session = match connect_result {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(err)) => return Err(format!("Connection failed: {err}")),
+            Err(_) => return Err("Connection timed out after 15 seconds.".to_string()),
+        };
+
+        let used_agent = match authenticate(&mut session, hop, on_output).await {
+            Ok(used_agent) => used_agent,
+            Err(err) => {
+                let _ = session
+                    .disconnect(Disconnect::ByApplication, "", "en")
+                    .await;
+                return Err(format!("Authentication failed: {err}"));
+            }
+        };
+        all_used_agent &= used_agent;
+        current_session = Some(session);
     }
 
-    let mut session = match connect_result {
-        Ok(Ok(handle)) => handle,
-        Ok(Err(err)) => return Err(format!("Connection failed: {err}")),
-        Err(_) => return Err("Connection timed out after 15 seconds.".to_string()),
-    };
-
-    let used_agent = match authenticate(&mut session, config, on_output).await {
-        Ok(used_agent) => used_agent,
-        Err(err) => {
-            let _ = session
-                .disconnect(Disconnect::ByApplication, "", "en")
-                .await;
-            return Err(format!("Authentication failed: {err}"));
-        }
-    };
-
-    Ok((session, used_agent))
+    let final_session =
+        current_session.ok_or_else(|| "Empty SSH connection chain".to_string())?;
+    Ok((final_session, all_used_agent))
 }
 
 /// Acquire a shared (multiplexed) SSH transport handle when eligible, or open a fresh one.
@@ -1413,5 +1549,25 @@ mod tests {
         );
         clear_pooled_sessions();
         assert!(lookup_key_hint("prod.example.com", 22, "deploy").is_none());
+    }
+
+    #[test]
+    fn validates_jump_host_chains_and_separates_pool_keys() {
+        let bastion = SshConfig::parse_target("ops@bastion.example.com:2222").unwrap();
+        let direct = SshConfig::parse_target("app@internal.example.com").unwrap();
+        let mut proxied = direct.clone();
+        proxied.jump_host = Some(Box::new(bastion));
+
+        assert!(proxied.validate().is_ok());
+        assert_ne!(pool_key_for(&direct), pool_key_for(&proxied));
+
+        // Build a chain exceeding MAX_JUMP_HOPS and ensure validate() rejects it.
+        let mut deep = SshConfig::parse_target("u@h0.example.com").unwrap();
+        for i in 1..=(MAX_JUMP_HOPS + 1) {
+            let mut outer = SshConfig::parse_target(&format!("u@h{i}.example.com")).unwrap();
+            outer.jump_host = Some(Box::new(deep));
+            deep = outer;
+        }
+        assert!(deep.validate().is_err());
     }
 }

@@ -12,14 +12,18 @@ use crate::theme::Theme;
 #[derive(Debug, Clone)]
 pub enum PaletteCommand {
     NewLocalTab,
+    NewWindow,
     OpenConnectionManager,
     QuickConnectSsh,
     SplitRight,
     SplitDown,
     SplitRightSsh,
+    TogglePaneZoom,
+    ToggleBroadcastInput,
     FocusNextPane,
     FocusPrevPane,
     ClosePane,
+    RenameTab,
     OpenSettings,
     OpenSftp,
     OpenSnippetsAndForwards,
@@ -27,10 +31,11 @@ pub enum PaletteCommand {
     ToggleSidebar,
     FindInTerminal,
     ClearTerminal,
+    ExportScrollback,
     ZoomIn,
     ZoomOut,
     ZoomReset,
-    ConnectHost(HostProfile),
+    ConnectHost(Box<HostProfile>),
     RunSnippet(Snippet),
 }
 
@@ -113,7 +118,7 @@ impl CommandPalette {
                     "HOST",
                     host.name.clone(),
                     host.display_target(),
-                    PaletteCommand::ConnectHost(host.clone()),
+                    PaletteCommand::ConnectHost(Box::new(host.clone())),
                 ));
             }
             for snippet in &snap.snippets {
@@ -151,6 +156,18 @@ impl CommandPalette {
             PaletteCommand::NewLocalTab,
         ));
         entries.push(PaletteEntry::new(
+            "WINDOW",
+            "New Window",
+            "Open an independent Fjord window (Cmd+N)",
+            PaletteCommand::NewWindow,
+        ));
+        entries.push(PaletteEntry::new(
+            "TAB",
+            "Rename Active Tab",
+            "Set a custom label for the current tab (or double-click tab)",
+            PaletteCommand::RenameTab,
+        ));
+        entries.push(PaletteEntry::new(
             "PANE",
             "Split Pane Right (Vertical)",
             "Open a local shell side-by-side in the current tab",
@@ -167,6 +184,18 @@ impl CommandPalette {
             "Split Pane Right with SSH…",
             "Connect to an SSH server in a side-by-side split pane",
             PaletteCommand::SplitRightSsh,
+        ));
+        entries.push(PaletteEntry::new(
+            "PANE",
+            "Zoom / Unzoom Active Pane",
+            "Temporarily expand the focused split pane to full tab size",
+            PaletteCommand::TogglePaneZoom,
+        ));
+        entries.push(PaletteEntry::new(
+            "PANE",
+            "Toggle Broadcast Input",
+            "Send typing and paste simultaneously to all panes in this tab",
+            PaletteCommand::ToggleBroadcastInput,
         ));
         entries.push(PaletteEntry::new(
             "PANE",
@@ -223,6 +252,12 @@ impl CommandPalette {
             "Clear Terminal",
             "Redraw the active terminal prompt",
             PaletteCommand::ClearTerminal,
+        ));
+        entries.push(PaletteEntry::new(
+            "SHELL",
+            "Export Scrollback Log…",
+            "Save the active terminal history to a text file",
+            PaletteCommand::ExportScrollback,
         ));
         entries.push(PaletteEntry::new(
             "VIEW",

@@ -12,7 +12,7 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::sidebar::VaultSidebar;
-use crate::theme::Theme;
+use crate::theme::{HOST_COLOR_PRESETS, Theme, host_color_hex};
 
 /// Events emitted by `ConnectionManagerModal` up to `Workspace`.
 #[derive(Debug, Clone)]
@@ -81,6 +81,8 @@ pub struct ConnectionManagerModal {
     edit_port: String,
     edit_username: String,
     edit_group_id: Option<Uuid>,
+    edit_color: Option<String>,
+    edit_jump_host_id: Option<Uuid>,
     edit_tags: String,
     edit_notes: String,
 
@@ -140,6 +142,8 @@ impl ConnectionManagerModal {
             edit_port: "22".to_string(),
             edit_username: String::new(),
             edit_group_id: None,
+            edit_color: None,
+            edit_jump_host_id: None,
             edit_tags: String::new(),
             edit_notes: String::new(),
             status: None,
@@ -201,6 +205,8 @@ impl ConnectionManagerModal {
             GroupFilter::Group(gid) => Some(gid),
             _ => None,
         };
+        self.edit_color = None;
+        self.edit_jump_host_id = None;
         self.edit_tags.clear();
         self.edit_notes.clear();
         self.error = None;
@@ -219,6 +225,8 @@ impl ConnectionManagerModal {
         self.edit_port = host.port.to_string();
         self.edit_username = host.username.clone().unwrap_or_default();
         self.edit_group_id = host.group_id;
+        self.edit_color = host.color.clone();
+        self.edit_jump_host_id = host.jump_host_id;
         self.edit_tags = host.tags.join(", ");
         self.edit_notes = host.notes.clone();
         self.error = None;
@@ -283,14 +291,18 @@ impl ConnectionManagerModal {
             ManagerView::List => None,
         };
 
+        let profile_id = editing_id.unwrap_or_else(Uuid::new_v4);
+        let jump_host_id = self.edit_jump_host_id.filter(|&jid| jid != profile_id);
         let profile = HostProfile {
-            id: editing_id.unwrap_or_else(Uuid::new_v4),
+            id: profile_id,
             name: name.clone(),
             hostname,
             port,
             username,
             group_id: self.edit_group_id,
             tags,
+            color: self.edit_color.clone(),
+            jump_host_id,
             notes,
             updated_at: 0,
             deleted: false,
@@ -841,12 +853,30 @@ impl ConnectionManagerModal {
 
     fn render_editor(&self, groups: &[HostGroup], cx: &mut Context<Self>) -> AnyElement {
         let theme = &self.theme;
-        let is_editing = matches!(
-            self.view,
-            ManagerView::Editor {
-                editing_id: Some(_)
-            }
-        );
+        let editing_id = match self.view {
+            ManagerView::Editor { editing_id } => editing_id,
+            ManagerView::List => None,
+        };
+        let is_editing = editing_id.is_some();
+
+        let all_hosts = self.sidebar.read(cx).snapshot().hosts.clone();
+        let jump_candidates: Vec<(Option<Uuid>, String)> = std::iter::once((
+            None,
+            "Direct (No Jump Host)".to_string(),
+        ))
+        .chain(
+            all_hosts
+                .iter()
+                .filter(|h| Some(h.id) != editing_id)
+                .map(|h| (Some(h.id), format!("{} ({})", h.name, h.display_target()))),
+        )
+        .collect();
+        let selected_jump_label = jump_candidates
+            .iter()
+            .find(|(id, _)| *id == self.edit_jump_host_id)
+            .map(|(_, lbl)| lbl.clone())
+            .unwrap_or_else(|| "Direct (No Jump Host)".to_string());
+        let jump_ids: Vec<Option<Uuid>> = jump_candidates.iter().map(|(id, _)| *id).collect();
 
         let selected_group_name = self
             .edit_group_id
@@ -1009,6 +1039,142 @@ impl ConnectionManagerModal {
                                                     .child("▾"),
                                             ),
                                     ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_secondary)
+                                            .child("Jump Host / Bastion (click to cycle)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("conn-edit-jump-cycle")
+                                            .h(px(32.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.modal_input_bg())
+                                            .border_1()
+                                            .border_color(theme.modal_border())
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .cursor_pointer()
+                                            .hover(|h| h.border_color(theme.accent))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.active_field = ActiveField::None;
+                                                    let cur = jump_ids
+                                                        .iter()
+                                                        .position(|j| *j == this.edit_jump_host_id)
+                                                        .unwrap_or(0);
+                                                    let next = (cur + 1) % jump_ids.len();
+                                                    this.edit_jump_host_id = jump_ids[next];
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_primary)
+                                                    .child(selected_jump_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child("▾"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_secondary)
+                                            .child("Color Tag"),
+                                    )
+                                    .child({
+                                        let mut row = div()
+                                            .h(px(32.0))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0));
+                                        let none_active = self.edit_color.is_none();
+                                        row = row.child(
+                                            div()
+                                                .id("conn-color-none")
+                                                .px(px(7.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.modal_input_bg())
+                                                .border_1()
+                                                .border_color(if none_active {
+                                                    theme.accent
+                                                } else {
+                                                    theme.modal_border()
+                                                })
+                                                .text_size(px(10.5))
+                                                .text_color(theme.text_secondary)
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.edit_color = None;
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("None"),
+                                        );
+                                        for &(id, _lbl, hex) in HOST_COLOR_PRESETS {
+                                            let active = self.edit_color.as_deref() == Some(id);
+                                            row = row.child(
+                                                div()
+                                                    .id(SharedString::from(format!("conn-color-{id}")))
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded_full()
+                                                    .bg(rgb(hex))
+                                                    .border_2()
+                                                    .border_color(if active {
+                                                        theme.text_primary
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.edit_color = Some(id.to_string());
+                                                            cx.notify();
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    ),
+                                            );
+                                        }
+                                        row
+                                    }),
                             ),
                     )
                     .child(self.render_input_field(
@@ -1653,7 +1819,9 @@ impl Render for ConnectionManagerModal {
                                                         .w(px(7.0))
                                                         .h(px(7.0))
                                                         .rounded(px(4.0))
-                                                        .bg(theme.accent),
+                                                        .bg(host_color_hex(host.color.as_deref())
+                                                            .map(|hex| rgb(hex).into())
+                                                            .unwrap_or(theme.accent)),
                                                 )
                                                 .child(
                                                     div()
@@ -1662,6 +1830,18 @@ impl Render for ConnectionManagerModal {
                                                         .whitespace_nowrap()
                                                         .child(host.name.clone()),
                                                 )
+                                                .when(host.jump_host_id.is_some(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(theme.badge_bg)
+                                                            .text_size(px(10.0))
+                                                            .text_color(theme.accent)
+                                                            .child("Jump"),
+                                                    )
+                                                })
                                                 .when_some(group_badge, |el, gname| {
                                                     el.child(
                                                         div()

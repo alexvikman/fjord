@@ -34,6 +34,28 @@ enum ScanState {
     ApcEsc,
 }
 
+/// Progress bar state reported via `OSC 9;4;<state>[;<progress>]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProgressState {
+    #[default]
+    None,
+    /// Determinate progress (`0..=100`).
+    Normal(u8),
+    /// Error progress (`0..=100`).
+    Error(u8),
+    /// Indeterminate / pulsing progress bar.
+    Indeterminate,
+    /// Paused progress (`0..=100`).
+    Paused(u8),
+}
+
+/// Desktop notification reported via `OSC 9;<message>` or `OSC 777;notify;<title>;<body>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalNotification {
+    pub title: Option<String>,
+    pub body: String,
+}
+
 /// Semantic shell integration event parsed from `OSC 133`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PromptMarkEvent {
@@ -61,6 +83,10 @@ pub(crate) struct ScanOutcome {
     pub prompt_events: Vec<PromptMarkEvent>,
     /// Complete `APC G` inline graphics command payloads (`ESC _ G <payload> ESC \`).
     pub graphics_commands: Vec<Vec<u8>>,
+    /// Updated tab progress state from `OSC 9;4`.
+    pub progress: Option<ProgressState>,
+    /// Desktop notifications emitted via `OSC 9` / `OSC 777`.
+    pub notifications: Vec<TerminalNotification>,
 }
 
 /// Format a DEC 2031 / CSI ? 997 n color scheme notification (`1` = dark, `2` = light).
@@ -311,6 +337,24 @@ impl ProtocolInterceptor {
                     outcome.cwd = Some(path);
                 }
             }
+            // OSC 9: Progress bar (`9;4;<state>[;<pct>]`) or desktop notification (`9;<message>`)
+            "9" => {
+                if let Some(rest) = body.strip_prefix("4;") {
+                    if let Some(state) = parse_osc9_progress(rest) {
+                        outcome.progress = Some(state);
+                    }
+                } else if body == "4" {
+                    outcome.progress = Some(ProgressState::None);
+                } else {
+                    let clean = sanitize_notification_text(body, 256);
+                    if !clean.is_empty() && outcome.notifications.len() < 4 {
+                        outcome.notifications.push(TerminalNotification {
+                            title: None,
+                            body: clean,
+                        });
+                    }
+                }
+            }
             // OSC 133: Semantic prompt / command marks
             "133" => {
                 let kind = body.split(';').next().unwrap_or("");
@@ -321,9 +365,59 @@ impl ProtocolInterceptor {
                     _ => {}
                 }
             }
+            // OSC 777: Desktop notification (`777;notify;<title>;<body>`)
+            "777" => {
+                if let Some(rest) = body.strip_prefix("notify;") {
+                    let (raw_title, raw_body) = rest.split_once(';').unwrap_or(("", rest));
+                    let title = sanitize_notification_text(raw_title, 128);
+                    let msg = sanitize_notification_text(raw_body, 256);
+                    if (!msg.is_empty() || !title.is_empty()) && outcome.notifications.len() < 4 {
+                        outcome.notifications.push(TerminalNotification {
+                            title: (!title.is_empty()).then_some(title),
+                            body: if msg.is_empty() {
+                                "Notification".to_string()
+                            } else {
+                                msg
+                            },
+                        });
+                    }
+                }
+            }
             _ => {}
         }
     }
+}
+
+fn parse_osc9_progress(spec: &str) -> Option<ProgressState> {
+    let mut parts = spec.split(';');
+    let state = parts.next()?.trim();
+    let pct = parts
+        .next()
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .map(|v| v.min(100) as u8);
+    match state {
+        "0" => Some(ProgressState::None),
+        "1" => Some(ProgressState::Normal(pct.unwrap_or(0))),
+        "2" => Some(ProgressState::Error(pct.unwrap_or(100))),
+        "3" => Some(ProgressState::Indeterminate),
+        "4" => Some(ProgressState::Paused(pct.unwrap_or(0))),
+        _ => None,
+    }
+}
+
+fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
+                )
+        })
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// Parse an `OSC 7` `file://host/path` URI safely into a `PathBuf`.
@@ -466,5 +560,37 @@ mod tests {
         // Reject NUL-injected or non-file OSC 7 paths.
         assert!(parse_osc7_cwd("http://example.com/tmp").is_none());
         assert!(parse_osc7_cwd("file://host/tmp%00evil").is_none());
+    }
+
+    #[test]
+    fn parses_osc9_progress_and_notifications() {
+        let (mut interceptor, _) = make_interceptor(true);
+
+        let r1 = interceptor.scan(b"\x1b]9;4;1;42\x07");
+        assert_eq!(r1.progress, Some(ProgressState::Normal(42)));
+
+        let r2 = interceptor.scan(b"\x1b]9;4;2;90\x1b\\");
+        assert_eq!(r2.progress, Some(ProgressState::Error(90)));
+
+        let r3 = interceptor.scan(b"\x1b]9;4;3\x07");
+        assert_eq!(r3.progress, Some(ProgressState::Indeterminate));
+
+        let r4 = interceptor.scan(b"\x1b]9;4;0\x07");
+        assert_eq!(r4.progress, Some(ProgressState::None));
+
+        let r5 = interceptor.scan(b"\x1b]9;Build finished\x07\x1b]777;notify;Cargo;All tests passed\x1b\\");
+        assert_eq!(
+            r5.notifications,
+            vec![
+                TerminalNotification {
+                    title: None,
+                    body: "Build finished".to_string(),
+                },
+                TerminalNotification {
+                    title: Some("Cargo".to_string()),
+                    body: "All tests passed".to_string(),
+                },
+            ]
+        );
     }
 }

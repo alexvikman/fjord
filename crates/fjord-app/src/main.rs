@@ -17,6 +17,7 @@ mod theme;
 mod tools_modal;
 mod workspace;
 
+use fjord_vault::LocalAppConfig;
 use gpui::{
     App, Bounds, Menu, MenuItem, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, point,
     prelude::*, px, size,
@@ -24,12 +25,13 @@ use gpui::{
 use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
-    ClearTerminal, ClosePane, CloseTab, Copy, Find, FocusNextPane, FocusPrevPane, ImportSshConfig,
-    NewTab, NextTab, OpenCommandPalette, OpenConnectionManager, OpenSettings, OpenSftp, OpenTools,
-    Paste, PrevTab, QuickConnect, Quit, SplitDown, SplitRight, SplitRightSsh, ToggleSidebar,
-    ZoomIn, ZoomOut, ZoomReset,
+    ClearTerminal, ClosePane, CloseTab, Copy, ExportScrollback, Find, FocusNextPane, FocusPrevPane,
+    ImportSshConfig, MoveTabLeft, MoveTabRight, NewTab, NewWindow, NextTab, OpenCommandPalette,
+    OpenConnectionManager, OpenSettings, OpenSftp, OpenTools, Paste, PrevTab, QuickConnect, Quit,
+    RenameTab, SplitDown, SplitRight, SplitRightSsh, ToggleBroadcastInput, TogglePaneZoom,
+    ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
-use crate::ipc::{CliAction, IpcCommand};
+use crate::ipc::{CliAction, IpcCommand, IpcServerHandle};
 use crate::workspace::Workspace;
 
 fn main() {
@@ -88,38 +90,51 @@ fn main() {
     });
 
     app.run(move |cx: &mut App| {
-        actions::bind_keys(cx);
+        let startup_config = LocalAppConfig::load();
+        actions::bind_keys_with_overrides(cx, &startup_config.keybindings);
         cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &NewWindow, cx| {
+            let (_tx, rx) = async_channel::bounded::<IpcCommand>(1);
+            open_fjord_window(cx, None, rx, None);
+        });
         configure_menus(cx);
 
-        let initial_size = size(px(1120.0), px(720.0));
-        let bounds = Bounds::centered(None, initial_size, cx);
-
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(480.0), px(300.0))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Fjord".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(13.0), px(12.0))),
-            }),
-            focus: true,
-            show: true,
-            ..Default::default()
-        };
-
-        let mut initial_cmd = initial_command;
-        let mut server_slot = ipc_server;
-        let rx = ipc_rx;
-        cx.open_window(options, move |window, cx| {
-            let cmd = initial_cmd.take();
-            let server = server_slot.take();
-            cx.new(|cx| Workspace::new(window, cmd, rx, server, cx))
-        })
-        .detach_and_log_err(cx);
-
+        open_fjord_window(cx, initial_command, ipc_rx, ipc_server);
         cx.activate(true);
     });
+}
+
+/// Open a new Fjord desktop window with its own independent `Workspace`.
+pub fn open_fjord_window(
+    cx: &mut App,
+    initial_command: Option<IpcCommand>,
+    ipc_rx: async_channel::Receiver<IpcCommand>,
+    ipc_server: Option<IpcServerHandle>,
+) {
+    let initial_size = size(px(1120.0), px(720.0));
+    let bounds = Bounds::centered(None, initial_size, cx);
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(480.0), px(300.0))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Fjord".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(13.0), px(12.0))),
+        }),
+        focus: true,
+        show: true,
+        ..Default::default()
+    };
+
+    let mut initial_cmd = initial_command;
+    let mut server_slot = ipc_server;
+    cx.open_window(options, move |window, cx| {
+        let cmd = initial_cmd.take();
+        let server = server_slot.take();
+        cx.new(|cx| Workspace::new(window, cmd, ipc_rx, server, cx))
+    })
+    .detach_and_log_err(cx);
 }
 
 fn configure_menus(cx: &mut App) {
@@ -137,6 +152,7 @@ fn configure_menus(cx: &mut App) {
             name: "Shell".into(),
             items: vec![
                 MenuItem::action("New Local Tab", NewTab),
+                MenuItem::action("New Window", NewWindow),
                 MenuItem::action("Connection Manager…", OpenConnectionManager),
                 MenuItem::action("Quick Connect SSH…", QuickConnect),
                 MenuItem::action("Command Palette…", OpenCommandPalette),
@@ -144,6 +160,8 @@ fn configure_menus(cx: &mut App) {
                 MenuItem::action("Split Vertically (Right)", SplitRight),
                 MenuItem::action("Split Horizontally (Down)", SplitDown),
                 MenuItem::action("Split Right with SSH…", SplitRightSsh),
+                MenuItem::action("Zoom / Unzoom Active Pane", TogglePaneZoom),
+                MenuItem::action("Toggle Broadcast Input", ToggleBroadcastInput),
                 MenuItem::action("Next Pane", FocusNextPane),
                 MenuItem::action("Previous Pane", FocusPrevPane),
                 MenuItem::action("Close Pane", ClosePane),
@@ -151,7 +169,11 @@ fn configure_menus(cx: &mut App) {
                 MenuItem::action("SFTP File Browser…", OpenSftp),
                 MenuItem::action("Snippets & Port Forwards…", OpenTools),
                 MenuItem::action("Import ~/.ssh/config", ImportSshConfig),
+                MenuItem::action("Export Scrollback Log…", ExportScrollback),
                 MenuItem::separator(),
+                MenuItem::action("Rename Active Tab…", RenameTab),
+                MenuItem::action("Move Tab Left", MoveTabLeft),
+                MenuItem::action("Move Tab Right", MoveTabRight),
                 MenuItem::action("Close Tab", CloseTab),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PrevTab),
