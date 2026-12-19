@@ -7,7 +7,7 @@ use fjord_ssh::ssh::{SshConfig, sanitize_terminal_text};
 use fjord_ssh::{SessionExit, SessionSize};
 use fjord_term::{
     CellSide, KeyModifiers, RenderCell, RenderSnapshot, SearchMatch, TermCursorShape,
-    TermSelectionType, Terminal, TerminalEvent, encode_key,
+    TermSelectionType, Terminal, TerminalEvent, UrlMatch, encode_key,
 };
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges, Element,
@@ -114,6 +114,7 @@ pub struct TerminalView {
     view_origin: Point<Pixels>,
     context_menu: Option<Point<Pixels>>,
     is_selecting: bool,
+    hovered_url: Option<UrlMatch>,
     scroll_pixel_remainder: f32,
     display_offset: usize,
     search_open: bool,
@@ -307,6 +308,7 @@ impl TerminalView {
             view_origin: point(px(0.0), px(0.0)),
             context_menu: None,
             is_selecting: false,
+            hovered_url: None,
             scroll_pixel_remainder: 0.0,
             display_offset: 0,
             search_open: false,
@@ -838,6 +840,16 @@ impl TerminalView {
         }
 
         let (col, row, side) = self.pixel_to_cell(event.position);
+        let link_mod = (cfg!(target_os = "macos") && event.modifiers.platform)
+            || (!cfg!(target_os = "macos") && event.modifiers.control);
+        if link_mod && let Some(url_match) = self.terminal.url_at_viewport(col, row) {
+            cx.open_url(&url_match.url);
+            self.hovered_url = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
         let selection_type = match event.click_count {
             2 => TermSelectionType::Semantic,
             3 => TermSelectionType::Lines,
@@ -873,16 +885,29 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.is_selecting {
+        if self.is_selecting {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.is_selecting = false;
+                return;
+            }
+            let (col, row, side) = self.pixel_to_cell(event.position);
+            self.terminal.update_selection(col, row, side);
+            cx.notify();
             return;
         }
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.is_selecting = false;
-            return;
+
+        let link_mod = (cfg!(target_os = "macos") && event.modifiers.platform)
+            || (!cfg!(target_os = "macos") && event.modifiers.control);
+        let next_hover = if link_mod {
+            let (col, row, _) = self.pixel_to_cell(event.position);
+            self.terminal.url_at_viewport(col, row)
+        } else {
+            None
+        };
+        if next_hover != self.hovered_url {
+            self.hovered_url = next_hover;
+            cx.notify();
         }
-        let (col, row, side) = self.pixel_to_cell(event.position);
-        self.terminal.update_selection(col, row, side);
-        cx.notify();
     }
 
     fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
@@ -907,6 +932,7 @@ impl TerminalView {
         };
 
         if lines != 0 {
+            self.hovered_url = None;
             self.terminal.scroll_lines(lines);
             cx.notify();
         }
@@ -966,6 +992,7 @@ impl Render for TerminalView {
         let exited = self.exited;
         let context_menu = self.context_menu;
         let has_selection = context_menu.is_some() && self.terminal.has_selection();
+        let hovered_url = self.hovered_url.clone();
         let entity = cx.entity().clone();
 
         div()
@@ -976,7 +1003,11 @@ impl Render for TerminalView {
             .size_full()
             .overflow_hidden()
             .bg(theme.terminal_bg)
-            .cursor(CursorStyle::IBeam)
+            .cursor(if hovered_url.is_some() {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            })
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::clear_terminal))
@@ -1157,6 +1188,33 @@ impl Render for TerminalView {
                 )
             })
             .when(self.search_open, |this| this.child(self.render_search_bar(cx)))
+            .when_some(hovered_url, |this, link| {
+                let t = theme.clone();
+                let hint = if cfg!(target_os = "macos") {
+                    "Cmd+Click"
+                } else {
+                    "Ctrl+Click"
+                };
+                this.child(
+                    div()
+                        .absolute()
+                        .bottom(px(8.0))
+                        .left(px(10.0))
+                        .max_w(px(520.0))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(t.badge_bg)
+                        .border_1()
+                        .border_color(t.tab_border)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.0))
+                        .text_color(t.text_secondary)
+                        .child(format!("{hint}: {}", link.url)),
+                )
+            })
             .when(display_offset > 0 && !self.search_open, |this| {
                 this.child(
                     div()
@@ -1420,9 +1478,11 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (cursor_color, search_highlights) = {
+        let (cursor_color, accent_color, hovered_url, search_highlights) = {
             let view = self.view.read(cx);
             let cursor_color = rgb_to_hsla(view.theme.terminal_palette.cursor);
+            let accent_color = view.theme.accent;
+            let hovered_url = view.hovered_url.clone();
             let highlights = if view.search_open && !view.search_matches.is_empty() {
                 let offset = prepaint.snapshot.display_offset as i32;
                 let rows = prepaint.snapshot.rows as i32;
@@ -1442,7 +1502,7 @@ impl Element for TerminalElement {
             } else {
                 Vec::new()
             };
-            (cursor_color, highlights)
+            (cursor_color, accent_color, hovered_url, highlights)
         };
         let origin = prepaint.origin;
         let cell_w = prepaint.cell_width;
@@ -1504,6 +1564,17 @@ impl Element for TerminalElement {
             let _ = chunk
                 .line
                 .paint(point(x, y), line_h, TextAlign::Left, None, window, cx);
+        }
+
+        // Paint accent underline beneath a Cmd/Ctrl-hovered URL.
+        if let Some(link) = hovered_url {
+            let x = origin.x + cell_w * link.start_col as f32;
+            let y = origin.y + line_h * (link.row as f32 + 1.0) - px(2.0);
+            let width = cell_w * link.end_col.saturating_sub(link.start_col).max(1) as f32;
+            window.paint_quad(fill(
+                Bounds::new(point(x, y), size(width, px(1.5))),
+                accent_color,
+            ));
         }
 
         // Paint non-block or unfocused cursor overlay.

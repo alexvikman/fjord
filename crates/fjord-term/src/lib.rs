@@ -3,7 +3,7 @@
 pub mod input;
 pub mod palette;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alacritty_terminal::Term;
@@ -18,7 +18,7 @@ use fjord_ssh::pty::{LocalPtyConfig, LocalPtySession};
 use fjord_ssh::ssh::{SshConfig, SshSession};
 use fjord_ssh::{SessionError, SessionExit, SessionSize, SessionTransport};
 use parking_lot::Mutex;
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use tracing::{debug, warn};
 
 const MAX_OSC52_CLIPBOARD_BYTES: usize = 64 * 1024;
@@ -26,6 +26,20 @@ const MAX_PTY_WRITE_REPLY_BYTES: usize = 4 * 1024;
 const MAX_PASTE_BYTES: usize = 1024 * 1024;
 const MAX_SEARCH_MATCHES: usize = 10_000;
 const MAX_REGEX_SIZE_BYTES: usize = 1024 * 1024;
+const MAX_URL_LEN: usize = 2048;
+
+/// A clickable HTTP(S) URL detected on a visible viewport row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlMatch {
+    /// Viewport row index (`0..screen_lines`).
+    pub row: usize,
+    /// Inclusive start column index.
+    pub start_col: usize,
+    /// Exclusive end column index.
+    pub end_col: usize,
+    /// Validated `http://` or `https://` URL string.
+    pub url: String,
+}
 
 /// A single search match located inside the terminal's grid + scrollback history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -491,6 +505,12 @@ impl Terminal {
         search_term_grid(&term, query, case_sensitive, use_regex)
     }
 
+    /// Detect a safe clickable `http://` or `https://` URL covering viewport coordinates `(col, row)`.
+    pub fn url_at_viewport(&self, col: usize, row: usize) -> Option<UrlMatch> {
+        let term = self.term.lock();
+        url_at_term_viewport(&term, col, row)
+    }
+
     /// Update terminal focus state (and emit focus reports when requested by the app).
     pub fn set_focused(&self, focused: bool) {
         let should_report = {
@@ -714,6 +734,113 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+fn url_regex() -> &'static Regex {
+    static URL_RE: OnceLock<Regex> = OnceLock::new();
+    URL_RE.get_or_init(|| {
+        Regex::new(r#"https?://[^\s<>"'`\x00-\x1f\x7f]+"#).expect("valid static URL regex")
+    })
+}
+
+/// Strictly validate that a detected URL is an `http://` or `https://` link with no control chars.
+pub fn is_safe_http_url(url: &str) -> bool {
+    if url.len() > MAX_URL_LEN || url.len() < 10 {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return false;
+    }
+    !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn trim_url_trailing_punctuation(raw: &str) -> &str {
+    let mut s = raw;
+    loop {
+        let prev_len = s.len();
+        s = s.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if let Some(stripped) = s.strip_suffix(')') {
+            let opens = stripped.chars().filter(|&c| c == '(').count();
+            let closes = stripped.chars().filter(|&c| c == ')').count();
+            if closes < opens {
+                // Closing paren balances an earlier '(' inside the URL; keep it.
+            } else {
+                s = stripped;
+            }
+        }
+        if let Some(stripped) = s.strip_suffix(']') {
+            let opens = stripped.chars().filter(|&c| c == '[').count();
+            let closes = stripped.chars().filter(|&c| c == ']').count();
+            if closes >= opens {
+                s = stripped;
+            }
+        }
+        if let Some(stripped) = s.strip_suffix('}') {
+            let opens = stripped.chars().filter(|&c| c == '{').count();
+            let closes = stripped.chars().filter(|&c| c == '}').count();
+            if closes >= opens {
+                s = stripped;
+            }
+        }
+        if s.len() == prev_len {
+            break;
+        }
+    }
+    s
+}
+
+fn url_at_term_viewport<T>(term: &Term<T>, col: usize, row: usize) -> Option<UrlMatch> {
+    let screen_lines = term.screen_lines();
+    let cols = term.columns();
+    if row >= screen_lines || col >= cols {
+        return None;
+    }
+    let grid = term.grid();
+    let display_offset = grid.display_offset() as i32;
+    let line_idx = row as i32 - display_offset;
+    let min_line = -(term.history_size() as i32);
+    if line_idx < min_line || line_idx >= screen_lines as i32 {
+        return None;
+    }
+
+    let grid_row = &grid[Line(line_idx)];
+    let mut row_text = String::with_capacity(cols);
+    let mut byte_to_col: Vec<usize> = Vec::with_capacity(cols + 1);
+    for col_idx in 0..cols {
+        let cell = &grid_row[Column(col_idx)];
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+        let ch = if cell.c == '\0' { ' ' } else { cell.c };
+        row_text.push(ch);
+        while byte_to_col.len() < row_text.len() {
+            byte_to_col.push(col_idx);
+        }
+    }
+
+    for m in url_regex().find_iter(&row_text) {
+        let trimmed = trim_url_trailing_punctuation(m.as_str());
+        if trimmed.is_empty() || !is_safe_http_url(trimmed) {
+            continue;
+        }
+        let start_byte = m.start();
+        let end_byte = start_byte + trimmed.len();
+        if end_byte == 0 || end_byte > byte_to_col.len() {
+            continue;
+        }
+        let start_col = byte_to_col[start_byte];
+        let end_col = (byte_to_col[end_byte - 1] + 1).min(cols);
+        if col >= start_col && col < end_col {
+            return Some(UrlMatch {
+                row,
+                start_col,
+                end_col,
+                url: trimmed.to_string(),
+            });
+        }
+    }
+    None
 }
 
 fn search_term_grid<T>(
@@ -1032,5 +1159,39 @@ mod tests {
 
         // Invalid regex returns clean Err rather than panicking.
         assert!(search_term_grid(&term, "[unclosed", false, true).is_err());
+    }
+
+    #[test]
+    fn detects_urls_and_trims_trailing_punctuation() {
+        let dims = TermDimensions {
+            columns: 100,
+            screen_lines: 6,
+        };
+        let mut term = Term::new(
+            TermConfig::default(),
+            &dims,
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        parser.advance(
+            &mut term,
+            b"Docs: (https://example.com/a_(b)).\r\nBad: file:///etc/passwd javascript:alert(1)\r\n",
+        );
+
+        let found = url_at_term_viewport(&term, 12, 0).expect("should detect URL");
+        assert_eq!(found.url, "https://example.com/a_(b)");
+        assert_eq!(found.row, 0);
+        assert_eq!(found.start_col, 7);
+        assert_eq!(found.end_col, 7 + "https://example.com/a_(b)".len());
+
+        // Clicking outside the URL returns None.
+        assert!(url_at_term_viewport(&term, 0, 0).is_none());
+
+        // Non-HTTP(S) schemes must never be matched as clickable URLs.
+        assert!(url_at_term_viewport(&term, 8, 1).is_none());
+        assert!(url_at_term_viewport(&term, 28, 1).is_none());
+        assert!(!is_safe_http_url("file:///etc/passwd"));
+        assert!(!is_safe_http_url("javascript:alert(1)"));
+        assert!(is_safe_http_url("https://github.com/alexvikman/fjord"));
     }
 }
