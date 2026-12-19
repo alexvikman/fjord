@@ -216,7 +216,7 @@ impl SetupScreen {
             "backspace" => {
                 let buf = self.active_buffer_mut();
                 if mods.platform || mods.control {
-                    buf.clear();
+                    buf.zeroize();
                 } else {
                     buf.pop();
                 }
@@ -561,7 +561,7 @@ impl Render for SetupScreen {
             if exists {
                 "Enter existing vault master passphrase"
             } else {
-                "Choose a master passphrase (min 4 chars)"
+                "Choose a master passphrase (min 8 chars)"
             },
             true,
             ActiveInput::Passphrase,

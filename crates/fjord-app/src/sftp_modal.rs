@@ -1,7 +1,7 @@
 //! SFTP file browser modal for inspecting and downloading files from the active SSH server.
 
 use fjord_ssh::sftp::{SftpEntry, download_file_blocking, list_directory_blocking};
-use fjord_ssh::ssh::SshConfig;
+use fjord_ssh::ssh::{SshConfig, sanitize_terminal_text};
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, SharedString,
     Task, Window, div, prelude::*, px, rgba,
@@ -109,7 +109,7 @@ impl SftpModal {
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| std::path::PathBuf::from("."));
 
-        self.status = Some(format!("Downloading {name}..."));
+        self.status = Some(format!("Downloading {}...", sanitize_terminal_text(&name)));
         self.error = None;
         cx.notify();
 
@@ -177,12 +177,14 @@ impl Render for SftpModal {
         }
 
         let theme = self.theme.clone();
-        let host_label = self.ssh_config.display_target();
+        let host_label = sanitize_terminal_text(&self.ssh_config.display_target());
         let current_path = self.current_path.clone();
+        let display_path = sanitize_terminal_text(&current_path);
 
         let mut rows = Vec::new();
         for (idx, entry) in self.entries.iter().take(40).enumerate() {
             let name = entry.name.clone();
+            let display_name = entry.display_name();
             let is_dir = entry.is_dir;
             let size_str = entry.formatted_size();
             let row_theme = theme.clone();
@@ -237,7 +239,7 @@ impl Render for SftpModal {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .child(entry.name.clone()),
+                                    .child(display_name),
                             ),
                     )
                     .child(
@@ -423,7 +425,7 @@ impl Render for SftpModal {
                             .border_color(theme.chrome_border)
                             .text_size(px(11.5))
                             .text_color(theme.text_secondary)
-                            .child(current_path),
+                            .child(display_path),
                     )
                     // Entries list
                     .child(

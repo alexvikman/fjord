@@ -18,7 +18,11 @@ use fjord_ssh::pty::{LocalPtyConfig, LocalPtySession};
 use fjord_ssh::ssh::{SshConfig, SshSession};
 use fjord_ssh::{SessionError, SessionExit, SessionSize, SessionTransport};
 use parking_lot::Mutex;
-use tracing::debug;
+use tracing::{debug, warn};
+
+const MAX_OSC52_CLIPBOARD_BYTES: usize = 64 * 1024;
+const MAX_PTY_WRITE_REPLY_BYTES: usize = 4 * 1024;
+const MAX_PASTE_BYTES: usize = 1024 * 1024;
 
 pub use alacritty_terminal::index::Side as CellSide;
 pub use alacritty_terminal::selection::SelectionType as TermSelectionType;
@@ -115,18 +119,35 @@ impl EventListener for EventProxy {
             Event::Wakeup => (self.on_event)(TerminalEvent::Wakeup),
             Event::Title(title) => (self.on_event)(TerminalEvent::Title(title)),
             Event::ResetTitle => (self.on_event)(TerminalEvent::ResetTitle),
-            Event::ClipboardStore(_, text) => (self.on_event)(TerminalEvent::ClipboardStore(text)),
+            Event::ClipboardStore(_, text) => {
+                if text.len() <= MAX_OSC52_CLIPBOARD_BYTES {
+                    (self.on_event)(TerminalEvent::ClipboardStore(text));
+                } else {
+                    warn!(
+                        len = text.len(),
+                        "dropping oversized OSC 52 clipboard write (limit {MAX_OSC52_CLIPBOARD_BYTES} bytes)"
+                    );
+                }
+            }
             Event::Bell => (self.on_event)(TerminalEvent::Bell),
             Event::PtyWrite(text) => {
-                if let Some(transport) = self.transport.lock().as_ref()
-                    && let Err(err) = transport.write(text.as_bytes()) {
-                        debug!("failed to reply to PTY query: {err}");
-                    }
+                if text.len() > MAX_PTY_WRITE_REPLY_BYTES {
+                    warn!(
+                        len = text.len(),
+                        "dropping oversized terminal PTY query response"
+                    );
+                } else if let Some(transport) = self.transport.lock().as_ref()
+                    && let Err(err) = transport.write(text.as_bytes())
+                {
+                    debug!("failed to reply to PTY query: {err}");
+                }
             }
             Event::ColorRequest(index, formatter) => {
                 let rgb = self.palette.color_for_index(index).to_vte_rgb();
                 let response = formatter(rgb);
-                if let Some(transport) = self.transport.lock().as_ref() {
+                if response.len() <= MAX_PTY_WRITE_REPLY_BYTES
+                    && let Some(transport) = self.transport.lock().as_ref()
+                {
                     let _ = transport.write(response.as_bytes());
                 }
             }
@@ -653,7 +674,20 @@ impl Drop for Terminal {
 }
 
 fn encode_paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
-    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    // Cap paste length at a valid UTF-8 boundary and strip NUL bytes.
+    let bounded = if text.len() > MAX_PASTE_BYTES {
+        let mut end = MAX_PASTE_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+    let normalized = bounded
+        .replace('\0', "")
+        .replace("\r\n", "\r")
+        .replace('\n', "\r");
     if bracketed {
         // Strip embedded CSI 200~/201~ (both 7-bit ESC[ and 8-bit C1 0x9B) so untrusted
         // clipboard contents cannot break out of bracketed paste and execute shell commands.
@@ -799,5 +833,48 @@ mod tests {
         assert!(!inner.contains("\x1b[201~"));
         assert!(!inner.contains("\x1b[200~"));
         assert!(!inner.contains("\u{9b}201~"));
+    }
+
+    #[test]
+    fn paste_strips_nul_bytes_and_caps_oversized_payloads() {
+        let with_nuls = "echo\0 hello\0\r\nworld";
+        let encoded = encode_paste_payload(with_nuls, false);
+        assert!(!encoded.contains(&0));
+        assert_eq!(encoded, b"echo hello\rworld");
+
+        let huge = "A".repeat(MAX_PASTE_BYTES + 1024);
+        let capped = encode_paste_payload(&huge, false);
+        assert_eq!(capped.len(), MAX_PASTE_BYTES);
+    }
+
+    #[test]
+    fn osc52_clipboard_drops_oversized_writes_and_blocks_reads() {
+        let captured = Arc::new(Mutex::new(Vec::<TerminalEvent>::new()));
+        let sink = Arc::clone(&captured);
+        let proxy = EventProxy {
+            on_event: Arc::new(move |ev| sink.lock().push(ev)),
+            transport: Arc::new(Mutex::new(None)),
+            palette: Arc::new(TerminalPalette::default()),
+        };
+
+        // Small OSC 52 write succeeds.
+        proxy.send_event(Event::ClipboardStore(
+            alacritty_terminal::term::ClipboardType::Clipboard,
+            "safe-text".to_string(),
+        ));
+        // Oversized OSC 52 write is dropped.
+        proxy.send_event(Event::ClipboardStore(
+            alacritty_terminal::term::ClipboardType::Clipboard,
+            "X".repeat(MAX_OSC52_CLIPBOARD_BYTES + 1),
+        ));
+        // OSC 52 ClipboardLoad (remote read) is ignored.
+        proxy.send_event(Event::ClipboardLoad(
+            alacritty_terminal::term::ClipboardType::Clipboard,
+            Arc::new(|s| s.to_string()),
+        ));
+
+        let events = captured.lock();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], TerminalEvent::ClipboardStore(s) if s == "safe-text"));
     }
 }

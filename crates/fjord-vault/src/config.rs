@@ -4,12 +4,16 @@
 //! or `~/Dropbox/Fjord`) and Windows (e.g. `C:\Users\...\Dropbox\Fjord`) to sync the same
 //! encrypted vault folder seamlessly.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::VaultError;
+
+const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
 /// Local non-synced configuration stored under the OS config directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,25 +84,130 @@ impl LocalAppConfig {
     /// Load local config from disk, returning defaults if none exists yet.
     pub fn load() -> Self {
         let path = config_file_path();
-        let Ok(contents) = fs::read_to_string(&path) else {
+        let Ok(bytes) = read_bounded_regular_file(&path, MAX_CONFIG_BYTES) else {
             return Self::default();
         };
-        serde_json::from_str(&contents).unwrap_or_default()
+        serde_json::from_slice(&bytes).unwrap_or_default()
     }
 
-    /// Persist local config atomically to the OS config directory.
+    /// Persist local config atomically with private (`0o600`) permissions to the OS config directory.
     pub fn save(&self) -> Result<(), VaultError> {
         let path = config_file_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-            set_dir_permissions(parent);
-        }
-        let json = serde_json::to_string_pretty(self)
+        let json = serde_json::to_vec_pretty(self)
             .map_err(|err| VaultError::Serialization(err.to_string()))?;
-        fs::write(&path, json)?;
-        set_file_permissions(&path);
-        Ok(())
+        atomic_write_private(&path, &json)
     }
+}
+
+/// Safely read a regular file with an upper byte limit while refusing symlinks and special files.
+///
+/// Checks `symlink_metadata`, opens the file, verifies the opened descriptor's metadata (including
+/// device+inode equality on Unix to defend against symlink TOCTOU swaps), and reads at most
+/// `max_bytes` bytes so oversized or infinite files (e.g., `/dev/zero`) can never cause OOM.
+pub fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, io::Error> {
+    let lmeta = fs::symlink_metadata(path)?;
+    if !lmeta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to read symlink or non-regular file",
+        ));
+    }
+    if lmeta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum allowed size of {max_bytes} bytes"),
+        ));
+    }
+
+    let file = File::open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "opened target is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file identity changed while opening (possible symlink race)",
+            ));
+        }
+    }
+    if fmeta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum allowed size of {max_bytes} bytes"),
+        ));
+    }
+
+    let mut buf = Vec::with_capacity((fmeta.len() as usize).min(64 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum allowed size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Write `bytes` to a newly created `0o600` sibling temp file (`create_new`), fsync, and atomically rename.
+pub(crate) fn atomic_write_private(dest: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| VaultError::Io(io::Error::other("missing parent directory")))?;
+    fs::create_dir_all(parent)?;
+    set_dir_permissions(parent);
+
+    // Refuse to replace a pre-planted symlink at the destination path.
+    if let Ok(meta) = fs::symlink_metadata(dest)
+        && meta.file_type().is_symlink()
+    {
+        return Err(VaultError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to write over a symlink",
+        )));
+    }
+
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        dest.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("fjord"),
+        Uuid::new_v4()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res: io::Result<()> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VaultError::Io(err));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VaultError::Io(err));
+    }
+    set_file_permissions(dest);
+    Ok(())
 }
 
 /// Default OS-local vault path when the user hasn't picked a custom sync folder yet.

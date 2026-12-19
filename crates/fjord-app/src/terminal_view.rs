@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use fjord_ssh::pty::LocalPtyConfig;
-use fjord_ssh::ssh::SshConfig;
+use fjord_ssh::ssh::{SshConfig, sanitize_terminal_text};
 use fjord_ssh::{SessionExit, SessionSize};
 use fjord_term::{
     CellSide, KeyModifiers, RenderCell, RenderSnapshot, TermCursorShape, TermSelectionType,
@@ -82,68 +82,86 @@ impl Focusable for TerminalView {
     }
 }
 
+fn make_event_sink(
+    tx: async_channel::Sender<TerminalEvent>,
+) -> impl Fn(TerminalEvent) + Send + Sync + 'static {
+    move |event| {
+        // Wakeup bursts can safely coalesce when the channel is already full.
+        if matches!(event, TerminalEvent::Wakeup) {
+            let _ = tx.try_send(event);
+        } else if tx.try_send(event).is_err() {
+            warn!("terminal event channel saturated; dropping non-wakeup event");
+        }
+    }
+}
+
 impl TerminalView {
-    /// Spawn a new local PTY terminal view.
-    pub fn spawn_local(
+    /// Spawn a new local PTY terminal view entity, returning `Err` cleanly instead of panicking.
+    pub fn spawn_local_entity(
         font_family: SharedString,
         font_size: f32,
         theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<Self> {
-        Self::spawn_with(
-            SessionKind::Local,
-            None,
-            font_family,
-            font_size,
-            theme,
-            cx,
-            |cb| Terminal::spawn_local(LocalPtyConfig::default(), cb),
-        )
+        cursor_style: &str,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Self>> {
+        let (tx, rx) = async_channel::bounded::<TerminalEvent>(512);
+        let terminal = Terminal::spawn_local(LocalPtyConfig::default(), make_event_sink(tx))?;
+        let cursor = cursor_style.to_string();
+        Ok(cx.new(|cx| {
+            let mut view =
+                Self::from_terminal(SessionKind::Local, None, terminal, rx, font_family, font_size, theme, cx);
+            if cursor != "block" {
+                view.set_cursor_style(&cursor, cx);
+            }
+            view
+        }))
     }
 
-    /// Spawn a new native SSH terminal view.
-    pub fn spawn_ssh(
+    /// Spawn a new native SSH terminal view entity without retaining plaintext passwords in memory.
+    pub fn spawn_ssh_entity(
         config: SshConfig,
         font_family: SharedString,
         font_size: f32,
         theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<Self> {
-        let saved_cfg = config.clone();
-        Self::spawn_with(
-            SessionKind::Ssh,
-            Some(saved_cfg),
-            font_family,
-            font_size,
-            theme,
-            cx,
-            |cb| Terminal::spawn_ssh(config, cb),
-        )
+        cursor_style: &str,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Self>> {
+        // Strip any plaintext password from the long-lived view metadata; the SSH session task
+        // zeroizes its own copy immediately after authentication completes.
+        let saved_cfg = config.without_password();
+        let (tx, rx) = async_channel::bounded::<TerminalEvent>(512);
+        let terminal = Terminal::spawn_ssh(config, make_event_sink(tx))?;
+        let cursor = cursor_style.to_string();
+        Ok(cx.new(|cx| {
+            let mut view = Self::from_terminal(
+                SessionKind::Ssh,
+                Some(saved_cfg),
+                terminal,
+                rx,
+                font_family,
+                font_size,
+                theme,
+                cx,
+            );
+            if cursor != "block" {
+                view.set_cursor_style(&cursor, cx);
+            }
+            view
+        }))
     }
 
-    fn spawn_with<F>(
+    #[allow(clippy::too_many_arguments)]
+    fn from_terminal(
         kind: SessionKind,
         ssh_config: Option<SshConfig>,
+        terminal: Terminal,
+        rx: async_channel::Receiver<TerminalEvent>,
         font_family: SharedString,
         font_size: f32,
         theme: Theme,
         cx: &mut Context<Self>,
-        spawn_term: F,
-    ) -> anyhow::Result<Self>
-    where
-        F: FnOnce(Box<dyn Fn(TerminalEvent) + Send + Sync>) -> Result<Terminal, fjord_ssh::SessionError>,
-    {
-        let (tx, rx) = async_channel::bounded::<TerminalEvent>(512);
-        let terminal = spawn_term(Box::new(move |event| {
-            // Wakeup bursts can safely coalesce when the channel is already full.
-            if matches!(event, TerminalEvent::Wakeup) {
-                let _ = tx.try_send(event);
-            } else if tx.try_send(event).is_err() {
-                warn!("terminal event channel saturated; dropping non-wakeup event");
-            }
-        }))?;
-
-        let initial_title: SharedString = terminal.default_label().to_string().into();
+    ) -> Self {
+        let initial_title: SharedString = sanitize_terminal_text(terminal.default_label()).into();
         let focus_handle = cx.focus_handle();
 
         let event_task = cx.spawn(async move |weak_view, cx| {
@@ -165,10 +183,9 @@ impl TerminalView {
                                     needs_redraw = true;
                                 }
                                 TerminalEvent::Title(new_title) => {
-                                    // Strip control chars and bound length from untrusted remote OSC titles.
-                                    let sanitized: String = new_title
+                                    // Strip control chars, Bidi overrides, and bound length from untrusted OSC titles.
+                                    let sanitized: String = sanitize_terminal_text(&new_title)
                                         .chars()
-                                        .filter(|c| !c.is_control())
                                         .take(128)
                                         .collect();
                                     let trimmed = sanitized.trim();
@@ -180,7 +197,7 @@ impl TerminalView {
                                 }
                                 TerminalEvent::ResetTitle => {
                                     this.title =
-                                        this.terminal.default_label().to_string().into();
+                                        sanitize_terminal_text(this.terminal.default_label()).into();
                                     cx.emit(TerminalViewEvent::TitleChanged);
                                     needs_redraw = true;
                                 }
@@ -218,7 +235,7 @@ impl TerminalView {
         let pad_x = theme.terminal_pad_x;
         let pad_y = theme.terminal_pad_y;
 
-        Ok(Self {
+        Self {
             id: Uuid::new_v4(),
             kind,
             ssh_config,
@@ -240,7 +257,7 @@ impl TerminalView {
             scroll_pixel_remainder: 0.0,
             display_offset: 0,
             _event_task: event_task,
-        })
+        }
     }
 
     pub fn id(&self) -> Uuid {

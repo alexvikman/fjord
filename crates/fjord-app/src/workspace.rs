@@ -268,18 +268,12 @@ impl Workspace {
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
 
-        let created = cx.new(|cx| {
-            let mut view = TerminalView::spawn_local(font_family, font_size, theme, cx)
-                .unwrap_or_else(|err| {
-                    error!("failed to spawn local PTY terminal: {err}");
-                    panic!("failed to spawn local PTY terminal: {err}");
-                });
-            if cursor_style != "block" {
-                view.set_cursor_style(&cursor_style, cx);
+        match TerminalView::spawn_local_entity(font_family, font_size, theme, &cursor_style, cx) {
+            Ok(created) => self.register_tab(created, window, cx),
+            Err(err) => {
+                error!("failed to spawn local PTY terminal: {err}");
             }
-            view
-        });
-        self.register_tab(created, window, cx);
+        }
     }
 
     fn add_ssh_tab(&mut self, mut config: SshConfig, window: &mut Window, cx: &mut Context<Self>) {
@@ -291,18 +285,19 @@ impl Workspace {
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
 
-        let created = cx.new(|cx| {
-            let mut view = TerminalView::spawn_ssh(config, font_family, font_size, theme, cx)
-                .unwrap_or_else(|err| {
-                    error!("failed to spawn SSH terminal: {err}");
-                    panic!("failed to spawn SSH terminal: {err}");
-                });
-            if cursor_style != "block" {
-                view.set_cursor_style(&cursor_style, cx);
+        match TerminalView::spawn_ssh_entity(
+            config,
+            font_family,
+            font_size,
+            theme,
+            &cursor_style,
+            cx,
+        ) {
+            Ok(created) => self.register_tab(created, window, cx),
+            Err(err) => {
+                error!("failed to spawn SSH terminal: {err}");
             }
-            view
-        });
-        self.register_tab(created, window, cx);
+        }
     }
 
     fn register_tab(

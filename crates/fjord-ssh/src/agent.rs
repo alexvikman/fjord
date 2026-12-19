@@ -7,10 +7,10 @@
 //!   (`\\.\pipe\openssh-ssh-agent`). Triggers Windows Hello natively with no external tools.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use russh::keys::agent::client::{AgentClient, AgentStream};
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Dynamic boxed SSH agent client unifying Unix sockets and Windows Named Pipes.
 pub type BoxedAgentClient = AgentClient<Box<dyn AgentStream + Send + Unpin + 'static>>;
@@ -69,7 +69,7 @@ pub fn discover_agent_endpoints() -> Vec<AgentEndpoint> {
     {
         if let Some(home) = home_dir() {
             let op_path = home.join(MACOS_ONEPASSWORD_AGENT_REL_PATH);
-            if op_path.exists() {
+            if verify_unix_agent_socket(&op_path).is_ok() {
                 endpoints.push(AgentEndpoint {
                     kind: AgentKind::OnePassword,
                     address: op_path.to_string_lossy().into_owned(),
@@ -79,19 +79,25 @@ pub fn discover_agent_endpoints() -> Vec<AgentEndpoint> {
 
         if let Ok(sock) = std::env::var("SSH_AUTH_SOCK")
             && !sock.is_empty()
-                && PathBuf::from(&sock).exists()
-                && !endpoints.iter().any(|ep| ep.address == sock)
-            {
-                let kind = if sock.contains("1password") {
-                    AgentKind::OnePassword
-                } else {
-                    AgentKind::SystemEnv
-                };
-                endpoints.push(AgentEndpoint {
-                    kind,
-                    address: sock,
-                });
+            && !endpoints.iter().any(|ep| ep.address == sock)
+        {
+            match verify_unix_agent_socket(Path::new(&sock)) {
+                Ok(()) => {
+                    let kind = if sock.contains("1password") {
+                        AgentKind::OnePassword
+                    } else {
+                        AgentKind::SystemEnv
+                    };
+                    endpoints.push(AgentEndpoint {
+                        kind,
+                        address: sock,
+                    });
+                }
+                Err(reason) => {
+                    warn!(%sock, "ignoring untrusted SSH_AUTH_SOCK: {reason}");
+                }
             }
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -106,7 +112,7 @@ pub fn discover_agent_endpoints() -> Vec<AgentEndpoint> {
     {
         if let Some(home) = home_dir() {
             let op_path = home.join(".1password/agent.sock");
-            if op_path.exists() {
+            if verify_unix_agent_socket(&op_path).is_ok() {
                 endpoints.push(AgentEndpoint {
                     kind: AgentKind::OnePassword,
                     address: op_path.to_string_lossy().into_owned(),
@@ -114,20 +120,25 @@ pub fn discover_agent_endpoints() -> Vec<AgentEndpoint> {
             }
         }
 
-        if let Ok(sock) = std::env::var("SSH_AUTH_SOCK") {
-            if !sock.is_empty()
-                && PathBuf::from(&sock).exists()
-                && !endpoints.iter().any(|ep| ep.address == sock)
-            {
-                let kind = if sock.contains("1password") {
-                    AgentKind::OnePassword
-                } else {
-                    AgentKind::SystemEnv
-                };
-                endpoints.push(AgentEndpoint {
-                    kind,
-                    address: sock,
-                });
+        if let Ok(sock) = std::env::var("SSH_AUTH_SOCK")
+            && !sock.is_empty()
+            && !endpoints.iter().any(|ep| ep.address == sock)
+        {
+            match verify_unix_agent_socket(Path::new(&sock)) {
+                Ok(()) => {
+                    let kind = if sock.contains("1password") {
+                        AgentKind::OnePassword
+                    } else {
+                        AgentKind::SystemEnv
+                    };
+                    endpoints.push(AgentEndpoint {
+                        kind,
+                        address: sock,
+                    });
+                }
+                Err(reason) => {
+                    warn!(%sock, "ignoring untrusted SSH_AUTH_SOCK: {reason}");
+                }
             }
         }
     }
@@ -186,6 +197,12 @@ pub async fn connect_agent(endpoint: &AgentEndpoint) -> Result<BoxedAgentClient,
 
     #[cfg(unix)]
     {
+        if let Err(reason) = verify_unix_agent_socket(Path::new(&endpoint.address)) {
+            return Err(russh::keys::Error::IO(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                reason,
+            )));
+        }
         let client = AgentClient::connect_uds(&endpoint.address).await?;
         Ok(client.dynamic())
     }
@@ -197,7 +214,52 @@ pub async fn connect_agent(endpoint: &AgentEndpoint) -> Result<BoxedAgentClient,
     }
 }
 
+/// Verify that a Unix SSH agent path is a real Unix domain socket (not a symlink or file)
+/// owned by the current user.
+#[cfg(unix)]
+pub(crate) fn verify_unix_agent_socket(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|err| format!("unable to inspect socket path: {err}"))?;
+    if !meta.file_type().is_socket() {
+        return Err("path is not a Unix domain socket (or is a symlink)".to_string());
+    }
+    if let Some(home) = home_dir()
+        && let Ok(home_meta) = std::fs::metadata(&home)
+        && meta.uid() != home_meta.uid()
+    {
+        return Err(format!(
+            "socket owner uid {} does not match current user uid {}",
+            meta.uid(),
+            home_meta.uid()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_socket_and_symlink_agent_paths() {
+        let dir = std::env::temp_dir().join(format!("fjord-agent-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("not-a-socket");
+        std::fs::write(&file, b"hello").unwrap();
+        assert!(verify_unix_agent_socket(&file).is_err());
+
+        let link = dir.join("symlink-agent");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(verify_unix_agent_socket(&link).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

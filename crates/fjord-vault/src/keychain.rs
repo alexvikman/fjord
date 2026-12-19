@@ -2,6 +2,7 @@
 
 use keyring::Entry;
 use tracing::debug;
+use zeroize::Zeroizing;
 
 use crate::VaultError;
 use crate::crypto::VaultKey;
@@ -26,7 +27,10 @@ pub fn store_unlock_key(vault_id: &str, key: &VaultKey) -> Result<(), VaultError
 pub fn load_unlock_key(vault_id: &str) -> Result<Option<VaultKey>, VaultError> {
     let entry = entry_for(vault_id)?;
     match entry.get_password() {
-        Ok(encoded) => Ok(Some(VaultKey::from_base64(&encoded)?)),
+        Ok(encoded) => {
+            let encoded = Zeroizing::new(encoded);
+            Ok(Some(VaultKey::from_base64(&encoded)?))
+        }
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(err) => Err(VaultError::Keychain(err.to_string())),
     }

@@ -89,7 +89,92 @@ pub struct SshConfig {
     pub size: SessionSize,
 }
 
+/// Strip control characters (including ANSI/OSC escapes) and Unicode Bidi overrides
+/// from untrusted strings before writing them to the terminal or UI.
+pub fn sanitize_terminal_text(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&c| !c.is_control() && !is_bidi_override(c))
+        .collect()
+}
+
+pub(crate) fn is_bidi_override(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+    )
+}
+
+/// Validate an SSH hostname or IP literal against injection, control characters, and length bounds.
+pub fn validate_ssh_host(host: &str) -> Result<(), String> {
+    if host.is_empty() {
+        return Err("Missing hostname".to_string());
+    }
+    if host.len() > 255 {
+        return Err("Hostname is too long (max 255 characters)".to_string());
+    }
+    if host.starts_with('-') {
+        return Err("Hostname cannot start with '-'".to_string());
+    }
+    if host.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || is_bidi_override(c)
+            || matches!(c, '/' | '\\' | '@' | '\0')
+    }) {
+        return Err("Hostname contains invalid characters".to_string());
+    }
+    Ok(())
+}
+
+/// Validate an SSH username against control characters, whitespace, leading `-`, and length bounds.
+pub fn validate_ssh_username(username: &str) -> Result<(), String> {
+    if username.is_empty() {
+        return Err("Username cannot be empty".to_string());
+    }
+    if username.len() > 128 {
+        return Err("Username is too long (max 128 characters)".to_string());
+    }
+    if username.starts_with('-') {
+        return Err("Username cannot start with '-'".to_string());
+    }
+    if username
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || is_bidi_override(c) || c == '\0')
+    {
+        return Err("Username contains invalid characters".to_string());
+    }
+    Ok(())
+}
+
 impl SshConfig {
+    /// Validate host, port, and username fields before initiating any network connection.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_ssh_host(&self.host)?;
+        validate_ssh_username(&self.username)?;
+        if self.port == 0 {
+            return Err("Port must be between 1 and 65535".to_string());
+        }
+        Ok(())
+    }
+
+    /// Return a copy of this configuration with any plaintext password stripped (retaining agent auth).
+    pub fn without_password(&self) -> Self {
+        Self {
+            host: self.host.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            auth: SshAuth::Agent,
+            host_key_policy: self.host_key_policy,
+            term: self.term.clone(),
+            size: self.size,
+        }
+    }
+
     /// Parse a user-entered target string such as `user@host`, `user@host:2222`,
     /// `host`, `ssh://user@host:22`, or `user@[2001:db8::1]:2222`.
     pub fn parse_target(input: &str) -> Result<Self, String> {
@@ -110,11 +195,7 @@ impl SshConfig {
         };
 
         let (host, port) = parse_host_port(host_port)?;
-        if host.is_empty() {
-            return Err("Missing hostname".to_string());
-        }
-
-        Ok(Self {
+        let cfg = Self {
             host,
             port,
             username,
@@ -122,7 +203,9 @@ impl SshConfig {
             host_key_policy: HostKeyPolicy::TrustOnFirstUse,
             term: "xterm-256color".to_string(),
             size: SessionSize::default(),
-        })
+        };
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     pub fn display_target(&self) -> String {
@@ -148,17 +231,24 @@ fn parse_host_port(input: &str) -> Result<(String, u16), String> {
         let port = port_str
             .parse::<u16>()
             .map_err(|_| format!("Invalid port: {port_str}"))?;
+        if port == 0 {
+            return Err("Port must be between 1 and 65535".to_string());
+        }
         return Ok((addr.to_string(), port));
     }
 
     // If there is exactly one colon, treat the suffix as port; multiple colons indicate raw IPv6.
     if input.matches(':').count() == 1
-        && let Some((host, port_str)) = input.rsplit_once(':') {
-            let port = port_str
-                .parse::<u16>()
-                .map_err(|_| format!("Invalid port: {port_str}"))?;
-            return Ok((host.to_string(), port));
+        && let Some((host, port_str)) = input.rsplit_once(':')
+    {
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid port: {port_str}"))?;
+        if port == 0 {
+            return Err("Port must be between 1 and 65535".to_string());
         }
+        return Ok((host.to_string(), port));
+    }
 
     Ok((input.to_string(), 22))
 }
@@ -285,8 +375,9 @@ impl Handler for FjordClientHandler {
             }
         };
 
-        let fingerprint = pubkey.fingerprint(russh::keys::HashAlg::Sha256);
-        let alg = pubkey.algorithm();
+        let fingerprint = sanitize_terminal_text(&pubkey.fingerprint(russh::keys::HashAlg::Sha256).to_string());
+        let alg = sanitize_terminal_text(pubkey.algorithm().as_ref());
+        let safe_host = sanitize_terminal_text(&self.host);
 
         match known_hosts::check_known_hosts(&self.host, self.port, &pubkey) {
             Ok(true) => {
@@ -307,8 +398,7 @@ impl Handler for FjordClientHandler {
                 }
                 HostKeyPolicy::Strict => {
                     let _ = self.status_tx.send(format!(
-                        "\x1b[31mHost key verification failed: {} is not in ~/.ssh/known_hosts ({alg} {fingerprint}).\x1b[0m\r\n",
-                        self.host
+                        "\x1b[31mHost key verification failed: {safe_host} is not in ~/.ssh/known_hosts ({alg} {fingerprint}).\x1b[0m\r\n"
                     ));
                     Ok(false)
                 }
@@ -338,8 +428,9 @@ impl Handler for FjordClientHandler {
             Err(err) => {
                 // Fail closed on unexpected known_hosts parse/permission errors.
                 warn!("known_hosts check error (failing closed): {err}");
+                let safe_err = sanitize_terminal_text(&err.to_string());
                 let _ = self.status_tx.send(format!(
-                    "\x1b[31mHost key verification failed due to known_hosts error: {err}\x1b[0m\r\n"
+                    "\x1b[31mHost key verification failed due to known_hosts error: {safe_err}\x1b[0m\r\n"
                 ));
                 Ok(false)
             }
@@ -348,7 +439,7 @@ impl Handler for FjordClientHandler {
 }
 
 async fn run_ssh_session<F>(
-    config: SshConfig,
+    mut config: SshConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<SshCommand>,
     on_output: &mut F,
     closed: &AtomicBool,
@@ -356,7 +447,16 @@ async fn run_ssh_session<F>(
 where
     F: FnMut(&[u8]),
 {
-    let target = config.display_target();
+    if let Err(err) = config.validate() {
+        let safe_err = sanitize_terminal_text(&err);
+        emit_line(
+            on_output,
+            &format!("\x1b[31mInvalid SSH target:\x1b[0m {safe_err}\r\n"),
+        );
+        return SessionExit { code: Some(255) };
+    }
+
+    let target = sanitize_terminal_text(&config.display_target());
     emit_line(
         on_output,
         &format!("\x1b[36m[Fjord]\x1b[0m Connecting to \x1b[1m{target}\x1b[0m...\r\n"),
@@ -393,9 +493,10 @@ where
     let mut session = match connect_result {
         Ok(Ok(handle)) => handle,
         Ok(Err(err)) => {
+            let safe_err = sanitize_terminal_text(&err.to_string());
             emit_line(
                 on_output,
-                &format!("\x1b[31mConnection failed:\x1b[0m {err}\r\n"),
+                &format!("\x1b[31mConnection failed:\x1b[0m {safe_err}\r\n"),
             );
             return SessionExit { code: Some(255) };
         }
@@ -409,10 +510,14 @@ where
     };
 
     // Authenticate (1Password / SSH agent first, optional password fallback).
-    if let Err(err) = authenticate(&mut session, &config, on_output).await {
+    let auth_res = authenticate(&mut session, &config, on_output).await;
+    // Immediately drop & zeroize any password material once authentication finishes.
+    config.auth = SshAuth::Agent;
+    if let Err(err) = auth_res {
+        let safe_err = sanitize_terminal_text(&err);
         emit_line(
             on_output,
-            &format!("\x1b[31mAuthentication failed:\x1b[0m {err}\r\n"),
+            &format!("\x1b[31mAuthentication failed:\x1b[0m {safe_err}\r\n"),
         );
         let _ = session
             .disconnect(Disconnect::ByApplication, "", "en")
@@ -425,9 +530,10 @@ where
     let mut channel = match session.channel_open_session().await {
         Ok(ch) => ch,
         Err(err) => {
+            let safe_err = sanitize_terminal_text(&err.to_string());
             emit_line(
                 on_output,
-                &format!("\x1b[31mFailed to open SSH session channel:\x1b[0m {err}\r\n"),
+                &format!("\x1b[31mFailed to open SSH session channel:\x1b[0m {safe_err}\r\n"),
             );
             return SessionExit { code: Some(255) };
         }
@@ -462,17 +568,19 @@ where
         )
         .await
     {
+        let safe_err = sanitize_terminal_text(&err.to_string());
         emit_line(
             on_output,
-            &format!("\x1b[31mFailed to allocate remote PTY:\x1b[0m {err}\r\n"),
+            &format!("\x1b[31mFailed to allocate remote PTY:\x1b[0m {safe_err}\r\n"),
         );
         return SessionExit { code: Some(255) };
     }
 
     if let Err(err) = channel.request_shell(true).await {
+        let safe_err = sanitize_terminal_text(&err.to_string());
         emit_line(
             on_output,
-            &format!("\x1b[31mFailed to start remote shell:\x1b[0m {err}\r\n"),
+            &format!("\x1b[31mFailed to start remote shell:\x1b[0m {safe_err}\r\n"),
         );
         return SessionExit { code: Some(255) };
     }
@@ -547,6 +655,7 @@ where
 pub(crate) async fn connect_and_authenticate(
     config: &SshConfig,
 ) -> Result<Handle<FjordClientHandler>, String> {
+    config.validate()?;
     let (status_tx, _status_rx) = mpsc::unbounded_channel::<String>();
     let mut client_cfg = client::Config {
         inactivity_timeout: Some(Duration::from_secs(60 * 60)),
@@ -725,7 +834,21 @@ async fn try_keyboard_interactive(
             client::KeyboardInteractiveAuthResponse::Success => return true,
             client::KeyboardInteractiveAuthResponse::Failure { .. } => return false,
             client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                let answers = prompts.iter().map(|_| password.to_string()).collect();
+                if prompts.len() > 4 {
+                    return false;
+                }
+                // Only send the password to masked (non-echo) prompts so a hostile server
+                // cannot trick the client into sending a password to an echoed field.
+                let answers = prompts
+                    .iter()
+                    .map(|p| {
+                        if p.echo {
+                            String::new()
+                        } else {
+                            password.to_string()
+                        }
+                    })
+                    .collect();
                 match session
                     .authenticate_keyboard_interactive_respond(answers)
                     .await
@@ -781,5 +904,31 @@ mod tests {
         let formatted = format!("{cfg:?}");
         assert!(!formatted.contains("super-secret-password-123"));
         assert!(formatted.contains("[REDACTED]"));
+
+        let stripped = cfg.without_password();
+        assert!(matches!(stripped.auth, SshAuth::Agent));
+    }
+
+    #[test]
+    fn rejects_malicious_targets_and_port_zero() {
+        assert!(SshConfig::parse_target("user@example.com:0").is_err());
+        assert!(SshConfig::parse_target("user@[::1]:0").is_err());
+        assert!(SshConfig::parse_target("-oProxyCommand=evil@host").is_err());
+        assert!(SshConfig::parse_target("alice@-evilhost").is_err());
+        assert!(SshConfig::parse_target("alice@host\x1b[31m.com").is_err());
+        assert!(SshConfig::parse_target("alice@host name.com").is_err());
+        assert!(SshConfig::parse_target("alice@host\u{202e}.com").is_err());
+    }
+
+    #[test]
+    fn sanitizes_terminal_escape_and_bidi_sequences() {
+        let evil = "error: \x1b]52;c;SGVsbG8=\x07\x1b[31mfake\r\n\u{202e}spoof";
+        let clean = sanitize_terminal_text(evil);
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\x07'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\u{202e}'));
+        assert!(clean.contains("error: "));
     }
 }

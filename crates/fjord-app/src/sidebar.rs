@@ -450,6 +450,7 @@ impl VaultSidebar {
 
         match key {
             "escape" => {
+                self.passphrase_buf.zeroize();
                 self.mode = SidebarMode::Browse;
                 self.active_input = ActiveInput::None;
                 self.error_message = None;
@@ -482,7 +483,7 @@ impl VaultSidebar {
             "backspace" => {
                 if let Some(buf) = self.active_buffer_mut() {
                     if mods.platform || mods.control {
-                        buf.clear();
+                        buf.zeroize();
                     } else {
                         buf.pop();
                     }

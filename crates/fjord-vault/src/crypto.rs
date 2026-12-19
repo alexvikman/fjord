@@ -82,9 +82,9 @@ impl KdfParams {
     /// Validate KDF parameters against safe security & DoS bounds before running Argon2id.
     pub fn validate(self) -> Result<(), VaultError> {
         #[cfg(test)]
-        let min_mem = 1024;
+        let (min_mem, min_iter) = (1024, 1);
         #[cfg(not(test))]
-        let min_mem = 16_384; // >= 16 MiB in production
+        let (min_mem, min_iter) = (32_768, 2); // >= 32 MiB and >= 2 iterations in production
 
         const MAX_MEM_KIB: u32 = 524_288; // <= 512 MiB to prevent DoS from tampered sync metadata
         if !(min_mem..=MAX_MEM_KIB).contains(&self.memory_kib) {
@@ -93,7 +93,7 @@ impl KdfParams {
                 self.memory_kib
             )));
         }
-        if !(1..=20).contains(&self.iterations) {
+        if !(min_iter..=20).contains(&self.iterations) {
             return Err(VaultError::Crypto(format!(
                 "unsafe Argon2id iteration count: {}",
                 self.iterations

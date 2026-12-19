@@ -7,7 +7,7 @@ use fjord_ssh::ssh::SshConfig;
 use fjord_vault::{PortForwardRule, Snippet, VaultSnapshot};
 use gpui::{
     AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    SharedString, Window, div, prelude::*, px, rgba,
+    SharedString, Task, Window, div, prelude::*, px, rgba,
 };
 use uuid::Uuid;
 
@@ -59,6 +59,7 @@ pub struct ToolsModal {
     fwd_target: String,
     status: Option<String>,
     error: Option<String>,
+    _tunnel_task: Option<Task<()>>,
 }
 
 impl EventEmitter<ToolsModalEvent> for ToolsModal {}
@@ -99,6 +100,7 @@ impl ToolsModal {
             fwd_target: "127.0.0.1:80".to_string(),
             status: None,
             error: None,
+            _tunnel_task: None,
         }
     }
 
@@ -193,17 +195,38 @@ impl ToolsModal {
             target_host: rule.target_host.clone(),
             target_port: rule.target_port,
         };
+        let summary = rule.summary();
+        let forwards = Arc::clone(&self.forwards);
 
-        match self.forwards.start_local(spec) {
-            Ok(()) => {
-                self.status = Some(format!("Tunnel active: {}", rule.summary()));
-                self.error = None;
-            }
-            Err(err) => {
-                self.error = Some(err);
-            }
-        }
+        self.status = Some(format!("Starting tunnel {summary}..."));
+        self.error = None;
         cx.notify();
+
+        let task = cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { forwards.start_local(spec) })
+                .await;
+
+            cx.update(|cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        match result {
+                            Ok(()) => {
+                                this.status = Some(format!("Tunnel active: {summary}"));
+                                this.error = None;
+                            }
+                            Err(err) => {
+                                this.error = Some(err);
+                                this.status = None;
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+        });
+        self._tunnel_task = Some(task);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {

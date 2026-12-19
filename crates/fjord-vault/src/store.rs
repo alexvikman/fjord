@@ -1,7 +1,6 @@
 //! Conflict-free file-per-object encrypted vault store with atomic writes and live file watching.
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,7 +14,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::VaultError;
-use crate::config::{set_dir_permissions, set_file_permissions};
+use crate::config::{atomic_write_private, read_bounded_regular_file, set_dir_permissions};
 use crate::crypto::{
     ENVELOPE_VERSION, EncryptedEnvelope, KdfParams, SALT_LEN, VaultKey, decrypt_envelope,
     derive_key, encrypt_envelope, random_bytes,
@@ -28,7 +27,8 @@ use crate::model::{
 const META_FILENAME: &str = "vault.meta.json";
 const SETTINGS_FILENAME: &str = "settings.fjord";
 const CANARY_PLAINTEXT: &[u8] = b"fjord-vault-canary-v1";
-const CANARY_AAD: &[u8] = b"fjord:v1:meta:canary";
+const MAX_META_BYTES: u64 = 64 * 1024;
+const MAX_OBJECT_BYTES: u64 = 1024 * 1024;
 
 const DIR_HOSTS: &str = "hosts";
 const DIR_GROUPS: &str = "groups";
@@ -113,27 +113,30 @@ impl VaultStore {
         kdf: KdfParams,
         remember_in_keychain: bool,
     ) -> Result<(), VaultError> {
-        if passphrase.len() < 4 {
+        if passphrase.chars().count() < 8 || passphrase.trim().is_empty() {
             return Err(VaultError::WeakPassphrase);
         }
 
         ensure_vault_dirs(&self.root)?;
 
+        let vault_id = Uuid::new_v4();
         let salt = random_bytes::<SALT_LEN>()?;
+        let salt_b64 = BASE64.encode(salt);
         let key = derive_key(passphrase, &salt, kdf)?;
-        let canary = encrypt_envelope(&key, CANARY_AAD, CANARY_PLAINTEXT)?;
+        let aad = canary_aad(ENVELOPE_VERSION, vault_id, &salt_b64, kdf);
+        let canary = encrypt_envelope(&key, &aad, CANARY_PLAINTEXT)?;
 
         let meta = VaultMeta {
             version: ENVELOPE_VERSION,
-            vault_id: Uuid::new_v4(),
-            salt: BASE64.encode(salt),
+            vault_id,
+            salt: salt_b64,
             kdf,
             canary,
         };
 
         let meta_json = serde_json::to_vec_pretty(&meta)
             .map_err(|err| VaultError::Serialization(err.to_string()))?;
-        atomic_write(&self.root.join(META_FILENAME), &meta_json)?;
+        atomic_write_private(&self.root.join(META_FILENAME), &meta_json)?;
 
         if remember_in_keychain
             && let Err(err) = keychain::store_unlock_key(&meta.vault_id.to_string(), &key) {
@@ -156,7 +159,7 @@ impl VaultStore {
         let Some(key) = keychain::load_unlock_key(&meta.vault_id.to_string())? else {
             return Ok(false);
         };
-        if verify_canary(&key, &meta.canary).is_err() {
+        if verify_canary(&key, &meta).is_err() {
             return Ok(false);
         }
         self.meta = Some(meta);
@@ -174,7 +177,7 @@ impl VaultStore {
         let meta = read_meta(&self.root)?;
         let salt = meta.decode_salt()?;
         let key = derive_key(passphrase, &salt, meta.kdf)?;
-        verify_canary(&key, &meta.canary)?;
+        verify_canary(&key, &meta)?;
 
         if remember_in_keychain
             && let Err(err) = keychain::store_unlock_key(&meta.vault_id.to_string(), &key) {
@@ -202,22 +205,27 @@ impl VaultStore {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         ensure_vault_dirs(&self.root)?;
 
-        let mut hosts: Vec<HostProfile> = load_collection(&self.root.join(DIR_HOSTS), DIR_HOSTS, key)?;
+        let mut hosts: Vec<HostProfile> =
+            load_collection(&self.root.join(DIR_HOSTS), DIR_HOSTS, key, |h: &HostProfile| h.id)?;
         hosts.retain(|h| !h.deleted);
         hosts.sort_by_key(|a| a.name.to_lowercase());
 
         let mut groups: Vec<HostGroup> =
-            load_collection(&self.root.join(DIR_GROUPS), DIR_GROUPS, key)?;
+            load_collection(&self.root.join(DIR_GROUPS), DIR_GROUPS, key, |g: &HostGroup| g.id)?;
         groups.retain(|g| !g.deleted);
         groups.sort_by_key(|a| a.name.to_lowercase());
 
         let mut snippets: Vec<Snippet> =
-            load_collection(&self.root.join(DIR_SNIPPETS), DIR_SNIPPETS, key)?;
+            load_collection(&self.root.join(DIR_SNIPPETS), DIR_SNIPPETS, key, |s: &Snippet| s.id)?;
         snippets.retain(|s| !s.deleted);
         snippets.sort_by_key(|a| a.name.to_lowercase());
 
-        let mut forwards: Vec<PortForwardRule> =
-            load_collection(&self.root.join(DIR_FORWARDS), DIR_FORWARDS, key)?;
+        let mut forwards: Vec<PortForwardRule> = load_collection(
+            &self.root.join(DIR_FORWARDS),
+            DIR_FORWARDS,
+            key,
+            |f: &PortForwardRule| f.id,
+        )?;
         forwards.retain(|f| !f.deleted);
         forwards.sort_by_key(|a| a.name.to_lowercase());
 
@@ -250,6 +258,13 @@ impl VaultStore {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         if let Some(pos) = self.snapshot.hosts.iter().position(|h| h.id == id) {
             let mut existing = self.snapshot.hosts.remove(pos);
+            // Scrub sensitive metadata before writing the sync tombstone.
+            existing.name.clear();
+            existing.hostname.clear();
+            existing.port = 0;
+            existing.username = None;
+            existing.group_id = None;
+            existing.notes.clear();
             existing.deleted = true;
             existing.updated_at = now_millis();
             write_object(
@@ -275,6 +290,8 @@ impl VaultStore {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         if let Some(pos) = self.snapshot.groups.iter().position(|g| g.id == id) {
             let mut existing = self.snapshot.groups.remove(pos);
+            existing.name.clear();
+            existing.parent_id = None;
             existing.deleted = true;
             existing.updated_at = now_millis();
             write_object(
@@ -314,6 +331,9 @@ impl VaultStore {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         if let Some(pos) = self.snapshot.snippets.iter().position(|s| s.id == id) {
             let mut existing = self.snapshot.snippets.remove(pos);
+            existing.name.clear();
+            existing.command.clear();
+            existing.description.clear();
             existing.deleted = true;
             existing.updated_at = now_millis();
             write_object(
@@ -345,6 +365,12 @@ impl VaultStore {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         if let Some(pos) = self.snapshot.forwards.iter().position(|f| f.id == id) {
             let mut existing = self.snapshot.forwards.remove(pos);
+            existing.name.clear();
+            existing.host_id = None;
+            existing.bind_host.clear();
+            existing.bind_port = 0;
+            existing.target_host.clear();
+            existing.target_port = 0;
             existing.deleted = true;
             existing.updated_at = now_millis();
             write_object(
@@ -414,19 +440,32 @@ where
     items.sort_by_key(|a| name_fn(a).to_lowercase());
 }
 
+/// Bind `vault_id`, `salt`, and KDF parameters into the canary AEAD associated data so
+/// tampering any unencrypted header field in `vault.meta.json` fails authentication.
+fn canary_aad(version: u32, vault_id: Uuid, salt: &str, kdf: KdfParams) -> Vec<u8> {
+    format!(
+        "fjord:v{version}:meta:{vault_id}:{salt}:{}:{}:{}",
+        kdf.memory_kib, kdf.iterations, kdf.parallelism
+    )
+    .into_bytes()
+}
+
 fn read_meta(root: &Path) -> Result<VaultMeta, VaultError> {
     let path = root.join(META_FILENAME);
-    let data = fs::read(&path)?;
+    let data = read_bounded_regular_file(&path, MAX_META_BYTES)?;
     let meta: VaultMeta =
         serde_json::from_slice(&data).map_err(|err| VaultError::Corrupted(err.to_string()))?;
     if meta.version != ENVELOPE_VERSION {
         return Err(VaultError::UnsupportedVersion(meta.version));
     }
+    meta.kdf.validate()?;
+    let _ = meta.decode_salt()?;
     Ok(meta)
 }
 
-fn verify_canary(key: &VaultKey, canary: &EncryptedEnvelope) -> Result<(), VaultError> {
-    let plaintext = decrypt_envelope(key, CANARY_AAD, canary)?;
+fn verify_canary(key: &VaultKey, meta: &VaultMeta) -> Result<(), VaultError> {
+    let aad = canary_aad(meta.version, meta.vault_id, meta.salt.trim(), meta.kdf);
+    let plaintext = decrypt_envelope(key, &aad, &meta.canary)?;
     if plaintext.as_slice() != CANARY_PLAINTEXT {
         return Err(VaultError::InvalidPassphraseOrTampered);
     }
@@ -472,7 +511,7 @@ fn write_single<T: Serialize>(
     let envelope = encrypt_envelope(key, aad, &plaintext)?;
     let bytes = serde_json::to_vec_pretty(&envelope)
         .map_err(|err| VaultError::Serialization(err.to_string()))?;
-    atomic_write(path, &bytes)
+    atomic_write_private(path, &bytes)
 }
 
 fn load_single<T: DeserializeOwned>(
@@ -480,10 +519,17 @@ fn load_single<T: DeserializeOwned>(
     aad: &[u8],
     key: &VaultKey,
 ) -> Result<Option<T>, VaultError> {
-    if !path.is_file() {
-        return Ok(None);
+    let lmeta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(VaultError::Io(err)),
+    };
+    if !lmeta.file_type().is_file() {
+        return Err(VaultError::Corrupted(
+            "refusing to read symlink or non-regular vault file".into(),
+        ));
     }
-    let raw = fs::read(path)?;
+    let raw = read_bounded_regular_file(path, MAX_OBJECT_BYTES)?;
     let envelope: EncryptedEnvelope =
         serde_json::from_slice(&raw).map_err(|err| VaultError::Corrupted(err.to_string()))?;
     let plaintext = decrypt_envelope(key, aad, &envelope)?;
@@ -496,6 +542,7 @@ fn load_collection<T: DeserializeOwned>(
     dir: &Path,
     collection: &str,
     key: &VaultKey,
+    id_fn: impl Fn(&T) -> Uuid,
 ) -> Result<Vec<T>, VaultError> {
     let mut items = Vec::new();
     if !dir.is_dir() {
@@ -516,7 +563,13 @@ fn load_collection<T: DeserializeOwned>(
         };
         let aad = object_aad(collection, id);
         match load_single::<T>(&path, &aad, key) {
-            Ok(Some(item)) => items.push(item),
+            Ok(Some(item)) => {
+                if id_fn(&item) != id {
+                    warn!(?path, expected = %id, actual = %id_fn(&item), "rejecting vault object with mismatched internal UUID");
+                    continue;
+                }
+                items.push(item);
+            }
             Ok(None) => {}
             Err(err) => {
                 warn!(?path, "skipping unreadable vault object: {err}");
@@ -524,35 +577,6 @@ fn load_collection<T: DeserializeOwned>(
         }
     }
     Ok(items)
-}
-
-/// Write `bytes` to a sibling temp file, fsync it, set restrictive permissions, and atomically rename.
-fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<(), VaultError> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| VaultError::Io(std::io::Error::other("missing parent directory")))?;
-    fs::create_dir_all(parent)?;
-    set_dir_permissions(parent);
-
-    let tmp_name = format!(
-        ".{}.{}.tmp",
-        dest.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("fjord"),
-        Uuid::new_v4()
-    );
-    let tmp_path = parent.join(tmp_name);
-
-    {
-        let mut file = File::create(&tmp_path)?;
-        set_file_permissions(&tmp_path);
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-
-    fs::rename(&tmp_path, dest)?;
-    set_file_permissions(dest);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -653,5 +677,91 @@ mod tests {
             parallelism: 1,
         };
         assert!(derive_key("passphrase", &salt, downgrade_params).is_err());
+    }
+
+    #[test]
+    fn detects_tampered_vault_id_in_meta_via_canary_aad() {
+        let dir = tempdir().unwrap();
+        let mut store = VaultStore::open(dir.path());
+        store
+            .initialize_with_params("strong-passphrase-123", KdfParams::fast_for_tests(), false)
+            .unwrap();
+
+        let meta_path = dir.path().join(META_FILENAME);
+        let mut meta: VaultMeta =
+            serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        meta.vault_id = Uuid::new_v4();
+        fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+        let mut reopened = VaultStore::open(dir.path());
+        assert!(matches!(
+            reopened.unlock_with_passphrase("strong-passphrase-123", false),
+            Err(VaultError::InvalidPassphraseOrTampered)
+        ));
+    }
+
+    #[test]
+    fn rejects_weak_and_blank_passphrases() {
+        let dir = tempdir().unwrap();
+        let mut store = VaultStore::open(dir.path());
+        assert!(matches!(
+            store.initialize_with_params("short77", KdfParams::fast_for_tests(), false),
+            Err(VaultError::WeakPassphrase)
+        ));
+        assert!(matches!(
+            store.initialize_with_params("        ", KdfParams::fast_for_tests(), false),
+            Err(VaultError::WeakPassphrase)
+        ));
+    }
+
+    #[test]
+    fn scrubs_sensitive_fields_in_deleted_tombstones() {
+        let dir = tempdir().unwrap();
+        let mut store = VaultStore::open(dir.path());
+        store
+            .initialize_with_params("tombstone-passphrase", KdfParams::fast_for_tests(), false)
+            .unwrap();
+
+        let mut host = HostProfile::new(
+            "Secret Prod DB",
+            "db.secret.internal",
+            5432,
+            Some("dbadmin".into()),
+            None,
+        );
+        host.notes = "very sensitive note".to_string();
+        let id = host.id;
+        store.save_host(host).unwrap();
+        store.delete_host(id).unwrap();
+
+        let path = dir.path().join(DIR_HOSTS).join(format!("{id}.fjord"));
+        let key = store.key.as_ref().unwrap();
+        let tombstone: HostProfile =
+            load_single(&path, &object_aad(DIR_HOSTS, id), key)
+                .unwrap()
+                .unwrap();
+        assert!(tombstone.deleted);
+        assert!(tombstone.name.is_empty());
+        assert!(tombstone.hostname.is_empty());
+        assert!(tombstone.username.is_none());
+        assert!(tombstone.notes.is_empty());
+        assert_eq!(tombstone.port, 0);
+    }
+
+    #[test]
+    fn rejects_oversized_and_symlinked_files() {
+        let dir = tempdir().unwrap();
+        let big = dir.path().join("huge.bin");
+        fs::write(&big, vec![b'A'; 128]).unwrap();
+        assert!(read_bounded_regular_file(&big, 64).is_err());
+        assert!(read_bounded_regular_file(&big, 128).is_ok());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.path().join("link.bin");
+            symlink(&big, &link).unwrap();
+            assert!(read_bounded_regular_file(&link, 1024).is_err());
+        }
     }
 }

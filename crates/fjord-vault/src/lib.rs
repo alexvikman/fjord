@@ -12,7 +12,10 @@ pub mod store;
 
 use thiserror::Error;
 
-pub use config::{LocalAppConfig, custom_themes_dir, default_vault_dir, expand_user_path};
+pub use config::{
+    LocalAppConfig, custom_themes_dir, default_vault_dir, expand_user_path,
+    read_bounded_regular_file,
+};
 pub use crypto::KdfParams;
 pub use model::{
     ForwardDirection, HostGroup, HostProfile, PortForwardRule, Snippet, VaultSettings,
@@ -27,7 +30,7 @@ pub enum VaultError {
     #[error("vault is locked")]
     Locked,
 
-    #[error("passphrase must be at least 4 characters")]
+    #[error("passphrase must be at least 8 characters and not blank")]
     WeakPassphrase,
 
     #[error("invalid master passphrase or corrupted/tampered vault data")]

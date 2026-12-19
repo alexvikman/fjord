@@ -3,10 +3,11 @@
 //! Uses Fjord's existing `russh` + 1Password SSH agent authentication with zero external SFTP crates.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::ssh::{SshConfig, connect_and_authenticate, runtime};
+use crate::ssh::{SshConfig, connect_and_authenticate, is_bidi_override, runtime, sanitize_terminal_text};
 
 // SFTP v3 packet types (draft-ietf-secsh-filexfer-02).
 const SSH_FXP_INIT: u8 = 1;
@@ -39,6 +40,8 @@ const SSH_FILEXFER_ATTR_EXTENDED: u32 = 0x8000_0000;
 
 const MAX_SFTP_PACKET: usize = 4 * 1024 * 1024;
 const CHUNK_SIZE: usize = 64 * 1024;
+const SFTP_OP_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_ATTR_EXTENSIONS: u32 = 256;
 
 /// A single directory entry returned by SFTP.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +53,11 @@ pub struct SftpEntry {
 }
 
 impl SftpEntry {
+    /// Sanitized display name with control characters and Bidi overrides stripped.
+    pub fn display_name(&self) -> String {
+        sanitize_terminal_text(&self.name)
+    }
+
     pub fn formatted_size(&self) -> String {
         if self.is_dir {
             return "DIR".to_string();
@@ -112,6 +120,7 @@ pub fn sanitize_download_name(remote_path: &str) -> Result<String, String> {
         || candidate == ".."
         || candidate.contains('\0')
         || candidate.ends_with('.')
+        || candidate.chars().any(|c| c.is_control() || is_bidi_override(c))
     {
         return Err("Refusing unsafe remote filename".to_string());
     }
@@ -154,13 +163,13 @@ pub fn sanitize_download_name(remote_path: &str) -> Result<String, String> {
 
 async fn open_sftp(config: &SshConfig) -> Result<SftpClient, String> {
     let session = connect_and_authenticate(config).await?;
-    let channel = session
-        .channel_open_session()
+    let channel = tokio::time::timeout(SFTP_OP_TIMEOUT, session.channel_open_session())
         .await
+        .map_err(|_| "Timed out opening SFTP channel".to_string())?
         .map_err(|e| format!("Failed to open SFTP channel: {e}"))?;
-    channel
-        .request_subsystem(true, "sftp")
+    tokio::time::timeout(SFTP_OP_TIMEOUT, channel.request_subsystem(true, "sftp"))
         .await
+        .map_err(|_| "Timed out starting SFTP subsystem".to_string())?
         .map_err(|e| format!("Failed to start SFTP subsystem: {e}"))?;
 
     let mut client = SftpClient {
@@ -218,6 +227,48 @@ pub async fn list_directory(config: SshConfig, remote_path: &str) -> Result<Sftp
     })
 }
 
+/// Atomically create a new, non-clobbering file in `dest_dir` with `create_new(true)`
+/// (`O_CREAT | O_EXCL`) and `0o600` permissions on Unix, eliminating overwrite and symlink TOCTOU races.
+async fn create_unique_private_file(
+    dest_dir: &Path,
+    safe_name: &str,
+) -> Result<(tokio::fs::File, PathBuf), String> {
+    let (stem, ext) = match safe_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (safe_name, None),
+    };
+
+    for attempt in 0..1000u32 {
+        let candidate_name = if attempt == 0 {
+            safe_name.to_string()
+        } else if let Some(ext) = ext {
+            format!("{stem} ({attempt}).{ext}")
+        } else {
+            format!("{stem} ({attempt})")
+        };
+        let dest_path = dest_dir.join(&candidate_name);
+
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+
+        match opts.open(&dest_path).await {
+            Ok(file) => return Ok((file, dest_path)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!("Could not create {}: {err}", dest_path.display()));
+            }
+        }
+    }
+
+    Err(format!(
+        "Could not allocate a unique download filename for {safe_name}"
+    ))
+}
+
 pub async fn download_file(
     config: SshConfig,
     remote_path: &str,
@@ -226,35 +277,35 @@ pub async fn download_file(
     let safe_name = sanitize_download_name(remote_path)?;
     std::fs::create_dir_all(dest_dir)
         .map_err(|e| format!("Could not create download directory: {e}"))?;
-    let dest_path = dest_dir.join(safe_name);
-
-    // Refuse to follow/overwrite a pre-existing symlink in the download directory.
-    if let Ok(meta) = std::fs::symlink_metadata(&dest_path)
-        && meta.file_type().is_symlink() {
-            return Err("Refusing to overwrite symlink at download destination".to_string());
-        }
 
     let mut client = open_sftp(&config).await?;
     let handle = client.open_file(remote_path, SSH_FXF_READ).await?;
 
-    let mut file = tokio::fs::File::create(&dest_path)
-        .await
-        .map_err(|e| format!("Could not create {}: {e}", dest_path.display()))?;
+    let (mut file, dest_path) = create_unique_private_file(dest_dir, &safe_name).await?;
 
     let mut offset = 0u64;
-    loop {
-        match client.read_chunk(&handle, offset, CHUNK_SIZE as u32).await? {
-            Some(bytes) if !bytes.is_empty() => {
-                file.write_all(&bytes)
-                    .await
-                    .map_err(|e| format!("Write failed: {e}"))?;
-                offset += bytes.len() as u64;
+    let copy_res: Result<(), String> = async {
+        loop {
+            match client.read_chunk(&handle, offset, CHUNK_SIZE as u32).await? {
+                Some(bytes) if !bytes.is_empty() => {
+                    file.write_all(&bytes)
+                        .await
+                        .map_err(|e| format!("Write failed: {e}"))?;
+                    offset += bytes.len() as u64;
+                }
+                _ => break,
             }
-            _ => break,
         }
+        file.flush().await.map_err(|e| format!("Flush failed: {e}"))
     }
-    let _ = file.flush().await;
+    .await;
+
     let _ = client.close_handle(&handle).await;
+    if let Err(err) = copy_res {
+        drop(file);
+        let _ = tokio::fs::remove_file(&dest_path).await;
+        return Err(err);
+    }
     Ok(dest_path)
 }
 
@@ -263,6 +314,12 @@ pub async fn upload_file(
     local_path: &Path,
     remote_path: &str,
 ) -> Result<(), String> {
+    let lmeta = tokio::fs::symlink_metadata(local_path)
+        .await
+        .map_err(|e| format!("Could not inspect {}: {e}", local_path.display()))?;
+    if !lmeta.file_type().is_file() {
+        return Err("Refusing to upload symlink or non-regular file".to_string());
+    }
     let mut file = tokio::fs::File::open(local_path)
         .await
         .map_err(|e| format!("Could not open {}: {e}", local_path.display()))?;
@@ -308,37 +365,44 @@ impl SftpClient {
 
     async fn write_packet(&mut self, payload: &[u8]) -> Result<(), String> {
         let len = payload.len() as u32;
-        self.stream
-            .write_all(&len.to_be_bytes())
-            .await
-            .map_err(|e| format!("SFTP write failed: {e}"))?;
-        self.stream
-            .write_all(payload)
-            .await
-            .map_err(|e| format!("SFTP write failed: {e}"))?;
-        self.stream
-            .flush()
-            .await
-            .map_err(|e| format!("SFTP flush failed: {e}"))?;
-        Ok(())
+        tokio::time::timeout(SFTP_OP_TIMEOUT, async {
+            self.stream
+                .write_all(&len.to_be_bytes())
+                .await
+                .map_err(|e| format!("SFTP write failed: {e}"))?;
+            self.stream
+                .write_all(payload)
+                .await
+                .map_err(|e| format!("SFTP write failed: {e}"))?;
+            self.stream
+                .flush()
+                .await
+                .map_err(|e| format!("SFTP flush failed: {e}"))
+        })
+        .await
+        .map_err(|_| "SFTP write timed out".to_string())?
     }
 
     async fn read_packet(&mut self) -> Result<Vec<u8>, String> {
-        let mut len_buf = [0u8; 4];
-        self.stream
-            .read_exact(&mut len_buf)
-            .await
-            .map_err(|e| format!("SFTP read failed: {e}"))?;
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if len == 0 || len > MAX_SFTP_PACKET {
-            return Err(format!("Invalid SFTP packet size: {len}"));
-        }
-        let mut payload = vec![0u8; len];
-        self.stream
-            .read_exact(&mut payload)
-            .await
-            .map_err(|e| format!("SFTP body read failed: {e}"))?;
-        Ok(payload)
+        tokio::time::timeout(SFTP_OP_TIMEOUT, async {
+            let mut len_buf = [0u8; 4];
+            self.stream
+                .read_exact(&mut len_buf)
+                .await
+                .map_err(|e| format!("SFTP read failed: {e}"))?;
+            let len = u32::from_be_bytes(len_buf) as usize;
+            if len == 0 || len > MAX_SFTP_PACKET {
+                return Err(format!("Invalid SFTP packet size: {len}"));
+            }
+            let mut payload = vec![0u8; len];
+            self.stream
+                .read_exact(&mut payload)
+                .await
+                .map_err(|e| format!("SFTP body read failed: {e}"))?;
+            Ok(payload)
+        })
+        .await
+        .map_err(|_| "SFTP read timed out".to_string())?
     }
 
     async fn realpath(&mut self, path: &str) -> Result<String, String> {
@@ -352,7 +416,10 @@ impl SftpClient {
         let reply = self.read_packet().await?;
         let mut rd = PacketReader::new(&reply);
         let ptype = rd.u8()?;
-        let _rid = rd.u32()?;
+        let rid = rd.u32()?;
+        if rid != id {
+            return Err("Mismatched SFTP response ID".to_string());
+        }
         match ptype {
             SSH_FXP_NAME => {
                 let count = rd.u32()?;
@@ -377,7 +444,10 @@ impl SftpClient {
         let reply = self.read_packet().await?;
         let mut rd = PacketReader::new(&reply);
         let ptype = rd.u8()?;
-        let _rid = rd.u32()?;
+        let rid = rd.u32()?;
+        if rid != id {
+            return Err("Mismatched SFTP response ID".to_string());
+        }
         match ptype {
             SSH_FXP_HANDLE => rd.bytes(),
             SSH_FXP_STATUS => Err(parse_status_error(&mut rd)),
@@ -396,7 +466,10 @@ impl SftpClient {
         let reply = self.read_packet().await?;
         let mut rd = PacketReader::new(&reply);
         let ptype = rd.u8()?;
-        let _rid = rd.u32()?;
+        let rid = rd.u32()?;
+        if rid != id {
+            return Err("Mismatched SFTP response ID".to_string());
+        }
         match ptype {
             SSH_FXP_NAME => {
                 let count = rd.u32()?;
@@ -442,7 +515,10 @@ impl SftpClient {
         let reply = self.read_packet().await?;
         let mut rd = PacketReader::new(&reply);
         let ptype = rd.u8()?;
-        let _rid = rd.u32()?;
+        let rid = rd.u32()?;
+        if rid != id {
+            return Err("Mismatched SFTP response ID".to_string());
+        }
         match ptype {
             SSH_FXP_HANDLE => rd.bytes(),
             SSH_FXP_STATUS => Err(parse_status_error(&mut rd)),
@@ -468,7 +544,10 @@ impl SftpClient {
         let reply = self.read_packet().await?;
         let mut rd = PacketReader::new(&reply);
         let ptype = rd.u8()?;
-        let _rid = rd.u32()?;
+        let rid = rd.u32()?;
+        if rid != id {
+            return Err("Mismatched SFTP response ID".to_string());
+        }
         match ptype {
             SSH_FXP_DATA => Ok(Some(rd.bytes()?)),
             SSH_FXP_STATUS => {
@@ -497,7 +576,10 @@ impl SftpClient {
         let reply = self.read_packet().await?;
         let mut rd = PacketReader::new(&reply);
         let ptype = rd.u8()?;
-        let _rid = rd.u32()?;
+        let rid = rd.u32()?;
+        if rid != id {
+            return Err("Mismatched SFTP response ID".to_string());
+        }
         if ptype == SSH_FXP_STATUS {
             let code = rd.u32()?;
             if code == SSH_FX_OK {
@@ -605,6 +687,9 @@ impl<'a> PacketReader<'a> {
         }
         if flags & SSH_FILEXFER_ATTR_EXTENDED != 0 {
             let ext_count = self.u32()?;
+            if ext_count > MAX_ATTR_EXTENSIONS {
+                return Err(format!("Too many SFTP attribute extensions: {ext_count}"));
+            }
             for _ in 0..ext_count {
                 let _k = self.bytes()?;
                 let _v = self.bytes()?;
@@ -628,5 +713,25 @@ mod tests {
         assert!(sanitize_download_name("bad\0name").is_err());
         assert!(sanitize_download_name("/tmp/CON.txt").is_err());
         assert!(sanitize_download_name("/tmp/NUL").is_err());
+        assert!(sanitize_download_name("/tmp/evil\u{202e}txt.exe").is_err());
+        assert!(sanitize_download_name("/tmp/bad\x1bname.txt").is_err());
+    }
+
+    #[test]
+    fn unique_private_download_does_not_clobber_or_follow_symlinks() {
+        let dir = std::env::temp_dir().join(format!("fjord-sftp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let existing = dir.join("report.txt");
+        std::fs::write(&existing, b"original").unwrap();
+
+        let (_, chosen) = runtime()
+            .block_on(create_unique_private_file(&dir, "report.txt"))
+            .unwrap();
+        assert_eq!(chosen.file_name().unwrap(), "report (1).txt");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

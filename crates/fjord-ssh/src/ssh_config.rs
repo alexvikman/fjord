@@ -1,8 +1,14 @@
 //! Parser for OpenSSH client configuration files (`~/.ssh/config`).
 
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+use crate::ssh::{validate_ssh_host, validate_ssh_username};
+
+const MAX_SSH_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_IMPORTED_HOSTS: usize = 2_000;
 
 /// A concrete host entry parsed from `~/.ssh/config`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,10 +38,52 @@ pub fn load_default_ssh_config() -> Result<Vec<ImportedSshHost>, String> {
     load_ssh_config_file(&path)
 }
 
-/// Load and parse a specific OpenSSH config file.
+/// Load and parse a specific OpenSSH config file (refusing symlinks and files > 1 MiB).
 pub fn load_ssh_config_file(path: &Path) -> Result<Vec<ImportedSshHost>, String> {
-    let content = fs::read_to_string(path)
+    let lmeta = fs::symlink_metadata(path)
+        .map_err(|err| format!("Could not inspect {}: {err}", path.display()))?;
+    if !lmeta.file_type().is_file() {
+        return Err(format!(
+            "Refusing to read symlink or non-regular file: {}",
+            path.display()
+        ));
+    }
+    if lmeta.len() > MAX_SSH_CONFIG_BYTES {
+        return Err(format!(
+            "SSH config file exceeds {} bytes limit",
+            MAX_SSH_CONFIG_BYTES
+        ));
+    }
+
+    let file = File::open(path)
+        .map_err(|err| format!("Could not open {}: {err}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|err| format!("Could not stat {}: {err}", path.display()))?;
+    if !fmeta.file_type().is_file() {
+        return Err("Refusing to read non-regular SSH config".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return Err("SSH config changed while opening".to_string());
+        }
+    }
+
+    let mut bytes = Vec::with_capacity((fmeta.len() as usize).min(64 * 1024));
+    file.take(MAX_SSH_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|err| format!("Could not read {}: {err}", path.display()))?;
+    if bytes.len() as u64 > MAX_SSH_CONFIG_BYTES {
+        return Err(format!(
+            "SSH config file exceeds {} bytes limit",
+            MAX_SSH_CONFIG_BYTES
+        ));
+    }
+
+    let content = String::from_utf8(bytes)
+        .map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
     Ok(parse_ssh_config_str(&content))
 }
 
@@ -60,10 +108,14 @@ pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
             return;
         };
         for alias in block.aliases {
+            if results.len() >= MAX_IMPORTED_HOSTS {
+                break;
+            }
             if alias.contains('*')
                 || alias.contains('?')
                 || alias.starts_with('!')
                 || alias.is_empty()
+                || validate_ssh_host(&alias).is_err()
             {
                 continue;
             }
@@ -71,11 +123,22 @@ pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
                 continue;
             }
             let hostname = block.hostname.clone().unwrap_or_else(|| alias.clone());
+            if validate_ssh_host(&hostname).is_err() {
+                continue;
+            }
+            let port = block.port.unwrap_or(22);
+            if port == 0 {
+                continue;
+            }
+            let username = block
+                .user
+                .clone()
+                .filter(|u| validate_ssh_username(u).is_ok());
             results.push(ImportedSshHost {
                 alias,
                 hostname,
-                port: block.port.unwrap_or(22),
-                username: block.user.clone(),
+                port,
+                username,
             });
         }
     };
@@ -191,5 +254,32 @@ Host web-* !web-bad
         assert_eq!(hosts[1].hostname, "staging.internal");
         assert_eq!(hosts[1].username.as_deref(), Some("ops"));
         assert_eq!(hosts[1].port, 22);
+    }
+
+    #[test]
+    fn skips_malicious_or_invalid_ssh_config_entries() {
+        let cfg = r#"
+Host -evil-flag
+    HostName good.example.com
+
+Host bad-port
+    HostName good.example.com
+    Port 0
+
+Host bad-host
+    HostName -oProxyCommand=evil
+
+Host safe-host
+    HostName ok.example.com
+    User -baduser
+    Port 2200
+"#;
+        let hosts = parse_ssh_config_str(cfg);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].alias, "safe-host");
+        assert_eq!(hosts[0].hostname, "ok.example.com");
+        assert_eq!(hosts[0].port, 2200);
+        // Invalid leading-dash username is stripped rather than imported.
+        assert!(hosts[0].username.is_none());
     }
 }

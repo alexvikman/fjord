@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use fjord_term::{RgbColor, TerminalPalette};
-use fjord_vault::custom_themes_dir;
+use fjord_vault::{custom_themes_dir, read_bounded_regular_file};
 use gpui::{Hsla, Window, rgb, rgba};
 use serde::Deserialize;
 use tracing::warn;
@@ -486,18 +486,33 @@ struct CustomSchemeFile {
     colors: Vec<String>,
 }
 
+const MAX_CUSTOM_THEME_BYTES: u64 = 256 * 1024;
+const MAX_CUSTOM_THEMES: usize = 128;
+
 fn load_custom_schemes_from_dir(dir: &Path) -> Result<Vec<ColorScheme>, std::io::Error> {
     let mut loaded = Vec::new();
     if !dir.is_dir() {
         return Ok(loaded);
     }
     for entry in fs::read_dir(dir)? {
+        if loaded.len() >= MAX_CUSTOM_THEMES {
+            warn!(?dir, "reached custom theme limit ({MAX_CUSTOM_THEMES})");
+            break;
+        }
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let bytes = match read_bounded_regular_file(&path, MAX_CUSTOM_THEME_BYTES) {
+            Ok(b) => b,
+            Err(err) => {
+                warn!(?path, "skipping unreadable or unsafe custom theme file: {err}");
+                continue;
+            }
+        };
+        let Ok(raw) = String::from_utf8(bytes) else {
+            warn!(?path, "skipping non-UTF-8 custom theme JSON");
             continue;
         };
         match parse_custom_scheme_json(&raw, &path) {
@@ -507,6 +522,30 @@ fn load_custom_schemes_from_dir(dir: &Path) -> Result<Vec<ColorScheme>, std::io:
     }
     loaded.sort_by_key(|a| a.name.to_lowercase());
     Ok(loaded)
+}
+
+fn sanitize_theme_label(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{061C}'
+                )
+        })
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn parse_custom_scheme_json(raw: &str, path: &Path) -> Result<ColorScheme, String> {
@@ -535,13 +574,15 @@ fn parse_custom_scheme_json(raw: &str, path: &Path) -> Result<ColorScheme, Strin
         ansi[i] = parse_hex_color(hex)?;
     }
 
-    let stem = path
+    let raw_stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("custom");
+    let stem = sanitize_theme_label(raw_stem, "custom");
+    let name = sanitize_theme_label(&file.name, &stem);
     Ok(ColorScheme {
         id: format!("custom:{stem}"),
-        name: file.name.trim().to_string(),
+        name,
         is_custom: true,
         palette: TerminalPalette {
             background,
@@ -684,5 +725,24 @@ mod tests {
             assert_eq!(t.ui_theme_id, ui.id);
             assert_eq!(t.color_scheme_id, "tokyo-night");
         }
+    }
+
+    #[test]
+    fn sanitizes_bidi_and_control_chars_in_custom_theme_name() {
+        let json = r##"{
+            "name": "Evil\u001b[31m\u202eTheme\nName",
+            "background": "#12151e",
+            "foreground": "#e0e6f0",
+            "colors": [
+                "#111111","#222222","#333333","#444444",
+                "#555555","#666666","#777777","#888888",
+                "#999999","#aaaaaa","#bbbbbb","#cccccc",
+                "#dddddd","#eeeeee","#f0f0f0","#ffffff"
+            ]
+        }"##;
+        let scheme = parse_custom_scheme_json(json, Path::new("test.json")).unwrap();
+        assert_eq!(scheme.name, "Evil[31mThemeName");
+        assert!(!scheme.name.contains('\u{202e}'));
+        assert!(!scheme.name.contains('\x1b'));
     }
 }

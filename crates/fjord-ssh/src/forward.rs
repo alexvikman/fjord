@@ -1,14 +1,34 @@
 //! Native Rust SSH port forwarding (`-L` local and `-R` remote) powered by `russh`.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tracing::{debug, info, warn};
 
-use crate::ssh::{SshConfig, connect_and_authenticate, runtime};
+use crate::ssh::{SshConfig, connect_and_authenticate, runtime, validate_ssh_host};
+
+const MAX_CONCURRENT_FORWARD_CONNS: usize = 256;
+const FORWARD_START_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Returns `true` if `host` refers strictly to the local loopback interface.
+pub fn is_loopback_bind_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
 
 /// Specification for a single local port-forward tunnel (`-L bind_host:bind_port:target_host:target_port`).
 #[derive(Debug, Clone)]
@@ -56,9 +76,8 @@ impl PortForwardManager {
         if spec.bind_port == 0 || spec.target_port == 0 {
             return Err("Bind port and target port must be non-zero".to_string());
         }
-        if spec.target_host.trim().is_empty() {
-            return Err("Target host cannot be empty".to_string());
-        }
+        spec.ssh.validate()?;
+        validate_ssh_host(spec.target_host.trim())?;
         if self.tunnels.lock().contains_key(&spec.id) {
             return Ok(());
         }
@@ -68,7 +87,16 @@ impl PortForwardManager {
         } else {
             spec.bind_host.trim().to_string()
         };
-        let bind_addr = format!("{bind_host}:{}", spec.bind_port);
+        if !is_loopback_bind_host(&bind_host) {
+            return Err(format!(
+                "Refusing non-loopback bind address `{bind_host}` (use 127.0.0.1, ::1, or localhost)"
+            ));
+        }
+        let bind_addr = if bind_host.contains(':') && !bind_host.starts_with('[') {
+            format!("[{bind_host}]:{}", spec.bind_port)
+        } else {
+            format!("{bind_host}:{}", spec.bind_port)
+        };
         let summary = format!(
             "L {}:{} -> {}:{} via {}",
             bind_host,
@@ -81,7 +109,7 @@ impl PortForwardManager {
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
         let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
 
-        let target_host = spec.target_host.clone();
+        let target_host = spec.target_host.trim().to_string();
         let target_port = spec.target_port;
         let ssh_cfg = spec.ssh.clone();
         let tunnel_id = spec.id.clone();
@@ -106,6 +134,8 @@ impl PortForwardManager {
             info!(%tunnel_id, %bind_addr, %target_host, target_port, "SSH local port forward started");
             let _ = ready_tx.send(Ok(()));
 
+            let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_FORWARD_CONNS));
+
             loop {
                 tokio::select! {
                     _ = &mut cancel_rx => {
@@ -115,9 +145,15 @@ impl PortForwardManager {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((mut inbound, peer)) => {
+                                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                                    warn!(%tunnel_id, "port forward concurrency limit ({MAX_CONCURRENT_FORWARD_CONNS}) reached; dropping connection");
+                                    drop(inbound);
+                                    continue;
+                                };
                                 let session = Arc::clone(&session);
                                 let target_host = target_host.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     match session
                                         .channel_open_direct_tcpip(
                                             target_host,
@@ -151,9 +187,9 @@ impl PortForwardManager {
                 .await;
         });
 
-        // Wait briefly for bind + SSH handshake outcome.
-        match runtime().block_on(ready_rx) {
-            Ok(Ok(())) => {
+        // Wait with a bounded timeout for bind + SSH handshake outcome.
+        match runtime().block_on(tokio::time::timeout(FORWARD_START_TIMEOUT, ready_rx)) {
+            Ok(Ok(Ok(()))) => {
                 self.tunnels.lock().insert(
                     spec.id,
                     RunningTunnel {
@@ -163,8 +199,12 @@ impl PortForwardManager {
                 );
                 Ok(())
             }
-            Ok(Err(err)) => Err(err),
-            Err(_) => Err("Port forward task exited unexpectedly".to_string()),
+            Ok(Ok(Err(err))) => Err(err),
+            Ok(Err(_)) => Err("Port forward task exited unexpectedly".to_string()),
+            Err(_) => {
+                let _ = cancel_tx.send(());
+                Err("Timed out starting SSH port forward".to_string())
+            }
         }
     }
 
@@ -190,5 +230,40 @@ impl PortForwardManager {
 impl Drop for PortForwardManager {
     fn drop(&mut self) {
         self.stop_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_loopback_bind_hosts() {
+        assert!(is_loopback_bind_host("127.0.0.1"));
+        assert!(is_loopback_bind_host("127.0.1.5"));
+        assert!(is_loopback_bind_host("::1"));
+        assert!(is_loopback_bind_host("[::1]"));
+        assert!(is_loopback_bind_host("localhost"));
+        assert!(is_loopback_bind_host("LOCALHOST"));
+
+        assert!(!is_loopback_bind_host("0.0.0.0"));
+        assert!(!is_loopback_bind_host("::"));
+        assert!(!is_loopback_bind_host("192.168.1.10"));
+        assert!(!is_loopback_bind_host("example.com"));
+    }
+
+    #[test]
+    fn rejects_non_loopback_forward_spec() {
+        let mgr = PortForwardManager::new();
+        let spec = LocalForwardSpec {
+            id: "test".to_string(),
+            ssh: SshConfig::parse_target("alice@example.com").unwrap(),
+            bind_host: "0.0.0.0".to_string(),
+            bind_port: 8080,
+            target_host: "127.0.0.1".to_string(),
+            target_port: 80,
+        };
+        let err = mgr.start_local(spec).unwrap_err();
+        assert!(err.contains("non-loopback"));
     }
 }

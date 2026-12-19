@@ -107,6 +107,7 @@ impl QuickConnectModal {
 
         match key {
             "escape" => {
+                self.password.zeroize();
                 cx.emit(QuickConnectEvent::Cancel);
                 cx.stop_propagation();
                 return;
@@ -127,7 +128,7 @@ impl QuickConnectModal {
             }
             "backspace" => {
                 if mods.platform || mods.control {
-                    self.active_buffer_mut().clear();
+                    self.active_buffer_mut().zeroize();
                 } else {
                     self.active_buffer_mut().pop();
                 }
@@ -156,7 +157,7 @@ impl QuickConnectModal {
 
         // Ctrl+U clears the active field.
         if mods.control && key == "u" {
-            self.active_buffer_mut().clear();
+            self.active_buffer_mut().zeroize();
             self.error = None;
             cx.notify();
             cx.stop_propagation();
