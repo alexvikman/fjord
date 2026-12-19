@@ -22,7 +22,7 @@ use gpui::{
 use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
-    ClearTerminal, ClosePane, CloseTab, Copy, FocusNextPane, FocusPrevPane, ImportSshConfig,
+    ClearTerminal, ClosePane, CloseTab, Copy, Find, FocusNextPane, FocusPrevPane, ImportSshConfig,
     NewTab, NextTab, OpenCommandPalette, OpenSettings, OpenSftp, OpenTools, Paste, PrevTab,
     QuickConnect, Quit, SplitDown, SplitRight, SplitRightSsh, ToggleSidebar, ZoomIn, ZoomOut,
     ZoomReset,
@@ -109,6 +109,7 @@ fn configure_menus(cx: &mut App) {
                 MenuItem::action("Copy", Copy),
                 MenuItem::action("Paste", Paste),
                 MenuItem::separator(),
+                MenuItem::action("Find in Terminal…", Find),
                 MenuItem::action("Clear", ClearTerminal),
             ],
             disabled: false,

@@ -10,5 +10,6 @@ alacritty_terminal.workspace = true
 anyhow.workspace = true
 fjord-ssh = { path = "../fjord-ssh" }
 parking_lot.workspace = true
+regex.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

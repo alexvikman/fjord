@@ -24,6 +24,7 @@ pub enum PaletteCommand {
     OpenSnippetsAndForwards,
     ImportSshConfig,
     ToggleSidebar,
+    FindInTerminal,
     ClearTerminal,
     ZoomIn,
     ZoomOut,
@@ -203,6 +204,12 @@ impl CommandPalette {
             "Toggle Hosts Sidebar",
             "Show or hide the encrypted hosts panel",
             PaletteCommand::ToggleSidebar,
+        ));
+        entries.push(PaletteEntry::new(
+            "SHELL",
+            "Find in Terminal",
+            "Search scrollback history with regex & case toggles (Cmd+F)",
+            PaletteCommand::FindInTerminal,
         ));
         entries.push(PaletteEntry::new(
             "SHELL",

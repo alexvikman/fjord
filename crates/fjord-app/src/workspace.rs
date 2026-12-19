@@ -16,7 +16,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::actions::{
-    ClosePane, CloseTab, FocusNextPane, FocusPrevPane, ImportSshConfig, NewTab, NextTab,
+    ClosePane, CloseTab, Find, FocusNextPane, FocusPrevPane, ImportSshConfig, NewTab, NextTab,
     OpenCommandPalette, OpenSettings, OpenSftp, OpenTools, PrevTab, QuickConnect, SelectTab1,
     SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8,
     SelectTab9, SplitDown, SplitRight, SplitRightSsh, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
@@ -919,6 +919,11 @@ impl Workspace {
                 self.focus_active_terminal(window, cx);
                 cx.notify();
             }
+            PaletteCommand::FindInTerminal => {
+                if let Some(view) = self.active_pane_view() {
+                    view.update(cx, |v, cx| v.open_search(window, cx));
+                }
+            }
             PaletteCommand::ClearTerminal => {
                 if let Some(view) = self.active_pane_view() {
                     view.update(cx, |v, cx| {
@@ -1101,6 +1106,15 @@ impl Workspace {
     ) {
         if self.setup_screen.is_none() && self.overlay.is_none() {
             self.cycle_pane(false, window, cx);
+        }
+    }
+
+    fn on_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_none()
+            && self.overlay.is_none()
+            && let Some(view) = self.active_pane_view()
+        {
+            view.update(cx, |v, cx| v.open_search(window, cx));
         }
     }
 
@@ -1785,6 +1799,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_focus_next_pane))
             .on_action(cx.listener(Self::on_focus_prev_pane))
             .on_action(cx.listener(Self::on_close_pane))
+            .on_action(cx.listener(Self::on_find))
             .on_action(cx.listener(Self::on_open_palette))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_sftp))

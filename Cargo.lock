@@ -1659,6 +1659,7 @@ dependencies = [
  "anyhow",
  "fjord-ssh",
  "parking_lot",
+ "regex",
  "thiserror 2.0.21",
  "tracing",
 ]

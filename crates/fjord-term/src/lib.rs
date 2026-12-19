@@ -18,11 +18,25 @@ use fjord_ssh::pty::{LocalPtyConfig, LocalPtySession};
 use fjord_ssh::ssh::{SshConfig, SshSession};
 use fjord_ssh::{SessionError, SessionExit, SessionSize, SessionTransport};
 use parking_lot::Mutex;
+use regex::RegexBuilder;
 use tracing::{debug, warn};
 
 const MAX_OSC52_CLIPBOARD_BYTES: usize = 64 * 1024;
 const MAX_PTY_WRITE_REPLY_BYTES: usize = 4 * 1024;
 const MAX_PASTE_BYTES: usize = 1024 * 1024;
+const MAX_SEARCH_MATCHES: usize = 10_000;
+const MAX_REGEX_SIZE_BYTES: usize = 1024 * 1024;
+
+/// A single search match located inside the terminal's grid + scrollback history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchMatch {
+    /// Grid line index (`-(history_size as i32) .. screen_lines as i32`).
+    pub line: i32,
+    /// Inclusive start column index.
+    pub start_col: usize,
+    /// Exclusive end column index.
+    pub end_col: usize,
+}
 
 pub use alacritty_terminal::index::Side as CellSide;
 pub use alacritty_terminal::selection::SelectionType as TermSelectionType;
@@ -448,6 +462,35 @@ impl Terminal {
         (self.on_event)(TerminalEvent::Wakeup);
     }
 
+    /// Scroll the viewport so grid `line` (negative = scrollback history) is centered if possible.
+    pub fn scroll_to_line(&self, line: i32) {
+        {
+            let mut term = self.term.lock();
+            let screen_lines = term.screen_lines() as i32;
+            let history_size = term.history_size() as i32;
+            let target_offset = ((screen_lines / 2) - line).clamp(0, history_size);
+            term.scroll_display(Scroll::Bottom);
+            if target_offset > 0 {
+                term.scroll_display(Scroll::Delta(target_offset));
+            }
+        }
+        self.bump_generation();
+        (self.on_event)(TerminalEvent::Wakeup);
+    }
+
+    /// Search the entire terminal scrollback history and visible screen for `query`.
+    ///
+    /// Supports plain text or linear-time Rust regex, with optional case sensitivity.
+    pub fn search(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        use_regex: bool,
+    ) -> Result<Vec<SearchMatch>, String> {
+        let term = self.term.lock();
+        search_term_grid(&term, query, case_sensitive, use_regex)
+    }
+
     /// Update terminal focus state (and emit focus reports when requested by the app).
     pub fn set_focused(&self, focused: bool) {
         let should_report = {
@@ -673,6 +716,80 @@ impl Drop for Terminal {
     }
 }
 
+fn search_term_grid<T>(
+    term: &Term<T>,
+    query: &str,
+    case_sensitive: bool,
+    use_regex: bool,
+) -> Result<Vec<SearchMatch>, String> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let pattern = if use_regex {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+    let re = RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .size_limit(MAX_REGEX_SIZE_BYTES)
+        .build()
+        .map_err(|err| format!("Invalid regex: {err}"))?;
+
+    let grid = term.grid();
+    let cols = term.columns();
+    let screen_lines = term.screen_lines() as i32;
+    let history_size = term.history_size() as i32;
+
+    let mut matches = Vec::new();
+    let mut row_text = String::with_capacity(cols);
+    let mut byte_to_col: Vec<usize> = Vec::with_capacity(cols + 1);
+
+    for line_idx in -history_size..screen_lines {
+        row_text.clear();
+        byte_to_col.clear();
+        let row = &grid[Line(line_idx)];
+        for col_idx in 0..cols {
+            let cell = &row[Column(col_idx)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            let start_byte = row_text.len();
+            row_text.push(ch);
+            while byte_to_col.len() < row_text.len() {
+                byte_to_col.push(col_idx);
+            }
+            let _ = start_byte;
+        }
+        // Trim trailing whitespace so `$` regex anchors behave naturally on terminal lines.
+        let trimmed_len = row_text.trim_end().len();
+        if trimmed_len == 0 {
+            continue;
+        }
+        let slice = &row_text[..trimmed_len];
+        for m in re.find_iter(slice) {
+            if m.start() == m.end() {
+                continue;
+            }
+            let start_col = byte_to_col[m.start()];
+            let last_col = byte_to_col[m.end() - 1];
+            let end_col = (last_col + 1).min(cols);
+            matches.push(SearchMatch {
+                line: line_idx,
+                start_col,
+                end_col,
+            });
+            if matches.len() >= MAX_SEARCH_MATCHES {
+                return Ok(matches);
+            }
+        }
+    }
+
+    Ok(matches)
+}
+
 fn encode_paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
     // Cap paste length at a valid UTF-8 boundary and strip NUL bytes.
     let bounded = if text.len() > MAX_PASTE_BYTES {
@@ -876,5 +993,44 @@ mod tests {
         let events = captured.lock();
         assert_eq!(events.len(), 1);
         assert!(matches!(&events[0], TerminalEvent::ClipboardStore(s) if s == "safe-text"));
+    }
+
+    #[test]
+    fn searches_scrollback_with_case_and_regex_modes() {
+        let dims = TermDimensions {
+            columns: 80,
+            screen_lines: 4,
+        };
+        let mut term = Term::new(
+            TermConfig {
+                scrolling_history: 100,
+                ..TermConfig::default()
+            },
+            &dims,
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        parser.advance(
+            &mut term,
+            b"line 0: alpha ERROR 404\r\nline 1: beta\r\nline 2: gamma error 500\r\nline 3: delta\r\nline 4: epsilon\r\nline 5: zeta\r\n",
+        );
+
+        // Case-insensitive plain search finds both ERROR in scrollback and error on screen/history.
+        let ci = search_term_grid(&term, "error", false, false).unwrap();
+        assert_eq!(ci.len(), 2);
+        assert!(ci[0].line < 0, "first match should be in scrollback history");
+        assert_eq!(ci[0].end_col - ci[0].start_col, 5);
+
+        // Case-sensitive search finds only uppercase ERROR.
+        let cs = search_term_grid(&term, "ERROR", true, false).unwrap();
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs[0].line, ci[0].line);
+
+        // Regex search finds HTTP status codes 404 and 500.
+        let rx = search_term_grid(&term, r"\b[45]\d\d\b", false, true).unwrap();
+        assert_eq!(rx.len(), 2);
+
+        // Invalid regex returns clean Err rather than panicking.
+        assert!(search_term_grid(&term, "[unclosed", false, true).is_err());
     }
 }

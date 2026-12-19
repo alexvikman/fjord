@@ -6,8 +6,8 @@ use fjord_ssh::pty::LocalPtyConfig;
 use fjord_ssh::ssh::{SshConfig, sanitize_terminal_text};
 use fjord_ssh::{SessionExit, SessionSize};
 use fjord_term::{
-    CellSide, KeyModifiers, RenderCell, RenderSnapshot, TermCursorShape, TermSelectionType,
-    Terminal, TerminalEvent, encode_key,
+    CellSide, KeyModifiers, RenderCell, RenderSnapshot, SearchMatch, TermCursorShape,
+    TermSelectionType, Terminal, TerminalEvent, encode_key,
 };
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges, Element,
@@ -15,7 +15,7 @@ use gpui::{
     FontWeight, GlobalElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, ShapedLine,
     SharedString, StrikethroughStyle, Style, Task, TextAlign, TextRun, UnderlineStyle, Window, div,
-    fill, point, prelude::*, px, quad, relative, size, transparent_black,
+    fill, point, prelude::*, px, quad, relative, rgb, rgba, size, transparent_black,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -116,6 +116,14 @@ pub struct TerminalView {
     is_selecting: bool,
     scroll_pixel_remainder: f32,
     display_offset: usize,
+    search_open: bool,
+    search_focus_handle: FocusHandle,
+    search_query: String,
+    search_case_sensitive: bool,
+    search_regex: bool,
+    search_matches: Vec<SearchMatch>,
+    search_active_idx: usize,
+    search_error: Option<String>,
     _event_task: Task<()>,
 }
 
@@ -211,6 +219,7 @@ impl TerminalView {
     ) -> Self {
         let initial_title: SharedString = sanitize_terminal_text(terminal.default_label()).into();
         let focus_handle = cx.focus_handle();
+        let search_focus_handle = cx.focus_handle();
 
         let event_task = cx.spawn(async move |weak_view, cx| {
             while let Ok(first_event) = rx.recv().await {
@@ -300,6 +309,14 @@ impl TerminalView {
             is_selecting: false,
             scroll_pixel_remainder: 0.0,
             display_offset: 0,
+            search_open: false,
+            search_focus_handle,
+            search_query: String::new(),
+            search_case_sensitive: false,
+            search_regex: false,
+            search_matches: Vec::new(),
+            search_active_idx: 0,
+            search_error: None,
             _event_task: event_task,
         }
     }
@@ -363,6 +380,390 @@ impl TerminalView {
 
     pub fn send_text(&self, text: &str) {
         self.terminal.write_bytes(text.as_bytes());
+    }
+
+    /// Open and focus the inline scrollback search bar (`Cmd+F` / `Ctrl+Shift+F`).
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = true;
+        self.context_menu = None;
+        self.search_focus_handle.focus(window, cx);
+        if !self.search_query.is_empty() {
+            self.run_search(true);
+        }
+        cx.notify();
+    }
+
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = false;
+        self.search_matches.clear();
+        self.search_error = None;
+        self.focus_handle.focus(window, cx);
+        self.terminal.set_focused(true);
+        cx.notify();
+    }
+
+    fn run_search(&mut self, jump_to_latest: bool) {
+        if self.search_query.is_empty() {
+            self.search_matches.clear();
+            self.search_active_idx = 0;
+            self.search_error = None;
+            return;
+        }
+        match self.terminal.search(
+            &self.search_query,
+            self.search_case_sensitive,
+            self.search_regex,
+        ) {
+            Ok(matches) => {
+                self.search_error = None;
+                self.search_matches = matches;
+                if self.search_matches.is_empty() {
+                    self.search_active_idx = 0;
+                } else {
+                    if jump_to_latest || self.search_active_idx >= self.search_matches.len() {
+                        // Start at the most recent (bottom-most) match.
+                        self.search_active_idx = self.search_matches.len() - 1;
+                    }
+                    let line = self.search_matches[self.search_active_idx].line;
+                    self.terminal.scroll_to_line(line);
+                }
+            }
+            Err(err) => {
+                self.search_matches.clear();
+                self.search_active_idx = 0;
+                self.search_error = Some(err);
+            }
+        }
+    }
+
+    fn step_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.search_matches.is_empty() {
+            self.run_search(true);
+            cx.notify();
+            return;
+        }
+        let len = self.search_matches.len();
+        self.search_active_idx = if forward {
+            (self.search_active_idx + 1) % len
+        } else if self.search_active_idx == 0 {
+            len - 1
+        } else {
+            self.search_active_idx - 1
+        };
+        let line = self.search_matches[self.search_active_idx].line;
+        self.terminal.scroll_to_line(line);
+        cx.notify();
+    }
+
+    fn on_search_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+
+        match key {
+            "escape" => {
+                self.close_search(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            "enter" => {
+                // Enter steps down (next match), Shift+Enter steps up (previous match).
+                self.step_search(!mods.shift, cx);
+                cx.stop_propagation();
+                return;
+            }
+            "backspace" => {
+                if mods.platform || mods.control {
+                    self.search_query.clear();
+                } else {
+                    self.search_query.pop();
+                }
+                self.run_search(true);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            _ => {}
+        }
+
+        let is_paste = key == "v"
+            && ((cfg!(target_os = "macos") && mods.platform)
+                || (!cfg!(target_os = "macos") && mods.control));
+        if is_paste {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.search_query.push_str(&text.replace(['\r', '\n'], ""));
+                self.run_search(true);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if mods.control && key == "u" {
+            self.search_query.clear();
+            self.run_search(true);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        if mods.platform || mods.control {
+            return;
+        }
+
+        if let Some(ch) = event.keystroke.key_char.as_deref()
+            && !ch.is_empty()
+            && !ch.chars().all(|c| c.is_control())
+        {
+            self.search_query.push_str(ch);
+            self.run_search(true);
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+
+    fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme.clone();
+        let query_empty = self.search_query.is_empty();
+        let count_text: SharedString = if self.search_error.is_some() {
+            "Invalid regex".into()
+        } else if query_empty {
+            "".into()
+        } else if self.search_matches.is_empty() {
+            "0 / 0".into()
+        } else {
+            format!("{} / {}", self.search_active_idx + 1, self.search_matches.len()).into()
+        };
+        let case_on = self.search_case_sensitive;
+        let regex_on = self.search_regex;
+
+        div()
+            .id(("term-search-bar", self.id.as_u128() as usize))
+            .occlude()
+            .track_focus(&self.search_focus_handle)
+            .on_key_down(cx.listener(Self::on_search_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.search_focus_handle.focus(window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .absolute()
+            .top(px(10.0))
+            .right(px(14.0))
+            .w(px(360.0))
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(theme.tab_active_bg)
+            .border_1()
+            .border_color(if self.search_error.is_some() {
+                rgb(0xe06c75).into()
+            } else {
+                theme.accent
+            })
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .cursor_default()
+            // Search input field
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.0))
+                    .px(px(7.0))
+                    .rounded(px(5.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.tab_border)
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(12.0))
+                    .cursor_text()
+                    .when(query_empty, |el| {
+                        el.child(div().w(px(1.5)).h(px(12.0)).mr(px(2.0)).bg(theme.accent))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(if query_empty {
+                                theme.text_muted
+                            } else {
+                                theme.text_primary
+                            })
+                            .child(if query_empty {
+                                SharedString::from("Find in scrollback…")
+                            } else {
+                                SharedString::from(self.search_query.clone())
+                            }),
+                    )
+                    .when(!query_empty, |el| {
+                        el.child(div().w(px(1.5)).h(px(12.0)).ml(px(1.0)).bg(theme.accent))
+                    }),
+            )
+            // Match count
+            .when(!count_text.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.5))
+                        .text_color(if self.search_error.is_some() {
+                            rgb(0xe06c75).into()
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(count_text),
+                )
+            })
+            // Case-sensitive toggle (Aa)
+            .child(
+                div()
+                    .id(("search-case", self.id.as_u128() as usize))
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(if case_on {
+                        theme.accent
+                    } else {
+                        theme.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if case_on {
+                        theme.accent
+                    } else {
+                        theme.tab_border
+                    })
+                    .text_size(px(10.5))
+                    .text_color(if case_on {
+                        theme.accent_fg
+                    } else {
+                        theme.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.search_case_sensitive = !this.search_case_sensitive;
+                            this.run_search(true);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("Aa"),
+            )
+            // Regex toggle (.*)
+            .child(
+                div()
+                    .id(("search-regex", self.id.as_u128() as usize))
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(if regex_on {
+                        theme.accent
+                    } else {
+                        theme.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if regex_on {
+                        theme.accent
+                    } else {
+                        theme.tab_border
+                    })
+                    .text_size(px(10.5))
+                    .text_color(if regex_on {
+                        theme.accent_fg
+                    } else {
+                        theme.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.search_regex = !this.search_regex;
+                            this.run_search(true);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(".*"),
+            )
+            // Previous match (↑)
+            .child(
+                div()
+                    .id(("search-prev", self.id.as_u128() as usize))
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.text_secondary)
+                    .cursor_pointer()
+                    .hover(|h| h.bg(theme.button_hover_bg).text_color(theme.text_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.step_search(false, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("↑"),
+            )
+            // Next match (↓)
+            .child(
+                div()
+                    .id(("search-next", self.id.as_u128() as usize))
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.text_secondary)
+                    .cursor_pointer()
+                    .hover(|h| h.bg(theme.button_hover_bg).text_color(theme.text_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.step_search(true, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("↓"),
+            )
+            // Close (×)
+            .child(
+                div()
+                    .id(("search-close", self.id.as_u128() as usize))
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .cursor_pointer()
+                    .hover(|h| h.bg(theme.button_hover_bg).text_color(theme.text_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_search(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("×"),
+            )
     }
 
     fn pixel_to_cell(&self, position: Point<Pixels>) -> (usize, usize, CellSide) {
@@ -755,7 +1156,8 @@ impl Render for TerminalView {
                         ),
                 )
             })
-            .when(display_offset > 0, |this| {
+            .when(self.search_open, |this| this.child(self.render_search_bar(cx)))
+            .when(display_offset > 0 && !self.search_open, |this| {
                 this.child(
                     div()
                         .id("scrollback-badge")
@@ -1018,7 +1420,30 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let cursor_color = rgb_to_hsla(self.view.read(cx).theme.terminal_palette.cursor);
+        let (cursor_color, search_highlights) = {
+            let view = self.view.read(cx);
+            let cursor_color = rgb_to_hsla(view.theme.terminal_palette.cursor);
+            let highlights = if view.search_open && !view.search_matches.is_empty() {
+                let offset = prepaint.snapshot.display_offset as i32;
+                let rows = prepaint.snapshot.rows as i32;
+                let active_idx = view.search_active_idx;
+                view.search_matches
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, m)| {
+                        let vp_row = m.line + offset;
+                        if vp_row >= 0 && vp_row < rows {
+                            Some((vp_row as usize, m.start_col, m.end_col, idx == active_idx))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            (cursor_color, highlights)
+        };
         let origin = prepaint.origin;
         let cell_w = prepaint.cell_width;
         let line_h = prepaint.line_height;
@@ -1035,6 +1460,29 @@ impl Element for TerminalElement {
                 Bounds::new(point(x, y), size(width, line_h)),
                 rgb_to_hsla(rect.color),
             ));
+        }
+
+        // Paint scrollback search highlights behind text glyphs.
+        for (row, start_col, end_col, is_active) in search_highlights {
+            let x = origin.x + cell_w * start_col as f32;
+            let y = origin.y + line_h * row as f32;
+            let width = cell_w * end_col.saturating_sub(start_col).max(1) as f32;
+            let bg: gpui::Hsla = if is_active {
+                rgba(0xfc971f99).into()
+            } else {
+                rgba(0xe0d56144).into()
+            };
+            window.paint_quad(fill(Bounds::new(point(x, y), size(width, line_h)), bg));
+            if is_active {
+                window.paint_quad(quad(
+                    Bounds::new(point(x, y), size(width, line_h)),
+                    Corners::default(),
+                    transparent_black(),
+                    Edges::all(px(1.0)),
+                    gpui::Hsla::from(rgb(0xfc971f)),
+                    BorderStyle::default(),
+                ));
+            }
         }
 
         // Paint cursor beneath text when filled block, or on top for beam/underline/hollow.
