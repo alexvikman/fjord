@@ -2110,6 +2110,16 @@ mod tests {
         let search_elapsed = t_search.elapsed();
         assert_eq!(matches.len(), MAX_SEARCH_MATCHES);
 
+        println!(
+            "BENCH_METRICS | vt_spam={:.1} MB/s ({:.0} lines/s, {:?}) | scroll={:.1} us/frame ({:.0} max FPS) | search_10k={:?}",
+            mb_per_sec,
+            lines_per_sec,
+            spam_elapsed,
+            us_per_frame,
+            1_000_000.0 / us_per_frame,
+            search_elapsed,
+        );
+
         // 4) Live OS PTY spam test (200,000 lines piped through real PTY + reader thread + wakeup coalescing).
         #[cfg(unix)]
         {
@@ -2154,13 +2164,7 @@ mod tests {
             let final_snap = live.snapshot(&palette);
             assert_eq!(final_snap.history_size, 10_000);
             println!(
-                "BENCH_METRICS | vt_spam={:.1} MB/s ({:.0} lines/s, {:?}) | scroll={:.1} us/frame ({:.0} max FPS) | search_10k={:?} | live_pty_200k={:?} (wakeups={}, snapshots_during_spam={})",
-                mb_per_sec,
-                lines_per_sec,
-                spam_elapsed,
-                us_per_frame,
-                1_000_000.0 / us_per_frame,
-                search_elapsed,
+                "BENCH_METRICS_PTY | live_pty_200k={:?} (wakeups={}, snapshots_during_spam={})",
                 pty_elapsed,
                 wakeups.load(Ordering::Relaxed),
                 snapshots_taken,

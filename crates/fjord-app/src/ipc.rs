@@ -742,6 +742,7 @@ mod platform {
     struct EndpointDescriptor {
         port: u16,
         token: String,
+        #[allow(dead_code)]
         pid: u32,
     }
 
@@ -750,11 +751,12 @@ mod platform {
     }
 
     fn generate_token() -> Result<String, String> {
+        use std::fmt::Write as _;
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).map_err(|e| format!("Failed to generate IPC token: {e}"))?;
         let mut hex = String::with_capacity(64);
         for b in raw {
-            hex.push_str(&format!("{b:02x}"));
+            let _ = write!(hex, "{b:02x}");
         }
         Ok(hex)
     }
