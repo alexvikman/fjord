@@ -3,11 +3,7 @@
 
 use std::path::PathBuf;
 
-use fjord_ssh::sftp::{
-    SftpEntry, delete_and_list_blocking, download_file_blocking, list_directory_blocking,
-    mkdir_and_list_blocking, rename_and_list_blocking, upload_files_and_list_blocking,
-    validate_remote_entry_name,
-};
+use fjord_ssh::sftp::{SftpEntry, SftpSession, validate_remote_entry_name};
 use fjord_ssh::ssh::{SshConfig, sanitize_terminal_text};
 use gpui::{
     AnyElement, App, Context, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyDownEvent,
@@ -39,6 +35,7 @@ pub struct SftpModal {
     scroll_handle: UniformListScrollHandle,
     needs_initial_focus: bool,
     ssh_config: SshConfig,
+    sftp_session: SftpSession,
     current_path: String,
     entries: Vec<SftpEntry>,
     loading: bool,
@@ -69,6 +66,7 @@ impl SftpModal {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
+        let sftp_session = SftpSession::new(ssh_config.clone());
         let mut modal = Self {
             theme,
             ui_font_family,
@@ -76,6 +74,7 @@ impl SftpModal {
             scroll_handle: UniformListScrollHandle::new(),
             needs_initial_focus: true,
             ssh_config,
+            sftp_session,
             current_path: ".".to_string(),
             entries: Vec::new(),
             loading: true,
@@ -99,11 +98,11 @@ impl SftpModal {
             .scroll_to_item(0, gpui::ScrollStrategy::Top);
         cx.notify();
 
-        let cfg = self.ssh_config.clone();
+        let session = self.sftp_session.clone();
         let task = cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { list_directory_blocking(cfg, path) })
+                .spawn(async move { session.list_directory_blocking(path) })
                 .await;
 
             cx.update(|cx| {
@@ -141,11 +140,11 @@ impl SftpModal {
         self.error = None;
         cx.notify();
 
-        let cfg = self.ssh_config.clone();
+        let session = self.sftp_session.clone();
         let task = cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { download_file_blocking(cfg, remote_path, dest_dir) })
+                .spawn(async move { session.download_file_blocking(remote_path, dest_dir) })
                 .await;
 
             cx.update(|cx| {
@@ -203,7 +202,7 @@ impl SftpModal {
 
         let count = files.len();
         let current_dir = self.current_path.clone();
-        let cfg = self.ssh_config.clone();
+        let session = self.sftp_session.clone();
         self.busy = true;
         self.inline_action = InlineAction::None;
         self.error = None;
@@ -227,7 +226,7 @@ impl SftpModal {
                         let remote_path = join_remote_path(&current_dir, &safe_name);
                         pairs.push((local_path, remote_path));
                     }
-                    upload_files_and_list_blocking(cfg, pairs, current_dir)
+                    session.upload_files_and_list_blocking(pairs, current_dir)
                 })
                 .await;
 
@@ -272,7 +271,7 @@ impl SftpModal {
                 };
                 let current_dir = self.current_path.clone();
                 let target = join_remote_path(&current_dir, &safe_name);
-                let cfg = self.ssh_config.clone();
+                let session = self.sftp_session.clone();
 
                 self.busy = true;
                 self.inline_action = InlineAction::None;
@@ -283,7 +282,7 @@ impl SftpModal {
                 let task = cx.spawn(async move |weak, cx| {
                     let result = cx
                         .background_executor()
-                        .spawn(async move { mkdir_and_list_blocking(cfg, target, current_dir) })
+                        .spawn(async move { session.mkdir_and_list_blocking(target, current_dir) })
                         .await;
 
                     cx.update(|cx| {
@@ -326,7 +325,7 @@ impl SftpModal {
                 let current_dir = self.current_path.clone();
                 let old_path = join_remote_path(&current_dir, &old_name);
                 let new_path = join_remote_path(&current_dir, &safe_new);
-                let cfg = self.ssh_config.clone();
+                let session = self.sftp_session.clone();
 
                 self.busy = true;
                 self.inline_action = InlineAction::None;
@@ -338,7 +337,7 @@ impl SftpModal {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
-                            rename_and_list_blocking(cfg, old_path, new_path, current_dir)
+                            session.rename_and_list_blocking(old_path, new_path, current_dir)
                         })
                         .await;
 
@@ -369,7 +368,7 @@ impl SftpModal {
                 let current_dir = self.current_path.clone();
                 let target = join_remote_path(&current_dir, &name);
                 let display_name = sanitize_terminal_text(&name);
-                let cfg = self.ssh_config.clone();
+                let session = self.sftp_session.clone();
 
                 self.busy = true;
                 self.inline_action = InlineAction::None;
@@ -381,7 +380,7 @@ impl SftpModal {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
-                            delete_and_list_blocking(cfg, target, is_dir, current_dir)
+                            session.delete_and_list_blocking(target, is_dir, current_dir)
                         })
                         .await;
 

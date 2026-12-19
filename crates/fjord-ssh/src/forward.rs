@@ -10,10 +10,11 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, oneshot};
 use tracing::{debug, info, warn};
 
-use crate::ssh::{SshConfig, connect_and_authenticate, runtime, validate_ssh_host};
+use crate::ssh::{SshConfig, acquire_pooled_session, runtime, validate_ssh_host};
 
 const MAX_CONCURRENT_FORWARD_CONNS: usize = 256;
 const FORWARD_START_TIMEOUT: Duration = Duration::from_secs(20);
+const FORWARD_COPY_BUF_BYTES: usize = 64 * 1024;
 
 /// Returns `true` if `host` refers strictly to the local loopback interface.
 pub fn is_loopback_bind_host(host: &str) -> bool {
@@ -123,15 +124,24 @@ impl PortForwardManager {
                 }
             };
 
-            let session = match connect_and_authenticate(&ssh_cfg).await {
-                Ok(s) => Arc::new(s),
+            let mut sink = |_bytes: &[u8]| {};
+            let acquired = match acquire_pooled_session(&ssh_cfg, &mut sink).await {
+                Ok(s) => s,
                 Err(err) => {
                     let _ = ready_tx.send(Err(err));
                     return;
                 }
             };
+            let session = Arc::clone(&acquired.handle);
 
-            info!(%tunnel_id, %bind_addr, %target_host, target_port, "SSH local port forward started");
+            info!(
+                %tunnel_id,
+                %bind_addr,
+                %target_host,
+                target_port,
+                multiplexed = acquired.reused,
+                "SSH local port forward started"
+            );
             let _ = ready_tx.send(Ok(()));
 
             let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_FORWARD_CONNS));
@@ -145,6 +155,7 @@ impl PortForwardManager {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((mut inbound, peer)) => {
+                                let _ = inbound.set_nodelay(true);
                                 let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
                                     warn!(%tunnel_id, "port forward concurrency limit ({MAX_CONCURRENT_FORWARD_CONNS}) reached; dropping connection");
                                     drop(inbound);
@@ -165,7 +176,13 @@ impl PortForwardManager {
                                     {
                                         Ok(channel) => {
                                             let mut stream = channel.into_stream();
-                                            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut stream).await;
+                                            let _ = tokio::io::copy_bidirectional_with_sizes(
+                                                &mut inbound,
+                                                &mut stream,
+                                                FORWARD_COPY_BUF_BYTES,
+                                                FORWARD_COPY_BUF_BYTES,
+                                            )
+                                            .await;
                                         }
                                         Err(err) => {
                                             warn!("direct-tcpip channel failed: {err}");
@@ -182,9 +199,10 @@ impl PortForwardManager {
                 }
             }
 
-            let _ = session
-                .disconnect(russh::Disconnect::ByApplication, "", "en")
-                .await;
+            if acquired.handle.is_closed() {
+                acquired.mark_broken();
+            }
+            acquired.release().await;
         });
 
         // Wait with a bounded timeout for bind + SSH handshake outcome.

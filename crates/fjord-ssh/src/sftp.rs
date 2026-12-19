@@ -4,11 +4,16 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::sync::Mutex as AsyncMutex;
 
-use crate::ssh::{SshConfig, connect_and_authenticate, is_bidi_override, runtime, sanitize_terminal_text};
+use crate::ssh::{
+    AcquiredSession, SshConfig, is_bidi_override, open_pooled_session_channel, runtime,
+    sanitize_terminal_text,
+};
 
 // SFTP v3 packet types (draft-ietf-secsh-filexfer-02).
 const SSH_FXP_INIT: u8 = 1;
@@ -45,7 +50,8 @@ const SSH_FILEXFER_ATTR_EXTENDED: u32 = 0x8000_0000;
 
 const MAX_SFTP_PACKET: usize = 4 * 1024 * 1024;
 const CHUNK_SIZE: usize = 32 * 1024;
-const SFTP_PIPELINE_DEPTH: usize = 8;
+const SFTP_PIPELINE_DEPTH: usize = 32;
+const LOCAL_IO_BUF_BYTES: usize = 256 * 1024;
 const SFTP_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ATTR_EXTENSIONS: u32 = 256;
 
@@ -88,6 +94,218 @@ impl SftpEntry {
 pub struct SftpListing {
     pub path: String,
     pub entries: Vec<SftpEntry>,
+}
+
+/// Persistent, reusable SFTP session multiplexed over Fjord's per-host SSH connection pool.
+///
+/// Keeping one `SftpSession` alive for the lifetime of an SFTP browser eliminates repeated
+/// TCP/SSH handshakes, agent prompts, and SFTP subsystem negotiations on every folder click
+/// or file operation, with transparent reconnect if the remote server closes an idle channel.
+#[derive(Clone)]
+pub struct SftpSession {
+    inner: Arc<SftpSessionInner>,
+}
+
+struct SftpSessionInner {
+    config: SshConfig,
+    client: AsyncMutex<Option<SftpClient>>,
+}
+
+impl SftpSession {
+    pub fn new(config: SshConfig) -> Self {
+        Self {
+            inner: Arc::new(SftpSessionInner {
+                config,
+                client: AsyncMutex::new(None),
+            }),
+        }
+    }
+
+    async fn ensure_client<'a>(
+        &self,
+        slot: &'a mut Option<SftpClient>,
+    ) -> Result<&'a mut SftpClient, String> {
+        let stale = slot.as_ref().is_some_and(|c| c.is_closed());
+        if stale
+            && let Some(old) = slot.take()
+        {
+            old.acquired.mark_broken();
+        }
+        if slot.is_none() {
+            *slot = Some(open_sftp(&self.inner.config).await?);
+        }
+        Ok(slot.as_mut().expect("SFTP client initialized"))
+    }
+
+    pub fn list_directory_blocking(&self, remote_path: String) -> Result<SftpListing, String> {
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let had_existing = slot.is_some();
+            let client = this.ensure_client(&mut slot).await?;
+            match list_directory_with_client(client, &remote_path).await {
+                Ok(listing) => Ok(listing),
+                Err(err) if had_existing && is_transport_error(&err) => {
+                    if let Some(old) = slot.take()
+                        && old.is_closed()
+                    {
+                        old.acquired.mark_broken();
+                    }
+                    let fresh = this.ensure_client(&mut slot).await?;
+                    list_directory_with_client(fresh, &remote_path).await
+                }
+                Err(err) => {
+                    if is_transport_error(&err) {
+                        slot.take();
+                    }
+                    Err(err)
+                }
+            }
+        })
+    }
+
+    pub fn download_file_blocking(
+        &self,
+        remote_path: String,
+        dest_dir: PathBuf,
+    ) -> Result<PathBuf, String> {
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let client = this.ensure_client(&mut slot).await?;
+            let res = download_file_with_client(client, &remote_path, &dest_dir).await;
+            if let Err(ref err) = res
+                && is_transport_error(err)
+            {
+                slot.take();
+            }
+            res
+        })
+    }
+
+    pub fn upload_files_and_list_blocking(
+        &self,
+        files: Vec<(PathBuf, String)>,
+        list_dir: String,
+    ) -> Result<(usize, SftpListing), String> {
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let client = this.ensure_client(&mut slot).await?;
+            let mut uploaded = 0usize;
+            for (local_path, remote_path) in files {
+                if let Err(err) = upload_file_with_client(client, &local_path, &remote_path).await {
+                    if is_transport_error(&err) {
+                        slot.take();
+                    }
+                    return Err(err);
+                }
+                uploaded += 1;
+            }
+            let listing = match list_directory_with_client(client, &list_dir).await {
+                Ok(l) => l,
+                Err(err) => {
+                    if is_transport_error(&err) {
+                        slot.take();
+                    }
+                    return Err(err);
+                }
+            };
+            Ok((uploaded, listing))
+        })
+    }
+
+    pub fn mkdir_and_list_blocking(
+        &self,
+        target_dir: String,
+        list_dir: String,
+    ) -> Result<SftpListing, String> {
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let client = this.ensure_client(&mut slot).await?;
+            if let Err(err) = client.mkdir(&target_dir).await {
+                if is_transport_error(&err) {
+                    slot.take();
+                }
+                return Err(err);
+            }
+            let res = list_directory_with_client(client, &list_dir).await;
+            if let Err(ref err) = res
+                && is_transport_error(err)
+            {
+                slot.take();
+            }
+            res
+        })
+    }
+
+    pub fn rename_and_list_blocking(
+        &self,
+        old_path: String,
+        new_path: String,
+        list_dir: String,
+    ) -> Result<SftpListing, String> {
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let client = this.ensure_client(&mut slot).await?;
+            if let Err(err) = client.rename(&old_path, &new_path).await {
+                if is_transport_error(&err) {
+                    slot.take();
+                }
+                return Err(err);
+            }
+            let res = list_directory_with_client(client, &list_dir).await;
+            if let Err(ref err) = res
+                && is_transport_error(err)
+            {
+                slot.take();
+            }
+            res
+        })
+    }
+
+    pub fn delete_and_list_blocking(
+        &self,
+        target: String,
+        is_dir: bool,
+        list_dir: String,
+    ) -> Result<SftpListing, String> {
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let client = this.ensure_client(&mut slot).await?;
+            let op_res = if is_dir {
+                client.rmdir(&target).await
+            } else {
+                client.remove(&target).await
+            };
+            if let Err(err) = op_res {
+                if is_transport_error(&err) {
+                    slot.take();
+                }
+                return Err(err);
+            }
+            let res = list_directory_with_client(client, &list_dir).await;
+            if let Err(ref err) = res
+                && is_transport_error(err)
+            {
+                slot.take();
+            }
+            res
+        })
+    }
+}
+
+fn is_transport_error(err: &str) -> bool {
+    err.starts_with("SFTP write")
+        || err.starts_with("SFTP read")
+        || err.starts_with("SFTP flush")
+        || err.starts_with("SFTP body read")
+        || err.starts_with("Mismatched SFTP")
+        || err.starts_with("Unexpected SFTP")
+        || err.starts_with("Invalid SFTP packet")
 }
 
 /// List a remote directory over SFTP on the shared Tokio runtime.
@@ -271,19 +489,17 @@ pub fn sanitize_download_name(remote_path: &str) -> Result<String, String> {
 }
 
 async fn open_sftp(config: &SshConfig) -> Result<SftpClient, String> {
-    let session = connect_and_authenticate(config).await?;
-    let channel = tokio::time::timeout(SFTP_OP_TIMEOUT, session.channel_open_session())
-        .await
-        .map_err(|_| "Timed out opening SFTP channel".to_string())?
-        .map_err(|e| format!("Failed to open SFTP channel: {e}"))?;
+    let mut sink = |_bytes: &[u8]| {};
+    let (acquired, channel) = open_pooled_session_channel(config, &mut sink).await?;
     tokio::time::timeout(SFTP_OP_TIMEOUT, channel.request_subsystem(true, "sftp"))
         .await
         .map_err(|_| "Timed out starting SFTP subsystem".to_string())?
         .map_err(|e| format!("Failed to start SFTP subsystem: {e}"))?;
 
     let mut client = SftpClient {
-        _session: session,
+        acquired,
         stream: channel.into_stream(),
+        write_buf: Vec::with_capacity(CHUNK_SIZE + 64),
         next_id: 1,
     };
 
@@ -386,28 +602,42 @@ pub async fn download_file(
     remote_path: &str,
     dest_dir: &Path,
 ) -> Result<PathBuf, String> {
+    let mut client = open_sftp(&config).await?;
+    download_file_with_client(&mut client, remote_path, dest_dir).await
+}
+
+async fn download_file_with_client(
+    client: &mut SftpClient,
+    remote_path: &str,
+    dest_dir: &Path,
+) -> Result<PathBuf, String> {
     let safe_name = sanitize_download_name(remote_path)?;
     std::fs::create_dir_all(dest_dir)
         .map_err(|e| format!("Could not create download directory: {e}"))?;
 
-    let mut client = open_sftp(&config).await?;
     let handle = client.open_file(remote_path, SSH_FXF_READ).await?;
 
-    let (mut file, dest_path) = create_unique_private_file(dest_dir, &safe_name).await?;
+    let (file, dest_path) = create_unique_private_file(dest_dir, &safe_name).await?;
+    let mut writer = BufWriter::with_capacity(LOCAL_IO_BUF_BYTES, file);
 
-    // Pipelined SFTP download: keep up to SFTP_PIPELINE_DEPTH reads in flight for 4-8x throughput.
+    // Pipelined SFTP download: keep up to 32 reads (1 MiB window) in flight and batch flushes.
     let copy_res: Result<(), String> = async {
         let mut next_request_offset = 0u64;
         let mut written_offset = 0u64;
         let mut in_flight: VecDeque<(u32, u64)> = VecDeque::with_capacity(SFTP_PIPELINE_DEPTH);
 
         loop {
+            let mut queued_any = false;
             while in_flight.len() < SFTP_PIPELINE_DEPTH {
                 let req_id = client
                     .send_read_request(&handle, next_request_offset, CHUNK_SIZE as u32)
                     .await?;
                 in_flight.push_back((req_id, next_request_offset));
                 next_request_offset += CHUNK_SIZE as u64;
+                queued_any = true;
+            }
+            if queued_any {
+                client.flush_stream().await?;
             }
 
             let Some((expected_id, expected_offset)) = in_flight.pop_front() else {
@@ -417,7 +647,8 @@ pub async fn download_file(
             match client.recv_read_response(expected_id).await? {
                 Some(bytes) if !bytes.is_empty() => {
                     if expected_offset == written_offset {
-                        file.write_all(&bytes)
+                        writer
+                            .write_all(&bytes)
                             .await
                             .map_err(|e| format!("Write failed: {e}"))?;
                         written_offset += bytes.len() as u64;
@@ -440,13 +671,13 @@ pub async fn download_file(
                 }
             }
         }
-        file.flush().await.map_err(|e| format!("Flush failed: {e}"))
+        writer.flush().await.map_err(|e| format!("Flush failed: {e}"))
     }
     .await;
 
     let _ = client.close_handle(&handle).await;
     if let Err(err) = copy_res {
-        drop(file);
+        drop(writer);
         let _ = tokio::fs::remove_file(&dest_path).await;
         return Err(err);
     }
@@ -473,9 +704,10 @@ async fn upload_file_with_client(
     if !lmeta.file_type().is_file() {
         return Err("Refusing to upload symlink or non-regular file".to_string());
     }
-    let mut file = tokio::fs::File::open(local_path)
+    let file = tokio::fs::File::open(local_path)
         .await
         .map_err(|e| format!("Could not open {}: {e}", local_path.display()))?;
+    let mut reader = BufReader::with_capacity(LOCAL_IO_BUF_BYTES, file);
 
     let handle = client
         .open_file(
@@ -484,14 +716,14 @@ async fn upload_file_with_client(
         )
         .await?;
 
-    // Pipelined SFTP upload: keep up to SFTP_PIPELINE_DEPTH writes in flight.
+    // Pipelined SFTP upload: keep up to 32 writes (1 MiB window) in flight with batched flushes.
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut offset = 0u64;
     let mut in_flight: VecDeque<u32> = VecDeque::with_capacity(SFTP_PIPELINE_DEPTH);
 
     let transfer_res: Result<(), String> = async {
         loop {
-            let n = file
+            let n = reader
                 .read(&mut buf)
                 .await
                 .map_err(|e| format!("Local read failed: {e}"))?;
@@ -505,8 +737,12 @@ async fn upload_file_with_client(
             if in_flight.len() >= SFTP_PIPELINE_DEPTH
                 && let Some(expected_id) = in_flight.pop_front()
             {
+                client.flush_stream().await?;
                 client.expect_ok_status(expected_id, "write").await?;
             }
+        }
+        if !in_flight.is_empty() {
+            client.flush_stream().await?;
         }
         while let Some(expected_id) = in_flight.pop_front() {
             client.expect_ok_status(expected_id, "write").await?;
@@ -547,36 +783,56 @@ pub async fn delete_entry(
 }
 
 struct SftpClient {
-    _session: russh::client::Handle<crate::ssh::FjordClientHandler>,
+    acquired: AcquiredSession,
     stream: russh::ChannelStream<russh::client::Msg>,
+    write_buf: Vec<u8>,
     next_id: u32,
 }
 
 impl SftpClient {
+    fn is_closed(&self) -> bool {
+        self.acquired.handle.is_closed()
+    }
+
     fn take_id(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         id
     }
 
-    async fn write_packet(&mut self, payload: &[u8]) -> Result<(), String> {
+    async fn write_packet_raw(&mut self, payload: &[u8], flush: bool) -> Result<(), String> {
         let len = payload.len() as u32;
+        self.write_buf.clear();
+        self.write_buf.reserve(4 + payload.len());
+        self.write_buf.extend_from_slice(&len.to_be_bytes());
+        self.write_buf.extend_from_slice(payload);
+
         tokio::time::timeout(SFTP_OP_TIMEOUT, async {
             self.stream
-                .write_all(&len.to_be_bytes())
+                .write_all(&self.write_buf)
                 .await
                 .map_err(|e| format!("SFTP write failed: {e}"))?;
-            self.stream
-                .write_all(payload)
-                .await
-                .map_err(|e| format!("SFTP write failed: {e}"))?;
-            self.stream
-                .flush()
-                .await
-                .map_err(|e| format!("SFTP flush failed: {e}"))
+            if flush {
+                self.stream
+                    .flush()
+                    .await
+                    .map_err(|e| format!("SFTP flush failed: {e}"))?;
+            }
+            Ok(())
         })
         .await
         .map_err(|_| "SFTP write timed out".to_string())?
+    }
+
+    async fn write_packet(&mut self, payload: &[u8]) -> Result<(), String> {
+        self.write_packet_raw(payload, true).await
+    }
+
+    async fn flush_stream(&mut self) -> Result<(), String> {
+        tokio::time::timeout(SFTP_OP_TIMEOUT, self.stream.flush())
+            .await
+            .map_err(|_| "SFTP flush timed out".to_string())?
+            .map_err(|e| format!("SFTP flush failed: {e}"))
     }
 
     async fn read_packet(&mut self) -> Result<Vec<u8>, String> {
@@ -735,7 +991,7 @@ impl SftpClient {
         put_bytes(&mut pkt, handle);
         pkt.extend_from_slice(&offset.to_be_bytes());
         pkt.extend_from_slice(&len.to_be_bytes());
-        self.write_packet(&pkt).await?;
+        self.write_packet_raw(&pkt, false).await?;
         Ok(id)
     }
 
@@ -775,7 +1031,7 @@ impl SftpClient {
         put_bytes(&mut pkt, handle);
         pkt.extend_from_slice(&offset.to_be_bytes());
         put_bytes(&mut pkt, data);
-        self.write_packet(&pkt).await?;
+        self.write_packet_raw(&pkt, false).await?;
         Ok(id)
     }
 

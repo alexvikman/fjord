@@ -1,17 +1,22 @@
 //! Native Rust SSH client session powered by `russh`.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use russh::client::{self, Handle, Handler};
 use russh::keys::PublicKeyOrCertificate;
 use russh::keys::agent::AgentIdentity;
 use russh::keys::known_hosts;
-use russh::{ChannelMsg, Disconnect};
+use russh::{Channel, ChannelMsg, Disconnect};
+use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
@@ -31,8 +36,135 @@ pub(crate) fn runtime() -> &'static Runtime {
     })
 }
 
+const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(150);
+const POOL_IDLE_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_POOLED_HOSTS: usize = 32;
+const MAX_CACHED_KEY_HINTS: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PoolKey {
+    host: String,
+    port: u16,
+    username: String,
+    host_key_policy: HostKeyPolicy,
+}
+
+struct PooledEntry {
+    id: u64,
+    handle: Arc<Handle<FjordClientHandler>>,
+    last_used: Instant,
+}
+
+type KeyHintKey = (String, u16, String);
+type KeyHintMap = HashMap<KeyHintKey, String>;
+
+static SSH_POOL: OnceLock<Mutex<HashMap<PoolKey, PooledEntry>>> = OnceLock::new();
+static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
+static LAST_KEY_CACHE: OnceLock<Mutex<KeyHintMap>> = OnceLock::new();
+
+fn ssh_pool() -> &'static Mutex<HashMap<PoolKey, PooledEntry>> {
+    SSH_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn last_key_cache() -> &'static Mutex<KeyHintMap> {
+    LAST_KEY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pool_key_for(config: &SshConfig) -> Option<PoolKey> {
+    // Only pool agent-authenticated sessions. Explicit password auth always authenticates fresh
+    // so mismatched credentials can never reuse an existing connection.
+    match config.auth {
+        SshAuth::Agent | SshAuth::AgentOrPassword(_) => Some(PoolKey {
+            host: config.host.clone(),
+            port: config.port,
+            username: config.username.clone(),
+            host_key_policy: config.host_key_policy,
+        }),
+        SshAuth::Password(_) => None,
+    }
+}
+
+fn lookup_pooled_handle(key: &PoolKey) -> Option<(u64, Arc<Handle<FjordClientHandler>>)> {
+    let mut pool = ssh_pool().lock();
+    let now = Instant::now();
+    // Prune closed or long-idle unreferenced entries opportunistically.
+    pool.retain(|_, entry| {
+        if entry.handle.is_closed() {
+            return false;
+        }
+        Arc::strong_count(&entry.handle) > 1
+            || now.saturating_duration_since(entry.last_used) < POOL_IDLE_TTL
+    });
+    if let Some(entry) = pool.get_mut(key) {
+        entry.last_used = now;
+        return Some((entry.id, Arc::clone(&entry.handle)));
+    }
+    None
+}
+
+fn insert_pooled_handle(key: PoolKey, handle: Arc<Handle<FjordClientHandler>>) -> u64 {
+    let mut pool = ssh_pool().lock();
+    let now = Instant::now();
+    pool.retain(|_, entry| !entry.handle.is_closed());
+    if pool.len() >= MAX_POOLED_HOSTS
+        && !pool.contains_key(&key)
+        && let Some(oldest_key) = pool
+            .iter()
+            .filter(|(_, e)| Arc::strong_count(&e.handle) == 1)
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(k, _)| k.clone())
+    {
+        pool.remove(&oldest_key);
+    }
+    let id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+    pool.insert(
+        key,
+        PooledEntry {
+            id,
+            handle,
+            last_used: now,
+        },
+    );
+    id
+}
+
+pub(crate) fn evict_pooled_handle(key: &PoolKey, expected_id: u64) {
+    let mut pool = ssh_pool().lock();
+    if pool.get(key).is_some_and(|e| e.id == expected_id) {
+        pool.remove(key);
+    }
+}
+
+/// An acquired SSH transport handle, optionally shared via the per-host connection pool.
+pub(crate) struct AcquiredSession {
+    pub(crate) handle: Arc<Handle<FjordClientHandler>>,
+    pub(crate) pool_ref: Option<(PoolKey, u64)>,
+    pub(crate) reused: bool,
+}
+
+impl AcquiredSession {
+    /// Disconnect dedicated (non-pooled) sessions cleanly. Pooled sessions stay warm
+    /// for sibling channels (split panes, SFTP, port forwards).
+    pub(crate) async fn release(self) {
+        if self.pool_ref.is_none() {
+            let _ = self
+                .handle
+                .disconnect(Disconnect::ByApplication, "", "en")
+                .await;
+        }
+    }
+
+    /// Evict this handle from the pool if the underlying transport broke.
+    pub(crate) fn mark_broken(&self) {
+        if let Some((ref key, id)) = self.pool_ref {
+            evict_pooled_handle(key, id);
+        }
+    }
+}
+
 /// Host key verification policy for SSH connections.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum HostKeyPolicy {
     /// Trust unknown hosts on first connection (recording them in `~/.ssh/known_hosts`),
     /// and reject connections if a recorded host's key has changed.
@@ -379,20 +511,41 @@ impl Handler for FjordClientHandler {
         let alg = sanitize_terminal_text(pubkey.algorithm().as_ref());
         let safe_host = sanitize_terminal_text(&self.host);
 
-        match known_hosts::check_known_hosts(&self.host, self.port, &pubkey) {
+        let check_host = self.host.clone();
+        let check_port = self.port;
+        let check_key = pubkey.clone();
+        let check_res = tokio::task::spawn_blocking(move || {
+            known_hosts::check_known_hosts(&check_host, check_port, &check_key)
+        })
+        .await
+        .map_err(|err| SshClientError(format!("known_hosts task failed: {err}")))?;
+
+        match check_res {
             Ok(true) => {
                 debug!(host = %self.host, port = self.port, "host key verified in known_hosts");
                 Ok(true)
             }
             Ok(false) => match self.policy {
                 HostKeyPolicy::TrustOnFirstUse => {
-                    if let Err(err) = known_hosts::learn_known_hosts(&self.host, self.port, &pubkey)
-                    {
-                        warn!("failed to save host key to known_hosts: {err}");
-                    } else {
-                        let _ = self.status_tx.send(format!(
-                            "\x1b[2mTrusted new host key ({alg} {fingerprint}) and added to ~/.ssh/known_hosts.\x1b[0m\r\n"
-                        ));
+                    let learn_host = self.host.clone();
+                    let learn_port = self.port;
+                    let learn_key = pubkey.clone();
+                    let learn_res = tokio::task::spawn_blocking(move || {
+                        known_hosts::learn_known_hosts(&learn_host, learn_port, &learn_key)
+                    })
+                    .await;
+                    match learn_res {
+                        Ok(Ok(())) => {
+                            let _ = self.status_tx.send(format!(
+                                "\x1b[2mTrusted new host key ({alg} {fingerprint}) and added to ~/.ssh/known_hosts.\x1b[0m\r\n"
+                            ));
+                        }
+                        Ok(Err(err)) => {
+                            warn!("failed to save host key to known_hosts: {err}");
+                        }
+                        Err(err) => {
+                            warn!("known_hosts save task failed: {err}");
+                        }
                     }
                     Ok(true)
                 }
@@ -416,12 +569,25 @@ impl Handler for FjordClientHandler {
                 if io_err.kind() == std::io::ErrorKind::NotFound
                     && self.policy == HostKeyPolicy::TrustOnFirstUse =>
             {
-                if let Err(err) = known_hosts::learn_known_hosts(&self.host, self.port, &pubkey) {
-                    warn!("failed to create known_hosts entry: {err}");
-                } else {
-                    let _ = self.status_tx.send(format!(
-                        "\x1b[2mTrusted new host key ({alg} {fingerprint}) and added to ~/.ssh/known_hosts.\x1b[0m\r\n"
-                    ));
+                let learn_host = self.host.clone();
+                let learn_port = self.port;
+                let learn_key = pubkey.clone();
+                let learn_res = tokio::task::spawn_blocking(move || {
+                    known_hosts::learn_known_hosts(&learn_host, learn_port, &learn_key)
+                })
+                .await;
+                match learn_res {
+                    Ok(Ok(())) => {
+                        let _ = self.status_tx.send(format!(
+                            "\x1b[2mTrusted new host key ({alg} {fingerprint}) and added to ~/.ssh/known_hosts.\x1b[0m\r\n"
+                        ));
+                    }
+                    Ok(Err(err)) => {
+                        warn!("failed to create known_hosts entry: {err}");
+                    }
+                    Err(err) => {
+                        warn!("known_hosts create task failed: {err}");
+                    }
                 }
                 Ok(true)
             }
@@ -436,6 +602,261 @@ impl Handler for FjordClientHandler {
             }
         }
     }
+}
+
+fn build_client_config() -> Arc<client::Config> {
+    let mut client_cfg = client::Config {
+        inactivity_timeout: Some(Duration::from_secs(60 * 60)),
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 3,
+        nodelay: true,
+        channel_buffer_size: 256,
+        ..Default::default()
+    };
+    client_cfg.window_size = 4 * 1024 * 1024;
+    Arc::new(client_cfg)
+}
+
+/// Interleave IPv6 and IPv4 addresses per RFC 8305 (Happy Eyeballs) so an unreachable
+/// address family never stalls connection setup for seconds.
+fn interleave_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if addrs.len() <= 1 {
+        return addrs;
+    }
+    let first_is_v6 = addrs[0].is_ipv6();
+    let (mut primary, mut secondary): (Vec<SocketAddr>, Vec<SocketAddr>) = addrs
+        .into_iter()
+        .partition(|a| a.is_ipv6() == first_is_v6);
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    let mut p = primary.drain(..);
+    let mut s = secondary.drain(..);
+    loop {
+        match (p.next(), s.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                out.push(b);
+            }
+            (Some(a), None) => out.push(a),
+            (None, Some(b)) => out.push(b),
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+/// Connect TCP using RFC 8305 Happy Eyeballs (150ms staggered family racing) with `TCP_NODELAY`.
+async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> Result<TcpStream, String> {
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
+        .collect();
+    let addrs = interleave_addrs(resolved);
+    if addrs.is_empty() {
+        return Err(format!("No addresses resolved for {host}"));
+    }
+    if addrs.len() == 1 {
+        let stream = TcpStream::connect(addrs[0])
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = stream.set_nodelay(true);
+        return Ok(stream);
+    }
+
+    let mut join_set: JoinSet<std::io::Result<TcpStream>> = JoinSet::new();
+    let mut next_idx = 0usize;
+    let mut last_err: Option<String> = None;
+
+    join_set.spawn(TcpStream::connect(addrs[next_idx]));
+    next_idx += 1;
+
+    while !join_set.is_empty() || next_idx < addrs.len() {
+        if next_idx < addrs.len() {
+            match tokio::time::timeout(HAPPY_EYEBALLS_DELAY, join_set.join_next()).await {
+                Ok(Some(Ok(Ok(stream)))) => {
+                    join_set.abort_all();
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
+                Ok(Some(Ok(Err(err)))) => {
+                    last_err = Some(err.to_string());
+                    // Immediate failover to the next address when an attempt fails fast.
+                    join_set.spawn(TcpStream::connect(addrs[next_idx]));
+                    next_idx += 1;
+                }
+                Ok(Some(Err(join_err))) => {
+                    last_err = Some(join_err.to_string());
+                }
+                Ok(None) | Err(_) => {
+                    // Delay elapsed without winner — start next staggered address attempt.
+                    join_set.spawn(TcpStream::connect(addrs[next_idx]));
+                    next_idx += 1;
+                }
+            }
+        } else if let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(Ok(stream)) => {
+                    join_set.abort_all();
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
+                Ok(Err(err)) => last_err = Some(err.to_string()),
+                Err(join_err) => last_err = Some(join_err.to_string()),
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| format!("Failed to connect to {host}:{port}")))
+}
+
+async fn connect_fresh_and_authenticate<F>(
+    config: &SshConfig,
+    on_output: &mut F,
+) -> Result<(Handle<FjordClientHandler>, bool), String>
+where
+    F: FnMut(&[u8]),
+{
+    config.validate()?;
+    let (status_tx, mut status_rx) = mpsc::unbounded_channel::<String>();
+    let client_cfg = build_client_config();
+    let handler = FjordClientHandler {
+        host: config.host.clone(),
+        port: config.port,
+        policy: config.host_key_policy,
+        status_tx,
+    };
+
+    let connect_result = tokio::time::timeout(SSH_CONNECT_TIMEOUT, async {
+        let tcp = connect_tcp_happy_eyeballs(&config.host, config.port).await?;
+        client::connect_stream(client_cfg, tcp, handler)
+            .await
+            .map_err(|err| err.to_string())
+    })
+    .await;
+
+    while let Ok(msg) = status_rx.try_recv() {
+        emit_line(on_output, &msg);
+    }
+
+    let mut session = match connect_result {
+        Ok(Ok(handle)) => handle,
+        Ok(Err(err)) => return Err(format!("Connection failed: {err}")),
+        Err(_) => return Err("Connection timed out after 15 seconds.".to_string()),
+    };
+
+    let used_agent = match authenticate(&mut session, config, on_output).await {
+        Ok(used_agent) => used_agent,
+        Err(err) => {
+            let _ = session
+                .disconnect(Disconnect::ByApplication, "", "en")
+                .await;
+            return Err(format!("Authentication failed: {err}"));
+        }
+    };
+
+    Ok((session, used_agent))
+}
+
+/// Acquire a shared (multiplexed) SSH transport handle when eligible, or open a fresh one.
+pub(crate) async fn acquire_pooled_session<F>(
+    config: &SshConfig,
+    on_output: &mut F,
+) -> Result<AcquiredSession, String>
+where
+    F: FnMut(&[u8]),
+{
+    config.validate()?;
+    let pool_key = pool_key_for(config);
+    if let Some(ref key) = pool_key
+        && let Some((id, handle)) = lookup_pooled_handle(key)
+    {
+        return Ok(AcquiredSession {
+            handle,
+            pool_ref: Some((key.clone(), id)),
+            reused: true,
+        });
+    }
+
+    let (handle, used_agent) = connect_fresh_and_authenticate(config, on_output).await?;
+    let handle = Arc::new(handle);
+    let pool_ref = if used_agent {
+        pool_key.map(|key| {
+            let id = insert_pooled_handle(key.clone(), Arc::clone(&handle));
+            (key, id)
+        })
+    } else {
+        None
+    };
+
+    Ok(AcquiredSession {
+        handle,
+        pool_ref,
+        reused: false,
+    })
+}
+
+/// Open an SSH session channel, multiplexing over an existing pooled connection when available
+/// and transparently falling back to a fresh connection if the pooled handle is stale or full.
+pub(crate) async fn open_pooled_session_channel<F>(
+    config: &SshConfig,
+    on_output: &mut F,
+) -> Result<(AcquiredSession, Channel<client::Msg>), String>
+where
+    F: FnMut(&[u8]),
+{
+    config.validate()?;
+    let pool_key = pool_key_for(config);
+    if let Some(ref key) = pool_key
+        && let Some((id, handle)) = lookup_pooled_handle(key)
+    {
+        match tokio::time::timeout(Duration::from_secs(10), handle.channel_open_session()).await {
+            Ok(Ok(channel)) => {
+                debug!(host = %config.host, port = config.port, "multiplexed channel over pooled SSH connection");
+                return Ok((
+                    AcquiredSession {
+                        handle,
+                        pool_ref: Some((key.clone(), id)),
+                        reused: true,
+                    },
+                    channel,
+                ));
+            }
+            Ok(Err(err)) => {
+                debug!(host = %config.host, "pooled SSH channel_open_session failed ({err}); opening fresh connection");
+                if handle.is_closed() {
+                    evict_pooled_handle(key, id);
+                }
+            }
+            Err(_) => {
+                debug!(host = %config.host, "pooled SSH channel_open_session timed out; evicting handle");
+                evict_pooled_handle(key, id);
+            }
+        }
+    }
+
+    let (handle, used_agent) = connect_fresh_and_authenticate(config, on_output).await?;
+    let handle = Arc::new(handle);
+    let channel = tokio::time::timeout(Duration::from_secs(15), handle.channel_open_session())
+        .await
+        .map_err(|_| "Timed out opening SSH session channel".to_string())?
+        .map_err(|err| format!("Failed to open SSH session channel: {err}"))?;
+
+    let pool_ref = if used_agent {
+        pool_key.map(|key| {
+            let id = insert_pooled_handle(key.clone(), Arc::clone(&handle));
+            (key, id)
+        })
+    } else {
+        None
+    };
+
+    Ok((
+        AcquiredSession {
+            handle,
+            pool_ref,
+            reused: false,
+        },
+        channel,
+    ))
 }
 
 async fn run_ssh_session<F>(
@@ -462,83 +883,24 @@ where
         &format!("\x1b[36m[Fjord]\x1b[0m Connecting to \x1b[1m{target}\x1b[0m...\r\n"),
     );
 
-    let (status_tx, mut status_rx) = mpsc::unbounded_channel::<String>();
-
-    let mut client_cfg = client::Config {
-        inactivity_timeout: Some(Duration::from_secs(60 * 60)),
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
-        nodelay: true,
-        ..Default::default()
-    };
-    client_cfg.window_size = 4 * 1024 * 1024;
-
-    let handler = FjordClientHandler {
-        host: config.host.clone(),
-        port: config.port,
-        policy: config.host_key_policy,
-        status_tx,
-    };
-
-    let connect_addr = (config.host.as_str(), config.port);
-    let connect_result = tokio::time::timeout(
-        Duration::from_secs(15),
-        client::connect(Arc::new(client_cfg), connect_addr, handler),
-    )
-    .await;
-
-    while let Ok(msg) = status_rx.try_recv() {
-        emit_line(on_output, &msg);
-    }
-
-    let mut session = match connect_result {
-        Ok(Ok(handle)) => handle,
-        Ok(Err(err)) => {
-            let safe_err = sanitize_terminal_text(&err.to_string());
-            emit_line(
-                on_output,
-                &format!("\x1b[31mConnection failed:\x1b[0m {safe_err}\r\n"),
-            );
-            return SessionExit { code: Some(255) };
-        }
-        Err(_) => {
-            emit_line(
-                on_output,
-                "\x1b[31mConnection timed out after 15 seconds.\x1b[0m\r\n",
-            );
-            return SessionExit { code: Some(255) };
-        }
-    };
-
-    // Authenticate (1Password / SSH agent first, optional password fallback).
-    let auth_res = authenticate(&mut session, &config, on_output).await;
+    let open_res = open_pooled_session_channel(&config, on_output).await;
     // Immediately drop & zeroize any password material once authentication finishes.
     config.auth = SshAuth::Agent;
-    if let Err(err) = auth_res {
-        let safe_err = sanitize_terminal_text(&err);
-        emit_line(
-            on_output,
-            &format!("\x1b[31mAuthentication failed:\x1b[0m {safe_err}\r\n"),
-        );
-        let _ = session
-            .disconnect(Disconnect::ByApplication, "", "en")
-            .await;
-        return SessionExit { code: Some(255) };
-    }
 
-    info!(%target, "SSH authenticated; opening interactive shell channel");
-
-    let mut channel = match session.channel_open_session().await {
-        Ok(ch) => ch,
+    let (acquired, mut channel) = match open_res {
+        Ok(pair) => pair,
         Err(err) => {
-            let safe_err = sanitize_terminal_text(&err.to_string());
-            emit_line(
-                on_output,
-                &format!("\x1b[31mFailed to open SSH session channel:\x1b[0m {safe_err}\r\n"),
-            );
+            let safe_err = sanitize_terminal_text(&err);
+            emit_line(on_output, &format!("\x1b[31m{safe_err}\x1b[0m\r\n"));
             return SessionExit { code: Some(255) };
         }
     };
+
+    info!(
+        %target,
+        multiplexed = acquired.reused,
+        "SSH channel open; starting interactive shell"
+    );
 
     // Use the latest queued resize if the UI resized while connecting.
     let mut initial_size = config.size;
@@ -549,17 +911,17 @@ where
             SshCommand::Write(bytes) => pending_writes.push(bytes),
             SshCommand::Close => {
                 let _ = channel.close().await;
-                let _ = session
-                    .disconnect(Disconnect::ByApplication, "", "en")
-                    .await;
+                acquired.release().await;
                 return SessionExit { code: Some(0) };
             }
         }
     }
 
+    // Pipeline PTY allocation (want_reply=false) with shell startup (want_reply=true)
+    // to eliminate one full network RTT on every interactive SSH open.
     if let Err(err) = channel
         .request_pty(
-            true,
+            false,
             &config.term,
             initial_size.cols.max(2) as u32,
             initial_size.rows.max(1) as u32,
@@ -574,6 +936,7 @@ where
             on_output,
             &format!("\x1b[31mFailed to allocate remote PTY:\x1b[0m {safe_err}\r\n"),
         );
+        acquired.release().await;
         return SessionExit { code: Some(255) };
     }
 
@@ -583,6 +946,7 @@ where
             on_output,
             &format!("\x1b[31mFailed to start remote shell:\x1b[0m {safe_err}\r\n"),
         );
+        acquired.release().await;
         return SessionExit { code: Some(255) };
     }
 
@@ -674,53 +1038,59 @@ where
         }
     }
 
-    let _ = session
-        .disconnect(Disconnect::ByApplication, "", "en")
-        .await;
+    if acquired.handle.is_closed() {
+        acquired.mark_broken();
+    }
+    acquired.release().await;
 
     SessionExit { code: exit_code }
 }
 
-/// Connect and authenticate a standalone `russh` session (used by SFTP and port forwarding).
-pub(crate) async fn connect_and_authenticate(
-    config: &SshConfig,
-) -> Result<Handle<FjordClientHandler>, String> {
-    config.validate()?;
-    let (status_tx, _status_rx) = mpsc::unbounded_channel::<String>();
-    let mut client_cfg = client::Config {
-        inactivity_timeout: Some(Duration::from_secs(60 * 60)),
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
-        nodelay: true,
-        ..Default::default()
-    };
-    client_cfg.window_size = 4 * 1024 * 1024;
-
-    let handler = FjordClientHandler {
-        host: config.host.clone(),
-        port: config.port,
-        policy: config.host_key_policy,
-        status_tx,
-    };
-
-    let mut session = tokio::time::timeout(
-        Duration::from_secs(15),
-        client::connect(Arc::new(client_cfg), (config.host.as_str(), config.port), handler),
-    )
-    .await
-    .map_err(|_| "SSH connection timed out".to_string())?
-    .map_err(|err| format!("SSH connection failed: {err}"))?;
-
-    let mut sink = |_bytes: &[u8]| {};
-    authenticate(&mut session, config, &mut sink).await?;
-    Ok(session)
+fn identity_fingerprint(identity: &AgentIdentity) -> String {
+    match identity {
+        AgentIdentity::PublicKey { key, .. } => {
+            key.fingerprint(russh::keys::HashAlg::Sha256).to_string()
+        }
+        AgentIdentity::Certificate { certificate, .. } => {
+            russh::keys::PublicKey::from(certificate.public_key().clone())
+                .fingerprint(russh::keys::HashAlg::Sha256)
+                .to_string()
+        }
+    }
 }
 
+fn cache_key_hint(host: &str, port: u16, username: &str, fp: String) {
+    let mut cache = last_key_cache().lock();
+    if cache.len() >= MAX_CACHED_KEY_HINTS {
+        cache.clear();
+    }
+    cache.insert((host.to_string(), port, username.to_string()), fp);
+}
+
+fn lookup_key_hint(host: &str, port: u16, username: &str) -> Option<String> {
+    last_key_cache()
+        .lock()
+        .get(&(host.to_string(), port, username.to_string()))
+        .cloned()
+}
+
+fn prioritize_by_fingerprint<T>(items: &mut [T], preferred_fp: Option<&str>, fp_of: impl Fn(&T) -> String) {
+    let Some(preferred) = preferred_fp else {
+        return;
+    };
+    if let Some(pos) = items.iter().position(|item| fp_of(item) == preferred)
+        && pos > 0
+    {
+        items[..=pos].rotate_right(1);
+    }
+}
+
+/// Returns `Ok(true)` if authenticated via SSH agent, `Ok(false)` if authenticated via password.
 async fn authenticate<F>(
     session: &mut Handle<FjordClientHandler>,
     config: &SshConfig,
     on_output: &mut F,
-) -> Result<(), String>
+) -> Result<bool, String>
 where
     F: FnMut(&[u8]),
 {
@@ -731,6 +1101,7 @@ where
     };
 
     let mut agent_notes: Vec<String> = Vec::new();
+    let preferred_fp = lookup_key_hint(&config.host, config.port, &config.username);
 
     if try_agent {
         let endpoints = discover_agent_endpoints();
@@ -759,7 +1130,7 @@ where
                     }
                 };
 
-                let identities = match agent.request_identities().await {
+                let mut identities = match agent.request_identities().await {
                     Ok(ids) => ids,
                     Err(err) => {
                         agent_notes.push(format!("{endpoint}: failed to list keys ({err})"));
@@ -772,7 +1143,11 @@ where
                     continue;
                 }
 
+                // Try the last-accepted key for this host first to avoid N-1 extra auth RTTs.
+                prioritize_by_fingerprint(&mut identities, preferred_fp.as_deref(), identity_fingerprint);
+
                 for identity in identities {
+                    let fp = identity_fingerprint(&identity);
                     let result = match identity {
                         AgentIdentity::PublicKey { key, comment } => {
                             debug!(%endpoint, %comment, alg = %key.algorithm(), "trying agent public key");
@@ -807,7 +1182,10 @@ where
                     };
 
                     match result {
-                        Ok(auth_res) if auth_res.success() => return Ok(()),
+                        Ok(auth_res) if auth_res.success() => {
+                            cache_key_hint(&config.host, config.port, &config.username, fp);
+                            return Ok(true);
+                        }
                         Ok(_) => continue,
                         Err(err) => {
                             debug!("agent signing declined or failed: {err}");
@@ -825,11 +1203,11 @@ where
             "\x1b[2mAuthenticating with password...\x1b[0m\r\n",
         );
         match session.authenticate_password(&config.username, pwd).await {
-            Ok(res) if res.success() => return Ok(()),
+            Ok(res) if res.success() => return Ok(false),
             Ok(_) => {
                 // Some servers (e.g. PAM-backed OpenSSH) require keyboard-interactive instead of password.
                 if try_keyboard_interactive(session, &config.username, pwd).await {
-                    return Ok(());
+                    return Ok(false);
                 }
                 return Err("Server rejected password authentication".to_string());
             }
@@ -961,5 +1339,35 @@ mod tests {
         assert!(!clean.contains('\n'));
         assert!(!clean.contains('\u{202e}'));
         assert!(clean.contains("error: "));
+    }
+
+    #[test]
+    fn interleaves_ipv6_and_ipv4_for_happy_eyeballs() {
+        let v6a: SocketAddr = "[2001:db8::1]:22".parse().unwrap();
+        let v6b: SocketAddr = "[2001:db8::2]:22".parse().unwrap();
+        let v4a: SocketAddr = "192.0.2.1:22".parse().unwrap();
+        let v4b: SocketAddr = "192.0.2.2:22".parse().unwrap();
+
+        let ordered = interleave_addrs(vec![v6a, v6b, v4a, v4b]);
+        assert_eq!(ordered, vec![v6a, v4a, v6b, v4b]);
+
+        let ordered_v4_first = interleave_addrs(vec![v4a, v4b, v6a]);
+        assert_eq!(ordered_v4_first, vec![v4a, v6a, v4b]);
+    }
+
+    #[test]
+    fn prioritizes_cached_key_fingerprint_first() {
+        let mut keys = vec!["fp-a", "fp-b", "fp-c", "fp-d"];
+        prioritize_by_fingerprint(&mut keys, Some("fp-c"), |k| (*k).to_string());
+        assert_eq!(keys, vec!["fp-c", "fp-a", "fp-b", "fp-d"]);
+    }
+
+    #[test]
+    fn excludes_password_only_auth_from_connection_pool() {
+        let mut cfg = SshConfig::parse_target("alice@example.com").unwrap();
+        assert!(pool_key_for(&cfg).is_some());
+
+        cfg.auth = SshAuth::password("secret".to_string());
+        assert!(pool_key_for(&cfg).is_none());
     }
 }
