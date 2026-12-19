@@ -1,0 +1,777 @@
+//! GPU-accelerated GPUI view and custom `Element` for rendering a `fjord_term::Terminal`.
+
+use fjord_ssh::pty::LocalPtyConfig;
+use fjord_ssh::{SessionExit, SessionSize};
+use fjord_term::{
+    CellSide, KeyModifiers, RenderCell, RenderSnapshot, TermCursorShape, TermSelectionType,
+    Terminal, TerminalEvent, encode_key,
+};
+use gpui::{
+    App, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges, Element,
+    ElementId, Entity, EventEmitter, FocusHandle, Focusable, Font, FontStyle, FontWeight,
+    GlobalElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    StrikethroughStyle, Style, Task, TextAlign, TextRun, UnderlineStyle, Window, div, fill, point,
+    prelude::*, px, quad, relative, size, transparent_black,
+};
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::actions::{ClearTerminal, Copy, Paste, ScrollPageDown, ScrollPageUp, ScrollToBottom};
+use crate::theme::{Theme, rgb_to_hsla};
+
+const TERMINAL_PAD_X: f32 = 12.0;
+const TERMINAL_PAD_Y: f32 = 10.0;
+const LINE_HEIGHT_RATIO: f32 = 1.38;
+
+/// Events emitted by `TerminalView` up to the `Workspace`.
+#[derive(Debug, Clone)]
+pub enum TerminalViewEvent {
+    TitleChanged,
+    Exited,
+    RequestClose,
+}
+
+/// Interactive GPUI entity owning one terminal session.
+pub struct TerminalView {
+    id: Uuid,
+    terminal: Terminal,
+    title: SharedString,
+    exited: Option<SessionExit>,
+    focus_handle: FocusHandle,
+    theme: Theme,
+    font_family: SharedString,
+    font_size: f32,
+    cell_width: Pixels,
+    line_height: Pixels,
+    grid_origin: Point<Pixels>,
+    is_selecting: bool,
+    scroll_pixel_remainder: f32,
+    display_offset: usize,
+    _event_task: Task<()>,
+}
+
+impl EventEmitter<TerminalViewEvent> for TerminalView {}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl TerminalView {
+    /// Spawn a new local PTY terminal view.
+    pub fn spawn_local(
+        font_family: SharedString,
+        font_size: f32,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Self> {
+        let (tx, rx) = async_channel::bounded::<TerminalEvent>(512);
+        let terminal = Terminal::spawn_local(LocalPtyConfig::default(), move |event| {
+            // Wakeup bursts can safely coalesce when the channel is already full.
+            if matches!(event, TerminalEvent::Wakeup) {
+                let _ = tx.try_send(event);
+            } else if tx.try_send(event).is_err() {
+                warn!("terminal event channel saturated; dropping non-wakeup event");
+            }
+        })?;
+
+        let initial_title: SharedString = terminal.default_label().to_string().into();
+        let focus_handle = cx.focus_handle();
+
+        let event_task = cx.spawn(async move |weak_view, cx| {
+            while let Ok(first_event) = rx.recv().await {
+                let mut pending = vec![first_event];
+                while let Ok(next) = rx.try_recv() {
+                    pending.push(next);
+                }
+
+                let should_continue = cx.update(|cx| {
+                    let Some(view) = weak_view.upgrade() else {
+                        return false;
+                    };
+                    view.update(cx, |this, cx| {
+                        let mut needs_redraw = false;
+                        for event in pending {
+                            match event {
+                                TerminalEvent::Wakeup => {
+                                    needs_redraw = true;
+                                }
+                                TerminalEvent::Title(new_title) => {
+                                    let trimmed = new_title.trim();
+                                    if !trimmed.is_empty() {
+                                        this.title = trimmed.to_string().into();
+                                        cx.emit(TerminalViewEvent::TitleChanged);
+                                        needs_redraw = true;
+                                    }
+                                }
+                                TerminalEvent::ResetTitle => {
+                                    this.title =
+                                        this.terminal.default_label().to_string().into();
+                                    cx.emit(TerminalViewEvent::TitleChanged);
+                                    needs_redraw = true;
+                                }
+                                TerminalEvent::ClipboardStore(text) => {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                }
+                                TerminalEvent::Bell => {}
+                                TerminalEvent::Exit(exit) => {
+                                    this.exited = Some(exit);
+                                    cx.emit(TerminalViewEvent::Exited);
+                                    needs_redraw = true;
+                                }
+                            }
+                        }
+                        if needs_redraw {
+                            cx.notify();
+                        }
+                    });
+                    true
+                });
+
+                if !should_continue {
+                    break;
+                }
+            }
+        });
+
+        Ok(Self {
+            id: Uuid::new_v4(),
+            terminal,
+            title: initial_title,
+            exited: None,
+            focus_handle,
+            theme,
+            font_family,
+            font_size,
+            cell_width: px(font_size * 0.6),
+            line_height: px((font_size * LINE_HEIGHT_RATIO).ceil()),
+            grid_origin: point(px(TERMINAL_PAD_X), px(TERMINAL_PAD_Y)),
+            is_selecting: false,
+            scroll_pixel_remainder: 0.0,
+            display_offset: 0,
+            _event_task: event_task,
+        })
+    }
+
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    pub fn is_exited(&self) -> bool {
+        self.exited.is_some()
+    }
+
+    pub fn set_font_size(&mut self, font_size: f32, cx: &mut Context<Self>) {
+        self.font_size = font_size;
+        cx.notify();
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        self.terminal.set_focused(true);
+    }
+
+    fn base_font(&self, bold: bool, italic: bool) -> Font {
+        Font {
+            family: self.font_family.clone(),
+            features: Default::default(),
+            fallbacks: None,
+            weight: if bold {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            },
+            style: if italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            },
+        }
+    }
+
+    fn pixel_to_cell(&self, position: Point<Pixels>) -> (usize, usize, CellSide) {
+        let cell_w = f32::from(self.cell_width).max(1.0);
+        let cell_h = f32::from(self.line_height).max(1.0);
+
+        let rel_x = (f32::from(position.x) - f32::from(self.grid_origin.x)).max(0.0);
+        let rel_y = (f32::from(position.y) - f32::from(self.grid_origin.y)).max(0.0);
+
+        let col = (rel_x / cell_w).floor() as usize;
+        let row = (rel_y / cell_h).floor() as usize;
+        let frac_x = (rel_x / cell_w) - col as f32;
+        let side = if frac_x < 0.5 {
+            CellSide::Left
+        } else {
+            CellSide::Right
+        };
+
+        (col, row, side)
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.exited.is_some() {
+            if event.keystroke.key == "enter" || event.keystroke.key == "escape" {
+                cx.emit(TerminalViewEvent::RequestClose);
+            }
+            return;
+        }
+
+        let modifiers = KeyModifiers {
+            shift: event.keystroke.modifiers.shift,
+            control: event.keystroke.modifiers.control,
+            alt: event.keystroke.modifiers.alt,
+            platform: event.keystroke.modifiers.platform,
+        };
+
+        let mode = self.terminal.mode();
+        if let Some(bytes) = encode_key(
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modifiers,
+            mode,
+        ) {
+            self.terminal.write_bytes(&bytes);
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        self.terminal.set_focused(true);
+
+        if event.button != MouseButton::Left {
+            return;
+        }
+
+        let (col, row, side) = self.pixel_to_cell(event.position);
+        let selection_type = match event.click_count {
+            2 => TermSelectionType::Semantic,
+            3 => TermSelectionType::Lines,
+            _ => TermSelectionType::Simple,
+        };
+
+        self.is_selecting = true;
+        self.terminal.start_selection(col, row, side, selection_type);
+        cx.notify();
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_selecting {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.is_selecting = false;
+            return;
+        }
+        let (col, row, side) = self.pixel_to_cell(event.position);
+        self.terminal.update_selection(col, row, side);
+        cx.notify();
+    }
+
+    fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.is_selecting = false;
+    }
+
+    fn on_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lines = match event.delta {
+            ScrollDelta::Lines(delta) => delta.y.round() as i32,
+            ScrollDelta::Pixels(delta) => {
+                let line_px = f32::from(self.line_height).max(1.0);
+                self.scroll_pixel_remainder += f32::from(delta.y);
+                let step = (self.scroll_pixel_remainder / line_px).trunc() as i32;
+                self.scroll_pixel_remainder -= step as f32 * line_px;
+                step
+            }
+        };
+
+        if lines != 0 {
+            self.terminal.scroll_lines(lines);
+            cx.notify();
+        }
+    }
+
+    fn copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(selected) = self.terminal.selection_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            self.terminal.clear_selection();
+            cx.notify();
+        }
+    }
+
+    fn paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.terminal.paste_text(&text);
+            cx.notify();
+        }
+    }
+
+    fn clear_terminal(&mut self, _: &ClearTerminal, _window: &mut Window, cx: &mut Context<Self>) {
+        // Send Form Feed (Ctrl+L) to redraw the shell prompt cleanly.
+        self.terminal.write_bytes(&[0x0c]);
+        cx.notify();
+    }
+
+    fn scroll_page_up(&mut self, _: &ScrollPageUp, _window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal.scroll_page_up();
+        cx.notify();
+    }
+
+    fn scroll_page_down(
+        &mut self,
+        _: &ScrollPageDown,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal.scroll_page_down();
+        cx.notify();
+    }
+
+    fn scroll_to_bottom(
+        &mut self,
+        _: &ScrollToBottom,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal.scroll_to_bottom();
+        cx.notify();
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme.clone();
+        let display_offset = self.display_offset;
+        let exited = self.exited;
+        let entity = cx.entity().clone();
+
+        div()
+            .id(("terminal-view", self.id.as_u128() as usize))
+            .key_context("Terminal")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(theme.terminal_bg)
+            .cursor(CursorStyle::IBeam)
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::clear_terminal))
+            .on_action(cx.listener(Self::scroll_page_up))
+            .on_action(cx.listener(Self::scroll_page_down))
+            .on_action(cx.listener(Self::scroll_to_bottom))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_scroll(cx.listener(Self::on_scroll))
+            .child(TerminalElement { view: entity })
+            .when(display_offset > 0, |this| {
+                this.child(
+                    div()
+                        .id("scrollback-badge")
+                        .absolute()
+                        .top(px(10.0))
+                        .right(px(14.0))
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(theme.badge_bg)
+                        .border_1()
+                        .border_color(theme.tab_border)
+                        .text_size(px(11.5))
+                        .text_color(theme.text_secondary)
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme.text_primary).bg(theme.button_hover_bg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.terminal.scroll_to_bottom();
+                            cx.notify();
+                        }))
+                        .child(format!("↑ {display_offset} lines · Bottom")),
+                )
+            })
+            .when_some(exited, |this, exit| {
+                this.child(
+                    div()
+                        .absolute()
+                        .bottom(px(12.0))
+                        .left(px(12.0))
+                        .right(px(12.0))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(theme.badge_bg)
+                        .border_1()
+                        .border_color(theme.tab_border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_secondary)
+                        .child(format!("Session {exit}. Press Enter to close tab."))
+                        .child(
+                            div()
+                                .id("close-exited-tab")
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(theme.button_hover_bg)
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(TerminalViewEvent::RequestClose);
+                                }))
+                                .child("Close"),
+                        ),
+                )
+            })
+    }
+}
+
+struct TerminalElement {
+    view: Entity<TerminalView>,
+}
+
+struct ShapedChunk {
+    row: usize,
+    start_col: usize,
+    line: ShapedLine,
+}
+
+struct TerminalPrepaint {
+    origin: Point<Pixels>,
+    cell_width: Pixels,
+    line_height: Pixels,
+    snapshot: RenderSnapshot,
+    chunks: Vec<ShapedChunk>,
+}
+
+impl Element for TerminalElement {
+    type RequestLayoutState = ();
+    type PrepaintState = TerminalPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = relative(1.0).into();
+        style.size.height = relative(1.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let (font_size_f32, regular_font, bold_font, italic_font, bold_italic_font, palette, focused) = {
+            let view = self.view.read(cx);
+            let focused = view.focus_handle.is_focused(window);
+            (
+                view.font_size,
+                view.base_font(false, false),
+                view.base_font(true, false),
+                view.base_font(false, true),
+                view.base_font(true, true),
+                view.theme.terminal_palette.clone(),
+                focused,
+            )
+        };
+
+        let font_size = px(font_size_f32);
+        let measure_run = TextRun {
+            len: 1,
+            font: regular_font.clone(),
+            color: rgb_to_hsla(palette.foreground),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped_m =
+            window
+                .text_system()
+                .shape_line("M".into(), font_size, &[measure_run], None);
+        let cell_width = shaped_m.width.max(px(4.0));
+        let line_height = px((font_size_f32 * LINE_HEIGHT_RATIO).ceil()).max(px(10.0));
+
+        let origin = point(
+            bounds.origin.x + px(TERMINAL_PAD_X),
+            bounds.origin.y + px(TERMINAL_PAD_Y),
+        );
+        let inner_w = (f32::from(bounds.size.width) - TERMINAL_PAD_X * 2.0).max(0.0);
+        let inner_h = (f32::from(bounds.size.height) - TERMINAL_PAD_Y * 2.0).max(0.0);
+
+        let cols = ((inner_w / f32::from(cell_width)).floor() as u16).max(2);
+        let rows = ((inner_h / f32::from(line_height)).floor() as u16).max(1);
+
+        let snapshot = self.view.update(cx, |view, _| {
+            view.cell_width = cell_width;
+            view.line_height = line_height;
+            view.grid_origin = origin;
+            view.terminal.set_focused(focused);
+            view.terminal.resize(SessionSize::with_pixels(
+                cols,
+                rows,
+                inner_w.round().clamp(0.0, u16::MAX as f32) as u16,
+                inner_h.round().clamp(0.0, u16::MAX as f32) as u16,
+            ));
+            let snap = view.terminal.snapshot(&palette);
+            view.display_offset = snap.display_offset;
+            snap
+        });
+
+        let mut chunks = Vec::new();
+        for (row_idx, row_cells) in snapshot.lines.iter().enumerate() {
+            if row_cells.is_empty() {
+                continue;
+            }
+            shape_row_chunks(
+                row_idx,
+                row_cells,
+                font_size,
+                &regular_font,
+                &bold_font,
+                &italic_font,
+                &bold_italic_font,
+                window,
+                &mut chunks,
+            );
+        }
+
+        TerminalPrepaint {
+            origin,
+            cell_width,
+            line_height,
+            snapshot,
+            chunks,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let palette = self.view.read(cx).theme.terminal_palette.clone();
+        let origin = prepaint.origin;
+        let cell_w = prepaint.cell_width;
+        let line_h = prepaint.line_height;
+
+        // Paint base terminal background.
+        window.paint_quad(fill(bounds, rgb_to_hsla(prepaint.snapshot.background)));
+
+        // Paint coalesced cell background rectangles (ANSI backgrounds & selection).
+        for rect in &prepaint.snapshot.bg_rects {
+            let x = origin.x + cell_w * rect.start_col as f32;
+            let y = origin.y + line_h * rect.row as f32;
+            let width = cell_w * rect.col_span as f32;
+            window.paint_quad(fill(
+                Bounds::new(point(x, y), size(width, line_h)),
+                rgb_to_hsla(rect.color),
+            ));
+        }
+
+        // Paint cursor beneath text when filled block, or on top for beam/underline/hollow.
+        let cursor = prepaint.snapshot.cursor;
+        if let Some(cursor) = cursor {
+            if cursor.focused && cursor.shape == TermCursorShape::Block {
+                let x = origin.x + cell_w * cursor.col as f32;
+                let y = origin.y + line_h * cursor.row as f32;
+                window.paint_quad(fill(
+                    Bounds::new(point(x, y), size(cell_w, line_h)),
+                    rgb_to_hsla(palette.cursor),
+                ));
+            }
+        }
+
+        // Paint shaped text runs.
+        for chunk in &prepaint.chunks {
+            let x = origin.x + cell_w * chunk.start_col as f32;
+            let y = origin.y + line_h * chunk.row as f32;
+            let _ = chunk
+                .line
+                .paint(point(x, y), line_h, TextAlign::Left, None, window, cx);
+        }
+
+        // Paint non-block or unfocused cursor overlay.
+        if let Some(cursor) = cursor {
+            let x = origin.x + cell_w * cursor.col as f32;
+            let y = origin.y + line_h * cursor.row as f32;
+            let cursor_color = rgb_to_hsla(palette.cursor);
+
+            match cursor.shape {
+                TermCursorShape::Block if !cursor.focused => {
+                    window.paint_quad(quad(
+                        Bounds::new(point(x, y), size(cell_w, line_h)),
+                        Corners::default(),
+                        transparent_black(),
+                        Edges::all(px(1.0)),
+                        cursor_color,
+                        BorderStyle::default(),
+                    ));
+                }
+                TermCursorShape::HollowBlock => {
+                    window.paint_quad(quad(
+                        Bounds::new(point(x, y), size(cell_w, line_h)),
+                        Corners::default(),
+                        transparent_black(),
+                        Edges::all(px(1.0)),
+                        cursor_color,
+                        BorderStyle::default(),
+                    ));
+                }
+                TermCursorShape::Beam => {
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, y), size(px(2.0), line_h)),
+                        cursor_color,
+                    ));
+                }
+                TermCursorShape::Underline => {
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, y + line_h - px(2.0)), size(cell_w, px(2.0))),
+                        cursor_color,
+                    ));
+                }
+                TermCursorShape::Block | TermCursorShape::Hidden => {}
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shape_row_chunks(
+    row_idx: usize,
+    cells: &[RenderCell],
+    font_size: Pixels,
+    regular_font: &Font,
+    bold_font: &Font,
+    italic_font: &Font,
+    bold_italic_font: &Font,
+    window: &mut Window,
+    out: &mut Vec<ShapedChunk>,
+) {
+    let mut i = 0;
+    while i < cells.len() {
+        let start_col = cells[i].col;
+        let mut expected_col = start_col;
+        let mut text = String::new();
+        let mut runs: Vec<TextRun> = Vec::new();
+
+        while i < cells.len() {
+            let cell = &cells[i];
+            // Break into a new grid-aligned chunk when there is a column gap or wide glyph boundary.
+            if cell.col != expected_col {
+                break;
+            }
+
+            let ch_len = cell.ch.len_utf8();
+            text.push(cell.ch);
+
+            let fg = rgb_to_hsla(cell.fg);
+            let font = match (cell.bold, cell.italic) {
+                (false, false) => regular_font,
+                (true, false) => bold_font,
+                (false, true) => italic_font,
+                (true, true) => bold_italic_font,
+            };
+            let underline = cell.underline.then_some(UnderlineStyle {
+                color: Some(fg),
+                thickness: px(1.0),
+                wavy: false,
+            });
+            let strikethrough = cell.strikethrough.then_some(StrikethroughStyle {
+                color: Some(fg),
+                thickness: px(1.0),
+            });
+
+            if let Some(last) = runs.last_mut() {
+                if last.color == fg
+                    && last.font.weight == font.weight
+                    && last.font.style == font.style
+                    && last.underline == underline
+                    && last.strikethrough == strikethrough
+                {
+                    last.len += ch_len;
+                } else {
+                    runs.push(TextRun {
+                        len: ch_len,
+                        font: font.clone(),
+                        color: fg,
+                        background_color: None,
+                        underline,
+                        strikethrough,
+                    });
+                }
+            } else {
+                runs.push(TextRun {
+                    len: ch_len,
+                    font: font.clone(),
+                    color: fg,
+                    background_color: None,
+                    underline,
+                    strikethrough,
+                });
+            }
+
+            expected_col = cell.col + if cell.wide { 2 } else { 1 };
+            i += 1;
+
+            // Isolate wide characters so the next column starts at an exact grid coordinate.
+            if cell.wide {
+                break;
+            }
+        }
+
+        if !text.is_empty() {
+            let shaped = window
+                .text_system()
+                .shape_line(text.into(), font_size, &runs, None);
+            out.push(ShapedChunk {
+                row: row_idx,
+                start_col,
+                line: shaped,
+            });
+        }
+    }
+}

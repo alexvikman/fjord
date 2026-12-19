@@ -1,0 +1,292 @@
+//! Cross-platform local PTY session powered by `portable-pty`.
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+
+use parking_lot::Mutex;
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use tracing::{debug, warn};
+
+use crate::{SessionError, SessionExit, SessionSize, SessionTransport};
+
+/// Configuration for spawning a local interactive shell inside a PTY.
+#[derive(Debug, Clone)]
+pub struct LocalPtyConfig {
+    /// Explicit shell executable path. When `None`, the platform default shell is used.
+    pub program: Option<String>,
+    /// Arguments passed to the shell. When `None`, sensible interactive defaults are used.
+    pub args: Option<Vec<String>>,
+    /// Initial working directory. Defaults to the user's home directory.
+    pub cwd: Option<PathBuf>,
+    /// Extra environment variables to inject.
+    pub env: Vec<(String, String)>,
+    /// Initial PTY dimensions.
+    pub size: SessionSize,
+}
+
+impl Default for LocalPtyConfig {
+    fn default() -> Self {
+        Self {
+            program: None,
+            args: None,
+            cwd: None,
+            env: Vec::new(),
+            size: SessionSize::default(),
+        }
+    }
+}
+
+/// A running local PTY session.
+pub struct LocalPtySession {
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    closed: Arc<AtomicBool>,
+    label: String,
+}
+
+impl LocalPtySession {
+    /// Spawn a local PTY session and stream output bytes to `on_output` on a dedicated reader thread.
+    pub fn spawn<F, E>(
+        config: LocalPtyConfig,
+        mut on_output: F,
+        on_exit: E,
+    ) -> Result<Arc<Self>, SessionError>
+    where
+        F: FnMut(&[u8]) + Send + 'static,
+        E: FnOnce(SessionExit) + Send + 'static,
+    {
+        let pty_system = native_pty_system();
+        let pty_size = PtySize {
+            rows: config.size.rows.max(1),
+            cols: config.size.cols.max(2),
+            pixel_width: config.size.pixel_width,
+            pixel_height: config.size.pixel_height,
+        };
+
+        let pair = pty_system
+            .openpty(pty_size)
+            .map_err(|err| SessionError::OpenPty(err.to_string()))?;
+
+        let (program, default_args) = match config.program {
+            Some(program) => (program, Vec::new()),
+            None => default_shell(),
+        };
+        let args = config.args.unwrap_or(default_args);
+        let label = shell_display_name(&program);
+
+        let mut cmd = CommandBuilder::new(&program);
+        for arg in &args {
+            cmd.arg(arg);
+        }
+
+        if let Some(cwd) = config.cwd.or_else(default_home_dir) {
+            cmd.cwd(cwd);
+        }
+
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("TERM_PROGRAM", "Fjord");
+        cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+
+        #[cfg(target_os = "macos")]
+        {
+            if std::env::var_os("LANG").is_none() {
+                cmd.env("LANG", "en_US.UTF-8");
+            }
+        }
+
+        for (key, value) in &config.env {
+            cmd.env(key, value);
+        }
+
+        debug!(%program, ?args, "spawning local PTY shell");
+
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|source| SessionError::Spawn {
+                program: program.clone(),
+                source,
+            })?;
+
+        // Drop slave in parent so EOF is observed when the child exits.
+        drop(pair.slave);
+
+        let killer = child.clone_killer();
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|err| SessionError::OpenPty(err.to_string()))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|err| SessionError::OpenPty(err.to_string()))?;
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let reader_closed = Arc::clone(&closed);
+
+        thread::Builder::new()
+            .name(format!("fjord-pty-reader-{label}"))
+            .spawn(move || {
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => on_output(&buf[..n]),
+                        Err(err) => {
+                            if !reader_closed.load(Ordering::Relaxed) {
+                                debug!("PTY reader ended with error: {err}");
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                reader_closed.store(true, Ordering::SeqCst);
+                let code = match child.wait() {
+                    Ok(status) => Some(status.exit_code()),
+                    Err(err) => {
+                        warn!("failed to wait for PTY child: {err}");
+                        None
+                    }
+                };
+                on_exit(SessionExit { code });
+            })
+            .map_err(|err| SessionError::OpenPty(err.to_string()))?;
+
+        Ok(Arc::new(Self {
+            master: Mutex::new(pair.master),
+            writer: Mutex::new(Some(writer)),
+            killer: Mutex::new(killer),
+            closed,
+            label,
+        }))
+    }
+}
+
+impl SessionTransport for LocalPtySession {
+    fn write(&self, data: &[u8]) -> Result<(), SessionError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(SessionError::Closed);
+        }
+        let mut guard = self.writer.lock();
+        let Some(writer) = guard.as_mut() else {
+            return Err(SessionError::Closed);
+        };
+        writer.write_all(data)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    fn resize(&self, size: SessionSize) -> Result<(), SessionError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let pty_size = PtySize {
+            rows: size.rows.max(1),
+            cols: size.cols.max(2),
+            pixel_width: size.pixel_width,
+            pixel_height: size.pixel_height,
+        };
+        self.master
+            .lock()
+            .resize(pty_size)
+            .map_err(|err| SessionError::Resize(err.to_string()))
+    }
+
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            // Drop writer first to send EOF, then terminate the child process.
+            let _ = self.writer.lock().take();
+            if let Err(err) = self.killer.lock().kill() {
+                debug!("PTY child kill returned: {err}");
+            }
+        }
+    }
+
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+}
+
+impl Drop for LocalPtySession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn shell_display_name(program: &str) -> String {
+    std::path::Path::new(program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("shell")
+        .to_string()
+}
+
+fn default_home_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+    }
+}
+
+#[cfg(unix)]
+fn default_shell() -> (String, Vec<String>) {
+    let program = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if std::path::Path::new("/bin/zsh").exists() {
+                "/bin/zsh".to_string()
+            } else if std::path::Path::new("/bin/bash").exists() {
+                "/bin/bash".to_string()
+            } else {
+                "/bin/sh".to_string()
+            }
+        });
+
+    // Launch as a login shell on macOS so PATH and user profiles initialize properly.
+    let args = if cfg!(target_os = "macos")
+        && (program.ends_with("zsh") || program.ends_with("bash") || program.ends_with("fish"))
+    {
+        vec!["-l".to_string()]
+    } else {
+        Vec::new()
+    };
+
+    (program, args)
+}
+
+#[cfg(windows)]
+fn default_shell() -> (String, Vec<String>) {
+    // Prefer PowerShell 7 (`pwsh.exe`), falling back to Windows PowerShell, then `cmd.exe`.
+    if find_in_path("pwsh.exe") {
+        ("pwsh.exe".to_string(), vec!["-NoLogo".to_string()])
+    } else if find_in_path("powershell.exe") {
+        ("powershell.exe".to_string(), vec!["-NoLogo".to_string()])
+    } else {
+        (
+            std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()),
+            Vec::new(),
+        )
+    }
+}
+
+#[cfg(windows)]
+fn find_in_path(binary: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(binary).is_file())
+}

@@ -1,0 +1,651 @@
+//! Terminal emulation engine for Fjord, built on `alacritty_terminal`.
+
+pub mod input;
+pub mod palette;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use alacritty_terminal::Term;
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config as TermConfig, TermMode, point_to_viewport, viewport_to_point};
+use alacritty_terminal::vte::ansi::{self, CursorShape};
+use fjord_ssh::pty::{LocalPtyConfig, LocalPtySession};
+use fjord_ssh::{SessionError, SessionExit, SessionSize, SessionTransport};
+use parking_lot::Mutex;
+use tracing::debug;
+
+pub use alacritty_terminal::index::Side as CellSide;
+pub use alacritty_terminal::selection::SelectionType as TermSelectionType;
+pub use alacritty_terminal::term::TermMode as Mode;
+pub use alacritty_terminal::vte::ansi::CursorShape as TermCursorShape;
+pub use input::{KeyModifiers, encode_key};
+pub use palette::{RgbColor, TerminalPalette};
+
+/// Events forwarded from the terminal engine to the UI layer.
+#[derive(Debug, Clone)]
+pub enum TerminalEvent {
+    Wakeup,
+    Title(String),
+    ResetTitle,
+    ClipboardStore(String),
+    Bell,
+    Exit(SessionExit),
+}
+
+/// A contiguous styled background rectangle in grid coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BgRect {
+    pub row: usize,
+    pub start_col: usize,
+    pub col_span: usize,
+    pub color: RgbColor,
+}
+
+/// A single styled character cell in a rendered row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderCell {
+    pub col: usize,
+    pub ch: char,
+    pub fg: RgbColor,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub wide: bool,
+}
+
+/// Rendered cursor metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderCursor {
+    pub row: usize,
+    pub col: usize,
+    pub shape: CursorShape,
+    pub visible: bool,
+    pub focused: bool,
+}
+
+/// Lock-free snapshot of visible terminal contents for GPU rendering.
+#[derive(Debug, Clone)]
+pub struct RenderSnapshot {
+    pub cols: usize,
+    pub rows: usize,
+    pub display_offset: usize,
+    pub history_size: usize,
+    pub background: RgbColor,
+    pub bg_rects: Vec<BgRect>,
+    pub lines: Vec<Vec<RenderCell>>,
+    pub cursor: Option<RenderCursor>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TermDimensions {
+    columns: usize,
+    screen_lines: usize,
+}
+
+impl Dimensions for TermDimensions {
+    fn total_lines(&self) -> usize {
+        self.screen_lines
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.screen_lines
+    }
+
+    fn columns(&self) -> usize {
+        self.columns
+    }
+}
+
+struct EventProxy {
+    on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync>,
+    transport: Arc<Mutex<Option<Arc<dyn SessionTransport>>>>,
+    palette: Arc<TerminalPalette>,
+}
+
+impl EventListener for EventProxy {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::Wakeup => (self.on_event)(TerminalEvent::Wakeup),
+            Event::Title(title) => (self.on_event)(TerminalEvent::Title(title)),
+            Event::ResetTitle => (self.on_event)(TerminalEvent::ResetTitle),
+            Event::ClipboardStore(_, text) => (self.on_event)(TerminalEvent::ClipboardStore(text)),
+            Event::Bell => (self.on_event)(TerminalEvent::Bell),
+            Event::PtyWrite(text) => {
+                if let Some(transport) = self.transport.lock().as_ref() {
+                    if let Err(err) = transport.write(text.as_bytes()) {
+                        debug!("failed to reply to PTY query: {err}");
+                    }
+                }
+            }
+            Event::ColorRequest(index, formatter) => {
+                let rgb = self.palette.color_for_index(index).to_vte_rgb();
+                let response = formatter(rgb);
+                if let Some(transport) = self.transport.lock().as_ref() {
+                    let _ = transport.write(response.as_bytes());
+                }
+            }
+            Event::MouseCursorDirty
+            | Event::CursorBlinkingChange
+            | Event::ClipboardLoad(_, _)
+            | Event::TextAreaSizeRequest(_)
+            | Event::Exit
+            | Event::ChildExit(_) => {}
+        }
+    }
+}
+
+/// Active terminal emulator instance paired with a transport (local PTY or SSH).
+pub struct Terminal {
+    term: Arc<Mutex<Term<EventProxy>>>,
+    transport: Arc<dyn SessionTransport>,
+    size: Mutex<SessionSize>,
+    exited: Arc<AtomicBool>,
+    default_label: String,
+    on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync>,
+}
+
+impl Terminal {
+    /// Spawn a new local PTY terminal session.
+    pub fn spawn_local<F>(config: LocalPtyConfig, on_event: F) -> Result<Self, SessionError>
+    where
+        F: Fn(TerminalEvent) + Send + Sync + 'static,
+    {
+        let initial_size = SessionSize::with_pixels(
+            config.size.cols.max(2),
+            config.size.rows.max(1),
+            config.size.pixel_width,
+            config.size.pixel_height,
+        );
+
+        let on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync> = Arc::new(on_event);
+        let transport_slot: Arc<Mutex<Option<Arc<dyn SessionTransport>>>> =
+            Arc::new(Mutex::new(None));
+        let palette = Arc::new(TerminalPalette::default());
+
+        let proxy = EventProxy {
+            on_event: Arc::clone(&on_event),
+            transport: Arc::clone(&transport_slot),
+            palette,
+        };
+
+        let term_config = TermConfig {
+            scrolling_history: 10_000,
+            ..TermConfig::default()
+        };
+        let dims = TermDimensions {
+            columns: initial_size.cols as usize,
+            screen_lines: initial_size.rows as usize,
+        };
+
+        let term = Arc::new(Mutex::new(Term::new(term_config, &dims, proxy)));
+        let exited = Arc::new(AtomicBool::new(false));
+
+        let reader_term = Arc::clone(&term);
+        let reader_on_event = Arc::clone(&on_event);
+        let mut parser: ansi::Processor = ansi::Processor::new();
+
+        let exit_flag = Arc::clone(&exited);
+        let exit_on_event = Arc::clone(&on_event);
+
+        let pty_session = LocalPtySession::spawn(
+            config,
+            move |bytes| {
+                {
+                    let mut locked = reader_term.lock();
+                    parser.advance(&mut *locked, bytes);
+                }
+                (reader_on_event)(TerminalEvent::Wakeup);
+            },
+            move |exit| {
+                exit_flag.store(true, Ordering::SeqCst);
+                (exit_on_event)(TerminalEvent::Exit(exit));
+            },
+        )?;
+
+        let default_label = pty_session.label();
+        let transport: Arc<dyn SessionTransport> = pty_session;
+        *transport_slot.lock() = Some(Arc::clone(&transport));
+
+        Ok(Self {
+            term,
+            transport,
+            size: Mutex::new(initial_size),
+            exited,
+            default_label,
+            on_event,
+        })
+    }
+
+    /// Default label for this session before any OSC title is emitted.
+    pub fn default_label(&self) -> &str {
+        &self.default_label
+    }
+
+    /// Returns true once the underlying shell/transport has exited.
+    pub fn is_exited(&self) -> bool {
+        self.exited.load(Ordering::Relaxed)
+    }
+
+    /// Current terminal mode flags.
+    pub fn mode(&self) -> TermMode {
+        *self.term.lock().mode()
+    }
+
+    /// Write raw bytes to the session, snapping scrollback to the live bottom if needed.
+    pub fn write_bytes(&self, bytes: &[u8]) {
+        if bytes.is_empty() || self.is_exited() {
+            return;
+        }
+        {
+            let mut term = self.term.lock();
+            if term.grid().display_offset() > 0 {
+                term.scroll_display(Scroll::Bottom);
+            }
+            if term.selection.is_some() {
+                term.selection = None;
+            }
+        }
+        if let Err(err) = self.transport.write(bytes) {
+            debug!("write to terminal transport failed: {err}");
+        }
+    }
+
+    /// Paste UTF-8 text into the terminal, respecting bracketed paste mode.
+    pub fn paste_text(&self, text: &str) {
+        if text.is_empty() || self.is_exited() {
+            return;
+        }
+        let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+        let bracketed = self.mode().contains(TermMode::BRACKETED_PASTE);
+        if bracketed {
+            let mut payload = Vec::with_capacity(normalized.len() + 12);
+            payload.extend_from_slice(b"\x1b[200~");
+            payload.extend_from_slice(normalized.as_bytes());
+            payload.extend_from_slice(b"\x1b[201~");
+            self.write_bytes(&payload);
+        } else {
+            self.write_bytes(normalized.as_bytes());
+        }
+    }
+
+    /// Resize the terminal grid and underlying PTY/transport.
+    pub fn resize(&self, size: SessionSize) {
+        let clamped = SessionSize::with_pixels(
+            size.cols.max(2),
+            size.rows.max(1),
+            size.pixel_width,
+            size.pixel_height,
+        );
+
+        let mut current = self.size.lock();
+        if *current == clamped {
+            return;
+        }
+        *current = clamped;
+        drop(current);
+
+        let dims = TermDimensions {
+            columns: clamped.cols as usize,
+            screen_lines: clamped.rows as usize,
+        };
+        self.term.lock().resize(dims);
+        if let Err(err) = self.transport.resize(clamped) {
+            debug!("failed to resize session transport: {err}");
+        }
+    }
+
+    /// Current terminal grid size.
+    pub fn size(&self) -> SessionSize {
+        *self.size.lock()
+    }
+
+    /// Scroll the viewport by `delta` lines (positive scrolls up into history, negative scrolls down).
+    pub fn scroll_lines(&self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let mode = self.mode();
+        if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+            let seq: &[u8] = if delta > 0 {
+                if mode.contains(TermMode::APP_CURSOR) {
+                    b"\x1bOA"
+                } else {
+                    b"\x1b[A"
+                }
+            } else if mode.contains(TermMode::APP_CURSOR) {
+                b"\x1bOB"
+            } else {
+                b"\x1b[B"
+            };
+            let steps = delta.unsigned_abs().min(10);
+            let mut buf = Vec::with_capacity(seq.len() * steps as usize);
+            for _ in 0..steps {
+                buf.extend_from_slice(seq);
+            }
+            let _ = self.transport.write(&buf);
+            return;
+        }
+
+        self.term.lock().scroll_display(Scroll::Delta(delta));
+        (self.on_event)(TerminalEvent::Wakeup);
+    }
+
+    pub fn scroll_page_up(&self) {
+        self.term.lock().scroll_display(Scroll::PageUp);
+        (self.on_event)(TerminalEvent::Wakeup);
+    }
+
+    pub fn scroll_page_down(&self) {
+        self.term.lock().scroll_display(Scroll::PageDown);
+        (self.on_event)(TerminalEvent::Wakeup);
+    }
+
+    pub fn scroll_to_bottom(&self) {
+        self.term.lock().scroll_display(Scroll::Bottom);
+        (self.on_event)(TerminalEvent::Wakeup);
+    }
+
+    /// Update terminal focus state (and emit focus reports when requested by the app).
+    pub fn set_focused(&self, focused: bool) {
+        let should_report = {
+            let mut term = self.term.lock();
+            if term.is_focused == focused {
+                return;
+            }
+            term.is_focused = focused;
+            term.mode().contains(TermMode::FOCUS_IN_OUT)
+        };
+        if should_report {
+            let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+            let _ = self.transport.write(seq);
+        }
+        (self.on_event)(TerminalEvent::Wakeup);
+    }
+
+    /// Start a mouse text selection at viewport coordinates `(col, row)`.
+    pub fn start_selection(&self, col: usize, row: usize, side: Side, ty: SelectionType) {
+        let mut term = self.term.lock();
+        let display_offset = term.grid().display_offset();
+        let point = clamp_viewport_point(&term, col, row, display_offset);
+        term.selection = Some(Selection::new(ty, point, side));
+        drop(term);
+        (self.on_event)(TerminalEvent::Wakeup);
+    }
+
+    /// Extend an active mouse text selection to viewport coordinates `(col, row)`.
+    pub fn update_selection(&self, col: usize, row: usize, side: Side) {
+        let mut term = self.term.lock();
+        let display_offset = term.grid().display_offset();
+        let point = clamp_viewport_point(&term, col, row, display_offset);
+        if let Some(selection) = term.selection.as_mut() {
+            selection.update(point, side);
+        }
+        drop(term);
+        (self.on_event)(TerminalEvent::Wakeup);
+    }
+
+    /// Clear any active text selection.
+    pub fn clear_selection(&self) {
+        let mut term = self.term.lock();
+        if term.selection.take().is_some() {
+            drop(term);
+            (self.on_event)(TerminalEvent::Wakeup);
+        }
+    }
+
+    /// Extract the currently selected text, if any.
+    pub fn selection_text(&self) -> Option<String> {
+        let term = self.term.lock();
+        term.selection_to_string().filter(|s| !s.is_empty())
+    }
+
+    /// Build a lock-free render snapshot of the visible viewport.
+    pub fn snapshot(&self, palette: &TerminalPalette) -> RenderSnapshot {
+        let term = self.term.lock();
+        let cols = term.columns();
+        let rows = term.screen_lines();
+        let history_size = term.history_size();
+        let is_focused = term.is_focused;
+
+        let content = term.renderable_content();
+        let display_offset = content.display_offset;
+        let selection = content.selection;
+        let cursor_state = content.cursor;
+        let colors = content.colors;
+        let mode = content.mode;
+
+        let show_cursor = mode.contains(TermMode::SHOW_CURSOR)
+            && cursor_state.shape != CursorShape::Hidden;
+
+        let cursor_viewport = if show_cursor {
+            point_to_viewport(display_offset, cursor_state.point)
+                .filter(|pt| pt.line < rows && pt.column.0 < cols)
+                .map(|pt| RenderCursor {
+                    row: pt.line,
+                    col: pt.column.0,
+                    shape: cursor_state.shape,
+                    visible: true,
+                    focused: is_focused,
+                })
+        } else {
+            None
+        };
+
+        let mut lines: Vec<Vec<RenderCell>> = vec![Vec::new(); rows];
+        let mut bg_rects: Vec<BgRect> = Vec::new();
+        let mut active_bg: Option<BgRect> = None;
+
+        for indexed in content.display_iter {
+            let line_idx = indexed.point.line.0 + display_offset as i32;
+            if line_idx < 0 || line_idx as usize >= rows {
+                continue;
+            }
+            let row = line_idx as usize;
+            let col = indexed.point.column.0;
+            if col >= cols {
+                continue;
+            }
+
+            let cell = indexed.cell;
+            let flags = cell.flags;
+
+            // Skip trailing spacer cells of wide (double-width) characters.
+            if flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+
+            let wide = flags.contains(Flags::WIDE_CHAR);
+            let col_span = if wide { 2 } else { 1 };
+
+            let bold = flags.contains(Flags::BOLD);
+            let italic = flags.contains(Flags::ITALIC);
+            let dim = flags.contains(Flags::DIM);
+            let inverse = flags.contains(Flags::INVERSE);
+            let hidden = flags.contains(Flags::HIDDEN);
+            let underline = flags.intersects(Flags::ALL_UNDERLINES);
+            let strikethrough = flags.contains(Flags::STRIKEOUT);
+
+            let mut fg = palette.resolve(cell.fg, colors, bold);
+            let mut bg = palette.resolve(cell.bg, colors, false);
+
+            if dim {
+                fg = fg.dim();
+            }
+            if inverse {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+
+            let is_selected = selection
+                .map(|sel| sel.contains_cell(&indexed, cursor_state.point, cursor_state.shape))
+                .unwrap_or(false);
+
+            if is_selected {
+                bg = palette.selection_bg;
+            }
+
+            // If a filled block cursor sits on this cell while focused, invert text for readability.
+            let is_focused_block_cursor = cursor_viewport
+                .map(|c| {
+                    c.focused
+                        && c.shape == CursorShape::Block
+                        && c.row == row
+                        && c.col == col
+                })
+                .unwrap_or(false);
+
+            if is_focused_block_cursor {
+                fg = palette.cursor_text;
+            }
+
+            // Coalesce contiguous non-default background rectangles on the same row.
+            if bg != palette.background {
+                match active_bg.as_mut() {
+                    Some(rect)
+                        if rect.row == row
+                            && rect.start_col + rect.col_span == col
+                            && rect.color == bg =>
+                    {
+                        rect.col_span += col_span;
+                    }
+                    _ => {
+                        if let Some(prev) = active_bg.take() {
+                            bg_rects.push(prev);
+                        }
+                        active_bg = Some(BgRect {
+                            row,
+                            start_col: col,
+                            col_span,
+                            color: bg,
+                        });
+                    }
+                }
+            } else if let Some(prev) = active_bg.take() {
+                bg_rects.push(prev);
+            }
+
+            let ch = if hidden { ' ' } else { cell.c };
+            if ch != ' ' || underline || strikethrough {
+                lines[row].push(RenderCell {
+                    col,
+                    ch,
+                    fg,
+                    bold,
+                    italic,
+                    underline,
+                    strikethrough,
+                    wide,
+                });
+            }
+        }
+
+        if let Some(last) = active_bg {
+            bg_rects.push(last);
+        }
+
+        RenderSnapshot {
+            cols,
+            rows,
+            display_offset,
+            history_size,
+            background: palette.background,
+            bg_rects,
+            lines,
+            cursor: cursor_viewport,
+        }
+    }
+
+    /// Close the underlying session transport cleanly.
+    pub fn close(&self) {
+        self.transport.close();
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn clamp_viewport_point<T>(
+    term: &Term<T>,
+    col: usize,
+    row: usize,
+    display_offset: usize,
+) -> Point {
+    let max_col = term.columns().saturating_sub(1);
+    let max_row = term.screen_lines().saturating_sub(1);
+    let clamped_col = Column(col.min(max_col));
+    let clamped_row = row.min(max_row);
+    let viewport_pt = Point::new(clamped_row, clamped_col);
+    let point = viewport_to_point(display_offset, viewport_pt);
+    let top_line = Line(-(term.history_size() as i32));
+    let bottom_line = Line(max_row as i32);
+    Point::new(point.line.clamp(top_line, bottom_line), point.column)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn spawns_local_pty_and_captures_output_in_snapshot() {
+        let (tx, rx) = mpsc::channel();
+
+        #[cfg(unix)]
+        let config = LocalPtyConfig {
+            program: Some("/bin/sh".to_string()),
+            args: Some(vec![
+                "-c".to_string(),
+                "printf 'hello-fjord\\n'".to_string(),
+            ]),
+            ..Default::default()
+        };
+
+        #[cfg(windows)]
+        let config = LocalPtyConfig {
+            program: Some("cmd.exe".to_string()),
+            args: Some(vec!["/C".to_string(), "echo hello-fjord".to_string()]),
+            ..Default::default()
+        };
+
+        let terminal = Terminal::spawn_local(config, move |ev| {
+            let _ = tx.send(ev);
+        })
+        .expect("spawn local PTY");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_exit = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(TerminalEvent::Exit(_)) => {
+                    saw_exit = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        assert!(saw_exit, "expected PTY process to exit cleanly");
+
+        let snapshot = terminal.snapshot(&TerminalPalette::default());
+        let all_text: String = snapshot
+            .lines
+            .iter()
+            .flat_map(|row| row.iter().map(|cell| cell.ch))
+            .collect();
+        assert!(
+            all_text.contains("hello-fjord"),
+            "expected terminal grid to contain 'hello-fjord', got: {all_text:?}"
+        );
+    }
+}

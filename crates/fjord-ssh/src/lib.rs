@@ -1,0 +1,102 @@
+//! Session transport layer for Fjord.
+//!
+//! Provides a unified transport abstraction for both local PTY shells and
+//! future native SSH sessions.
+
+pub mod pty;
+
+use std::fmt;
+use thiserror::Error;
+
+/// Terminal dimensions in cells and pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionSize {
+    pub cols: u16,
+    pub rows: u16,
+    pub pixel_width: u16,
+    pub pixel_height: u16,
+}
+
+impl SessionSize {
+    pub const fn new(cols: u16, rows: u16) -> Self {
+        Self {
+            cols,
+            rows,
+            pixel_width: 0,
+            pixel_height: 0,
+        }
+    }
+
+    pub const fn with_pixels(
+        cols: u16,
+        rows: u16,
+        pixel_width: u16,
+        pixel_height: u16,
+    ) -> Self {
+        Self {
+            cols,
+            rows,
+            pixel_width,
+            pixel_height,
+        }
+    }
+}
+
+impl Default for SessionSize {
+    fn default() -> Self {
+        Self::new(100, 30)
+    }
+}
+
+/// Exit information reported when a session terminates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionExit {
+    pub code: Option<u32>,
+}
+
+impl fmt::Display for SessionExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.code {
+            Some(code) => write!(f, "exited with status {code}"),
+            None => write!(f, "exited"),
+        }
+    }
+}
+
+/// Errors produced by session transports.
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("failed to open PTY: {0}")]
+    OpenPty(String),
+
+    #[error("failed to spawn process `{program}`: {source}")]
+    Spawn {
+        program: String,
+        #[source]
+        source: anyhow::Error,
+    },
+
+    #[error("failed to write to session: {0}")]
+    Write(#[from] std::io::Error),
+
+    #[error("failed to resize session: {0}")]
+    Resize(String),
+
+    #[error("session is closed")]
+    Closed,
+}
+
+/// Control handle for writing input to, resizing, and closing an active session.
+pub trait SessionTransport: Send + Sync {
+    /// Write raw bytes (keyboard input, escape responses, pasted text) to the session.
+    fn write(&self, data: &[u8]) -> Result<(), SessionError>;
+
+    /// Notify the underlying PTY or remote SSH channel of a size change.
+    fn resize(&self, size: SessionSize) -> Result<(), SessionError>;
+
+    /// Terminate the session cleanly.
+    fn close(&self);
+
+    /// Display label describing this transport (e.g. shell name or host).
+    fn label(&self) -> String;
+}

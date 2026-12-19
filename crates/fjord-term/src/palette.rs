@@ -1,0 +1,195 @@
+//! Terminal color palette and ANSI/256/truecolor resolution.
+
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
+
+/// 8-bit sRGB color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RgbColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl RgbColor {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    pub const fn from_hex(hex: u32) -> Self {
+        Self {
+            r: ((hex >> 16) & 0xff) as u8,
+            g: ((hex >> 8) & 0xff) as u8,
+            b: (hex & 0xff) as u8,
+        }
+    }
+
+    pub const fn to_hex(self) -> u32 {
+        ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
+    }
+
+    pub const fn to_vte_rgb(self) -> Rgb {
+        Rgb {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+        }
+    }
+
+    pub fn dim(self) -> Self {
+        Self {
+            r: ((self.r as u16 * 2) / 3) as u8,
+            g: ((self.g as u16 * 2) / 3) as u8,
+            b: ((self.b as u16 * 2) / 3) as u8,
+        }
+    }
+}
+
+/// Complete terminal color scheme.
+#[derive(Debug, Clone)]
+pub struct TerminalPalette {
+    pub background: RgbColor,
+    pub foreground: RgbColor,
+    pub cursor: RgbColor,
+    pub cursor_text: RgbColor,
+    pub selection_bg: RgbColor,
+    pub ansi: [RgbColor; 16],
+}
+
+impl Default for TerminalPalette {
+    fn default() -> Self {
+        Self::fjord_dark()
+    }
+}
+
+impl TerminalPalette {
+    /// Default Fjord dark palette: deep slate canvas with balanced Nordic accents.
+    pub fn fjord_dark() -> Self {
+        Self {
+            background: RgbColor::from_hex(0x161922),
+            foreground: RgbColor::from_hex(0xdce3ef),
+            cursor: RgbColor::from_hex(0x61afef),
+            cursor_text: RgbColor::from_hex(0x161922),
+            selection_bg: RgbColor::from_hex(0x2e3b52),
+            ansi: [
+                // Normal 0..7
+                RgbColor::from_hex(0x232836), // Black
+                RgbColor::from_hex(0xe06c75), // Red
+                RgbColor::from_hex(0x7ec699), // Green
+                RgbColor::from_hex(0xe5c07b), // Yellow
+                RgbColor::from_hex(0x61afef), // Blue
+                RgbColor::from_hex(0xc678dd), // Magenta
+                RgbColor::from_hex(0x56b6c2), // Cyan
+                RgbColor::from_hex(0xc8d0e0), // White
+                // Bright 8..15
+                RgbColor::from_hex(0x5c677d), // Bright Black
+                RgbColor::from_hex(0xf07178), // Bright Red
+                RgbColor::from_hex(0x98e0b0), // Bright Green
+                RgbColor::from_hex(0xffcb6b), // Bright Yellow
+                RgbColor::from_hex(0x82bfff), // Bright Blue
+                RgbColor::from_hex(0xdba0f0), // Bright Magenta
+                RgbColor::from_hex(0x73d8e6), // Bright Cyan
+                RgbColor::from_hex(0xf3f6fc), // Bright White
+            ],
+        }
+    }
+
+    /// Resolve a `vte::ansi::Color` against dynamic terminal overrides and this palette.
+    pub fn resolve(&self, color: Color, overrides: &Colors, bold_bright: bool) -> RgbColor {
+        match color {
+            Color::Spec(rgb) => RgbColor::new(rgb.r, rgb.g, rgb.b),
+            Color::Indexed(idx) => {
+                if let Some(rgb) = overrides[idx as usize] {
+                    return RgbColor::new(rgb.r, rgb.g, rgb.b);
+                }
+                self.indexed(idx)
+            }
+            Color::Named(named) => {
+                let effective = if bold_bright {
+                    match named {
+                        NamedColor::Black => NamedColor::BrightBlack,
+                        NamedColor::Red => NamedColor::BrightRed,
+                        NamedColor::Green => NamedColor::BrightGreen,
+                        NamedColor::Yellow => NamedColor::BrightYellow,
+                        NamedColor::Blue => NamedColor::BrightBlue,
+                        NamedColor::Magenta => NamedColor::BrightMagenta,
+                        NamedColor::Cyan => NamedColor::BrightCyan,
+                        NamedColor::White => NamedColor::BrightWhite,
+                        other => other,
+                    }
+                } else {
+                    named
+                };
+
+                if let Some(rgb) = overrides[effective] {
+                    return RgbColor::new(rgb.r, rgb.g, rgb.b);
+                }
+
+                self.named(effective)
+            }
+        }
+    }
+
+    /// Resolve a color index for OSC color query responses (`Event::ColorRequest`).
+    pub fn color_for_index(&self, index: usize) -> RgbColor {
+        match index {
+            0..=15 => self.ansi[index],
+            16..=255 => self.indexed(index as u8),
+            idx if idx == NamedColor::Foreground as usize => self.foreground,
+            idx if idx == NamedColor::Background as usize => self.background,
+            idx if idx == NamedColor::Cursor as usize => self.cursor,
+            _ => self.foreground,
+        }
+    }
+
+    fn named(&self, color: NamedColor) -> RgbColor {
+        match color {
+            NamedColor::Black => self.ansi[0],
+            NamedColor::Red => self.ansi[1],
+            NamedColor::Green => self.ansi[2],
+            NamedColor::Yellow => self.ansi[3],
+            NamedColor::Blue => self.ansi[4],
+            NamedColor::Magenta => self.ansi[5],
+            NamedColor::Cyan => self.ansi[6],
+            NamedColor::White => self.ansi[7],
+            NamedColor::BrightBlack => self.ansi[8],
+            NamedColor::BrightRed => self.ansi[9],
+            NamedColor::BrightGreen => self.ansi[10],
+            NamedColor::BrightYellow => self.ansi[11],
+            NamedColor::BrightBlue => self.ansi[12],
+            NamedColor::BrightMagenta => self.ansi[13],
+            NamedColor::BrightCyan => self.ansi[14],
+            NamedColor::BrightWhite => self.ansi[15],
+            NamedColor::Foreground | NamedColor::BrightForeground => self.foreground,
+            NamedColor::Background => self.background,
+            NamedColor::Cursor => self.cursor,
+            NamedColor::DimBlack => self.ansi[0].dim(),
+            NamedColor::DimRed => self.ansi[1].dim(),
+            NamedColor::DimGreen => self.ansi[2].dim(),
+            NamedColor::DimYellow => self.ansi[3].dim(),
+            NamedColor::DimBlue => self.ansi[4].dim(),
+            NamedColor::DimMagenta => self.ansi[5].dim(),
+            NamedColor::DimCyan => self.ansi[6].dim(),
+            NamedColor::DimWhite => self.ansi[7].dim(),
+            NamedColor::DimForeground => self.foreground.dim(),
+        }
+    }
+
+    fn indexed(&self, idx: u8) -> RgbColor {
+        match idx {
+            0..=15 => self.ansi[idx as usize],
+            16..=231 => {
+                let n = idx - 16;
+                let r = n / 36;
+                let g = (n % 36) / 6;
+                let b = n % 6;
+                let to_channel = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+                RgbColor::new(to_channel(r), to_channel(g), to_channel(b))
+            }
+            232..=255 => {
+                let v = 8 + (idx - 232) * 10;
+                RgbColor::new(v, v, v)
+            }
+        }
+    }
+}
