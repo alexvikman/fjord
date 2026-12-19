@@ -2,6 +2,7 @@
 //! vault sidebar, active terminal, Settings view, and overlays.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use fjord_ssh::forward::PortForwardManager;
@@ -10,7 +11,7 @@ use fjord_ssh::ssh_config::load_default_ssh_config;
 use fjord_vault::{HostGroup, HostProfile, LocalAppConfig, VaultSettings, VaultStore};
 use gpui::{
     AnyElement, App, Context, CursorStyle, Entity, MouseButton, MouseMoveEvent, MouseUpEvent,
-    PromptButton, PromptLevel, SharedString, Subscription, Window, WindowControlArea, div,
+    PromptButton, PromptLevel, SharedString, Subscription, Task, Window, WindowControlArea, div,
     prelude::*, px,
 };
 use tracing::{error, info, warn};
@@ -25,6 +26,7 @@ use crate::actions::{
 };
 use crate::command_palette::{CommandPalette, PaletteCommand, PaletteEvent};
 use crate::connection_manager::{ConnectionManagerEvent, ConnectionManagerModal};
+use crate::ipc::{IpcCommand, IpcServerHandle, SplitDirection, resolve_existing_cwd};
 use crate::pane_tree::{PaneNode, SplitAxis};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
 use crate::settings_modal::{SettingsEvent, SettingsModal};
@@ -136,10 +138,18 @@ pub struct Workspace {
     quick_connect_split: Option<SplitAxis>,
     quit_prompt_open: bool,
     confirmed_close: bool,
+    _ipc_server: Option<IpcServerHandle>,
+    _ipc_task: Task<()>,
 }
 
 impl Workspace {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        window: &mut Window,
+        initial_command: Option<IpcCommand>,
+        ipc_rx: async_channel::Receiver<IpcCommand>,
+        ipc_server: Option<IpcServerHandle>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let config = LocalAppConfig::load();
         let schemes = load_all_color_schemes();
         let theme = Theme::compose(&config.ui_theme, &config.color_scheme, &schemes);
@@ -175,6 +185,26 @@ impl Workspace {
             },
         );
 
+        let weak_ipc = cx.entity().downgrade();
+        let ipc_task = window.spawn(cx, async move |cx| {
+            while let Ok(cmd) = ipc_rx.recv().await {
+                let keep_running = cx
+                    .update(|window, cx| {
+                        let Some(entity) = weak_ipc.upgrade() else {
+                            return false;
+                        };
+                        entity.update(cx, |this, cx| {
+                            this.handle_ipc_command(cmd, window, cx);
+                        });
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        });
+
         let mut workspace = Self {
             config,
             schemes,
@@ -194,6 +224,8 @@ impl Workspace {
             quick_connect_split: None,
             quit_prompt_open: false,
             confirmed_close: false,
+            _ipc_server: ipc_server,
+            _ipc_task: ipc_task,
         };
 
         let weak_self = cx.entity().downgrade();
@@ -208,6 +240,18 @@ impl Workspace {
 
         if needs_setup {
             workspace.show_setup_screen(window, cx);
+        } else if let Some(cmd) = initial_command {
+            let opens_primary_tab = matches!(
+                cmd,
+                IpcCommand::NewTab { .. } | IpcCommand::Ssh { split: None, .. }
+            );
+            if !opens_primary_tab {
+                workspace.add_local_tab(window, cx);
+            }
+            workspace.handle_ipc_command(cmd, window, cx);
+            if workspace.tabs.is_empty() {
+                workspace.add_local_tab(window, cx);
+            }
         } else {
             workspace.add_local_tab(window, cx);
         }
@@ -380,13 +424,23 @@ impl Workspace {
     }
 
     fn add_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_local_tab_in(None, window, cx);
+    }
+
+    fn add_local_tab_in(
+        &mut self,
+        explicit_cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let font_config = self.current_font_config();
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
         let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
-        let working_dir = self
-            .active_pane_view()
-            .and_then(|v| v.read(cx).current_working_dir());
+        let working_dir = explicit_cwd.or_else(|| {
+            self.active_pane_view()
+                .and_then(|v| v.read(cx).current_working_dir())
+        });
 
         match TerminalView::spawn_local_entity(
             font_config,
@@ -460,17 +514,28 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.split_active_pane_local_in(axis, None, window, cx);
+    }
+
+    fn split_active_pane_local_in(
+        &mut self,
+        axis: SplitAxis,
+        explicit_cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.tabs.is_empty() {
-            self.add_local_tab(window, cx);
+            self.add_local_tab_in(explicit_cwd, window, cx);
             return;
         }
         let font_config = self.current_font_config();
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
         let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
-        let working_dir = self
-            .active_pane_view()
-            .and_then(|v| v.read(cx).current_working_dir());
+        let working_dir = explicit_cwd.or_else(|| {
+            self.active_pane_view()
+                .and_then(|v| v.read(cx).current_working_dir())
+        });
 
         match TerminalView::spawn_local_entity(
             font_config,
@@ -1294,6 +1359,131 @@ impl Workspace {
     ) {
         let config = self.ssh_config_for_host(profile);
         self.add_ssh_tab(config, window, cx);
+    }
+
+    fn resolve_ipc_ssh_config(&self, target: &str, cx: &Context<Self>) -> Result<SshConfig, String> {
+        let query = target.trim();
+        let snap = self.sidebar.read(cx).snapshot();
+
+        // 1. Match a saved Vault host by name, UUID, `user@hostname`, or hostname.
+        if let Some(profile) = snap.hosts.iter().find(|h| {
+            h.name.eq_ignore_ascii_case(query)
+                || h.id.to_string().eq_ignore_ascii_case(query)
+                || h.username
+                    .as_deref()
+                    .is_some_and(|u| format!("{u}@{}", h.hostname).eq_ignore_ascii_case(query))
+                || h.hostname.eq_ignore_ascii_case(query)
+        }) {
+            return Ok(self.ssh_config_for_host(profile));
+        }
+
+        let default_user = self
+            .config
+            .default_ssh_user
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // 2. Fall back to `~/.ssh/config` aliases (exact case-insensitive match).
+        if let Ok(entries) = load_default_ssh_config()
+            && let Some(entry) = entries.into_iter().find(|e| e.alias.eq_ignore_ascii_case(query))
+        {
+            let username = entry
+                .username
+                .or_else(|| default_user.map(ToString::to_string))
+                .or_else(|| std::env::var("USER").or_else(|_| std::env::var("USERNAME")).ok())
+                .unwrap_or_else(|| "root".to_string());
+            let cfg = SshConfig {
+                host: entry.hostname,
+                port: entry.port,
+                username,
+                auth: SshAuth::Agent,
+                host_key_policy: if self.config.host_key_policy == "strict" {
+                    HostKeyPolicy::Strict
+                } else {
+                    HostKeyPolicy::TrustOnFirstUse
+                },
+                term: "xterm-256color".to_string(),
+                size: Default::default(),
+            };
+            cfg.validate()?;
+            return Ok(cfg);
+        }
+
+        // 3. Direct `user@host[:port]` or hostname target (authenticates via SSH Agent).
+        let mut cfg = SshConfig::parse_target(query)?;
+        if !query.contains('@')
+            && let Some(user) = default_user
+        {
+            cfg.username = user.to_string();
+            cfg.validate()?;
+        }
+        if self.config.host_key_policy == "strict" {
+            cfg.host_key_policy = HostKeyPolicy::Strict;
+        }
+        Ok(cfg)
+    }
+
+    fn handle_ipc_command(
+        &mut self,
+        cmd: IpcCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.activate(true);
+        window.activate_window();
+
+        if self.setup_screen.is_some() {
+            warn!("Ignoring IPC command while first-run setup screen is active");
+            return;
+        }
+
+        match cmd {
+            IpcCommand::Focus => {}
+            IpcCommand::NewTab { cwd } => {
+                self.overlay = None;
+                let dir = cwd.as_deref().and_then(resolve_existing_cwd);
+                if cwd.is_some() && dir.is_none() {
+                    warn!("IPC `tab` ignored non-existent or invalid working directory");
+                }
+                self.add_local_tab_in(dir, window, cx);
+            }
+            IpcCommand::Split { direction, cwd } => {
+                self.overlay = None;
+                let axis = match direction {
+                    SplitDirection::Right => SplitAxis::Vertical,
+                    SplitDirection::Down => SplitAxis::Horizontal,
+                };
+                let dir = cwd.as_deref().and_then(resolve_existing_cwd);
+                if cwd.is_some() && dir.is_none() {
+                    warn!("IPC `split` ignored non-existent or invalid working directory");
+                }
+                self.split_active_pane_local_in(axis, dir, window, cx);
+            }
+            IpcCommand::Ssh { target, split } => {
+                self.overlay = None;
+                match self.resolve_ipc_ssh_config(&target, cx) {
+                    Ok(ssh_cfg) => match split {
+                        Some(SplitDirection::Right) => {
+                            self.split_active_pane_ssh(SplitAxis::Vertical, ssh_cfg, window, cx);
+                        }
+                        Some(SplitDirection::Down) => {
+                            self.split_active_pane_ssh(SplitAxis::Horizontal, ssh_cfg, window, cx);
+                        }
+                        None => self.add_ssh_tab(ssh_cfg, window, cx),
+                    },
+                    Err(err) => {
+                        warn!(target = %target, "IPC SSH command failed to resolve target: {err}");
+                    }
+                }
+            }
+            IpcCommand::Sftp { target } => match self.resolve_ipc_ssh_config(&target, cx) {
+                Ok(ssh_cfg) => self.open_sftp_for_config(ssh_cfg, window, cx),
+                Err(err) => {
+                    warn!(target = %target, "IPC SFTP command failed to resolve target: {err}");
+                }
+            },
+        }
     }
 
     fn on_open_connection_manager(

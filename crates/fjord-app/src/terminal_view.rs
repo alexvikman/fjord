@@ -293,13 +293,16 @@ impl TerminalView {
                                 TerminalEvent::Bell => {}
                                 TerminalEvent::Exit(exit) => {
                                     this.exited = Some(exit);
-                                    if exit.code.unwrap_or(0) == 0 {
-                                        // Clean shell exit (Ctrl+D / exit): close pane/tab immediately.
-                                        cx.emit(TerminalViewEvent::RequestClose);
-                                    } else {
-                                        // Keep non-zero error exits visible so connection/shell errors can be read.
+                                    let keep_open_for_ssh_error =
+                                        this.kind == SessionKind::Ssh && exit.code == Some(255);
+                                    if keep_open_for_ssh_error {
+                                        // Keep SSH transport/auth failures visible so the error can be read.
                                         cx.emit(TerminalViewEvent::Exited);
                                         needs_redraw = true;
+                                    } else {
+                                        // Interactive shells return the last command's status (e.g. 130 after Ctrl+C)
+                                        // on Ctrl+D / exit; close the pane/tab immediately.
+                                        cx.emit(TerminalViewEvent::RequestClose);
                                     }
                                 }
                             }

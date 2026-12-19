@@ -1,0 +1,1087 @@
+//! Cross-platform CLI parsing, `fjord://` URL handling, and authenticated local IPC.
+//!
+//! Enables external automation (shell scripts, launchers, OS Shortcuts, and URL handlers)
+//! to open tabs, split panes, focus the window, or connect via SSH/SFTP inside an already
+//! running Fjord instance — or cold-launch Fjord directly with the requested action.
+//!
+//! Security model:
+//! - Arbitrary shell command execution is intentionally NOT exposed over URLs or IPC.
+//! - On Unix/macOS, IPC uses a user-private Unix domain socket (`0o700` dir, `0o600` socket)
+//!   with symlink refusal and kernel peer-UID verification (`getpeereid` / `SO_PEERCRED`).
+//! - On Windows, IPC binds an ephemeral loopback TCP listener (`127.0.0.1:0`) authenticated
+//!   with a per-session 256-bit random token stored in the user's private local data directory.
+//! - Messages are size-capped (16 KiB), strictly schema-checked (`deny_unknown_fields`), and
+//!   read/written with short timeouts.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tracing::{debug, info, warn};
+
+const MAX_IPC_MESSAGE_BYTES: usize = 16 * 1024;
+const MAX_TARGET_LEN: usize = 256;
+const MAX_CWD_LEN: usize = 2048;
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Split direction for CLI / URL commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitDirection {
+    Right,
+    Down,
+}
+
+/// Actionable command delivered from CLI invocation, `fjord://` URL, or local IPC socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum IpcCommand {
+    /// Open a new local terminal tab (optionally in a validated working directory).
+    NewTab {
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    /// Split the active pane with a local terminal.
+    Split {
+        direction: SplitDirection,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    /// Open an SSH connection to a saved host name, `~/.ssh/config` alias, or `user@host[:port]`.
+    Ssh {
+        target: String,
+        #[serde(default)]
+        split: Option<SplitDirection>,
+    },
+    /// Open the SFTP file browser for a saved host name, `~/.ssh/config` alias, or `user@host[:port]`.
+    Sftp { target: String },
+    /// Bring the active Fjord window to the foreground.
+    Focus,
+}
+
+/// Result of parsing CLI arguments in `main()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliAction {
+    /// Normal GUI launch with no extra arguments.
+    LaunchGui,
+    /// Print help text and exit 0.
+    ShowHelp,
+    /// Print version string and exit 0.
+    ShowVersion,
+    /// Dispatch a command to a running Fjord instance, or cold-launch Fjord with this command.
+    Dispatch(IpcCommand),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IpcRequest {
+    #[serde(default)]
+    token: Option<String>,
+    command: IpcCommand,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IpcResponse {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Human-readable CLI help message.
+pub fn cli_help_text() -> &'static str {
+    "\
+Fjord — Native GPU Terminal & SSH Client
+
+USAGE:
+    fjord-app [COMMAND] [OPTIONS]
+    fjord-app <fjord://URL>
+
+COMMANDS:
+    tab [--cwd <DIR>]                       Open a new local terminal tab
+    split [--right | --down] [--cwd <DIR>]  Split the active pane with a local shell
+    ssh <TARGET> [--split right|down]       Connect to a saved host, SSH alias, or user@host[:port]
+    sftp <TARGET>                           Open the SFTP browser for a host
+    focus                                   Bring the running Fjord window to the front
+    open <URL>                              Handle a fjord:// URL
+    help, -h, --help                        Show this help message
+    -V, --version                           Show version information
+
+URL SCHEME EXAMPLES:
+    fjord://tab
+    fjord://tab?cwd=/tmp
+    fjord://split?direction=down&cwd=/tmp
+    fjord://ssh/prod
+    fjord://ssh/root@10.0.0.5:2222?split=right
+    fjord://connect/prod
+    fjord://sftp/prod
+    fjord://focus
+"
+}
+
+/// Parse command-line arguments (excluding `argv[0]`).
+pub fn parse_cli_args<I, S>(args: I) -> Result<CliAction, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let raw: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    if raw.is_empty() {
+        return Ok(CliAction::LaunchGui);
+    }
+
+    // Ignore macOS LaunchServices process serial number argument (e.g. `-psn_0_12345`).
+    if raw.len() == 1 && raw[0].starts_with("-psn_") {
+        return Ok(CliAction::LaunchGui);
+    }
+
+    let first = raw[0].as_str();
+    let rest = &raw[1..];
+
+    if first.starts_with("fjord://") || first.starts_with("FJORD://") {
+        let cmd = parse_fjord_url(first)?;
+        return Ok(CliAction::Dispatch(cmd));
+    }
+
+    match first {
+        "-h" | "--help" | "help" => Ok(CliAction::ShowHelp),
+        "-V" | "--version" | "version" => Ok(CliAction::ShowVersion),
+        "focus" => {
+            if !rest.is_empty() {
+                return Err(format!("Unexpected argument for `focus`: {}", rest[0]));
+            }
+            Ok(CliAction::Dispatch(IpcCommand::Focus))
+        }
+        "tab" | "new-tab" => {
+            let cwd = parse_optional_cwd_flags(rest)?;
+            Ok(CliAction::Dispatch(IpcCommand::NewTab { cwd }))
+        }
+        "split" => {
+            let mut direction = SplitDirection::Right;
+            let mut cwd = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--right" | "-r" => direction = SplitDirection::Right,
+                    "--down" | "-d" => direction = SplitDirection::Down,
+                    "--direction" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "Missing value after `--direction`".to_string())?;
+                        direction = parse_split_direction(val)?;
+                    }
+                    "--cwd" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "Missing path after `--cwd`".to_string())?;
+                        cwd = Some(validate_cwd_string(val)?);
+                    }
+                    other => {
+                        if let Some(val) = other.strip_prefix("--cwd=") {
+                            cwd = Some(validate_cwd_string(val)?);
+                        } else if let Some(val) = other.strip_prefix("--direction=") {
+                            direction = parse_split_direction(val)?;
+                        } else {
+                            return Err(format!("Unknown option for `split`: {other}"));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            Ok(CliAction::Dispatch(IpcCommand::Split { direction, cwd }))
+        }
+        "ssh" | "connect" => {
+            let mut target: Option<String> = None;
+            let mut split: Option<SplitDirection> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--split" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| "Missing direction after `--split`".to_string())?;
+                        split = Some(parse_split_direction(val)?);
+                    }
+                    "--split-right" => split = Some(SplitDirection::Right),
+                    "--split-down" => split = Some(SplitDirection::Down),
+                    other => {
+                        if let Some(val) = other.strip_prefix("--split=") {
+                            split = Some(parse_split_direction(val)?);
+                        } else if other.starts_with('-') {
+                            return Err(format!("Unknown option for `ssh`: {other}"));
+                        } else if target.is_none() {
+                            target = Some(validate_target_string(other)?);
+                        } else {
+                            return Err(format!("Unexpected extra argument for `ssh`: {other}"));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let target = target.ok_or_else(|| {
+                "Missing SSH target (example: `fjord-app ssh prod` or `fjord-app ssh user@host`)"
+                    .to_string()
+            })?;
+            Ok(CliAction::Dispatch(IpcCommand::Ssh { target, split }))
+        }
+        "sftp" => {
+            if rest.len() != 1 {
+                return Err("Expected exactly one target for `sftp` (example: `fjord-app sftp prod`)".to_string());
+            }
+            let target = validate_target_string(&rest[0])?;
+            Ok(CliAction::Dispatch(IpcCommand::Sftp { target }))
+        }
+        "open" => {
+            if rest.len() != 1 {
+                return Err("Expected a single `fjord://` URL after `open`".to_string());
+            }
+            let cmd = parse_fjord_url(&rest[0])?;
+            Ok(CliAction::Dispatch(cmd))
+        }
+        other => Err(format!(
+            "Unknown command `{other}`. Run `fjord-app --help` for usage."
+        )),
+    }
+}
+
+fn parse_optional_cwd_flags(args: &[String]) -> Result<Option<String>, String> {
+    let mut cwd = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cwd" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "Missing path after `--cwd`".to_string())?;
+                cwd = Some(validate_cwd_string(val)?);
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--cwd=") {
+                    cwd = Some(validate_cwd_string(val)?);
+                } else {
+                    return Err(format!("Unknown option for `tab`: {other}"));
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(cwd)
+}
+
+fn parse_split_direction(val: &str) -> Result<SplitDirection, String> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "right" | "vertical" | "v" => Ok(SplitDirection::Right),
+        "down" | "horizontal" | "h" => Ok(SplitDirection::Down),
+        other => Err(format!(
+            "Invalid split direction `{other}` (expected `right` or `down`)"
+        )),
+    }
+}
+
+/// Parse a `fjord://` URL into a validated `IpcCommand`.
+///
+/// Supported forms:
+/// - `fjord://tab[?cwd=/path]` / `fjord://new-tab[?cwd=/path]`
+/// - `fjord://split[?direction=right|down&cwd=/path]`
+/// - `fjord://ssh/<target>[?split=right|down]`
+/// - `fjord://connect/<target>[?split=right|down]`
+/// - `fjord://sftp/<target>`
+/// - `fjord://focus`
+pub fn parse_fjord_url(raw: &str) -> Result<IpcCommand, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_IPC_MESSAGE_BYTES {
+        return Err("URL exceeds maximum allowed length".to_string());
+    }
+    let after_scheme = trimmed
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("fjord://"))
+        .map(|_| &trimmed[8..])
+        .ok_or_else(|| "URL must start with `fjord://`".to_string())?;
+
+    let (authority_and_path, query) = match after_scheme.split_once('?') {
+        Some((before, q)) => (before, Some(q)),
+        None => (after_scheme, None),
+    };
+    // Strip optional URL fragment (`#...`).
+    let authority_and_path = authority_and_path
+        .split_once('#')
+        .map(|(before, _)| before)
+        .unwrap_or(authority_and_path);
+    let query = query.map(|q| q.split_once('#').map(|(before, _)| before).unwrap_or(q));
+
+    let (action_raw, path_raw) = match authority_and_path.split_once('/') {
+        Some((head, tail)) => (head, tail.trim_matches('/')),
+        None => (authority_and_path, ""),
+    };
+    let action = action_raw.to_ascii_lowercase();
+    let params = parse_query_params(query.unwrap_or(""))?;
+
+    match action.as_str() {
+        "tab" | "new-tab" => {
+            let cwd = match find_param(&params, "cwd") {
+                Some(v) => Some(validate_cwd_string(v)?),
+                None => None,
+            };
+            Ok(IpcCommand::NewTab { cwd })
+        }
+        "split" => {
+            let direction = match find_param(&params, "direction")
+                .or_else(|| find_param(&params, "split"))
+            {
+                Some(v) => parse_split_direction(v)?,
+                None => SplitDirection::Right,
+            };
+            let cwd = match find_param(&params, "cwd") {
+                Some(v) => Some(validate_cwd_string(v)?),
+                None => None,
+            };
+            Ok(IpcCommand::Split { direction, cwd })
+        }
+        "ssh" | "connect" => {
+            let raw_target = if !path_raw.is_empty() {
+                percent_decode(path_raw)?
+            } else if let Some(t) = find_param(&params, "target").or_else(|| find_param(&params, "host")) {
+                t.to_string()
+            } else {
+                return Err("Missing target in `fjord://ssh/<target>` URL".to_string());
+            };
+            let target = validate_target_string(&raw_target)?;
+            let split = match find_param(&params, "split") {
+                Some(v) => Some(parse_split_direction(v)?),
+                None => None,
+            };
+            Ok(IpcCommand::Ssh { target, split })
+        }
+        "sftp" => {
+            let raw_target = if !path_raw.is_empty() {
+                percent_decode(path_raw)?
+            } else if let Some(t) = find_param(&params, "target").or_else(|| find_param(&params, "host")) {
+                t.to_string()
+            } else {
+                return Err("Missing target in `fjord://sftp/<target>` URL".to_string());
+            };
+            let target = validate_target_string(&raw_target)?;
+            Ok(IpcCommand::Sftp { target })
+        }
+        "focus" => Ok(IpcCommand::Focus),
+        other => Err(format!("Unsupported `fjord://` action `{other}`")),
+    }
+}
+
+fn find_param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
+fn parse_query_params(query: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    if query.is_empty() {
+        return Ok(out);
+    }
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (percent_decode(k)?, percent_decode(v)?),
+            None => (percent_decode(pair)?, String::new()),
+        };
+        out.push((k, v));
+    }
+    Ok(out)
+}
+
+fn percent_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err("Truncated percent-encoding in URL".to_string());
+                }
+                let hi = hex_digit(bytes[i + 1])
+                    .ok_or_else(|| "Invalid percent-encoding in URL".to_string())?;
+                let lo = hex_digit(bytes[i + 2])
+                    .ok_or_else(|| "Invalid percent-encoding in URL".to_string())?;
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| "URL contains invalid UTF-8".to_string())
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Validate an SSH/SFTP target string for length and control-character safety.
+pub fn validate_target_string(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Target must not be empty".to_string());
+    }
+    if trimmed.len() > MAX_TARGET_LEN {
+        return Err("Target exceeds maximum length".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Target contains disallowed control characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate a working directory string (non-empty, bounded, no control chars).
+pub fn validate_cwd_string(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Working directory must not be empty".to_string());
+    }
+    if trimmed.len() > MAX_CWD_LEN {
+        return Err("Working directory path exceeds maximum length".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Working directory path contains disallowed control characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolve and validate an IPC-supplied `cwd` into an existing directory `PathBuf`.
+pub fn resolve_existing_cwd(raw: &str) -> Option<PathBuf> {
+    let validated = validate_cwd_string(raw).ok()?;
+    let expanded = if let Some(rest) = validated.strip_prefix("~/") {
+        dirs::home_dir()?.join(rest)
+    } else if validated == "~" {
+        dirs::home_dir()?
+    } else {
+        PathBuf::from(validated)
+    };
+    let canonical = std::fs::canonicalize(&expanded).ok()?;
+    if canonical.is_dir() {
+        Some(canonical)
+    } else {
+        None
+    }
+}
+
+fn validate_command(cmd: &IpcCommand) -> Result<(), String> {
+    match cmd {
+        IpcCommand::NewTab { cwd } | IpcCommand::Split { cwd, .. } => {
+            if let Some(dir) = cwd {
+                validate_cwd_string(dir)?;
+            }
+        }
+        IpcCommand::Ssh { target, .. } | IpcCommand::Sftp { target } => {
+            validate_target_string(target)?;
+        }
+        IpcCommand::Focus => {}
+    }
+    Ok(())
+}
+
+/// Private per-user directory for Fjord's IPC runtime files.
+pub fn ipc_runtime_dir() -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !xdg.is_empty()
+        {
+            let candidate = PathBuf::from(xdg).join("fjord");
+            if candidate.join("control.sock").as_os_str().len() <= 96 {
+                return Ok(candidate);
+            }
+        }
+        if let Some(base) = dirs::data_local_dir().or_else(dirs::config_dir) {
+            let candidate = base.join("Fjord").join("run");
+            if candidate.join("control.sock").as_os_str().len() <= 96 {
+                return Ok(candidate);
+            }
+        }
+        let uid = unsafe { libc::geteuid() };
+        Ok(PathBuf::from(format!("/tmp/fjord-{uid}")))
+    }
+    #[cfg(not(unix))]
+    {
+        let base = dirs::data_local_dir()
+            .or_else(dirs::config_dir)
+            .ok_or_else(|| "Unable to determine local user data directory".to_string())?;
+        Ok(base.join("Fjord").join("run"))
+    }
+}
+
+/// Guard representing an active local IPC listener; cleans up its endpoint on drop.
+pub struct IpcServerHandle {
+    cleanup_path: PathBuf,
+}
+
+impl Drop for IpcServerHandle {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.cleanup_path);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unix / macOS implementation: User-private Unix domain socket + peer UID check
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+mod platform {
+    use super::*;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    pub fn socket_path(dir: &Path) -> PathBuf {
+        dir.join("control.sock")
+    }
+
+    fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+        let current_uid = unsafe { libc::geteuid() };
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to use symlinked IPC runtime directory".to_string());
+            }
+            if !meta.is_dir() {
+                return Err("IPC runtime path exists and is not a directory".to_string());
+            }
+            if meta.uid() != current_uid {
+                return Err("Refusing to use IPC runtime directory owned by another user".to_string());
+            }
+        } else {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("Failed to create IPC runtime directory: {e}"))?;
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed to set 0700 permissions on IPC directory: {e}"))?;
+        Ok(())
+    }
+
+    fn verify_peer_same_user(stream: &UnixStream) -> Result<(), String> {
+        let current_uid = unsafe { libc::geteuid() };
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            let mut peer_uid: libc::uid_t = 0;
+            let mut peer_gid: libc::gid_t = 0;
+            let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
+            if rc != 0 {
+                return Err("Failed to query Unix socket peer credentials".to_string());
+            }
+            if peer_uid != current_uid {
+                return Err("Rejected IPC connection from different OS user".to_string());
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut cred = libc::ucred {
+                pid: 0,
+                uid: u32::MAX,
+                gid: u32::MAX,
+            };
+            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&mut cred as *mut libc::ucred).cast(),
+                    &mut len,
+                )
+            };
+            if rc != 0 {
+                return Err("Failed to query SO_PEERCRED on Unix socket".to_string());
+            }
+            if cred.uid != current_uid {
+                return Err("Rejected IPC connection from different OS user".to_string());
+            }
+            Ok(())
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+            target_os = "linux"
+        )))]
+        {
+            let _ = (stream, current_uid);
+            Ok(())
+        }
+    }
+
+    pub fn start_server_in(
+        dir: &Path,
+        tx: async_channel::Sender<IpcCommand>,
+    ) -> Result<IpcServerHandle, String> {
+        ensure_private_dir(dir)?;
+        let sock_path = socket_path(dir);
+
+        if let Ok(meta) = std::fs::symlink_metadata(&sock_path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                return Err("Refusing to overwrite non-socket file at IPC socket path".to_string());
+            }
+            // If an existing Fjord instance is actively listening, do not hijack its socket.
+            if UnixStream::connect(&sock_path).is_ok() {
+                return Err("Another Fjord IPC server is already active".to_string());
+            }
+            std::fs::remove_file(&sock_path)
+                .map_err(|e| format!("Failed to remove stale IPC socket: {e}"))?;
+        }
+
+        let listener = UnixListener::bind(&sock_path)
+            .map_err(|e| format!("Failed to bind IPC Unix socket: {e}"))?;
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed to set 0600 permissions on IPC socket: {e}"))?;
+
+        info!(path = %sock_path.display(), "Started local IPC control socket");
+
+        std::thread::Builder::new()
+            .name("fjord-ipc-server".to_string())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    let mut stream = match incoming {
+                        Ok(s) => s,
+                        Err(err) => {
+                            debug!("IPC accept error: {err}");
+                            continue;
+                        }
+                    };
+                    let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
+
+                    if let Err(err) = verify_peer_same_user(&stream) {
+                        warn!("IPC auth rejected: {err}");
+                        continue;
+                    }
+
+                    let response = handle_stream(&stream, None, &tx);
+                    if let Ok(json) = serde_json::to_string(&response) {
+                        let _ = writeln!(stream, "{json}");
+                        let _ = stream.flush();
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn IPC listener thread: {e}"))?;
+
+        Ok(IpcServerHandle {
+            cleanup_path: sock_path,
+        })
+    }
+
+    pub fn send_command_in(dir: &Path, command: &IpcCommand) -> Result<bool, String> {
+        let sock_path = socket_path(dir);
+        let meta = match std::fs::symlink_metadata(&sock_path) {
+            Ok(m) => m,
+            Err(_) => return Ok(false),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            return Err("Refusing to connect to non-socket IPC path".to_string());
+        }
+
+        let mut stream = match UnixStream::connect(&sock_path) {
+            Ok(s) => s,
+            Err(_) => return Ok(false),
+        };
+        let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
+
+        let req = IpcRequest {
+            token: None,
+            command: command.clone(),
+        };
+        let payload =
+            serde_json::to_string(&req).map_err(|e| format!("Failed to serialize IPC request: {e}"))?;
+        writeln!(stream, "{payload}")
+            .and_then(|()| stream.flush())
+            .map_err(|e| format!("Failed to send IPC request: {e}"))?;
+
+        read_ipc_response(&stream)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows / non-Unix implementation: Loopback TCP + 256-bit random token file
+// ---------------------------------------------------------------------------
+
+#[cfg(not(unix))]
+mod platform {
+    use super::*;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct EndpointDescriptor {
+        port: u16,
+        token: String,
+        pid: u32,
+    }
+
+    pub fn descriptor_path(dir: &Path) -> PathBuf {
+        dir.join("control.json")
+    }
+
+    fn generate_token() -> Result<String, String> {
+        let mut raw = [0u8; 32];
+        getrandom::fill(&mut raw).map_err(|e| format!("Failed to generate IPC token: {e}"))?;
+        let mut hex = String::with_capacity(64);
+        for b in raw {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        Ok(hex)
+    }
+
+    pub fn start_server_in(
+        dir: &Path,
+        tx: async_channel::Sender<IpcCommand>,
+    ) -> Result<IpcServerHandle, String> {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Failed to create IPC runtime directory: {e}"))?;
+        let desc_path = descriptor_path(dir);
+
+        // If an existing descriptor points to a live Fjord instance, do not overwrite it.
+        if let Ok(existing) = read_descriptor(&desc_path) {
+            let addr = SocketAddr::from(([127, 0, 0, 1], existing.port));
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+                return Err("Another Fjord IPC server is already active".to_string());
+            }
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|e| format!("Failed to bind local IPC listener: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Failed to inspect IPC listener address: {e}"))?
+            .port();
+        let token = generate_token()?;
+
+        let desc = EndpointDescriptor {
+            port,
+            token: token.clone(),
+            pid: std::process::id(),
+        };
+        let encoded = serde_json::to_string(&desc)
+            .map_err(|e| format!("Failed to serialize IPC descriptor: {e}"))?;
+        std::fs::write(&desc_path, encoded)
+            .map_err(|e| format!("Failed to write IPC descriptor: {e}"))?;
+
+        info!(port, "Started local authenticated IPC loopback listener");
+
+        std::thread::Builder::new()
+            .name("fjord-ipc-server".to_string())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    let mut stream = match incoming {
+                        Ok(s) => s,
+                        Err(err) => {
+                            debug!("IPC accept error: {err}");
+                            continue;
+                        }
+                    };
+                    let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
+
+                    let response = handle_stream(&stream, Some(&token), &tx);
+                    if let Ok(json) = serde_json::to_string(&response) {
+                        let _ = writeln!(stream, "{json}");
+                        let _ = stream.flush();
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn IPC listener thread: {e}"))?;
+
+        Ok(IpcServerHandle {
+            cleanup_path: desc_path,
+        })
+    }
+
+    fn read_descriptor(path: &Path) -> Result<EndpointDescriptor, String> {
+        let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        serde_json::from_str(&content).map_err(|e| e.to_string())
+    }
+
+    pub fn send_command_in(dir: &Path, command: &IpcCommand) -> Result<bool, String> {
+        let desc_path = descriptor_path(dir);
+        let desc = match read_descriptor(&desc_path) {
+            Ok(d) => d,
+            Err(_) => return Ok(false),
+        };
+        let addr = SocketAddr::from(([127, 0, 0, 1], desc.port));
+        let mut stream = match TcpStream::connect_timeout(&addr, IPC_IO_TIMEOUT) {
+            Ok(s) => s,
+            Err(_) => return Ok(false),
+        };
+        let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
+
+        let req = IpcRequest {
+            token: Some(desc.token),
+            command: command.clone(),
+        };
+        let payload =
+            serde_json::to_string(&req).map_err(|e| format!("Failed to serialize IPC request: {e}"))?;
+        writeln!(stream, "{payload}")
+            .and_then(|()| stream.flush())
+            .map_err(|e| format!("Failed to send IPC request: {e}"))?;
+
+        read_ipc_response(&stream)
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn handle_stream<R: Read>(
+    stream: R,
+    expected_token: Option<&str>,
+    tx: &async_channel::Sender<IpcCommand>,
+) -> IpcResponse {
+    let mut reader = BufReader::new(stream.take((MAX_IPC_MESSAGE_BYTES + 1) as u64));
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) => {
+            return IpcResponse {
+                ok: false,
+                error: Some("Empty IPC request".to_string()),
+            };
+        }
+        Ok(n) if n > MAX_IPC_MESSAGE_BYTES => {
+            return IpcResponse {
+                ok: false,
+                error: Some("IPC request exceeds size limit".to_string()),
+            };
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return IpcResponse {
+                ok: false,
+                error: Some(format!("Failed to read IPC request: {err}")),
+            };
+        }
+    }
+
+    let req: IpcRequest = match serde_json::from_str(line.trim()) {
+        Ok(r) => r,
+        Err(err) => {
+            return IpcResponse {
+                ok: false,
+                error: Some(format!("Invalid IPC request: {err}")),
+            };
+        }
+    };
+
+    if let Some(expected) = expected_token {
+        let valid = req
+            .token
+            .as_deref()
+            .is_some_and(|provided| ct_eq(provided.as_bytes(), expected.as_bytes()));
+        if !valid {
+            return IpcResponse {
+                ok: false,
+                error: Some("Unauthorized IPC request".to_string()),
+            };
+        }
+    }
+
+    if let Err(err) = validate_command(&req.command) {
+        return IpcResponse {
+            ok: false,
+            error: Some(err),
+        };
+    }
+
+    match tx.send_blocking(req.command) {
+        Ok(()) => IpcResponse {
+            ok: true,
+            error: None,
+        },
+        Err(_) => IpcResponse {
+            ok: false,
+            error: Some("Fjord window is closing".to_string()),
+        },
+    }
+}
+
+fn read_ipc_response<R: Read>(stream: R) -> Result<bool, String> {
+    let mut reader = BufReader::new(stream.take((MAX_IPC_MESSAGE_BYTES + 1) as u64));
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("Failed to read IPC response: {e}"))?;
+    let resp: IpcResponse = serde_json::from_str(line.trim())
+        .map_err(|e| format!("Invalid IPC response from running instance: {e}"))?;
+    if resp.ok {
+        Ok(true)
+    } else {
+        Err(resp
+            .error
+            .unwrap_or_else(|| "Running Fjord instance rejected command".to_string()))
+    }
+}
+
+/// Start the local IPC server in Fjord's default user runtime directory.
+pub fn start_ipc_server(tx: async_channel::Sender<IpcCommand>) -> Result<IpcServerHandle, String> {
+    let dir = ipc_runtime_dir()?;
+    platform::start_server_in(&dir, tx)
+}
+
+/// Send a command to an already-running Fjord instance.
+///
+/// Returns `Ok(true)` if delivered to a live instance, `Ok(false)` if no instance is running,
+/// or `Err(...)` if the command was rejected or transport failed.
+pub fn send_ipc_command(command: &IpcCommand) -> Result<bool, String> {
+    validate_command(command)?;
+    let dir = ipc_runtime_dir()?;
+    platform::send_command_in(&dir, command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cli_subcommands_and_flags() {
+        assert_eq!(parse_cli_args(Vec::<&str>::new()).unwrap(), CliAction::LaunchGui);
+        assert_eq!(parse_cli_args(["-psn_0_9999"]).unwrap(), CliAction::LaunchGui);
+        assert_eq!(parse_cli_args(["--help"]).unwrap(), CliAction::ShowHelp);
+        assert_eq!(parse_cli_args(["--version"]).unwrap(), CliAction::ShowVersion);
+
+        assert_eq!(
+            parse_cli_args(["tab", "--cwd", "/tmp"]).unwrap(),
+            CliAction::Dispatch(IpcCommand::NewTab {
+                cwd: Some("/tmp".to_string())
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["split", "--down", "--cwd=/var/tmp"]).unwrap(),
+            CliAction::Dispatch(IpcCommand::Split {
+                direction: SplitDirection::Down,
+                cwd: Some("/var/tmp".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["ssh", "prod-web", "--split", "right"]).unwrap(),
+            CliAction::Dispatch(IpcCommand::Ssh {
+                target: "prod-web".to_string(),
+                split: Some(SplitDirection::Right),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["sftp", "root@10.0.0.5:2222"]).unwrap(),
+            CliAction::Dispatch(IpcCommand::Sftp {
+                target: "root@10.0.0.5:2222".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["focus"]).unwrap(),
+            CliAction::Dispatch(IpcCommand::Focus)
+        );
+        assert_eq!(
+            parse_cli_args(["fjord://ssh/prod?split=down"]).unwrap(),
+            CliAction::Dispatch(IpcCommand::Ssh {
+                target: "prod".to_string(),
+                split: Some(SplitDirection::Down),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_fjord_urls_and_rejects_invalid_or_malicious_inputs() {
+        assert_eq!(
+            parse_fjord_url("fjord://tab?cwd=%2Ftmp%2Fmy%20dir").unwrap(),
+            IpcCommand::NewTab {
+                cwd: Some("/tmp/my dir".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_fjord_url("fjord://connect/root%4010.0.0.5%3A2222?split=right").unwrap(),
+            IpcCommand::Ssh {
+                target: "root@10.0.0.5:2222".to_string(),
+                split: Some(SplitDirection::Right),
+            }
+        );
+        assert_eq!(
+            parse_fjord_url("fjord://split?direction=down").unwrap(),
+            IpcCommand::Split {
+                direction: SplitDirection::Down,
+                cwd: None,
+            }
+        );
+        assert_eq!(
+            parse_fjord_url("fjord://sftp/prod").unwrap(),
+            IpcCommand::Sftp {
+                target: "prod".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_fjord_url("fjord://focus").unwrap(),
+            IpcCommand::Focus
+        );
+
+        // Unsupported / arbitrary-command-style schemes must be rejected.
+        assert!(parse_fjord_url("fjord://exec/rm%20-rf").is_err());
+        assert!(parse_fjord_url("https://example.com").is_err());
+        assert!(parse_fjord_url("fjord://ssh/bad%00host").is_err());
+        assert!(parse_fjord_url("fjord://ssh/bad%0Ahost").is_err());
+        assert!(parse_fjord_url("fjord://ssh/").is_err());
+    }
+
+    #[test]
+    fn roundtrips_local_ipc_server_and_client() {
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let dir = if cfg!(unix) {
+            PathBuf::from(format!("/tmp/fjord-ipc-{short_id}"))
+        } else {
+            std::env::temp_dir().join(format!("fjord-ipc-{short_id}"))
+        };
+        let (tx, rx) = async_channel::bounded(8);
+        let _server = platform::start_server_in(&dir, tx).expect("start ipc server");
+
+        let cmd = IpcCommand::Ssh {
+            target: "root@10.0.0.5".to_string(),
+            split: Some(SplitDirection::Right),
+        };
+        let sent = platform::send_command_in(&dir, &cmd).expect("send ipc command");
+        assert!(sent);
+
+        let received = rx.recv_blocking().expect("receive ipc command");
+        assert_eq!(received, cmd);
+
+        drop(_server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
