@@ -16,6 +16,7 @@ Fjord is organized as a Cargo workspace:
 - **Native GPU UI**: Built with GPUI (Metal on macOS, DirectX on Windows) — fast startup, smooth scrolling, and low memory usage.
 - **Local Terminal**: Powered by `alacritty_terminal` and `portable-pty` (`zsh`/`bash` on macOS, PowerShell/WSL on Windows) with tabs, scrollback, text selection, clipboard, and font zoom.
 - **Native Rust SSH + 1Password SSH Agent**: Built-in `russh` client that speaks directly to 1Password's SSH agent on both macOS (`~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock`) and Windows (`\\.\pipe\openssh-ssh-agent`), triggering Touch ID / Windows Hello natively with no external bridge tools.
+- **Encrypted File-Per-Object Vault & Conflict-Free Sync**: Saved hosts, groups, snippets, port forwards, and preferences are end-to-end encrypted (`Argon2id` + `XChaCha20-Poly1305` with UUID-bound AEAD associated data). Each object lives in its own `.fjord` file with atomic writes and live file watching so you can sync seamlessly via Dropbox, iCloud Drive, OneDrive, Syncthing, or Git without conflicts. Optional unlock key storage uses macOS Keychain and Windows Credential Manager.
 
 ## Keyboard Shortcuts
 
@@ -23,6 +24,7 @@ Fjord is organized as a Cargo workspace:
 | --- | --- | --- |
 | New Local Tab | `Cmd+T` | `Ctrl+Shift+T` |
 | Quick Connect SSH | `Cmd+Shift+S` | `Ctrl+Shift+S` |
+| Toggle Hosts Sidebar | `Cmd+B` | `Ctrl+B` |
 | Close Tab | `Cmd+W` | `Ctrl+Shift+W` |
 | Switch Tabs | `Cmd+1..9`, `Ctrl+Tab` | `Alt+1..9`, `Ctrl+Tab` |
 | Copy / Paste | `Cmd+C` / `Cmd+V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` |

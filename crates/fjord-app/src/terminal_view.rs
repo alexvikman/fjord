@@ -220,6 +220,10 @@ impl TerminalView {
         self.terminal.set_focused(true);
     }
 
+    pub fn send_text(&self, text: &str) {
+        self.terminal.write_bytes(text.as_bytes());
+    }
+
     fn base_font(&self, bold: bool, italic: bool) -> Font {
         Font {
             family: self.font_family.clone(),

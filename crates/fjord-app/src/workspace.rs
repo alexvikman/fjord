@@ -1,6 +1,7 @@
 //! Top-level Fjord window workspace: integrated titlebar, tab strip, and active terminal.
 
-use fjord_ssh::ssh::SshConfig;
+use fjord_ssh::ssh::{SshAuth, SshConfig};
+use fjord_vault::HostProfile;
 use gpui::{
     App, Context, Entity, SharedString, Subscription, Window, WindowControlArea, div, prelude::*,
     px,
@@ -10,10 +11,11 @@ use uuid::Uuid;
 
 use crate::actions::{
     CloseTab, NewTab, NextTab, PrevTab, QuickConnect, SelectTab1, SelectTab2, SelectTab3,
-    SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, ZoomIn, ZoomOut,
-    ZoomReset,
+    SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, ToggleSidebar, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
+use crate::sidebar::{SidebarEvent, VaultSidebar};
 use crate::terminal_view::{SessionKind, TerminalView, TerminalViewEvent};
 use crate::theme::{Theme, resolve_mono_font_family, resolve_ui_font_family};
 
@@ -33,7 +35,7 @@ struct ActiveModal {
     _subscription: Subscription,
 }
 
-/// Main window view hosting the tab bar, active terminal viewport, and overlays.
+/// Main window view hosting the tab bar, collapsible vault sidebar, active terminal, and overlays.
 pub struct Workspace {
     theme: Theme,
     mono_font_family: SharedString,
@@ -41,6 +43,9 @@ pub struct Workspace {
     font_size: f32,
     tabs: Vec<Tab>,
     active_tab: usize,
+    sidebar: Entity<VaultSidebar>,
+    _sidebar_subscription: Subscription,
+    sidebar_open: bool,
     quick_connect: Option<ActiveModal>,
 }
 
@@ -50,6 +55,35 @@ impl Workspace {
         let mono_font_family: SharedString = resolve_mono_font_family(window).into();
         let ui_font_family: SharedString = resolve_ui_font_family().into();
 
+        let sidebar_theme = theme.clone();
+        let sidebar_font = ui_font_family.clone();
+        let sidebar = cx.new(|cx| VaultSidebar::new(sidebar_theme, sidebar_font, cx));
+        let sidebar_subscription = cx.subscribe_in(
+            &sidebar,
+            window,
+            |this, _, event: &SidebarEvent, window, cx| match event {
+                SidebarEvent::ConnectHost(profile) => {
+                    this.connect_saved_host(profile, window, cx);
+                }
+                SidebarEvent::RunSnippet(snippet) => {
+                    if let Some(tab) = this.tabs.get(this.active_tab) {
+                        let cmd = if snippet.command.ends_with('\n') || snippet.command.ends_with('\r') {
+                            snippet.command.clone()
+                        } else {
+                            format!("{}\r", snippet.command)
+                        };
+                        tab.view.update(cx, |view, cx| {
+                            view.send_text(&cmd);
+                            view.focus(window, cx);
+                        });
+                    }
+                }
+                SidebarEvent::VaultChanged => {
+                    cx.notify();
+                }
+            },
+        );
+
         let mut workspace = Self {
             theme,
             mono_font_family,
@@ -57,6 +91,9 @@ impl Workspace {
             font_size: DEFAULT_FONT_SIZE,
             tabs: Vec::new(),
             active_tab: 0,
+            sidebar,
+            _sidebar_subscription: sidebar_subscription,
+            sidebar_open: true,
             quick_connect: None,
         };
 
@@ -221,8 +258,45 @@ impl Workspace {
         }
     }
 
+    fn connect_saved_host(
+        &mut self,
+        profile: &HostProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let username = profile
+            .username
+            .clone()
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| {
+                std::env::var("USER")
+                    .or_else(|_| std::env::var("USERNAME"))
+                    .unwrap_or_else(|_| "root".to_string())
+            });
+        let config = SshConfig {
+            host: profile.hostname.clone(),
+            port: profile.port,
+            username,
+            auth: SshAuth::Agent,
+            host_key_policy: Default::default(),
+            term: "xterm-256color".to_string(),
+            size: Default::default(),
+        };
+        self.add_ssh_tab(config, window, cx);
+    }
+
     fn on_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
         self.add_local_tab(window, cx);
+    }
+
+    fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        if !self.sidebar_open {
+            if let Some(tab) = self.tabs.get(this_active_tab(self.active_tab, self.tabs.len())) {
+                tab.view.update(cx, |view, cx| view.focus(window, cx));
+            }
+        }
+        cx.notify();
     }
 
     fn on_quick_connect(&mut self, _: &QuickConnect, window: &mut Window, cx: &mut Context<Self>) {
@@ -471,6 +545,44 @@ impl Workspace {
                     })
                     .child(
                         div()
+                            .id("toggle-sidebar-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(if self.sidebar_open {
+                                theme.button_hover_bg
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .border_1()
+                            .border_color(theme.tab_border)
+                            .text_size(px(11.5))
+                            .text_color(if self.sidebar_open {
+                                theme.text_primary
+                            } else {
+                                theme.text_secondary
+                            })
+                            .cursor_pointer()
+                            .hover(|h| {
+                                h.bg(theme.button_hover_bg)
+                                    .text_color(theme.text_primary)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.sidebar_open = !this.sidebar_open;
+                                if !this.sidebar_open {
+                                    if let Some(tab) = this.tabs.get(this.active_tab) {
+                                        tab.view.update(cx, |v, cx| v.focus(window, cx));
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child("Hosts"),
+                    )
+                    .child(
+                        div()
                             .id("quick-connect-ssh-btn")
                             .flex()
                             .items_center()
@@ -571,6 +683,7 @@ impl Render for Workspace {
             .bg(self.theme.terminal_bg)
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_quick_connect))
+            .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
@@ -595,9 +708,22 @@ impl Render for Workspace {
                 div()
                     .flex_1()
                     .w_full()
+                    .flex()
+                    .flex_row()
                     .overflow_hidden()
-                    .when_some(active_view, |container, view| container.child(view)),
+                    .when(self.sidebar_open, |row| row.child(self.sidebar.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .overflow_hidden()
+                            .when_some(active_view, |container, view| container.child(view)),
+                    ),
             )
             .when_some(modal_view, |root, modal| root.child(modal))
     }
+}
+
+fn this_active_tab(active: usize, len: usize) -> usize {
+    if len == 0 { 0 } else { active.min(len - 1) }
 }

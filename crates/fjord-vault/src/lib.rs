@@ -1,11 +1,25 @@
-//! Encrypted file-per-object vault for hosts, groups, snippets, and settings.
+//! Encrypted file-per-object vault for hosts, groups, snippets, port forwards, and settings.
 //!
-//! Core schema types live here; end-to-end encryption (`Argon2id` + `XChaCha20-Poly1305`)
-//! and sync-folder watching will be implemented in Milestone 3.
+//! Uses `Argon2id` for master key derivation and `XChaCha20-Poly1305` (with per-file random
+//! 192-bit nonces and UUID-bound AEAD associated data) so each object lives in its own encrypted
+//! file for conflict-free folder syncing (Dropbox, iCloud Drive, OneDrive, Syncthing, Git).
 
-use serde::{Deserialize, Serialize};
+pub mod config;
+pub mod crypto;
+pub mod keychain;
+pub mod model;
+pub mod store;
+
 use thiserror::Error;
-use uuid::Uuid;
+
+pub use config::{LocalAppConfig, default_vault_dir, expand_user_path};
+pub use crypto::KdfParams;
+pub use model::{
+    ForwardDirection, HostGroup, HostProfile, PortForwardRule, Snippet, VaultSettings,
+    VaultSnapshot,
+};
+pub use notify::RecommendedWatcher as VaultWatcher;
+pub use store::VaultStore;
 
 /// Errors returned by vault operations.
 #[derive(Debug, Error)]
@@ -13,25 +27,30 @@ pub enum VaultError {
     #[error("vault is locked")]
     Locked,
 
+    #[error("passphrase must be at least 4 characters")]
+    WeakPassphrase,
+
+    #[error("invalid master passphrase or corrupted/tampered vault data")]
+    InvalidPassphraseOrTampered,
+
+    #[error("unsupported vault envelope version: {0}")]
+    UnsupportedVersion(u32),
+
+    #[error("corrupted vault file: {0}")]
+    Corrupted(String),
+
+    #[error("cryptographic error: {0}")]
+    Crypto(String),
+
+    #[error("serialization error: {0}")]
+    Serialization(String),
+
+    #[error("OS keychain error: {0}")]
+    Keychain(String),
+
+    #[error("file watcher error: {0}")]
+    Watch(String),
+
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
-}
-
-/// Saved SSH host profile metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HostProfile {
-    pub id: Uuid,
-    pub name: String,
-    pub hostname: String,
-    pub port: u16,
-    pub username: Option<String>,
-    pub group_id: Option<Uuid>,
-}
-
-/// Logical folder/group for organizing hosts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HostGroup {
-    pub id: Uuid,
-    pub name: String,
-    pub parent_id: Option<Uuid>,
 }

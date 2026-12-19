@@ -4,6 +4,7 @@
 
 mod actions;
 mod quick_connect;
+mod sidebar;
 mod terminal_view;
 mod theme;
 mod workspace;
@@ -15,8 +16,8 @@ use gpui::{
 use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
-    ClearTerminal, CloseTab, Copy, NewTab, NextTab, Paste, PrevTab, QuickConnect, Quit, ZoomIn,
-    ZoomOut, ZoomReset,
+    ClearTerminal, CloseTab, Copy, NewTab, NextTab, Paste, PrevTab, QuickConnect, Quit,
+    ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::workspace::Workspace;
 
@@ -91,6 +92,8 @@ fn configure_menus(cx: &mut App) {
         Menu {
             name: "View".into(),
             items: vec![
+                MenuItem::action("Toggle Hosts Sidebar", ToggleSidebar),
+                MenuItem::separator(),
                 MenuItem::action("Zoom In", ZoomIn),
                 MenuItem::action("Zoom Out", ZoomOut),
                 MenuItem::action("Actual Size", ZoomReset),
