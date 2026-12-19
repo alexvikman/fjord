@@ -265,8 +265,14 @@ impl TerminalView {
                                 TerminalEvent::Bell => {}
                                 TerminalEvent::Exit(exit) => {
                                     this.exited = Some(exit);
-                                    cx.emit(TerminalViewEvent::Exited);
-                                    needs_redraw = true;
+                                    if exit.code.unwrap_or(0) == 0 {
+                                        // Clean shell exit (Ctrl+D / exit): close pane/tab immediately.
+                                        cx.emit(TerminalViewEvent::RequestClose);
+                                    } else {
+                                        // Keep non-zero error exits visible so connection/shell errors can be read.
+                                        cx.emit(TerminalViewEvent::Exited);
+                                        needs_redraw = true;
+                                    }
                                 }
                             }
                         }
@@ -1257,7 +1263,7 @@ impl Render for TerminalView {
                         .justify_between()
                         .text_size(px(12.0))
                         .text_color(theme.text_secondary)
-                        .child(format!("Session {exit}. Press Enter to close tab."))
+                        .child(format!("Session {exit}. Press Enter to close."))
                         .child(
                             div()
                                 .id("close-exited-tab")
