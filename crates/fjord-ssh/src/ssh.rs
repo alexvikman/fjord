@@ -468,9 +468,10 @@ where
         inactivity_timeout: Some(Duration::from_secs(60 * 60)),
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 3,
+        nodelay: true,
         ..Default::default()
     };
-    client_cfg.window_size = 2 * 1024 * 1024;
+    client_cfg.window_size = 4 * 1024 * 1024;
 
     let handler = FjordClientHandler {
         host: config.host.clone(),
@@ -615,8 +616,37 @@ where
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(SshCommand::Write(bytes)) => {
+                    Some(SshCommand::Write(mut bytes)) => {
+                        // Coalesce any immediately queued writes (e.g. burst paste) into one SSH packet.
+                        let mut deferred_resize: Option<SessionSize> = None;
+                        let mut should_close = false;
+                        while bytes.len() < 32 * 1024 {
+                            match cmd_rx.try_recv() {
+                                Ok(SshCommand::Write(more)) => bytes.extend_from_slice(&more),
+                                Ok(SshCommand::Resize(sz)) => deferred_resize = Some(sz),
+                                Ok(SshCommand::Close) => {
+                                    should_close = true;
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
                         if channel.data(bytes.as_slice()).await.is_err() {
+                            break;
+                        }
+                        if let Some(sz) = deferred_resize {
+                            let _ = channel
+                                .window_change(
+                                    sz.cols.max(2) as u32,
+                                    sz.rows.max(1) as u32,
+                                    sz.pixel_width as u32,
+                                    sz.pixel_height as u32,
+                                )
+                                .await;
+                        }
+                        if should_close {
+                            let _ = channel.eof().await;
+                            let _ = channel.close().await;
                             break;
                         }
                     }
@@ -661,9 +691,10 @@ pub(crate) async fn connect_and_authenticate(
         inactivity_timeout: Some(Duration::from_secs(60 * 60)),
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 3,
+        nodelay: true,
         ..Default::default()
     };
-    client_cfg.window_size = 2 * 1024 * 1024;
+    client_cfg.window_size = 4 * 1024 * 1024;
 
     let handler = FjordClientHandler {
         host: config.host.clone(),

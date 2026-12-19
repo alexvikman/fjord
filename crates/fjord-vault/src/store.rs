@@ -208,17 +208,17 @@ impl VaultStore {
         let mut hosts: Vec<HostProfile> =
             load_collection(&self.root.join(DIR_HOSTS), DIR_HOSTS, key, |h: &HostProfile| h.id)?;
         hosts.retain(|h| !h.deleted);
-        hosts.sort_by_key(|a| a.name.to_lowercase());
+        hosts.sort_by_cached_key(|a| a.name.to_lowercase());
 
         let mut groups: Vec<HostGroup> =
             load_collection(&self.root.join(DIR_GROUPS), DIR_GROUPS, key, |g: &HostGroup| g.id)?;
         groups.retain(|g| !g.deleted);
-        groups.sort_by_key(|a| a.name.to_lowercase());
+        groups.sort_by_cached_key(|a| a.name.to_lowercase());
 
         let mut snippets: Vec<Snippet> =
             load_collection(&self.root.join(DIR_SNIPPETS), DIR_SNIPPETS, key, |s: &Snippet| s.id)?;
         snippets.retain(|s| !s.deleted);
-        snippets.sort_by_key(|a| a.name.to_lowercase());
+        snippets.sort_by_cached_key(|a| a.name.to_lowercase());
 
         let mut forwards: Vec<PortForwardRule> = load_collection(
             &self.root.join(DIR_FORWARDS),
@@ -227,7 +227,7 @@ impl VaultStore {
             |f: &PortForwardRule| f.id,
         )?;
         forwards.retain(|f| !f.deleted);
-        forwards.sort_by_key(|a| a.name.to_lowercase());
+        forwards.sort_by_cached_key(|a| a.name.to_lowercase());
 
         let settings = load_single::<VaultSettings>(
             &self.root.join(SETTINGS_FILENAME),
@@ -432,12 +432,16 @@ where
     FName: Fn(&T) -> &str,
 {
     let target_id = id_fn(&item);
+    let mut needs_sort = true;
     if let Some(existing) = items.iter_mut().find(|entry| id_fn(entry) == target_id) {
+        needs_sort = !name_fn(existing).eq_ignore_ascii_case(name_fn(&item));
         *existing = item;
     } else {
         items.push(item);
     }
-    items.sort_by_key(|a| name_fn(a).to_lowercase());
+    if needs_sort {
+        items.sort_by_cached_key(|a| name_fn(a).to_lowercase());
+    }
 }
 
 /// Bind `vault_id`, `salt`, and KDF parameters into the canary AEAD associated data so
@@ -509,8 +513,9 @@ fn write_single<T: Serialize>(
         serde_json::to_vec(value).map_err(|err| VaultError::Serialization(err.to_string()))?,
     );
     let envelope = encrypt_envelope(key, aad, &plaintext)?;
-    let bytes = serde_json::to_vec_pretty(&envelope)
-        .map_err(|err| VaultError::Serialization(err.to_string()))?;
+    // Compact JSON for opaque encrypted object envelopes reduces sync file size and I/O overhead.
+    let bytes =
+        serde_json::to_vec(&envelope).map_err(|err| VaultError::Serialization(err.to_string()))?;
     atomic_write_private(path, &bytes)
 }
 

@@ -126,6 +126,7 @@ impl TerminalPalette {
     }
 
     /// Resolve a `vte::ansi::Color` against dynamic terminal overrides and this palette.
+    #[inline]
     pub fn resolve(&self, color: Color, overrides: &Colors, bold_bright: bool) -> RgbColor {
         match color {
             Color::Spec(rgb) => RgbColor::new(rgb.r, rgb.g, rgb.b),
@@ -206,21 +207,35 @@ impl TerminalPalette {
         }
     }
 
+    #[inline]
     fn indexed(&self, idx: u8) -> RgbColor {
-        match idx {
-            0..=15 => self.ansi[idx as usize],
-            16..=231 => {
-                let n = idx - 16;
-                let r = n / 36;
-                let g = (n % 36) / 6;
-                let b = n % 6;
-                let to_channel = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
-                RgbColor::new(to_channel(r), to_channel(g), to_channel(b))
-            }
-            232..=255 => {
-                let v = 8 + (idx - 232) * 10;
-                RgbColor::new(v, v, v)
-            }
+        if idx < 16 {
+            self.ansi[idx as usize]
+        } else {
+            XTERM_256_TAIL[(idx - 16) as usize]
         }
     }
 }
+
+const fn cube_channel(v: u8) -> u8 {
+    if v == 0 { 0 } else { 55 + v * 40 }
+}
+
+/// Compile-time lookup table for xterm-256 color indices `16..=255` (zero runtime division/modulo).
+const XTERM_256_TAIL: [RgbColor; 240] = {
+    let mut table = [RgbColor::new(0, 0, 0); 240];
+    let mut i = 0usize;
+    while i < 216 {
+        let r = (i / 36) as u8;
+        let g = ((i % 36) / 6) as u8;
+        let b = (i % 6) as u8;
+        table[i] = RgbColor::new(cube_channel(r), cube_channel(g), cube_channel(b));
+        i += 1;
+    }
+    while i < 240 {
+        let v = (8 + (i - 216) * 10) as u8;
+        table[i] = RgbColor::new(v, v, v);
+        i += 1;
+    }
+    table
+};

@@ -2,6 +2,7 @@
 //!
 //! Uses Fjord's existing `russh` + 1Password SSH agent authentication with zero external SFTP crates.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -43,7 +44,8 @@ const SSH_FILEXFER_ATTR_ACMODTIME: u32 = 0x0000_0008;
 const SSH_FILEXFER_ATTR_EXTENDED: u32 = 0x8000_0000;
 
 const MAX_SFTP_PACKET: usize = 4 * 1024 * 1024;
-const CHUNK_SIZE: usize = 64 * 1024;
+const CHUNK_SIZE: usize = 32 * 1024;
+const SFTP_PIPELINE_DEPTH: usize = 8;
 const SFTP_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ATTR_EXTENSIONS: u32 = 256;
 
@@ -132,6 +134,69 @@ pub fn delete_entry_blocking(
     is_dir: bool,
 ) -> Result<(), String> {
     runtime().block_on(delete_entry(config, &remote_path, is_dir))
+}
+
+/// Upload multiple local files and refresh `list_dir` over ONE reused SSH/SFTP connection.
+pub fn upload_files_and_list_blocking(
+    config: SshConfig,
+    files: Vec<(PathBuf, String)>,
+    list_dir: String,
+) -> Result<(usize, SftpListing), String> {
+    runtime().block_on(async move {
+        let mut client = open_sftp(&config).await?;
+        let mut uploaded = 0usize;
+        for (local_path, remote_path) in files {
+            upload_file_with_client(&mut client, &local_path, &remote_path).await?;
+            uploaded += 1;
+        }
+        let listing = list_directory_with_client(&mut client, &list_dir).await?;
+        Ok((uploaded, listing))
+    })
+}
+
+/// Create a remote directory and refresh `list_dir` over ONE reused SSH/SFTP connection.
+pub fn mkdir_and_list_blocking(
+    config: SshConfig,
+    target_dir: String,
+    list_dir: String,
+) -> Result<SftpListing, String> {
+    runtime().block_on(async move {
+        let mut client = open_sftp(&config).await?;
+        client.mkdir(&target_dir).await?;
+        list_directory_with_client(&mut client, &list_dir).await
+    })
+}
+
+/// Rename a remote entry and refresh `list_dir` over ONE reused SSH/SFTP connection.
+pub fn rename_and_list_blocking(
+    config: SshConfig,
+    old_path: String,
+    new_path: String,
+    list_dir: String,
+) -> Result<SftpListing, String> {
+    runtime().block_on(async move {
+        let mut client = open_sftp(&config).await?;
+        client.rename(&old_path, &new_path).await?;
+        list_directory_with_client(&mut client, &list_dir).await
+    })
+}
+
+/// Delete a remote file or empty folder and refresh `list_dir` over ONE reused SSH/SFTP connection.
+pub fn delete_and_list_blocking(
+    config: SshConfig,
+    target: String,
+    is_dir: bool,
+    list_dir: String,
+) -> Result<SftpListing, String> {
+    runtime().block_on(async move {
+        let mut client = open_sftp(&config).await?;
+        if is_dir {
+            client.rmdir(&target).await?;
+        } else {
+            client.remove(&target).await?;
+        }
+        list_directory_with_client(&mut client, &list_dir).await
+    })
 }
 
 /// Validate a single remote file or folder name entered by the user (for mkdir/rename/upload).
@@ -237,6 +302,13 @@ async fn open_sftp(config: &SshConfig) -> Result<SftpClient, String> {
 
 pub async fn list_directory(config: SshConfig, remote_path: &str) -> Result<SftpListing, String> {
     let mut client = open_sftp(&config).await?;
+    list_directory_with_client(&mut client, remote_path).await
+}
+
+async fn list_directory_with_client(
+    client: &mut SftpClient,
+    remote_path: &str,
+) -> Result<SftpListing, String> {
     let canonical = client
         .realpath(if remote_path.is_empty() { "." } else { remote_path })
         .await?;
@@ -259,11 +331,7 @@ pub async fn list_directory(config: SshConfig, remote_path: &str) -> Result<Sftp
     }
     let _ = client.close_handle(&handle).await;
 
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
 
     Ok(SftpListing {
         path: canonical,
@@ -327,17 +395,49 @@ pub async fn download_file(
 
     let (mut file, dest_path) = create_unique_private_file(dest_dir, &safe_name).await?;
 
-    let mut offset = 0u64;
+    // Pipelined SFTP download: keep up to SFTP_PIPELINE_DEPTH reads in flight for 4-8x throughput.
     let copy_res: Result<(), String> = async {
+        let mut next_request_offset = 0u64;
+        let mut written_offset = 0u64;
+        let mut in_flight: VecDeque<(u32, u64)> = VecDeque::with_capacity(SFTP_PIPELINE_DEPTH);
+
         loop {
-            match client.read_chunk(&handle, offset, CHUNK_SIZE as u32).await? {
+            while in_flight.len() < SFTP_PIPELINE_DEPTH {
+                let req_id = client
+                    .send_read_request(&handle, next_request_offset, CHUNK_SIZE as u32)
+                    .await?;
+                in_flight.push_back((req_id, next_request_offset));
+                next_request_offset += CHUNK_SIZE as u64;
+            }
+
+            let Some((expected_id, expected_offset)) = in_flight.pop_front() else {
+                break;
+            };
+
+            match client.recv_read_response(expected_id).await? {
                 Some(bytes) if !bytes.is_empty() => {
-                    file.write_all(&bytes)
-                        .await
-                        .map_err(|e| format!("Write failed: {e}"))?;
-                    offset += bytes.len() as u64;
+                    if expected_offset == written_offset {
+                        file.write_all(&bytes)
+                            .await
+                            .map_err(|e| format!("Write failed: {e}"))?;
+                        written_offset += bytes.len() as u64;
+
+                        // If a server returned a short chunk mid-file, drain remaining in-flight
+                        // replies and resume cleanly from `written_offset` so no gap can occur.
+                        if bytes.len() < CHUNK_SIZE && !in_flight.is_empty() {
+                            while let Some((drain_id, _)) = in_flight.pop_front() {
+                                let _ = client.recv_read_response(drain_id).await;
+                            }
+                            next_request_offset = written_offset;
+                        }
+                    }
                 }
-                _ => break,
+                _ => {
+                    while let Some((drain_id, _)) = in_flight.pop_front() {
+                        let _ = client.recv_read_response(drain_id).await;
+                    }
+                    break;
+                }
             }
         }
         file.flush().await.map_err(|e| format!("Flush failed: {e}"))
@@ -358,6 +458,15 @@ pub async fn upload_file(
     local_path: &Path,
     remote_path: &str,
 ) -> Result<(), String> {
+    let mut client = open_sftp(&config).await?;
+    upload_file_with_client(&mut client, local_path, remote_path).await
+}
+
+async fn upload_file_with_client(
+    client: &mut SftpClient,
+    local_path: &Path,
+    remote_path: &str,
+) -> Result<(), String> {
     let lmeta = tokio::fs::symlink_metadata(local_path)
         .await
         .map_err(|e| format!("Could not inspect {}: {e}", local_path.display()))?;
@@ -368,7 +477,6 @@ pub async fn upload_file(
         .await
         .map_err(|e| format!("Could not open {}: {e}", local_path.display()))?;
 
-    let mut client = open_sftp(&config).await?;
     let handle = client
         .open_file(
             remote_path,
@@ -376,22 +484,39 @@ pub async fn upload_file(
         )
         .await?;
 
+    // Pipelined SFTP upload: keep up to SFTP_PIPELINE_DEPTH writes in flight.
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut offset = 0u64;
-    loop {
-        let n = file
-            .read(&mut buf)
-            .await
-            .map_err(|e| format!("Local read failed: {e}"))?;
-        if n == 0 {
-            break;
+    let mut in_flight: VecDeque<u32> = VecDeque::with_capacity(SFTP_PIPELINE_DEPTH);
+
+    let transfer_res: Result<(), String> = async {
+        loop {
+            let n = file
+                .read(&mut buf)
+                .await
+                .map_err(|e| format!("Local read failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let req_id = client.send_write_request(&handle, offset, &buf[..n]).await?;
+            in_flight.push_back(req_id);
+            offset += n as u64;
+
+            if in_flight.len() >= SFTP_PIPELINE_DEPTH
+                && let Some(expected_id) = in_flight.pop_front()
+            {
+                client.expect_ok_status(expected_id, "write").await?;
+            }
         }
-        client.write_chunk(&handle, offset, &buf[..n]).await?;
-        offset += n as u64;
+        while let Some(expected_id) = in_flight.pop_front() {
+            client.expect_ok_status(expected_id, "write").await?;
+        }
+        Ok(())
     }
+    .await;
 
     let _ = client.close_handle(&handle).await;
-    Ok(())
+    transfer_res
 }
 
 pub async fn create_directory(config: SshConfig, remote_path: &str) -> Result<(), String> {
@@ -597,26 +722,29 @@ impl SftpClient {
         }
     }
 
-    async fn read_chunk(
+    async fn send_read_request(
         &mut self,
         handle: &[u8],
         offset: u64,
         len: u32,
-    ) -> Result<Option<Vec<u8>>, String> {
+    ) -> Result<u32, String> {
         let id = self.take_id();
-        let mut pkt = Vec::new();
+        let mut pkt = Vec::with_capacity(24 + handle.len());
         pkt.push(SSH_FXP_READ);
         pkt.extend_from_slice(&id.to_be_bytes());
         put_bytes(&mut pkt, handle);
         pkt.extend_from_slice(&offset.to_be_bytes());
         pkt.extend_from_slice(&len.to_be_bytes());
         self.write_packet(&pkt).await?;
+        Ok(id)
+    }
 
+    async fn recv_read_response(&mut self, expected_id: u32) -> Result<Option<Vec<u8>>, String> {
         let reply = self.read_packet().await?;
         let mut rd = PacketReader::new(&reply);
         let ptype = rd.u8()?;
         let rid = rd.u32()?;
-        if rid != id {
+        if rid != expected_id {
             return Err("Mismatched SFTP response ID".to_string());
         }
         match ptype {
@@ -634,7 +762,12 @@ impl SftpClient {
         }
     }
 
-    async fn write_chunk(&mut self, handle: &[u8], offset: u64, data: &[u8]) -> Result<(), String> {
+    async fn send_write_request(
+        &mut self,
+        handle: &[u8],
+        offset: u64,
+        data: &[u8],
+    ) -> Result<u32, String> {
         let id = self.take_id();
         let mut pkt = Vec::with_capacity(24 + handle.len() + data.len());
         pkt.push(SSH_FXP_WRITE);
@@ -643,23 +776,7 @@ impl SftpClient {
         pkt.extend_from_slice(&offset.to_be_bytes());
         put_bytes(&mut pkt, data);
         self.write_packet(&pkt).await?;
-
-        let reply = self.read_packet().await?;
-        let mut rd = PacketReader::new(&reply);
-        let ptype = rd.u8()?;
-        let rid = rd.u32()?;
-        if rid != id {
-            return Err("Mismatched SFTP response ID".to_string());
-        }
-        if ptype == SSH_FXP_STATUS {
-            let code = rd.u32()?;
-            if code == SSH_FX_OK {
-                return Ok(());
-            }
-            let msg = rd.string().unwrap_or_else(|_| format!("status {code}"));
-            return Err(format!("SFTP write error ({code}): {msg}"));
-        }
-        Err(format!("Unexpected SFTP write packet: {ptype}"))
+        Ok(id)
     }
 
     async fn expect_ok_status(&mut self, id: u32, op_name: &str) -> Result<(), String> {

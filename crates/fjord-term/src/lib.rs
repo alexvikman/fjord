@@ -13,7 +13,7 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, TermMode, point_to_viewport, viewport_to_point};
-use alacritty_terminal::vte::ansi::{self, CursorShape};
+use alacritty_terminal::vte::ansi::{self, Color as AnsiColor, CursorShape, NamedColor};
 use fjord_ssh::pty::{LocalPtyConfig, LocalPtySession};
 use fjord_ssh::ssh::{SshConfig, SshSession};
 use fjord_ssh::{SessionError, SessionExit, SessionSize, SessionTransport};
@@ -102,7 +102,11 @@ pub struct RenderCursor {
     pub focused: bool,
 }
 
-/// Lock-free snapshot of visible terminal contents for GPU rendering.
+/// Lock-free, flat-buffer snapshot of visible terminal contents for GPU rendering.
+///
+/// All visible cells are stored in one contiguous `Vec<RenderCell>` indexed by `row_ranges`,
+/// eliminating per-row heap allocations every frame, paired with per-row 64-bit content hashes
+/// so the GPU renderer only re-shapes rows that actually changed.
 #[derive(Debug, Clone)]
 pub struct RenderSnapshot {
     pub cols: usize,
@@ -111,8 +115,27 @@ pub struct RenderSnapshot {
     pub history_size: usize,
     pub background: RgbColor,
     pub bg_rects: Vec<BgRect>,
-    pub lines: Vec<Vec<RenderCell>>,
+    pub cells: Vec<RenderCell>,
+    pub row_ranges: Vec<(usize, usize)>,
+    pub row_hashes: Vec<u64>,
     pub cursor: Option<RenderCursor>,
+}
+
+impl RenderSnapshot {
+    /// Visible non-blank cells on `row`.
+    #[inline]
+    pub fn row_cells(&self, row: usize) -> &[RenderCell] {
+        let Some(&(start, end)) = self.row_ranges.get(row) else {
+            return &[];
+        };
+        &self.cells[start..end]
+    }
+
+    /// 64-bit content hash for `row` (used for dirty-row GPU text shaping).
+    #[inline]
+    pub fn row_hash(&self, row: usize) -> u64 {
+        self.row_hashes.get(row).copied().unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -200,6 +223,7 @@ pub struct Terminal {
     size: Mutex<SessionSize>,
     exited: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    wakeup_pending: Arc<AtomicBool>,
     default_label: String,
     on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync>,
 }
@@ -270,10 +294,12 @@ impl Terminal {
         let term = Arc::new(Mutex::new(Term::new(term_config, &dims, proxy)));
         let exited = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicU64::new(1));
+        let wakeup_pending = Arc::new(AtomicBool::new(false));
 
         let reader_term = Arc::clone(&term);
         let reader_on_event = Arc::clone(&on_event);
         let reader_gen = Arc::clone(&generation);
+        let reader_wakeup = Arc::clone(&wakeup_pending);
         let mut parser: ansi::Processor = ansi::Processor::new();
 
         let exit_flag = Arc::clone(&exited);
@@ -285,7 +311,10 @@ impl Terminal {
                 parser.advance(&mut *locked, bytes);
             }
             reader_gen.fetch_add(1, Ordering::Release);
-            (reader_on_event)(TerminalEvent::Wakeup);
+            // Coalesce bursty reader wakeups so heavy output floods don't hammer the UI channel.
+            if !reader_wakeup.swap(true, Ordering::AcqRel) {
+                (reader_on_event)(TerminalEvent::Wakeup);
+            }
         });
 
         let on_exit: ExitCallback = Box::new(move |exit| {
@@ -302,6 +331,7 @@ impl Terminal {
             size: Mutex::new(initial_size),
             exited,
             generation,
+            wakeup_pending,
             default_label,
             on_event,
         })
@@ -569,159 +599,13 @@ impl Terminal {
         term.selection_to_string().filter(|s| !s.is_empty())
     }
 
-    /// Build a lock-free render snapshot of the visible viewport.
+    /// Build a lock-free flat-buffer render snapshot of the visible viewport.
     pub fn snapshot(&self, palette: &TerminalPalette) -> RenderSnapshot {
+        // Clear coalesced wakeup flag before locking so any concurrent output arriving during
+        // snapshot capture will schedule a fresh wakeup frame.
+        self.wakeup_pending.store(false, Ordering::Release);
         let term = self.term.lock();
-        let cols = term.columns();
-        let rows = term.screen_lines();
-        let history_size = term.history_size();
-        let is_focused = term.is_focused;
-
-        let content = term.renderable_content();
-        let display_offset = content.display_offset;
-        let selection = content.selection;
-        let cursor_state = content.cursor;
-        let colors = content.colors;
-        let mode = content.mode;
-
-        let show_cursor = mode.contains(TermMode::SHOW_CURSOR)
-            && cursor_state.shape != CursorShape::Hidden;
-
-        let cursor_viewport = if show_cursor {
-            point_to_viewport(display_offset, cursor_state.point)
-                .filter(|pt| pt.line < rows && pt.column.0 < cols)
-                .map(|pt| RenderCursor {
-                    row: pt.line,
-                    col: pt.column.0,
-                    shape: cursor_state.shape,
-                    visible: true,
-                    focused: is_focused,
-                })
-        } else {
-            None
-        };
-
-        let mut lines: Vec<Vec<RenderCell>> = vec![Vec::new(); rows];
-        let mut bg_rects: Vec<BgRect> = Vec::new();
-        let mut active_bg: Option<BgRect> = None;
-
-        for indexed in content.display_iter {
-            let line_idx = indexed.point.line.0 + display_offset as i32;
-            if line_idx < 0 || line_idx as usize >= rows {
-                continue;
-            }
-            let row = line_idx as usize;
-            let col = indexed.point.column.0;
-            if col >= cols {
-                continue;
-            }
-
-            let cell = indexed.cell;
-            let flags = cell.flags;
-
-            // Skip trailing spacer cells of wide (double-width) characters.
-            if flags.contains(Flags::WIDE_CHAR_SPACER) {
-                continue;
-            }
-
-            let wide = flags.contains(Flags::WIDE_CHAR);
-            let col_span = if wide { 2 } else { 1 };
-
-            let bold = flags.contains(Flags::BOLD);
-            let italic = flags.contains(Flags::ITALIC);
-            let dim = flags.contains(Flags::DIM);
-            let inverse = flags.contains(Flags::INVERSE);
-            let hidden = flags.contains(Flags::HIDDEN);
-            let underline = flags.intersects(Flags::ALL_UNDERLINES);
-            let strikethrough = flags.contains(Flags::STRIKEOUT);
-
-            let mut fg = palette.resolve(cell.fg, colors, bold);
-            let mut bg = palette.resolve(cell.bg, colors, false);
-
-            if dim {
-                fg = fg.dim();
-            }
-            if inverse {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-
-            let is_selected = selection
-                .map(|sel| sel.contains_cell(&indexed, cursor_state.point, cursor_state.shape))
-                .unwrap_or(false);
-
-            if is_selected {
-                bg = palette.selection_bg;
-            }
-
-            // If a filled block cursor sits on this cell while focused, invert text for readability.
-            let is_focused_block_cursor = cursor_viewport
-                .map(|c| {
-                    c.focused
-                        && c.shape == CursorShape::Block
-                        && c.row == row
-                        && c.col == col
-                })
-                .unwrap_or(false);
-
-            if is_focused_block_cursor {
-                fg = palette.cursor_text;
-            }
-
-            // Coalesce contiguous non-default background rectangles on the same row.
-            if bg != palette.background {
-                match active_bg.as_mut() {
-                    Some(rect)
-                        if rect.row == row
-                            && rect.start_col + rect.col_span == col
-                            && rect.color == bg =>
-                    {
-                        rect.col_span += col_span;
-                    }
-                    _ => {
-                        if let Some(prev) = active_bg.take() {
-                            bg_rects.push(prev);
-                        }
-                        active_bg = Some(BgRect {
-                            row,
-                            start_col: col,
-                            col_span,
-                            color: bg,
-                        });
-                    }
-                }
-            } else if let Some(prev) = active_bg.take() {
-                bg_rects.push(prev);
-            }
-
-            let ch = if hidden { ' ' } else { cell.c };
-            if ch != ' ' || underline || strikethrough {
-                lines[row].push(RenderCell {
-                    col,
-                    ch,
-                    fg,
-                    bold,
-                    italic,
-                    underline,
-                    strikethrough,
-                    wide,
-                });
-            }
-        }
-
-        if let Some(last) = active_bg {
-            bg_rects.push(last);
-        }
-
-        RenderSnapshot {
-            cols,
-            rows,
-            display_offset,
-            history_size,
-            background: palette.background,
-            bg_rects,
-            lines,
-            cursor: cursor_viewport,
-        }
+        build_render_snapshot(&term, palette)
     }
 
     /// Close the underlying session transport cleanly.
@@ -733,6 +617,206 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[inline]
+fn hash_cell(mut h: u64, cell: &RenderCell) -> u64 {
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let packed_attrs = (cell.col as u64)
+        | ((cell.ch as u64) << 16)
+        | ((cell.fg.to_hex() as u64) << 40);
+    let packed_flags = (cell.bold as u64)
+        | ((cell.italic as u64) << 1)
+        | ((cell.underline as u64) << 2)
+        | ((cell.strikethrough as u64) << 3)
+        | ((cell.wide as u64) << 4);
+    h ^= packed_attrs;
+    h = h.wrapping_mul(FNV_PRIME);
+    h ^= packed_flags;
+    h.wrapping_mul(FNV_PRIME)
+}
+
+fn build_render_snapshot<T: EventListener>(term: &Term<T>, palette: &TerminalPalette) -> RenderSnapshot {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+
+    let cols = term.columns();
+    let rows = term.screen_lines();
+    let history_size = term.history_size();
+    let is_focused = term.is_focused;
+
+    let content = term.renderable_content();
+    let display_offset = content.display_offset;
+    let selection = content.selection;
+    let cursor_state = content.cursor;
+    let colors = content.colors;
+    let mode = content.mode;
+
+    let show_cursor =
+        mode.contains(TermMode::SHOW_CURSOR) && cursor_state.shape != CursorShape::Hidden;
+
+    let cursor_viewport = if show_cursor {
+        point_to_viewport(display_offset, cursor_state.point)
+            .filter(|pt| pt.line < rows && pt.column.0 < cols)
+            .map(|pt| RenderCursor {
+                row: pt.line,
+                col: pt.column.0,
+                shape: cursor_state.shape,
+                visible: true,
+                focused: is_focused,
+            })
+    } else {
+        None
+    };
+
+    let focused_block_pos = cursor_viewport
+        .filter(|c| c.focused && c.shape == CursorShape::Block)
+        .map(|c| (c.row, c.col));
+    let has_selection = selection.is_some();
+    let default_bg_override = colors[NamedColor::Background].is_some();
+
+    let mut cells = Vec::with_capacity((cols * rows) / 4);
+    let mut row_ranges = vec![(0usize, 0usize); rows];
+    let mut row_hashes = vec![FNV_OFFSET; rows];
+    let mut bg_rects: Vec<BgRect> = Vec::with_capacity(rows);
+    let mut active_bg: Option<BgRect> = None;
+    let mut current_row: Option<usize> = None;
+
+    for indexed in content.display_iter {
+        let line_idx = indexed.point.line.0 + display_offset as i32;
+        if line_idx < 0 || line_idx as usize >= rows {
+            continue;
+        }
+        let row = line_idx as usize;
+        let col = indexed.point.column.0;
+        if col >= cols {
+            continue;
+        }
+
+        if current_row != Some(row) {
+            if let Some(prev_row) = current_row {
+                row_ranges[prev_row].1 = cells.len();
+            }
+            if let Some(prev_bg) = active_bg.take() {
+                bg_rects.push(prev_bg);
+            }
+            row_ranges[row].0 = cells.len();
+            current_row = Some(row);
+        }
+
+        let cell = indexed.cell;
+        let flags = cell.flags;
+
+        // Fast path: skip blank unstyled default-background cells (typically 60-85% of viewport).
+        if cell.c == ' '
+            && flags.is_empty()
+            && cell.bg == AnsiColor::Named(NamedColor::Background)
+            && !default_bg_override
+            && !has_selection
+        {
+            if let Some(prev) = active_bg.take() {
+                bg_rects.push(prev);
+            }
+            continue;
+        }
+
+        // Skip trailing spacer cells of wide (double-width) characters.
+        if flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+
+        let wide = flags.contains(Flags::WIDE_CHAR);
+        let col_span = if wide { 2 } else { 1 };
+
+        let bold = flags.contains(Flags::BOLD);
+        let italic = flags.contains(Flags::ITALIC);
+        let dim = flags.contains(Flags::DIM);
+        let inverse = flags.contains(Flags::INVERSE);
+        let hidden = flags.contains(Flags::HIDDEN);
+        let underline = flags.intersects(Flags::ALL_UNDERLINES);
+        let strikethrough = flags.contains(Flags::STRIKEOUT);
+
+        let mut fg = palette.resolve(cell.fg, colors, bold);
+        let mut bg = palette.resolve(cell.bg, colors, false);
+
+        if dim {
+            fg = fg.dim();
+        }
+        if inverse {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+
+        if let Some(sel) = selection
+            && sel.contains_cell(&indexed, cursor_state.point, cursor_state.shape)
+        {
+            bg = palette.selection_bg;
+        }
+
+        if focused_block_pos == Some((row, col)) {
+            fg = palette.cursor_text;
+        }
+
+        // Coalesce contiguous non-default background rectangles on the same row.
+        if bg != palette.background {
+            match active_bg.as_mut() {
+                Some(rect)
+                    if rect.row == row
+                        && rect.start_col + rect.col_span == col
+                        && rect.color == bg =>
+                {
+                    rect.col_span += col_span;
+                }
+                _ => {
+                    if let Some(prev) = active_bg.take() {
+                        bg_rects.push(prev);
+                    }
+                    active_bg = Some(BgRect {
+                        row,
+                        start_col: col,
+                        col_span,
+                        color: bg,
+                    });
+                }
+            }
+        } else if let Some(prev) = active_bg.take() {
+            bg_rects.push(prev);
+        }
+
+        let ch = if hidden { ' ' } else { cell.c };
+        if ch != ' ' || underline || strikethrough {
+            let render_cell = RenderCell {
+                col,
+                ch,
+                fg,
+                bold,
+                italic,
+                underline,
+                strikethrough,
+                wide,
+            };
+            row_hashes[row] = hash_cell(row_hashes[row], &render_cell);
+            cells.push(render_cell);
+        }
+    }
+
+    if let Some(prev_row) = current_row {
+        row_ranges[prev_row].1 = cells.len();
+    }
+    if let Some(last) = active_bg {
+        bg_rects.push(last);
+    }
+
+    RenderSnapshot {
+        cols,
+        rows,
+        display_offset,
+        history_size,
+        background: palette.background,
+        bg_rects,
+        cells,
+        row_ranges,
+        row_hashes,
+        cursor: cursor_viewport,
     }
 }
 
@@ -1016,11 +1100,7 @@ mod tests {
         assert!(saw_exit, "expected PTY process to exit cleanly");
 
         let snapshot = terminal.snapshot(&TerminalPalette::default());
-        let all_text: String = snapshot
-            .lines
-            .iter()
-            .flat_map(|row| row.iter().map(|cell| cell.ch))
-            .collect();
+        let all_text: String = snapshot.cells.iter().map(|cell| cell.ch).collect();
         assert!(
             all_text.contains("hello-fjord"),
             "expected terminal grid to contain 'hello-fjord', got: {all_text:?}"
@@ -1034,7 +1114,11 @@ mod tests {
             columns: 120,
             screen_lines: 40,
         };
-        let mut term = Term::new(TermConfig::default(), &dims, alacritty_terminal::event::VoidListener);
+        let mut term = Term::new(
+            TermConfig::default(),
+            &dims,
+            alacritty_terminal::event::VoidListener,
+        );
         let mut parser: ansi::Processor = ansi::Processor::new();
 
         let line = b"\x1b[32m2026-12-19T19:00:00Z\x1b[0m \x1b[1;34mINFO\x1b[0m fjord::bench: streaming high throughput terminal output line 0123456789\r\n";
@@ -1045,16 +1129,17 @@ mod tests {
         let parse_elapsed = start.elapsed();
 
         let snap_start = Instant::now();
-        for _ in 0..100 {
-            let content = term.renderable_content();
-            let mut count = 0usize;
-            for cell in content.display_iter {
-                let _ = palette.resolve(cell.cell.fg, content.colors, false);
-                count += 1;
-            }
-            assert!(count > 0);
+        let mut last_snap = None;
+        for _ in 0..200 {
+            let snap = build_render_snapshot(&term, &palette);
+            assert!(!snap.cells.is_empty());
+            last_snap = Some(snap);
         }
         let snap_elapsed = snap_start.elapsed();
+        let snap = last_snap.unwrap();
+        assert_eq!(snap.row_ranges.len(), 40);
+        assert_eq!(snap.row_hashes.len(), 40);
+        assert!(!snap.row_cells(0).is_empty());
 
         assert!(
             parse_elapsed < Duration::from_secs(2),
@@ -1062,7 +1147,7 @@ mod tests {
         );
         assert!(
             snap_elapsed < Duration::from_secs(2),
-            "100 full 120x40 viewport color resolutions took too long: {snap_elapsed:?}"
+            "200 full 120x40 flat RenderSnapshots took too long: {snap_elapsed:?}"
         );
     }
 

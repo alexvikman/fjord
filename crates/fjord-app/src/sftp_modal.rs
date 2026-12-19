@@ -4,15 +4,15 @@
 use std::path::PathBuf;
 
 use fjord_ssh::sftp::{
-    SftpEntry, create_directory_blocking, delete_entry_blocking, download_file_blocking,
-    list_directory_blocking, rename_entry_blocking, upload_file_blocking,
+    SftpEntry, delete_and_list_blocking, download_file_blocking, list_directory_blocking,
+    mkdir_and_list_blocking, rename_and_list_blocking, upload_files_and_list_blocking,
     validate_remote_entry_name,
 };
 use fjord_ssh::ssh::{SshConfig, sanitize_terminal_text};
 use gpui::{
     AnyElement, App, Context, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, PathPromptOptions, ScrollHandle, SharedString, Task, Window, div, prelude::*, px,
-    rgb, rgba,
+    MouseButton, PathPromptOptions, SharedString, Task, UniformListScrollHandle, Window, div,
+    prelude::*, px, rgb, rgba, uniform_list,
 };
 
 use crate::theme::Theme;
@@ -36,7 +36,7 @@ pub struct SftpModal {
     theme: Theme,
     ui_font_family: SharedString,
     focus_handle: FocusHandle,
-    scroll_handle: ScrollHandle,
+    scroll_handle: UniformListScrollHandle,
     needs_initial_focus: bool,
     ssh_config: SshConfig,
     current_path: String,
@@ -73,7 +73,7 @@ impl SftpModal {
             theme,
             ui_font_family,
             focus_handle,
-            scroll_handle: ScrollHandle::new(),
+            scroll_handle: UniformListScrollHandle::new(),
             needs_initial_focus: true,
             ssh_config,
             current_path: ".".to_string(),
@@ -95,7 +95,8 @@ impl SftpModal {
         self.inline_action = InlineAction::None;
         self.error = None;
         self.status = Some(format!("Loading {}...", sanitize_terminal_text(&path)));
-        self.scroll_handle.set_offset(gpui::point(px(0.0), px(0.0)));
+        self.scroll_handle
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
         cx.notify();
 
         let cfg = self.ssh_config.clone();
@@ -216,7 +217,7 @@ impl SftpModal {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut uploaded = 0usize;
+                    let mut pairs = Vec::with_capacity(files.len());
                     for local_path in files {
                         let raw_name = local_path
                             .file_name()
@@ -224,11 +225,9 @@ impl SftpModal {
                             .ok_or_else(|| "Invalid local filename".to_string())?;
                         let safe_name = validate_remote_entry_name(raw_name)?;
                         let remote_path = join_remote_path(&current_dir, &safe_name);
-                        upload_file_blocking(cfg.clone(), local_path, remote_path)?;
-                        uploaded += 1;
+                        pairs.push((local_path, remote_path));
                     }
-                    let listing = list_directory_blocking(cfg, current_dir)?;
-                    Ok::<(usize, fjord_ssh::sftp::SftpListing), String>((uploaded, listing))
+                    upload_files_and_list_blocking(cfg, pairs, current_dir)
                 })
                 .await;
 
@@ -284,10 +283,7 @@ impl SftpModal {
                 let task = cx.spawn(async move |weak, cx| {
                     let result = cx
                         .background_executor()
-                        .spawn(async move {
-                            create_directory_blocking(cfg.clone(), target)?;
-                            list_directory_blocking(cfg, current_dir)
-                        })
+                        .spawn(async move { mkdir_and_list_blocking(cfg, target, current_dir) })
                         .await;
 
                     cx.update(|cx| {
@@ -342,8 +338,7 @@ impl SftpModal {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
-                            rename_entry_blocking(cfg.clone(), old_path, new_path)?;
-                            list_directory_blocking(cfg, current_dir)
+                            rename_and_list_blocking(cfg, old_path, new_path, current_dir)
                         })
                         .await;
 
@@ -386,8 +381,7 @@ impl SftpModal {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
-                            delete_entry_blocking(cfg.clone(), target, is_dir)?;
-                            list_directory_blocking(cfg, current_dir)
+                            delete_and_list_blocking(cfg, target, is_dir, current_dir)
                         })
                         .await;
 
@@ -693,6 +687,156 @@ impl SftpModal {
             }
         }
     }
+    fn render_entry_row(&self, idx: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(entry) = self.entries.get(idx) else {
+            return div().h(px(30.0)).into_any_element();
+        };
+        let theme = self.theme.clone();
+        let name = entry.name.clone();
+        let rename_name = entry.name.clone();
+        let delete_name = entry.name.clone();
+        let display_name = entry.display_name();
+        let is_dir = entry.is_dir;
+        let size_str = entry.formatted_size();
+        let cur = self.current_path.clone();
+
+        div()
+            .id(("sftp-entry", idx))
+            .h(px(30.0))
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .rounded(px(5.0))
+            .cursor_pointer()
+            .hover(move |h| h.bg(theme.tab_hover_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if is_dir {
+                        let next = join_remote_path(&cur, &name);
+                        this.navigate_to(next, cx);
+                    } else {
+                        this.download_entry(name.clone(), cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.0))
+                            .text_color(if is_dir {
+                                theme.accent
+                            } else {
+                                theme.text_muted
+                            })
+                            .child(if is_dir { "▸" } else { "·" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(display_name),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child(size_str),
+                    )
+                    .when(!is_dir, |el| {
+                        el.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(theme.chrome_bg)
+                                .text_size(px(10.0))
+                                .text_color(theme.accent)
+                                .child("Download"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("sftp-rename", idx))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(theme.chrome_bg)
+                            .text_size(px(10.0))
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .hover(|h| {
+                                h.bg(theme.button_hover_bg)
+                                    .text_color(theme.text_primary)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.inline_action = InlineAction::Rename {
+                                        old_name: rename_name.clone(),
+                                        input: rename_name.clone(),
+                                    };
+                                    this.error = None;
+                                    this.focus_handle.focus(window, cx);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Rename"),
+                    )
+                    .child(
+                        div()
+                            .id(("sftp-delete", idx))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(theme.chrome_bg)
+                            .text_size(px(10.0))
+                            .text_color(rgb(0xe06c75))
+                            .cursor_pointer()
+                            .hover(|h| h.bg(theme.button_hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.inline_action = InlineAction::ConfirmDelete {
+                                        name: delete_name.clone(),
+                                        is_dir,
+                                    };
+                                    this.error = None;
+                                    this.focus_handle.focus(window, cx);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Delete"),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 fn join_remote_path(base: &str, name: &str) -> String {
@@ -723,155 +867,19 @@ impl Render for SftpModal {
         let current_path = self.current_path.clone();
         let display_path = sanitize_terminal_text(&current_path);
         let inline_bar = self.render_inline_action_bar(cx);
+        let entry_count = self.entries.len();
 
-        let mut rows = Vec::with_capacity(self.entries.len());
-        for (idx, entry) in self.entries.iter().enumerate() {
-            let name = entry.name.clone();
-            let rename_name = entry.name.clone();
-            let delete_name = entry.name.clone();
-            let display_name = entry.display_name();
-            let is_dir = entry.is_dir;
-            let size_str = entry.formatted_size();
-            let row_theme = theme.clone();
-            let cur = current_path.clone();
-
-            rows.push(
-                div()
-                    .id(("sftp-entry", idx))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .hover(|h| h.bg(row_theme.tab_hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            if is_dir {
-                                let next = join_remote_path(&cur, &name);
-                                this.navigate_to(next, cx);
-                            } else {
-                                this.download_entry(name.clone(), cx);
-                            }
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(11.0))
-                                    .text_color(if is_dir {
-                                        row_theme.accent
-                                    } else {
-                                        row_theme.text_muted
-                                    })
-                                    .child(if is_dir { "▸" } else { "·" }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(12.0))
-                                    .text_color(row_theme.text_primary)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(display_name),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(row_theme.text_muted)
-                                    .child(size_str),
-                            )
-                            .when(!is_dir, |el| {
-                                el.child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .bg(row_theme.chrome_bg)
-                                        .text_size(px(10.0))
-                                        .text_color(row_theme.accent)
-                                        .child("Download"),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id(("sftp-rename", idx))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(row_theme.chrome_bg)
-                                    .text_size(px(10.0))
-                                    .text_color(row_theme.text_secondary)
-                                    .cursor_pointer()
-                                    .hover(|h| {
-                                        h.bg(row_theme.button_hover_bg)
-                                            .text_color(row_theme.text_primary)
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.inline_action = InlineAction::Rename {
-                                                old_name: rename_name.clone(),
-                                                input: rename_name.clone(),
-                                            };
-                                            this.error = None;
-                                            this.focus_handle.focus(window, cx);
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child("Rename"),
-                            )
-                            .child(
-                                div()
-                                    .id(("sftp-delete", idx))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(row_theme.chrome_bg)
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(0xe06c75))
-                                    .cursor_pointer()
-                                    .hover(|h| h.bg(row_theme.button_hover_bg))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.inline_action = InlineAction::ConfirmDelete {
-                                                name: delete_name.clone(),
-                                                is_dir,
-                                            };
-                                            this.error = None;
-                                            this.focus_handle.focus(window, cx);
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child("Delete"),
-                            ),
-                    ),
-            );
-        }
+        let entries_list = uniform_list(
+            "sftp-entries-list",
+            entry_count,
+            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                range
+                    .map(|idx| this.render_entry_row(idx, cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .size_full()
+        .track_scroll(&self.scroll_handle);
 
         div()
             .id("sftp-backdrop")
@@ -1090,18 +1098,13 @@ impl Render for SftpModal {
                     )
                     // Optional inline action bar (New Folder / Rename / Confirm Delete)
                     .when_some(inline_bar, |card, bar| card.child(bar))
-                    // Scrollable entries list (full directory, no artificial item limit)
+                    // Virtualized scrollable entries list (O(1) render even for 50,000+ files)
                     .child(
                         div()
-                            .id("sftp-entries-scroll")
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll_handle)
+                            .overflow_hidden()
                             .p(px(8.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
                             .when(self.loading, |el| {
                                 el.child(
                                     div()
@@ -1111,7 +1114,7 @@ impl Render for SftpModal {
                                         .child("Connecting over SFTP..."),
                                 )
                             })
-                            .when(!self.loading && rows.is_empty(), |el| {
+                            .when(!self.loading && entry_count == 0, |el| {
                                 el.child(
                                     div()
                                         .p(px(16.0))
@@ -1120,7 +1123,7 @@ impl Render for SftpModal {
                                         .child("Empty directory · Drop files here or click Upload…"),
                                 )
                             })
-                            .when(!self.loading && !rows.is_empty(), |el| el.children(rows)),
+                            .when(!self.loading && entry_count > 0, |el| el.child(entries_list)),
                     )
                     // Status / error footer
                     .child(

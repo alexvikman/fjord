@@ -85,13 +85,18 @@ struct MetricsKey {
     scale_bits: u32,
 }
 
+struct CachedRow {
+    hash: u64,
+    chunks: Arc<Vec<ShapedChunk>>,
+}
+
 struct CachedFrame {
     generation: u64,
     cols: u16,
     rows: u16,
     metrics_key: MetricsKey,
     snapshot: Arc<RenderSnapshot>,
-    chunks: Arc<Vec<ShapedChunk>>,
+    shaped_rows: Arc<Vec<CachedRow>>,
 }
 
 /// Interactive GPUI entity owning one terminal session.
@@ -1298,7 +1303,7 @@ struct TerminalPrepaint {
     cell_width: Pixels,
     line_height: Pixels,
     snapshot: Arc<RenderSnapshot>,
-    chunks: Arc<Vec<ShapedChunk>>,
+    shaped_rows: Arc<Vec<CachedRow>>,
 }
 
 impl Element for TerminalElement {
@@ -1397,7 +1402,16 @@ impl Element for TerminalElement {
         let cols = ((inner_w / f32::from(cell_width)).floor() as u16).max(2);
         let rows = ((inner_h / f32::from(line_height)).floor() as u16).max(1);
 
-        let cache_hit = self.view.update(cx, |view, _| {
+        enum FrameLookup {
+            Hit(Arc<RenderSnapshot>, Arc<Vec<CachedRow>>),
+            Miss {
+                revision: u64,
+                snapshot: Arc<RenderSnapshot>,
+                prev_rows: Option<Arc<Vec<CachedRow>>>,
+            },
+        }
+
+        let lookup = self.view.update(cx, |view, _| {
             view.cached_metrics = Some((metrics_key, cell_width, line_height));
             view.cell_width = cell_width;
             view.line_height = line_height;
@@ -1418,51 +1432,95 @@ impl Element for TerminalElement {
                 && cached.rows == rows
                 && cached.metrics_key == metrics_key
             {
-                return Some((Arc::clone(&cached.snapshot), Arc::clone(&cached.chunks)));
-            }
-            None
-        });
-
-        let (snapshot, chunks) = if let Some(hit) = cache_hit {
-            hit
-        } else {
-            let (revision, snap) = self.view.update(cx, |view, _| {
-                let revision = view.terminal.generation();
-                let snap = view.terminal.snapshot(&view.theme.terminal_palette);
-                view.display_offset = snap.display_offset;
-                (revision, Arc::new(snap))
-            });
-
-            let mut shaped = Vec::with_capacity(snap.rows * 2);
-            for (row_idx, row_cells) in snap.lines.iter().enumerate() {
-                if row_cells.is_empty() {
-                    continue;
-                }
-                shape_row_chunks(
-                    row_idx,
-                    row_cells,
-                    font_size,
-                    cell_width,
-                    &fonts[0],
-                    &fonts[1],
-                    &fonts[2],
-                    &fonts[3],
-                    window,
-                    &mut shaped,
+                return FrameLookup::Hit(
+                    Arc::clone(&cached.snapshot),
+                    Arc::clone(&cached.shaped_rows),
                 );
             }
-            let shaped = Arc::new(shaped);
-            self.view.update(cx, |view, _| {
-                view.cached_frame = Some(CachedFrame {
-                    generation: revision,
-                    cols,
-                    rows,
-                    metrics_key,
-                    snapshot: Arc::clone(&snap),
-                    chunks: Arc::clone(&shaped),
+
+            let prev_rows = view
+                .cached_frame
+                .as_ref()
+                .filter(|c| c.metrics_key == metrics_key && c.cols == cols)
+                .map(|c| Arc::clone(&c.shaped_rows));
+            let snap = Arc::new(view.terminal.snapshot(&view.theme.terminal_palette));
+            view.display_offset = snap.display_offset;
+            FrameLookup::Miss {
+                revision,
+                snapshot: snap,
+                prev_rows,
+            }
+        });
+
+        let (snapshot, shaped_rows) = match lookup {
+            FrameLookup::Hit(snap, rows_cache) => (snap, rows_cache),
+            FrameLookup::Miss {
+                revision,
+                snapshot: snap,
+                prev_rows,
+            } => {
+                // Dirty-row GPU text shaping: reuse cached ShapedLines for unchanged rows in O(1),
+                // and only invoke CoreText/DirectWrite shaping on rows whose content hash changed.
+                let empty_chunks = Arc::new(Vec::new());
+                let mut next_rows = Vec::with_capacity(snap.rows);
+                let mut scratch_text = String::with_capacity(snap.cols);
+                let mut scratch_runs = Vec::with_capacity(16);
+
+                for row_idx in 0..snap.rows {
+                    let row_hash = snap.row_hash(row_idx);
+                    if let Some(prev) = prev_rows.as_ref().and_then(|r| r.get(row_idx))
+                        && prev.hash == row_hash
+                    {
+                        next_rows.push(CachedRow {
+                            hash: row_hash,
+                            chunks: Arc::clone(&prev.chunks),
+                        });
+                        continue;
+                    }
+
+                    let row_cells = snap.row_cells(row_idx);
+                    if row_cells.is_empty() {
+                        next_rows.push(CachedRow {
+                            hash: row_hash,
+                            chunks: Arc::clone(&empty_chunks),
+                        });
+                        continue;
+                    }
+
+                    let mut row_chunks = Vec::with_capacity(4);
+                    shape_row_chunks(
+                        row_idx,
+                        row_cells,
+                        font_size,
+                        cell_width,
+                        &fonts[0],
+                        &fonts[1],
+                        &fonts[2],
+                        &fonts[3],
+                        window,
+                        &mut scratch_text,
+                        &mut scratch_runs,
+                        &mut row_chunks,
+                    );
+                    next_rows.push(CachedRow {
+                        hash: row_hash,
+                        chunks: Arc::new(row_chunks),
+                    });
+                }
+
+                let next_rows = Arc::new(next_rows);
+                self.view.update(cx, |view, _| {
+                    view.cached_frame = Some(CachedFrame {
+                        generation: revision,
+                        cols,
+                        rows,
+                        metrics_key,
+                        snapshot: Arc::clone(&snap),
+                        shaped_rows: Arc::clone(&next_rows),
+                    });
                 });
-            });
-            (snap, shaped)
+                (snap, next_rows)
+            }
         };
 
         TerminalPrepaint {
@@ -1470,7 +1528,7 @@ impl Element for TerminalElement {
             cell_width,
             line_height,
             snapshot,
-            chunks,
+            shaped_rows,
         }
     }
 
@@ -1493,18 +1551,19 @@ impl Element for TerminalElement {
                 let offset = prepaint.snapshot.display_offset as i32;
                 let rows = prepaint.snapshot.rows as i32;
                 let active_idx = view.search_active_idx;
-                view.search_matches
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, m)| {
-                        let vp_row = m.line + offset;
-                        if vp_row >= 0 && vp_row < rows {
-                            Some((vp_row as usize, m.start_col, m.end_col, idx == active_idx))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect::<Vec<_>>()
+                let min_line = -offset;
+                let max_line = rows - offset;
+                // Binary search into sorted matches for O(log M + visible) highlight painting.
+                let start_idx = view.search_matches.partition_point(|m| m.line < min_line);
+                let mut out = Vec::new();
+                for (idx, m) in view.search_matches.iter().enumerate().skip(start_idx) {
+                    if m.line >= max_line {
+                        break;
+                    }
+                    let vp_row = (m.line + offset) as usize;
+                    out.push((vp_row, m.start_col, m.end_col, idx == active_idx));
+                }
+                out
             } else {
                 Vec::new()
             };
@@ -1563,13 +1622,15 @@ impl Element for TerminalElement {
                 ));
             }
 
-        // Paint shaped text runs.
-        for chunk in prepaint.chunks.iter() {
-            let x = origin.x + cell_w * chunk.start_col as f32;
-            let y = origin.y + line_h * chunk.row as f32;
-            let _ = chunk
-                .line
-                .paint(point(x, y), line_h, TextAlign::Left, None, window, cx);
+        // Paint shaped text runs from per-row cache.
+        for cached_row in prepaint.shaped_rows.iter() {
+            for chunk in cached_row.chunks.iter() {
+                let x = origin.x + cell_w * chunk.start_col as f32;
+                let y = origin.y + line_h * chunk.row as f32;
+                let _ = chunk
+                    .line
+                    .paint(point(x, y), line_h, TextAlign::Left, None, window, cx);
+            }
         }
 
         // Paint accent underline beneath a Cmd/Ctrl-hovered URL.
@@ -1673,14 +1734,16 @@ fn shape_row_chunks(
     italic_font: &Font,
     bold_italic_font: &Font,
     window: &mut Window,
+    text: &mut String,
+    runs: &mut Vec<TextRun>,
     out: &mut Vec<ShapedChunk>,
 ) {
     let mut i = 0;
     while i < cells.len() {
         let start_col = cells[i].col;
         let mut expected_col = start_col;
-        let mut text = String::new();
-        let mut runs: Vec<TextRun> = Vec::new();
+        text.clear();
+        runs.clear();
         let mut is_wide_chunk = false;
 
         while i < cells.len() {
@@ -1759,7 +1822,7 @@ fn shape_row_chunks(
             let shaped =
                 window
                     .text_system()
-                    .shape_line(text.into(), font_size, &runs, force_width);
+                    .shape_line(text.clone().into(), font_size, runs, force_width);
             out.push(ShapedChunk {
                 row: row_idx,
                 start_col,
