@@ -889,6 +889,48 @@ impl SettingsModal {
             );
         }
 
+        let scrollback_presets: [(usize, &str); 4] = [
+            (2_000, "2,000"),
+            (10_000, "10,000"),
+            (25_000, "25,000"),
+            (50_000, "50,000"),
+        ];
+        let mut scrollback_pills = Vec::new();
+        for (idx, (lines, label)) in scrollback_presets.into_iter().enumerate() {
+            let selected = self.draft.scrollback_lines == lines;
+            let t = theme.clone();
+            scrollback_pills.push(
+                div()
+                    .id(("set-scrollback", idx))
+                    .px(px(11.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(if selected {
+                        t.button_hover_bg
+                    } else {
+                        t.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.tab_border })
+                    .text_size(px(11.5))
+                    .text_color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.draft.scrollback_lines = lines;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(label),
+            );
+        }
+
         let cursors = [
             ("block", "Block"),
             ("beam", "Beam"),
@@ -1309,6 +1351,32 @@ impl SettingsModal {
                             .child("Cursor Style"),
                     )
                     .child(div().flex().gap(px(8.0)).children(cursor_pills)),
+            )
+            // Scrollback History
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Scrollback History (lines per pane)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Lower values save RAM with many split panes"),
+                            ),
+                    )
+                    .child(div().flex().gap(px(8.0)).children(scrollback_pills)),
             )
             .into_any_element()
     }

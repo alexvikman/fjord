@@ -31,7 +31,7 @@ use crate::sidebar::{SidebarEvent, VaultSidebar};
 use crate::terminal_view::{SessionKind, TerminalFontConfig, TerminalView, TerminalViewEvent};
 use crate::theme::{
     ColorScheme, Theme, all_installed_fonts, available_mono_fonts, load_all_color_schemes,
-    resolve_mono_font_family, resolve_ui_font_family,
+    resolve_mono_font_family, resolve_startup_mono_font_family, resolve_ui_font_family,
 };
 use crate::tools_modal::{ToolsModal, ToolsModalEvent};
 
@@ -133,8 +133,9 @@ impl Workspace {
         let config = LocalAppConfig::load();
         let schemes = load_all_color_schemes();
         let theme = Theme::compose(&config.ui_theme, &config.color_scheme, &schemes);
+        // Avoid enumerating all ~500 OS fonts at startup; Settings scans installed fonts lazily.
         let mono_font_family: SharedString =
-            resolve_mono_font_family(window, config.font_family.as_deref()).into();
+            resolve_startup_mono_font_family(config.font_family.as_deref()).into();
         let ui_font_family: SharedString = resolve_ui_font_family().into();
         let font_size = config.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
 
@@ -260,6 +261,7 @@ impl Workspace {
         let new_font_cfg = self.current_font_config();
         let new_size = self.font_size;
         let cursor_style = self.config.cursor_style.clone();
+        let scrollback_lines = self.config.scrollback_lines.clamp(500, 100_000);
 
         self.sidebar.update(cx, |sb, cx| {
             sb.set_theme(new_theme.clone(), cx);
@@ -269,6 +271,7 @@ impl Workspace {
                     line_height: self.config.line_height.clamp(1.0, 1.8),
                     font_weight: self.config.font_weight.clone(),
                     font_ligatures: self.config.font_ligatures,
+                    scrollback_lines,
                     default_username: self.config.default_ssh_user.clone(),
                     ui_theme: self.config.ui_theme.clone(),
                     color_scheme: self.config.color_scheme.clone(),
@@ -284,6 +287,7 @@ impl Workspace {
                 view_entity.update(cx, |view, cx| {
                     view.set_theme(new_theme.clone(), cx);
                     view.set_font_config(new_font_cfg.clone(), cx);
+                    view.set_scrollback_lines(scrollback_lines);
                     view.set_cursor_style(&cursor_style, cx);
                 });
             });
@@ -360,8 +364,9 @@ impl Workspace {
         let font_config = self.current_font_config();
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
+        let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
 
-        match TerminalView::spawn_local_entity(font_config, theme, &cursor_style, cx) {
+        match TerminalView::spawn_local_entity(font_config, theme, &cursor_style, scrollback, cx) {
             Ok(created) => self.register_tab(created, window, cx),
             Err(err) => {
                 error!("failed to spawn local PTY terminal: {err}");
@@ -376,8 +381,16 @@ impl Workspace {
         let font_config = self.current_font_config();
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
+        let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
 
-        match TerminalView::spawn_ssh_entity(config, font_config, theme, &cursor_style, cx) {
+        match TerminalView::spawn_ssh_entity(
+            config,
+            font_config,
+            theme,
+            &cursor_style,
+            scrollback,
+            cx,
+        ) {
             Ok(created) => self.register_tab(created, window, cx),
             Err(err) => {
                 error!("failed to spawn SSH terminal: {err}");
@@ -425,8 +438,9 @@ impl Workspace {
         let font_config = self.current_font_config();
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
+        let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
 
-        match TerminalView::spawn_local_entity(font_config, theme, &cursor_style, cx) {
+        match TerminalView::spawn_local_entity(font_config, theme, &cursor_style, scrollback, cx) {
             Ok(created) => self.attach_split_pane(axis, created, window, cx),
             Err(err) => {
                 error!("failed to spawn local split pane: {err}");
@@ -451,8 +465,16 @@ impl Workspace {
         let font_config = self.current_font_config();
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
+        let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
 
-        match TerminalView::spawn_ssh_entity(config, font_config, theme, &cursor_style, cx) {
+        match TerminalView::spawn_ssh_entity(
+            config,
+            font_config,
+            theme,
+            &cursor_style,
+            scrollback,
+            cx,
+        ) {
             Ok(created) => self.attach_split_pane(axis, created, window, cx),
             Err(err) => {
                 error!("failed to spawn SSH split pane: {err}");

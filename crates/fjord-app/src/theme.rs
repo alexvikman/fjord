@@ -696,6 +696,20 @@ pub fn all_installed_fonts(window: &Window) -> Vec<String> {
     window.text_system().all_font_names()
 }
 
+/// Fast startup font selection that avoids enumerating all ~500 OS fonts via CoreText/DirectWrite.
+///
+/// Uses the user's configured font family directly if non-empty, otherwise falls back to the
+/// platform's crisp built-in monospace font (`Monaco` on macOS, `Consolas` on Windows).
+pub fn resolve_startup_mono_font_family(preferred: Option<&str>) -> String {
+    if let Some(pref) = preferred {
+        let trimmed = pref.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    default_fallback_mono().to_string()
+}
+
 /// Select the best available monospace font family installed on this machine,
 /// respecting an optional user-configured preference.
 pub fn resolve_mono_font_family(window: &Window, preferred: Option<&str>) -> String {

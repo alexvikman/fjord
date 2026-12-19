@@ -160,6 +160,7 @@ impl TerminalView {
         font_config: TerminalFontConfig,
         theme: Theme,
         cursor_style: &str,
+        scrollback_lines: usize,
         cx: &mut App,
     ) -> anyhow::Result<Entity<Self>> {
         let (tx, rx) = async_channel::bounded::<TerminalEvent>(512);
@@ -175,6 +176,9 @@ impl TerminalView {
                 theme,
                 cx,
             );
+            if scrollback_lines != 10_000 {
+                view.set_scrollback_lines(scrollback_lines);
+            }
             if cursor != "block" {
                 view.set_cursor_style(&cursor, cx);
             }
@@ -188,6 +192,7 @@ impl TerminalView {
         font_config: TerminalFontConfig,
         theme: Theme,
         cursor_style: &str,
+        scrollback_lines: usize,
         cx: &mut App,
     ) -> anyhow::Result<Entity<Self>> {
         // Strip any plaintext password from the long-lived view metadata; the SSH session task
@@ -206,6 +211,9 @@ impl TerminalView {
                 theme,
                 cx,
             );
+            if scrollback_lines != 10_000 {
+                view.set_scrollback_lines(scrollback_lines);
+            }
             if cursor != "block" {
                 view.set_cursor_style(&cursor, cx);
             }
@@ -384,6 +392,10 @@ impl TerminalView {
         self.terminal.set_cursor_shape(shape);
         self.cached_frame = None;
         cx.notify();
+    }
+
+    pub fn set_scrollback_lines(&mut self, lines: usize) {
+        self.terminal.set_scrollback_lines(lines);
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1438,16 +1450,27 @@ impl Element for TerminalElement {
                 );
             }
 
-            let prev_rows = view
-                .cached_frame
-                .as_ref()
-                .filter(|c| c.metrics_key == metrics_key && c.cols == cols)
-                .map(|c| Arc::clone(&c.shaped_rows));
-            let snap = Arc::new(view.terminal.snapshot(&view.theme.terminal_palette));
-            view.display_offset = snap.display_offset;
+            let prev_frame = view.cached_frame.take();
+            let (prev_rows, mut snap_buf) = match prev_frame {
+                Some(prev) => {
+                    let keep_rows = if prev.metrics_key == metrics_key && prev.cols == cols {
+                        Some(prev.shaped_rows)
+                    } else {
+                        None
+                    };
+                    // Reuse the previous frame's snapshot Vec capacities when uniquely owned
+                    // (the common case once the prior frame's paint finished) for zero heap allocs.
+                    let reused = Arc::try_unwrap(prev.snapshot).unwrap_or_default();
+                    (keep_rows, reused)
+                }
+                None => (None, RenderSnapshot::default()),
+            };
+            view.terminal
+                .snapshot_into(&view.theme.terminal_palette, &mut snap_buf);
+            view.display_offset = snap_buf.display_offset;
             FrameLookup::Miss {
                 revision,
-                snapshot: snap,
+                snapshot: Arc::new(snap_buf),
                 prev_rows,
             }
         });
@@ -1740,19 +1763,21 @@ fn shape_row_chunks(
 ) {
     let mut i = 0;
     while i < cells.len() {
-        let start_col = cells[i].col;
+        let start_col = cells[i].col_usize();
         let mut expected_col = start_col;
         text.clear();
         runs.clear();
         let mut is_wide_chunk = false;
 
         while i < cells.len() {
-            let cell = &cells[i];
+            let cell = cells[i];
+            let cell_col = cell.col_usize();
+            let cell_wide = cell.wide();
             // Break into a new grid-aligned chunk when there is a column gap or wide glyph boundary.
-            if cell.col != expected_col {
+            if cell_col != expected_col {
                 break;
             }
-            if cell.wide && !text.is_empty() {
+            if cell_wide && !text.is_empty() {
                 break;
             }
 
@@ -1760,18 +1785,18 @@ fn shape_row_chunks(
             text.push(cell.ch);
 
             let fg = rgb_to_hsla(cell.fg);
-            let font = match (cell.bold, cell.italic) {
+            let font = match (cell.bold(), cell.italic()) {
                 (false, false) => regular_font,
                 (true, false) => bold_font,
                 (false, true) => italic_font,
                 (true, true) => bold_italic_font,
             };
-            let underline = cell.underline.then_some(UnderlineStyle {
+            let underline = cell.underline().then_some(UnderlineStyle {
                 color: Some(fg),
                 thickness: px(1.0),
                 wavy: false,
             });
-            let strikethrough = cell.strikethrough.then_some(StrikethroughStyle {
+            let strikethrough = cell.strikethrough().then_some(StrikethroughStyle {
                 color: Some(fg),
                 thickness: px(1.0),
             });
@@ -1805,11 +1830,11 @@ fn shape_row_chunks(
                 });
             }
 
-            expected_col = cell.col + if cell.wide { 2 } else { 1 };
+            expected_col = cell_col + if cell_wide { 2 } else { 1 };
             i += 1;
 
             // Isolate wide characters so the next column starts at an exact grid coordinate.
-            if cell.wide {
+            if cell_wide {
                 is_wide_chunk = true;
                 break;
             }

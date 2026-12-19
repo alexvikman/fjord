@@ -192,6 +192,8 @@ pub struct VaultSettings {
     pub font_weight: String,
     #[serde(default)]
     pub font_ligatures: bool,
+    #[serde(default = "default_scrollback_lines")]
+    pub scrollback_lines: usize,
     pub default_username: Option<String>,
     #[serde(default = "default_ui_theme")]
     pub ui_theme: String,
@@ -209,6 +211,10 @@ fn default_line_height() -> f32 {
 
 fn default_font_weight() -> String {
     "normal".to_string()
+}
+
+fn default_scrollback_lines() -> usize {
+    10_000
 }
 
 fn default_ui_theme() -> String {
@@ -230,6 +236,7 @@ impl Default for VaultSettings {
             line_height: default_line_height(),
             font_weight: default_font_weight(),
             font_ligatures: false,
+            scrollback_lines: default_scrollback_lines(),
             default_username: None,
             ui_theme: default_ui_theme(),
             color_scheme: default_color_scheme(),

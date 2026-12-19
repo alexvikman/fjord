@@ -37,6 +37,8 @@ pub struct LocalAppConfig {
     pub font_weight: String,
     #[serde(default)]
     pub font_ligatures: bool,
+    #[serde(default = "default_scrollback_lines")]
+    pub scrollback_lines: usize,
     #[serde(default = "default_cursor_style")]
     pub cursor_style: String,
     #[serde(default = "default_host_key_policy")]
@@ -69,6 +71,10 @@ fn default_font_weight() -> String {
     "normal".to_string()
 }
 
+fn default_scrollback_lines() -> usize {
+    10_000
+}
+
 fn default_cursor_style() -> String {
     "block".to_string()
 }
@@ -90,6 +96,7 @@ impl Default for LocalAppConfig {
             line_height: default_line_height(),
             font_weight: default_font_weight(),
             font_ligatures: false,
+            scrollback_lines: default_scrollback_lines(),
             cursor_style: default_cursor_style(),
             host_key_policy: default_host_key_policy(),
             default_ssh_user: None,
