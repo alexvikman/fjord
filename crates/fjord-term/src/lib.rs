@@ -2,6 +2,7 @@
 
 pub mod input;
 pub mod palette;
+mod protocol;
 
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -140,6 +141,26 @@ pub struct RenderCursor {
     pub focused: bool,
 }
 
+/// Visual style for a terminal cell underline (`CSI 4:1..5 m`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnderlineKind {
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+/// Coalesced horizontal underline span with explicit style and color (`CSI 58 m`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnderlineSpan {
+    pub row: usize,
+    pub start_col: usize,
+    pub col_span: usize,
+    pub kind: UnderlineKind,
+    pub color: RgbColor,
+}
+
 /// Lock-free, flat-buffer snapshot of visible terminal contents for GPU rendering.
 ///
 /// All visible cells are stored in one contiguous `Vec<RenderCell>` indexed by `row_ranges`,
@@ -153,6 +174,7 @@ pub struct RenderSnapshot {
     pub history_size: usize,
     pub background: RgbColor,
     pub bg_rects: Vec<BgRect>,
+    pub underline_spans: Vec<UnderlineSpan>,
     pub cells: Vec<RenderCell>,
     pub row_ranges: Vec<(usize, usize)>,
     pub row_hashes: Vec<u64>,
@@ -168,6 +190,7 @@ impl Default for RenderSnapshot {
             history_size: 0,
             background: RgbColor::new(0, 0, 0),
             bg_rects: Vec::new(),
+            underline_spans: Vec::new(),
             cells: Vec::new(),
             row_ranges: Vec::new(),
             row_hashes: Vec::new(),
@@ -357,20 +380,32 @@ impl Terminal {
         let reader_on_event = Arc::clone(&on_event);
         let reader_gen = Arc::clone(&generation);
         let reader_wakeup = Arc::clone(&wakeup_pending);
+        let reader_transport = Arc::clone(&transport_slot);
         let mut parser: ansi::Processor = ansi::Processor::new();
+        let mut interceptor = protocol::ProtocolInterceptor::new();
 
         let exit_flag = Arc::clone(&exited);
         let exit_on_event = Arc::clone(&on_event);
 
         let on_output: OutputCallback = Box::new(move |bytes| {
+            let scan = interceptor.scan(bytes);
+            if !scan.replies.is_empty()
+                && let Some(t) = reader_transport.lock().as_ref()
+            {
+                for reply in &scan.replies {
+                    let _ = t.write(reply);
+                }
+            }
             {
                 let mut locked = reader_term.lock();
                 parser.advance(&mut *locked, bytes);
             }
-            reader_gen.fetch_add(1, Ordering::Release);
-            // Coalesce bursty reader wakeups so heavy output floods don't hammer the UI channel.
-            if !reader_wakeup.swap(true, Ordering::AcqRel) {
-                (reader_on_event)(TerminalEvent::Wakeup);
+            if !scan.suppress_wakeup {
+                reader_gen.fetch_add(1, Ordering::Release);
+                // Coalesce bursty reader wakeups so heavy output floods don't hammer the UI channel.
+                if !reader_wakeup.swap(true, Ordering::AcqRel) {
+                    (reader_on_event)(TerminalEvent::Wakeup);
+                }
             }
         });
 
@@ -805,12 +840,14 @@ fn build_render_snapshot_into<T: EventListener>(
 
     out.cells.clear();
     out.bg_rects.clear();
+    out.underline_spans.clear();
     out.row_ranges.clear();
     out.row_ranges.resize(rows, (0usize, 0usize));
     out.row_hashes.clear();
     out.row_hashes.resize(rows, FNV_OFFSET);
 
     let mut active_bg: Option<BgRect> = None;
+    let mut active_ul: Option<UnderlineSpan> = None;
     let mut current_row: Option<usize> = None;
 
     for indexed in content.display_iter {
@@ -831,6 +868,9 @@ fn build_render_snapshot_into<T: EventListener>(
             if let Some(prev_bg) = active_bg.take() {
                 out.bg_rects.push(prev_bg);
             }
+            if let Some(prev_ul) = active_ul.take() {
+                out.underline_spans.push(prev_ul);
+            }
             out.row_ranges[row].0 = out.cells.len();
             current_row = Some(row);
         }
@@ -848,6 +888,9 @@ fn build_render_snapshot_into<T: EventListener>(
             if let Some(prev) = active_bg.take() {
                 out.bg_rects.push(prev);
             }
+            if let Some(prev_ul) = active_ul.take() {
+                out.underline_spans.push(prev_ul);
+            }
             continue;
         }
 
@@ -864,7 +907,20 @@ fn build_render_snapshot_into<T: EventListener>(
         let dim = flags.contains(Flags::DIM);
         let inverse = flags.contains(Flags::INVERSE);
         let hidden = flags.contains(Flags::HIDDEN);
-        let underline = flags.intersects(Flags::ALL_UNDERLINES);
+        let underline_kind = if flags.contains(Flags::UNDERCURL) {
+            Some(UnderlineKind::Curly)
+        } else if flags.contains(Flags::DOUBLE_UNDERLINE) {
+            Some(UnderlineKind::Double)
+        } else if flags.contains(Flags::DOTTED_UNDERLINE) {
+            Some(UnderlineKind::Dotted)
+        } else if flags.contains(Flags::DASHED_UNDERLINE) {
+            Some(UnderlineKind::Dashed)
+        } else if flags.contains(Flags::UNDERLINE) {
+            Some(UnderlineKind::Single)
+        } else {
+            None
+        };
+        let underline = underline_kind.is_some();
         let strikethrough = flags.contains(Flags::STRIKEOUT);
 
         let mut fg = palette.resolve(cell.fg, colors, bold);
@@ -913,6 +969,38 @@ fn build_render_snapshot_into<T: EventListener>(
             out.bg_rects.push(prev);
         }
 
+        // Coalesce contiguous underline spans (single, double, curly, dotted, dashed + CSI 58 color).
+        if let Some(kind) = underline_kind {
+            let ul_color = cell
+                .underline_color()
+                .map(|c| palette.resolve(c, colors, false))
+                .unwrap_or(fg);
+            match active_ul.as_mut() {
+                Some(span)
+                    if span.row == row
+                        && span.start_col + span.col_span == col
+                        && span.kind == kind
+                        && span.color == ul_color =>
+                {
+                    span.col_span += col_span;
+                }
+                _ => {
+                    if let Some(prev_ul) = active_ul.take() {
+                        out.underline_spans.push(prev_ul);
+                    }
+                    active_ul = Some(UnderlineSpan {
+                        row,
+                        start_col: col,
+                        col_span,
+                        kind,
+                        color: ul_color,
+                    });
+                }
+            }
+        } else if let Some(prev_ul) = active_ul.take() {
+            out.underline_spans.push(prev_ul);
+        }
+
         let ch = if hidden { ' ' } else { cell.c };
         if ch != ' ' || underline || strikethrough {
             let mut packed_flags = 0u8;
@@ -947,6 +1035,9 @@ fn build_render_snapshot_into<T: EventListener>(
     }
     if let Some(last) = active_bg {
         out.bg_rects.push(last);
+    }
+    if let Some(last_ul) = active_ul {
+        out.underline_spans.push(last_ul);
     }
 
     out.cols = cols;
@@ -1494,6 +1585,35 @@ mod tests {
         assert!(url_at_term_viewport(&term, 0, 0).is_none());
         assert!(url_at_term_viewport(&term, 1, 1).is_none());
         assert!(url_at_term_viewport(&term, 6, 1).is_none());
+    }
+
+    #[test]
+    fn captures_undercurl_styles_and_custom_underline_colors() {
+        let dims = TermDimensions {
+            columns: 80,
+            screen_lines: 4,
+        };
+        let mut term: Term<alacritty_terminal::event::VoidListener> = Term::new(
+            TermConfig::default(),
+            &dims,
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut parser: ansi::Processor = ansi::Processor::new();
+
+        // CSI 4:3 m (undercurl) + CSI 58:2::255:80:80 m (custom RGB underline color)
+        parser.advance(
+            &mut term,
+            b"\x1b[4:3;58:2::255:80:80mERR\x1b[0m \x1b[4:2mDBL\x1b[0m \x1b[4:4mDOT\x1b[0m \x1b[4:5mDSH\x1b[0m",
+        );
+
+        let snap = build_render_snapshot(&term, &TerminalPalette::default());
+        assert_eq!(snap.underline_spans.len(), 4);
+        assert_eq!(snap.underline_spans[0].kind, UnderlineKind::Curly);
+        assert_eq!(snap.underline_spans[0].col_span, 3);
+        assert_eq!(snap.underline_spans[0].color, RgbColor::new(255, 80, 80));
+        assert_eq!(snap.underline_spans[1].kind, UnderlineKind::Double);
+        assert_eq!(snap.underline_spans[2].kind, UnderlineKind::Dotted);
+        assert_eq!(snap.underline_spans[3].kind, UnderlineKind::Dashed);
     }
 
     #[test]

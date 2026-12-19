@@ -8,15 +8,15 @@ use fjord_ssh::{SessionExit, SessionSize};
 use fjord_term::{
     CellSide, KeyModifiers, MouseButton as TermMouseButton, MouseEventKind, RenderCell,
     RenderSnapshot, SearchMatch, TermCursorShape, TermSelectionType, Terminal, TerminalEvent,
-    UrlMatch, encode_key,
+    UnderlineKind, UnderlineSpan, UrlMatch, encode_key,
 };
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges, Element,
     ElementId, Entity, EventEmitter, FocusHandle, Focusable, Font, FontFeatures, FontStyle,
     FontWeight, GlobalElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, ShapedLine,
-    SharedString, StrikethroughStyle, Style, Task, TextAlign, TextRun, UnderlineStyle, Window, div,
-    fill, point, prelude::*, px, quad, relative, rgb, rgba, size, transparent_black,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, ShapedLine,
+    SharedString, StrikethroughStyle, Style, Task, TextAlign, TextRun, Window, div, fill, point,
+    prelude::*, px, quad, relative, rgb, rgba, size, transparent_black,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -1789,6 +1789,11 @@ impl Element for TerminalElement {
             }
         }
 
+        // Paint styled underlines (single, double, curly undercurl, dotted, dashed + CSI 58 color).
+        for span in &prepaint.snapshot.underline_spans {
+            paint_underline_span(span, origin, cell_w, line_h, window);
+        }
+
         // Paint accent underline beneath a Cmd/Ctrl-hovered URL.
         if let Some(link) = hovered_url {
             let x = origin.x + cell_w * link.start_col as f32;
@@ -1839,6 +1844,80 @@ impl Element for TerminalElement {
                     ));
                 }
                 TermCursorShape::Block | TermCursorShape::Hidden => {}
+            }
+        }
+    }
+}
+
+fn paint_underline_span(
+    span: &UnderlineSpan,
+    origin: Point<Pixels>,
+    cell_w: Pixels,
+    line_h: Pixels,
+    window: &mut Window,
+) {
+    let x0 = f32::from(origin.x) + f32::from(cell_w) * span.start_col as f32;
+    let width = (f32::from(cell_w) * span.col_span as f32).max(1.0);
+    let y_bottom = f32::from(origin.y) + f32::from(line_h) * (span.row as f32 + 1.0);
+    let color = rgb_to_hsla(span.color);
+
+    match span.kind {
+        UnderlineKind::Single => {
+            window.paint_quad(fill(
+                Bounds::new(point(px(x0), px(y_bottom - 2.0)), size(px(width), px(1.0))),
+                color,
+            ));
+        }
+        UnderlineKind::Double => {
+            window.paint_quad(fill(
+                Bounds::new(point(px(x0), px(y_bottom - 3.0)), size(px(width), px(1.0))),
+                color,
+            ));
+            window.paint_quad(fill(
+                Bounds::new(point(px(x0), px(y_bottom - 1.0)), size(px(width), px(1.0))),
+                color,
+            ));
+        }
+        UnderlineKind::Dotted => {
+            let y = px(y_bottom - 2.0);
+            let mut x = x0;
+            let x_end = x0 + width;
+            while x < x_end {
+                let seg = (x_end - x).min(2.0);
+                window.paint_quad(fill(Bounds::new(point(px(x), y), size(px(seg), px(1.0))), color));
+                x += 4.0;
+            }
+        }
+        UnderlineKind::Dashed => {
+            let y = px(y_bottom - 2.0);
+            let mut x = x0;
+            let x_end = x0 + width;
+            while x < x_end {
+                let seg = (x_end - x).min(4.0);
+                window.paint_quad(fill(Bounds::new(point(px(x), y), size(px(seg), px(1.0))), color));
+                x += 7.0;
+            }
+        }
+        UnderlineKind::Curly => {
+            let y_mid = y_bottom - 2.0;
+            let amp = 1.4f32;
+            let half_wave = 3.0f32;
+            let x_end = x0 + width;
+            let mut builder = PathBuilder::stroke(px(1.2));
+            builder.move_to(point(px(x0), px(y_mid)));
+            let mut x = x0;
+            let mut up = true;
+            while x < x_end {
+                let next_x = (x + half_wave).min(x_end);
+                let mid_x = (x + next_x) * 0.5;
+                let peak_y = if up { y_mid - amp } else { y_mid + amp };
+                builder.line_to(point(px(mid_x), px(peak_y)));
+                builder.line_to(point(px(next_x), px(y_mid)));
+                x = next_x;
+                up = !up;
+            }
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
             }
         }
     }
@@ -1924,11 +2003,6 @@ fn shape_row_chunks(
                 (false, true) => italic_font,
                 (true, true) => bold_italic_font,
             };
-            let underline = cell.underline().then_some(UnderlineStyle {
-                color: Some(fg),
-                thickness: px(1.0),
-                wavy: false,
-            });
             let strikethrough = cell.strikethrough().then_some(StrikethroughStyle {
                 color: Some(fg),
                 thickness: px(1.0),
@@ -1938,7 +2012,6 @@ fn shape_row_chunks(
                 if last.color == fg
                     && last.font.weight == font.weight
                     && last.font.style == font.style
-                    && last.underline == underline
                     && last.strikethrough == strikethrough
                 {
                     last.len += ch_len;
@@ -1948,7 +2021,7 @@ fn shape_row_chunks(
                         font: font.clone(),
                         color: fg,
                         background_color: None,
-                        underline,
+                        underline: None,
                         strikethrough,
                     });
                 }
@@ -1958,7 +2031,7 @@ fn shape_row_chunks(
                     font: font.clone(),
                     color: fg,
                     background_color: None,
-                    underline,
+                    underline: None,
                     strikethrough,
                 });
             }
