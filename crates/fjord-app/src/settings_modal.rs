@@ -10,6 +10,7 @@ use gpui::{
     PathPromptOptions, ScrollHandle, SharedString, Task, Window, div, prelude::*, px, rgb,
 };
 
+use crate::terminal_view::parse_font_weight;
 use crate::theme::{ColorScheme, Theme, UI_THEMES, load_all_color_schemes};
 
 /// Events emitted by `SettingsModal` up to `Workspace`.
@@ -37,6 +38,7 @@ enum SettingsSection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveField {
     None,
+    CustomFont,
     SyncFolder,
     DefaultSshUser,
 }
@@ -56,9 +58,11 @@ pub struct SettingsModal {
     dirty: bool,
     schemes: Vec<ColorScheme>,
     mono_fonts: Vec<String>,
+    all_fonts: Vec<String>,
     agent_status: AgentStatus,
     vault_unlocked: bool,
 
+    custom_font_buf: String,
     sync_path_buf: String,
     default_user_buf: String,
     status_note: Option<String>,
@@ -79,6 +83,7 @@ impl SettingsModal {
         config: LocalAppConfig,
         schemes: Vec<ColorScheme>,
         mono_fonts: Vec<String>,
+        all_fonts: Vec<String>,
         vault_unlocked: bool,
         ui_font_family: SharedString,
         window: &mut Window,
@@ -88,6 +93,7 @@ impl SettingsModal {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let initial_vault_dir = config.vault_dir.clone();
+        let custom_font_buf = config.font_family.clone().unwrap_or_default();
         let sync_path_buf = config.vault_dir.to_string_lossy().into_owned();
         let default_user_buf = config.default_ssh_user.clone().unwrap_or_default();
         let agent_status = detect_agent_status();
@@ -105,8 +111,10 @@ impl SettingsModal {
             dirty: false,
             schemes,
             mono_fonts,
+            all_fonts,
             agent_status,
             vault_unlocked,
+            custom_font_buf,
             sync_path_buf,
             default_user_buf,
             status_note: None,
@@ -121,6 +129,13 @@ impl SettingsModal {
     }
 
     fn save_all(&mut self, cx: &mut Context<Self>) {
+        let trimmed_font = self.custom_font_buf.trim().to_string();
+        self.draft.font_family = if trimmed_font.is_empty() {
+            None
+        } else {
+            Some(trimmed_font)
+        };
+
         let expanded = expand_user_path(&self.sync_path_buf);
         if !expanded.as_os_str().is_empty() {
             self.draft.vault_dir = expanded;
@@ -171,6 +186,7 @@ impl SettingsModal {
     fn active_buffer_mut(&mut self) -> Option<&mut String> {
         match self.active_field {
             ActiveField::None => None,
+            ActiveField::CustomFont => Some(&mut self.custom_font_buf),
             ActiveField::SyncFolder => Some(&mut self.sync_path_buf),
             ActiveField::DefaultSshUser => Some(&mut self.default_user_buf),
         }
@@ -439,6 +455,11 @@ impl SettingsModal {
                         ),
                 );
             }
+            let mut pad = 0usize;
+            while cells.len() < 3 {
+                cells.push(div().id(("set-ui-pad", row_idx * 3 + pad)).flex_1().min_w_0());
+                pad += 1;
+            }
             ui_rows.push(div().flex().w_full().gap(px(8.0)).children(cells));
         }
 
@@ -683,22 +704,46 @@ impl SettingsModal {
     fn render_terminal(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let font_size = self.draft.font_size;
+        let line_height = self.draft.line_height.clamp(1.0, 1.8);
+        let ligatures = self.draft.font_ligatures;
+
+        let active_font_name = self.custom_font_buf.trim();
+        let preview_font: SharedString = if !active_font_name.is_empty()
+            && self.all_fonts.iter().any(|f| f == active_font_name)
+        {
+            active_font_name.to_string().into()
+        } else if let Some(first) = self.mono_fonts.first() {
+            first.clone().into()
+        } else {
+            "Monaco".into()
+        };
+        let custom_font_installed = active_font_name.is_empty()
+            || self.all_fonts.iter().any(|f| f == active_font_name);
+
+        let preview_palette = self
+            .schemes
+            .iter()
+            .find(|s| s.id == self.draft.color_scheme)
+            .or_else(|| self.schemes.first())
+            .map(|s| s.palette.clone())
+            .unwrap_or_else(fjord_term::TerminalPalette::pitch_black);
+        let preview_weight = parse_font_weight(&self.draft.font_weight);
+        let preview_line_h = px((font_size * 1.2 * line_height).ceil());
 
         let mut font_pills = Vec::new();
         for (idx, font_name) in self.mono_fonts.iter().enumerate() {
-            let selected = self
-                .draft
-                .font_family
-                .as_deref()
-                .map(|f| f == font_name)
-                .unwrap_or(idx == 0);
+            let selected = if active_font_name.is_empty() {
+                idx == 0
+            } else {
+                active_font_name == font_name
+            };
             let name_clone = font_name.clone();
             let t = theme.clone();
             font_pills.push(
                 div()
                     .id(("set-font", idx))
                     .px(px(10.0))
-                    .py(px(6.0))
+                    .py(px(5.0))
                     .rounded(px(6.0))
                     .bg(if selected {
                         t.button_hover_bg
@@ -707,7 +752,7 @@ impl SettingsModal {
                     })
                     .border_1()
                     .border_color(if selected { t.accent } else { t.tab_border })
-                    .text_size(px(12.0))
+                    .text_size(px(11.5))
                     .text_color(if selected {
                         t.text_primary
                     } else {
@@ -717,12 +762,130 @@ impl SettingsModal {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
+                            this.custom_font_buf = name_clone.clone();
                             this.draft.font_family = Some(name_clone.clone());
                             this.mark_dirty(cx);
                             cx.stop_propagation();
                         }),
                     )
                     .child(font_name.clone()),
+            );
+        }
+
+        let size_presets: [f32; 6] = [11.0, 12.0, 13.0, 14.0, 15.0, 16.0];
+        let mut size_preset_pills = Vec::new();
+        for (idx, preset) in size_presets.into_iter().enumerate() {
+            let selected = (font_size - preset).abs() < 0.05;
+            let t = theme.clone();
+            size_preset_pills.push(
+                div()
+                    .id(("set-size-preset", idx))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(if selected {
+                        t.button_hover_bg
+                    } else {
+                        t.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.tab_border })
+                    .text_size(px(11.0))
+                    .text_color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.draft.font_size = preset;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(format!("{}", preset as u32)),
+            );
+        }
+
+        let lh_presets = [(1.00f32, "Tight 1.0"), (1.15f32, "Crisp 1.15"), (1.35f32, "Relaxed 1.35")];
+        let mut lh_preset_pills = Vec::new();
+        for (idx, (val, label)) in lh_presets.into_iter().enumerate() {
+            let selected = (line_height - val).abs() < 0.02;
+            let t = theme.clone();
+            lh_preset_pills.push(
+                div()
+                    .id(("set-lh-preset", idx))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(if selected {
+                        t.button_hover_bg
+                    } else {
+                        t.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.tab_border })
+                    .text_size(px(11.0))
+                    .text_color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.draft.line_height = val;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(label),
+            );
+        }
+
+        let weights = [
+            ("light", "Light"),
+            ("normal", "Regular"),
+            ("medium", "Medium"),
+            ("semibold", "Semibold"),
+        ];
+        let mut weight_pills = Vec::new();
+        for (idx, (id, label)) in weights.into_iter().enumerate() {
+            let selected = self.draft.font_weight == id;
+            let id_str = id.to_string();
+            let t = theme.clone();
+            weight_pills.push(
+                div()
+                    .id(("set-weight", idx))
+                    .px(px(11.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(if selected {
+                        t.button_hover_bg
+                    } else {
+                        t.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.tab_border })
+                    .text_size(px(11.5))
+                    .text_color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.draft.font_weight = id_str.clone();
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(label),
             );
         }
 
@@ -740,7 +903,7 @@ impl SettingsModal {
                 div()
                     .id(("set-cursor", idx))
                     .px(px(12.0))
-                    .py(px(6.0))
+                    .py(px(5.0))
                     .rounded(px(6.0))
                     .bg(if selected {
                         t.button_hover_bg
@@ -749,7 +912,7 @@ impl SettingsModal {
                     })
                     .border_1()
                     .border_color(if selected { t.accent } else { t.tab_border })
-                    .text_size(px(12.0))
+                    .text_size(px(11.5))
                     .text_color(if selected {
                         t.text_primary
                     } else {
@@ -768,27 +931,173 @@ impl SettingsModal {
             );
         }
 
+        let custom_font_input = self.render_text_input(
+            "settings-custom-font-input",
+            &self.custom_font_buf,
+            "Type any installed system font (e.g. Monaco, Menlo, JetBrains Mono)",
+            ActiveField::CustomFont,
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
-            .pb(px(12.0))
+            .gap(px(14.0))
+            .pb(px(16.0))
+            // Live font & color preview card
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(5.0))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Live Preview"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child(format!(
+                                        "{} · {:.1} px · {:.2}× line height",
+                                        preview_font, font_size, line_height
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(rgb(preview_palette.background.to_hex()))
+                            .border_1()
+                            .border_color(theme.tab_border)
+                            .font_family(preview_font)
+                            .font_weight(preview_weight)
+                            .text_size(px(font_size))
+                            .line_height(preview_line_h)
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.ansi[2].to_hex()))
+                                            .child("➜"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.ansi[6].to_hex()))
+                                            .child("fjord"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.ansi[4].to_hex()))
+                                            .child("git:("),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.ansi[1].to_hex()))
+                                            .child("main"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.ansi[4].to_hex()))
+                                            .child(")"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.ansi[3].to_hex()))
+                                            .child("✗"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.foreground.to_hex()))
+                                            .child("cargo run -p fjord-app"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.ansi[2].to_hex()))
+                                            .child("  Finished"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.foreground.to_hex()))
+                                            .child("`dev` profile [optimized + debuginfo] in 0.19s"),
+                                    ),
+                            ),
+                    ),
+            )
+            // Monospace Font Family
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Font Family"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(if custom_font_installed {
+                                        theme.status_active
+                                    } else {
+                                        rgb(0xe5c07b).into()
+                                    })
+                                    .child(if active_font_name.is_empty() {
+                                        "Auto-selected"
+                                    } else if custom_font_installed {
+                                        "Installed"
+                                    } else {
+                                        "Not found (will use fallback)"
+                                    }),
+                            ),
+                    )
+                    .child(div().flex().flex_wrap().gap(px(6.0)).children(font_pills))
+                    .child(custom_font_input),
+            )
+            // Font Size
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
                             .text_color(theme.text_primary)
-                            .child("Font Size"),
+                            .child("Font Size (integer sizes are sharpest)"),
                     )
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
                             .child(
                                 div()
                                     .id("font-dec-btn")
@@ -805,7 +1114,7 @@ impl SettingsModal {
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             this.draft.font_size =
-                                                (this.draft.font_size - 0.5).clamp(9.0, 28.0);
+                                                (this.draft.font_size - 0.5).clamp(8.0, 32.0);
                                             this.mark_dirty(cx);
                                             cx.stop_propagation();
                                         }),
@@ -814,10 +1123,10 @@ impl SettingsModal {
                             )
                             .child(
                                 div()
-                                    .w(px(58.0))
+                                    .w(px(54.0))
                                     .flex()
                                     .justify_center()
-                                    .text_size(px(13.0))
+                                    .text_size(px(12.5))
                                     .text_color(theme.text_primary)
                                     .child(format!("{font_size:.1} px")),
                             )
@@ -837,58 +1146,165 @@ impl SettingsModal {
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             this.draft.font_size =
-                                                (this.draft.font_size + 0.5).clamp(9.0, 28.0);
+                                                (this.draft.font_size + 0.5).clamp(8.0, 32.0);
                                             this.mark_dirty(cx);
                                             cx.stop_propagation();
                                         }),
                                     )
                                     .child("+"),
                             )
+                            .children(size_preset_pills),
+                    ),
+            )
+            // Line Height
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Line Height"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .id("font-reset-btn")
+                                    .id("lh-dec-btn")
                                     .px(px(10.0))
                                     .py(px(4.0))
                                     .rounded(px(5.0))
                                     .bg(theme.chrome_bg)
                                     .border_1()
                                     .border_color(theme.tab_border)
-                                    .text_size(px(11.5))
-                                    .text_color(theme.text_secondary)
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_primary)
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
-                                            this.draft.font_size = 13.5;
+                                            let next = ((this.draft.line_height - 0.05) * 20.0)
+                                                .round()
+                                                / 20.0;
+                                            this.draft.line_height = next.clamp(1.0, 1.8);
                                             this.mark_dirty(cx);
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child("Reset"),
+                                    .child("−"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(48.0))
+                                    .flex()
+                                    .justify_center()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .child(format!("{line_height:.2}×")),
+                            )
+                            .child(
+                                div()
+                                    .id("lh-inc-btn")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.chrome_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            let next = ((this.draft.line_height + 0.05) * 20.0)
+                                                .round()
+                                                / 20.0;
+                                            this.draft.line_height = next.clamp(1.0, 1.8);
+                                            this.mark_dirty(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("+"),
+                            )
+                            .children(lh_preset_pills),
+                    ),
+            )
+            // Font Weight & Ligatures
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Font Weight"),
+                    )
+                    .child(div().flex().gap(px(6.0)).children(weight_pills))
+                    .child(
+                        div()
+                            .id("settings-ligatures-toggle")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .pt(px(2.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.draft.font_ligatures = !this.draft.font_ligatures;
+                                    this.mark_dirty(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .rounded(px(3.5))
+                                    .border_1()
+                                    .border_color(if ligatures {
+                                        theme.accent
+                                    } else {
+                                        theme.tab_border
+                                    })
+                                    .bg(if ligatures {
+                                        theme.accent
+                                    } else {
+                                        theme.chrome_bg
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.accent_fg)
+                                    .when(ligatures, |el| el.child("✓")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .child("Enable font ligatures (calt)"),
                             ),
                     ),
             )
+            // Cursor Style
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .text_color(theme.text_primary)
-                            .child("Monospace Font Family"),
-                    )
-                    .child(div().flex().flex_wrap().gap(px(6.0)).children(font_pills)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
+                            .text_size(px(12.0))
                             .text_color(theme.text_primary)
                             .child("Cursor Style"),
                     )

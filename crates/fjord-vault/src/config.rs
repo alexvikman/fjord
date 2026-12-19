@@ -31,6 +31,12 @@ pub struct LocalAppConfig {
     pub font_size: f32,
     #[serde(default)]
     pub font_family: Option<String>,
+    #[serde(default = "default_line_height")]
+    pub line_height: f32,
+    #[serde(default = "default_font_weight")]
+    pub font_weight: String,
+    #[serde(default)]
+    pub font_ligatures: bool,
     #[serde(default = "default_cursor_style")]
     pub cursor_style: String,
     #[serde(default = "default_host_key_policy")]
@@ -44,15 +50,23 @@ fn default_true() -> bool {
 }
 
 fn default_ui_theme() -> String {
-    "standard".to_string()
+    "obsidian".to_string()
 }
 
 fn default_color_scheme() -> String {
-    "fjord-dark".to_string()
+    "pitch-black".to_string()
 }
 
 fn default_font_size() -> f32 {
-    13.5
+    13.0
+}
+
+fn default_line_height() -> f32 {
+    1.0
+}
+
+fn default_font_weight() -> String {
+    "normal".to_string()
 }
 
 fn default_cursor_style() -> String {
@@ -73,6 +87,9 @@ impl Default for LocalAppConfig {
             color_scheme: default_color_scheme(),
             font_size: default_font_size(),
             font_family: None,
+            line_height: default_line_height(),
+            font_weight: default_font_weight(),
+            font_ligatures: false,
             cursor_style: default_cursor_style(),
             host_key_policy: default_host_key_policy(),
             default_ssh_user: None,

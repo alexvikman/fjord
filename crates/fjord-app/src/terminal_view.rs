@@ -11,11 +11,11 @@ use fjord_term::{
 };
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges, Element,
-    ElementId, Entity, EventEmitter, FocusHandle, Focusable, Font, FontStyle, FontWeight,
-    GlobalElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
-    StrikethroughStyle, Style, Task, TextAlign, TextRun, UnderlineStyle, Window, div, fill, point,
-    prelude::*, px, quad, relative, size, transparent_black,
+    ElementId, Entity, EventEmitter, FocusHandle, Focusable, Font, FontFeatures, FontStyle,
+    FontWeight, GlobalElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, ShapedLine,
+    SharedString, StrikethroughStyle, Style, Task, TextAlign, TextRun, UnderlineStyle, Window, div,
+    fill, point, prelude::*, px, quad, relative, size, transparent_black,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -23,7 +23,42 @@ use uuid::Uuid;
 use crate::actions::{ClearTerminal, Copy, Paste, ScrollPageDown, ScrollPageUp, ScrollToBottom};
 use crate::theme::{Theme, rgb_to_hsla};
 
-const LINE_HEIGHT_RATIO: f32 = 1.38;
+/// Typography & crisp rendering configuration for a terminal view.
+#[derive(Debug, Clone)]
+pub struct TerminalFontConfig {
+    pub family: SharedString,
+    pub size: f32,
+    pub line_height: f32,
+    pub weight: String,
+    pub ligatures: bool,
+}
+
+/// Map persisted font weight IDs to GPUI `FontWeight` values.
+pub fn parse_font_weight(weight: &str) -> FontWeight {
+    match weight {
+        "light" => FontWeight::LIGHT,
+        "medium" => FontWeight::MEDIUM,
+        "semibold" => FontWeight::SEMIBOLD,
+        _ => FontWeight::NORMAL,
+    }
+}
+
+fn bold_weight_for(base: FontWeight) -> FontWeight {
+    if base == FontWeight::LIGHT {
+        FontWeight::MEDIUM
+    } else if base == FontWeight::SEMIBOLD {
+        FontWeight::EXTRA_BOLD
+    } else {
+        FontWeight::BOLD
+    }
+}
+
+/// Snap a logical coordinate or metric to the nearest physical device pixel boundary.
+#[inline]
+fn snap_px(value: Pixels, scale_factor: f32) -> Pixels {
+    let scale = scale_factor.max(1.0);
+    px((f32::from(value) * scale).round() / scale)
+}
 
 /// Events emitted by `TerminalView` up to the `Workspace`.
 #[derive(Debug, Clone)]
@@ -40,11 +75,18 @@ pub enum SessionKind {
     Ssh,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MetricsKey {
+    font_size_bits: u32,
+    line_height_bits: u32,
+    scale_bits: u32,
+}
+
 struct CachedFrame {
     generation: u64,
     cols: u16,
     rows: u16,
-    font_size_bits: u32,
+    metrics_key: MetricsKey,
     snapshot: Arc<RenderSnapshot>,
     chunks: Arc<Vec<ShapedChunk>>,
 }
@@ -59,9 +101,9 @@ pub struct TerminalView {
     exited: Option<SessionExit>,
     focus_handle: FocusHandle,
     theme: Theme,
-    font_size: f32,
+    font_config: TerminalFontConfig,
     cached_fonts: [Font; 4],
-    cached_metrics: Option<(u32, Pixels, Pixels)>,
+    cached_metrics: Option<(MetricsKey, Pixels, Pixels)>,
     cached_frame: Option<CachedFrame>,
     cell_width: Pixels,
     line_height: Pixels,
@@ -98,8 +140,7 @@ fn make_event_sink(
 impl TerminalView {
     /// Spawn a new local PTY terminal view entity, returning `Err` cleanly instead of panicking.
     pub fn spawn_local_entity(
-        font_family: SharedString,
-        font_size: f32,
+        font_config: TerminalFontConfig,
         theme: Theme,
         cursor_style: &str,
         cx: &mut App,
@@ -108,8 +149,15 @@ impl TerminalView {
         let terminal = Terminal::spawn_local(LocalPtyConfig::default(), make_event_sink(tx))?;
         let cursor = cursor_style.to_string();
         Ok(cx.new(|cx| {
-            let mut view =
-                Self::from_terminal(SessionKind::Local, None, terminal, rx, font_family, font_size, theme, cx);
+            let mut view = Self::from_terminal(
+                SessionKind::Local,
+                None,
+                terminal,
+                rx,
+                font_config,
+                theme,
+                cx,
+            );
             if cursor != "block" {
                 view.set_cursor_style(&cursor, cx);
             }
@@ -120,8 +168,7 @@ impl TerminalView {
     /// Spawn a new native SSH terminal view entity without retaining plaintext passwords in memory.
     pub fn spawn_ssh_entity(
         config: SshConfig,
-        font_family: SharedString,
-        font_size: f32,
+        font_config: TerminalFontConfig,
         theme: Theme,
         cursor_style: &str,
         cx: &mut App,
@@ -138,8 +185,7 @@ impl TerminalView {
                 Some(saved_cfg),
                 terminal,
                 rx,
-                font_family,
-                font_size,
+                font_config,
                 theme,
                 cx,
             );
@@ -156,8 +202,7 @@ impl TerminalView {
         ssh_config: Option<SshConfig>,
         terminal: Terminal,
         rx: async_channel::Receiver<TerminalEvent>,
-        font_family: SharedString,
-        font_size: f32,
+        font_config: TerminalFontConfig,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -225,15 +270,11 @@ impl TerminalView {
             }
         });
 
-        let cached_fonts = [
-            make_font(&font_family, false, false),
-            make_font(&font_family, true, false),
-            make_font(&font_family, false, true),
-            make_font(&font_family, true, true),
-        ];
-
+        let cached_fonts = build_font_variants(&font_config);
         let pad_x = theme.terminal_pad_x;
         let pad_y = theme.terminal_pad_y;
+        let approx_cell_w = (font_config.size * 0.6).round().max(4.0);
+        let approx_line_h = (font_config.size * 1.2 * font_config.line_height).ceil().max(10.0);
 
         Self {
             id: Uuid::new_v4(),
@@ -244,12 +285,12 @@ impl TerminalView {
             exited: None,
             focus_handle,
             theme,
-            font_size,
+            font_config,
             cached_fonts,
             cached_metrics: None,
             cached_frame: None,
-            cell_width: px(font_size * 0.6),
-            line_height: px((font_size * LINE_HEIGHT_RATIO).ceil()),
+            cell_width: px(approx_cell_w),
+            line_height: px(approx_line_h),
             grid_origin: point(px(pad_x), px(pad_y)),
             view_origin: point(px(0.0), px(0.0)),
             context_menu: None,
@@ -281,19 +322,15 @@ impl TerminalView {
     }
 
     pub fn set_font_size(&mut self, font_size: f32, cx: &mut Context<Self>) {
-        self.font_size = font_size;
+        self.font_config.size = font_size;
         self.cached_metrics = None;
         self.cached_frame = None;
         cx.notify();
     }
 
-    pub fn set_font_family(&mut self, font_family: &SharedString, cx: &mut Context<Self>) {
-        self.cached_fonts = [
-            make_font(font_family, false, false),
-            make_font(font_family, true, false),
-            make_font(font_family, false, true),
-            make_font(font_family, true, true),
-        ];
+    pub fn set_font_config(&mut self, font_config: TerminalFontConfig, cx: &mut Context<Self>) {
+        self.cached_fonts = build_font_variants(&font_config);
+        self.font_config = font_config;
         self.cached_metrics = None;
         self.cached_frame = None;
         cx.notify();
@@ -763,11 +800,12 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let (font_size_f32, cached_metrics, fonts, palette_fg, pad_x, pad_y, focused) = {
+        let (font_size_f32, line_height_ratio, cached_metrics, fonts, palette_fg, pad_x, pad_y, focused) = {
             let view = self.view.read(cx);
             let focused = view.focus_handle.is_focused(window);
             (
-                view.font_size,
+                view.font_config.size,
+                view.font_config.line_height.clamp(1.0, 1.8),
                 view.cached_metrics,
                 view.cached_fonts.clone(),
                 view.theme.terminal_palette.foreground,
@@ -777,11 +815,16 @@ impl Element for TerminalElement {
             )
         };
 
-        let font_size_bits = font_size_f32.to_bits();
+        let scale = window.scale_factor().max(1.0);
+        let metrics_key = MetricsKey {
+            font_size_bits: font_size_f32.to_bits(),
+            line_height_bits: line_height_ratio.to_bits(),
+            scale_bits: scale.to_bits(),
+        };
         let font_size = px(font_size_f32);
 
         let (cell_width, line_height) = match cached_metrics {
-            Some((bits, cw, lh)) if bits == font_size_bits => (cw, lh),
+            Some((key, cw, lh)) if key == metrics_key => (cw, lh),
             _ => {
                 let measure_run = TextRun {
                     len: 1,
@@ -795,13 +838,24 @@ impl Element for TerminalElement {
                     window
                         .text_system()
                         .shape_line("M".into(), font_size, &[measure_run], None);
-                let cw = shaped_m.width.max(px(4.0));
-                let lh = px((font_size_f32 * LINE_HEIGHT_RATIO).ceil()).max(px(10.0));
+                // Snap cell width to physical device pixels so grid columns never drift onto
+                // arbitrary fractional subpixels.
+                let cw = snap_px(shaped_m.width.max(px(4.0)), scale).max(px(4.0));
+                // Derive natural line height from the font's ascent + descent, scaled by the
+                // user's line_height multiplier and snapped to whole logical pixels for crisp rows.
+                let natural_h =
+                    (f32::from(shaped_m.ascent) + f32::from(shaped_m.descent).abs())
+                        .max(font_size_f32 * 1.15);
+                let lh = px((natural_h * line_height_ratio).ceil()).max(px(10.0));
                 (cw, lh)
             }
         };
 
-        let origin = point(bounds.origin.x + px(pad_x), bounds.origin.y + px(pad_y));
+        // Snap terminal grid origin to physical device pixels for razor-sharp glyph alignment.
+        let origin = point(
+            snap_px(bounds.origin.x + px(pad_x), scale),
+            snap_px(bounds.origin.y + px(pad_y), scale),
+        );
         let inner_w = (f32::from(bounds.size.width) - pad_x * 2.0).max(0.0);
         let inner_h = (f32::from(bounds.size.height) - pad_y * 2.0).max(0.0);
 
@@ -809,7 +863,7 @@ impl Element for TerminalElement {
         let rows = ((inner_h / f32::from(line_height)).floor() as u16).max(1);
 
         let cache_hit = self.view.update(cx, |view, _| {
-            view.cached_metrics = Some((font_size_bits, cell_width, line_height));
+            view.cached_metrics = Some((metrics_key, cell_width, line_height));
             view.cell_width = cell_width;
             view.line_height = line_height;
             view.view_origin = bounds.origin;
@@ -825,12 +879,12 @@ impl Element for TerminalElement {
             let revision = view.terminal.generation();
             if let Some(cached) = &view.cached_frame
                 && cached.generation == revision
-                    && cached.cols == cols
-                    && cached.rows == rows
-                    && cached.font_size_bits == font_size_bits
-                {
-                    return Some((Arc::clone(&cached.snapshot), Arc::clone(&cached.chunks)));
-                }
+                && cached.cols == cols
+                && cached.rows == rows
+                && cached.metrics_key == metrics_key
+            {
+                return Some((Arc::clone(&cached.snapshot), Arc::clone(&cached.chunks)));
+            }
             None
         });
 
@@ -853,6 +907,7 @@ impl Element for TerminalElement {
                     row_idx,
                     row_cells,
                     font_size,
+                    cell_width,
                     &fonts[0],
                     &fonts[1],
                     &fonts[2],
@@ -867,7 +922,7 @@ impl Element for TerminalElement {
                     generation: revision,
                     cols,
                     rows,
-                    font_size_bits,
+                    metrics_key,
                     snapshot: Arc::clone(&snap),
                     chunks: Arc::clone(&shaped),
                 });
@@ -978,16 +1033,33 @@ impl Element for TerminalElement {
     }
 }
 
-fn make_font(family: &SharedString, bold: bool, italic: bool) -> Font {
+fn build_font_variants(cfg: &TerminalFontConfig) -> [Font; 4] {
+    let base_weight = parse_font_weight(&cfg.weight);
+    let bold_weight = bold_weight_for(base_weight);
+    let features = if cfg.ligatures {
+        FontFeatures::default()
+    } else {
+        FontFeatures::disable_ligatures()
+    };
+    [
+        make_font(&cfg.family, base_weight, false, features.clone()),
+        make_font(&cfg.family, bold_weight, false, features.clone()),
+        make_font(&cfg.family, base_weight, true, features.clone()),
+        make_font(&cfg.family, bold_weight, true, features),
+    ]
+}
+
+fn make_font(
+    family: &SharedString,
+    weight: FontWeight,
+    italic: bool,
+    features: FontFeatures,
+) -> Font {
     Font {
         family: family.clone(),
-        features: Default::default(),
+        features,
         fallbacks: None,
-        weight: if bold {
-            FontWeight::BOLD
-        } else {
-            FontWeight::NORMAL
-        },
+        weight,
         style: if italic {
             FontStyle::Italic
         } else {
@@ -1001,6 +1073,7 @@ fn shape_row_chunks(
     row_idx: usize,
     cells: &[RenderCell],
     font_size: Pixels,
+    cell_width: Pixels,
     regular_font: &Font,
     bold_font: &Font,
     italic_font: &Font,
@@ -1014,11 +1087,15 @@ fn shape_row_chunks(
         let mut expected_col = start_col;
         let mut text = String::new();
         let mut runs: Vec<TextRun> = Vec::new();
+        let mut is_wide_chunk = false;
 
         while i < cells.len() {
             let cell = &cells[i];
             // Break into a new grid-aligned chunk when there is a column gap or wide glyph boundary.
             if cell.col != expected_col {
+                break;
+            }
+            if cell.wide && !text.is_empty() {
                 break;
             }
 
@@ -1076,14 +1153,19 @@ fn shape_row_chunks(
 
             // Isolate wide characters so the next column starts at an exact grid coordinate.
             if cell.wide {
+                is_wide_chunk = true;
                 break;
             }
         }
 
         if !text.is_empty() {
-            let shaped = window
-                .text_system()
-                .shape_line(text.into(), font_size, &runs, None);
+            // Lock single-width runs to exact pixel-snapped cell widths so every glyph aligns
+            // crisply to the monospace grid without horizontal drift.
+            let force_width = if is_wide_chunk { None } else { Some(cell_width) };
+            let shaped =
+                window
+                    .text_system()
+                    .shape_line(text.into(), font_size, &runs, force_width);
             out.push(ShapedChunk {
                 row: row_idx,
                 start_col,

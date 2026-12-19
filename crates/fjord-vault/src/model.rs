@@ -186,6 +186,12 @@ impl PortForwardRule {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VaultSettings {
     pub font_size: f32,
+    #[serde(default = "default_line_height")]
+    pub line_height: f32,
+    #[serde(default = "default_font_weight")]
+    pub font_weight: String,
+    #[serde(default)]
+    pub font_ligatures: bool,
     pub default_username: Option<String>,
     #[serde(default = "default_ui_theme")]
     pub ui_theme: String,
@@ -197,12 +203,20 @@ pub struct VaultSettings {
     pub updated_at: u64,
 }
 
+fn default_line_height() -> f32 {
+    1.0
+}
+
+fn default_font_weight() -> String {
+    "normal".to_string()
+}
+
 fn default_ui_theme() -> String {
-    "standard".to_string()
+    "obsidian".to_string()
 }
 
 fn default_color_scheme() -> String {
-    "fjord-dark".to_string()
+    "pitch-black".to_string()
 }
 
 fn default_cursor_style() -> String {
@@ -212,7 +226,10 @@ fn default_cursor_style() -> String {
 impl Default for VaultSettings {
     fn default() -> Self {
         Self {
-            font_size: 13.5,
+            font_size: 13.0,
+            line_height: default_line_height(),
+            font_weight: default_font_weight(),
+            font_ligatures: false,
             default_username: None,
             ui_theme: default_ui_theme(),
             color_scheme: default_color_scheme(),

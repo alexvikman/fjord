@@ -24,6 +24,14 @@ pub struct UiThemeInfo {
 /// Built-in application layout & chrome themes.
 pub const UI_THEMES: &[UiThemeInfo] = &[
     UiThemeInfo {
+        id: "obsidian",
+        name: "Obsidian",
+        description: "Pure pitch-black chrome with ultra-crisp minimal borders",
+        preview_chrome: 0x000000,
+        preview_surface: 0x0a0a0a,
+        preview_accent: 0xfc971f,
+    },
+    UiThemeInfo {
         id: "standard",
         name: "Standard",
         description: "Balanced dark chrome with rounded top tabs and accent indicator",
@@ -115,7 +123,7 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::compose("standard", "fjord-dark", &builtin_color_schemes())
+        Self::compose("obsidian", "pitch-black", &builtin_color_schemes())
     }
 }
 
@@ -129,13 +137,39 @@ impl Theme {
 
         let terminal_palette = scheme
             .map(|s| s.palette.clone())
-            .unwrap_or_else(TerminalPalette::fjord_dark);
+            .unwrap_or_else(TerminalPalette::pitch_black);
         let resolved_scheme_id = scheme
             .map(|s| s.id.clone())
-            .unwrap_or_else(|| "fjord-dark".to_string());
+            .unwrap_or_else(|| "pitch-black".to_string());
         let terminal_bg: Hsla = rgb(terminal_palette.background.to_hex()).into();
 
         match ui_theme_id {
+            "obsidian" => Self {
+                ui_theme_id: "obsidian".to_string(),
+                color_scheme_id: resolved_scheme_id,
+                titlebar_height: 34.0,
+                tab_height: 28.0,
+                terminal_pad_x: 8.0,
+                terminal_pad_y: 6.0,
+                minimal_tabs: true,
+                chrome_bg: rgb(0x000000).into(),
+                tab_hover_bg: rgb(0x121212).into(),
+                tab_active_bg: rgb(0x0b0b0b).into(),
+                tab_border: rgb(0x242424).into(),
+                chrome_border: rgb(0x181818).into(),
+                accent: rgb(0xfc971f).into(),
+                accent_fg: rgb(0x000000).into(),
+                text_primary: rgb(0xe6e6e6).into(),
+                text_secondary: rgb(0xa3a3a3).into(),
+                text_muted: rgb(0x666666).into(),
+                button_hover_bg: rgb(0x1e1e1e).into(),
+                status_active: rgb(0x98e024).into(),
+                status_exited: rgb(0x625e4c).into(),
+                badge_bg: rgba(0x121212eb).into(),
+                overlay_backdrop: rgba(0x000000c8).into(),
+                terminal_bg,
+                terminal_palette,
+            },
             "compact" => Self {
                 ui_theme_id: "compact".to_string(),
                 color_scheme_id: resolved_scheme_id,
@@ -309,6 +343,12 @@ pub fn load_all_color_schemes() -> Vec<ColorScheme> {
 /// Curated built-in terminal color schemes.
 pub fn builtin_color_schemes() -> Vec<ColorScheme> {
     vec![
+        ColorScheme {
+            id: "pitch-black".to_string(),
+            name: "Pitch Black".to_string(),
+            is_custom: false,
+            palette: TerminalPalette::pitch_black(),
+        },
         ColorScheme {
             id: "fjord-dark".to_string(),
             name: "Fjord Dark".to_string(),
@@ -610,19 +650,31 @@ pub fn rgb_to_hsla(color: RgbColor) -> Hsla {
     rgb(color.to_hex()).into()
 }
 
-/// Curated candidate monospace font families ordered by visual crispness.
+/// Curated candidate monospace font families ordered by crispness and popularity.
 const PREFERRED_MONO_FONTS: &[&str] = &[
+    "Monaco",
+    "SF Mono",
+    "Menlo",
     "JetBrains Mono",
     "JetBrainsMono Nerd Font",
     "Fira Code",
     "Cascadia Mono",
     "Cascadia Code",
-    "SF Mono",
-    "Menlo",
-    "Consolas",
-    "Monaco",
+    "IBM Plex Mono",
+    "MesloLGS NF",
+    "Meslo LG M",
+    "Hack",
+    "Source Code Pro",
+    "Iosevka",
+    "Geist Mono",
+    "CommitMono",
+    "Ubuntu Mono",
+    "Inconsolata",
+    "Roboto Mono",
     "DejaVu Sans Mono",
+    "Consolas",
     "Courier New",
+    "Andale Mono",
 ];
 
 /// Return all installed preferred monospace font families on this system.
@@ -637,6 +689,11 @@ pub fn available_mono_fonts(window: &Window) -> Vec<String> {
         found.push(default_fallback_mono().to_string());
     }
     found
+}
+
+/// Return all installed font names reported by the OS text system.
+pub fn all_installed_fonts(window: &Window) -> Vec<String> {
+    window.text_system().all_font_names()
 }
 
 /// Select the best available monospace font family installed on this machine,
@@ -662,7 +719,7 @@ pub fn resolve_mono_font_family(window: &Window, preferred: Option<&str>) -> Str
 fn default_fallback_mono() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        "Menlo"
+        "Monaco"
     }
     #[cfg(target_os = "windows")]
     {
@@ -725,6 +782,11 @@ mod tests {
             assert_eq!(t.ui_theme_id, ui.id);
             assert_eq!(t.color_scheme_id, "tokyo-night");
         }
+
+        let pitch = Theme::compose("obsidian", "pitch-black", &schemes);
+        assert_eq!(pitch.terminal_palette.background, RgbColor::from_hex(0x000000));
+        assert_eq!(pitch.terminal_palette.cursor, RgbColor::from_hex(0xfc971f));
+        assert_eq!(pitch.terminal_palette.ansi[2], RgbColor::from_hex(0x98e024));
     }
 
     #[test]

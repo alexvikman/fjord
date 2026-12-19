@@ -58,12 +58,43 @@ pub struct TerminalPalette {
 
 impl Default for TerminalPalette {
     fn default() -> Self {
-        Self::fjord_dark()
+        Self::pitch_black()
     }
 }
 
 impl TerminalPalette {
-    /// Default Fjord dark palette: deep slate canvas with balanced Nordic accents.
+    /// Default pitch-black high-contrast palette: pure `#000000` canvas with crisp vibrant ANSI accents.
+    pub fn pitch_black() -> Self {
+        Self {
+            background: RgbColor::from_hex(0x000000),
+            foreground: RgbColor::from_hex(0xd9d9d9),
+            cursor: RgbColor::from_hex(0xfc971f),
+            cursor_text: RgbColor::from_hex(0x000000),
+            selection_bg: RgbColor::from_hex(0x343434),
+            ansi: [
+                // Normal 0..7
+                RgbColor::from_hex(0x1a1a1a),
+                RgbColor::from_hex(0xf4005f),
+                RgbColor::from_hex(0x98e024),
+                RgbColor::from_hex(0xfd971f),
+                RgbColor::from_hex(0x9d65ff),
+                RgbColor::from_hex(0xf4005f),
+                RgbColor::from_hex(0x58d1eb),
+                RgbColor::from_hex(0xc4c5b5),
+                // Bright 8..15
+                RgbColor::from_hex(0x625e4c),
+                RgbColor::from_hex(0xf4005f),
+                RgbColor::from_hex(0x98e024),
+                RgbColor::from_hex(0xe0d561),
+                RgbColor::from_hex(0x9d65ff),
+                RgbColor::from_hex(0xf4005f),
+                RgbColor::from_hex(0x58d1eb),
+                RgbColor::from_hex(0xf6f6ef),
+            ],
+        }
+    }
+
+    /// Deep slate dark palette with balanced Nordic accents.
     pub fn fjord_dark() -> Self {
         Self {
             background: RgbColor::from_hex(0x161922),

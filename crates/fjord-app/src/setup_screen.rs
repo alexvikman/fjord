@@ -339,7 +339,11 @@ impl SetupScreen {
                 let selected = self.config.ui_theme == ui.id;
                 let t = theme.clone();
                 let current_scheme = self.config.color_scheme.clone();
-                let auto_scheme = if ui.id == "paper" && current_scheme == "fjord-dark" {
+                let auto_scheme = if ui.id == "obsidian" {
+                    "pitch-black".to_string()
+                } else if ui.id == "paper"
+                    && (current_scheme == "fjord-dark" || current_scheme == "pitch-black")
+                {
                     "paper-light".to_string()
                 } else if ui.id != "paper" && current_scheme == "paper-light" {
                     "fjord-dark".to_string()
@@ -411,6 +415,16 @@ impl SetupScreen {
                                 ),
                         ),
                 );
+            }
+            let mut pad = 0usize;
+            while cells.len() < 3 {
+                cells.push(
+                    div()
+                        .id(("setup-ui-pad", row_idx * 3 + pad))
+                        .flex_1()
+                        .min_w_0(),
+                );
+                pad += 1;
             }
             rows.push(
                 div()
@@ -506,6 +520,16 @@ impl SetupScreen {
                                 .child(scheme.name.clone()),
                         ),
                 );
+            }
+            let mut pad = 0usize;
+            while cells.len() < 3 {
+                cells.push(
+                    div()
+                        .id(("setup-scheme-pad", row_idx * 3 + pad))
+                        .flex_1()
+                        .min_w_0(),
+                );
+                pad += 1;
             }
             rows.push(
                 div()

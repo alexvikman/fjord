@@ -26,16 +26,16 @@ use crate::settings_modal::{SettingsEvent, SettingsModal};
 use crate::setup_screen::{SetupEvent, SetupScreen};
 use crate::sftp_modal::{SftpModal, SftpModalEvent};
 use crate::sidebar::{SidebarEvent, VaultSidebar};
-use crate::terminal_view::{SessionKind, TerminalView, TerminalViewEvent};
+use crate::terminal_view::{SessionKind, TerminalFontConfig, TerminalView, TerminalViewEvent};
 use crate::theme::{
-    ColorScheme, Theme, available_mono_fonts, load_all_color_schemes, resolve_mono_font_family,
-    resolve_ui_font_family,
+    ColorScheme, Theme, all_installed_fonts, available_mono_fonts, load_all_color_schemes,
+    resolve_mono_font_family, resolve_ui_font_family,
 };
 use crate::tools_modal::{ToolsModal, ToolsModalEvent};
 
-const DEFAULT_FONT_SIZE: f32 = 13.5;
-const MIN_FONT_SIZE: f32 = 9.0;
-const MAX_FONT_SIZE: f32 = 28.0;
+const DEFAULT_FONT_SIZE: f32 = 13.0;
+const MIN_FONT_SIZE: f32 = 8.0;
+const MAX_FONT_SIZE: f32 = 32.0;
 
 struct Tab {
     id: Uuid,
@@ -195,6 +195,16 @@ impl Workspace {
         cx.notify();
     }
 
+    fn current_font_config(&self) -> TerminalFontConfig {
+        TerminalFontConfig {
+            family: self.mono_font_family.clone(),
+            size: self.font_size,
+            line_height: self.config.line_height.clamp(1.0, 1.8),
+            weight: self.config.font_weight.clone(),
+            ligatures: self.config.font_ligatures,
+        }
+    }
+
     fn apply_config_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.theme = Theme::compose(
             &self.config.ui_theme,
@@ -206,7 +216,7 @@ impl Workspace {
             resolve_mono_font_family(window, self.config.font_family.as_deref()).into();
 
         let new_theme = self.theme.clone();
-        let new_font = self.mono_font_family.clone();
+        let new_font_cfg = self.current_font_config();
         let new_size = self.font_size;
         let cursor_style = self.config.cursor_style.clone();
 
@@ -215,6 +225,9 @@ impl Workspace {
             sb.save_vault_settings(
                 VaultSettings {
                     font_size: new_size,
+                    line_height: self.config.line_height.clamp(1.0, 1.8),
+                    font_weight: self.config.font_weight.clone(),
+                    font_ligatures: self.config.font_ligatures,
                     default_username: self.config.default_ssh_user.clone(),
                     ui_theme: self.config.ui_theme.clone(),
                     color_scheme: self.config.color_scheme.clone(),
@@ -228,8 +241,7 @@ impl Workspace {
         for tab in &self.tabs {
             tab.view.update(cx, |view, cx| {
                 view.set_theme(new_theme.clone(), cx);
-                view.set_font_family(&new_font, cx);
-                view.set_font_size(new_size, cx);
+                view.set_font_config(new_font_cfg.clone(), cx);
                 view.set_cursor_style(&cursor_style, cx);
             });
         }
@@ -263,12 +275,11 @@ impl Workspace {
     }
 
     fn add_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let font_family = self.mono_font_family.clone();
-        let font_size = self.font_size;
+        let font_config = self.current_font_config();
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
 
-        match TerminalView::spawn_local_entity(font_family, font_size, theme, &cursor_style, cx) {
+        match TerminalView::spawn_local_entity(font_config, theme, &cursor_style, cx) {
             Ok(created) => self.register_tab(created, window, cx),
             Err(err) => {
                 error!("failed to spawn local PTY terminal: {err}");
@@ -280,19 +291,11 @@ impl Workspace {
         if self.config.host_key_policy == "strict" {
             config.host_key_policy = HostKeyPolicy::Strict;
         }
-        let font_family = self.mono_font_family.clone();
-        let font_size = self.font_size;
+        let font_config = self.current_font_config();
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
 
-        match TerminalView::spawn_ssh_entity(
-            config,
-            font_family,
-            font_size,
-            theme,
-            &cursor_style,
-            cx,
-        ) {
+        match TerminalView::spawn_ssh_entity(config, font_config, theme, &cursor_style, cx) {
             Ok(created) => self.register_tab(created, window, cx),
             Err(err) => {
                 error!("failed to spawn SSH terminal: {err}");
@@ -407,6 +410,7 @@ impl Workspace {
         let config = self.config.clone();
         let schemes = self.schemes.clone();
         let mono_fonts = available_mono_fonts(window);
+        let all_fonts = all_installed_fonts(window);
         let vault_unlocked = self.sidebar.read(cx).is_unlocked();
         let ui_font = self.ui_font_family.clone();
 
@@ -415,6 +419,7 @@ impl Workspace {
                 config,
                 schemes,
                 mono_fonts,
+                all_fonts,
                 vault_unlocked,
                 ui_font,
                 window,
