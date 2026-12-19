@@ -1472,6 +1472,132 @@ impl SettingsModal {
                             .child(if confirm_quit { "On" } else { "Off" }),
                     )
             })
+            // Confirm before pasting multiline text / control chars
+            .child({
+                let confirm_paste = self.draft.confirm_multiline_paste;
+                div()
+                    .id("settings-confirm-paste-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .cursor_pointer()
+                    .hover(|h| h.border_color(theme.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.confirm_multiline_paste =
+                                !this.draft.confirm_multiline_paste;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Warn on multiline paste"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Show a preview before pasting newlines or control chars (pastejacking protection)"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if confirm_paste {
+                                theme.accent
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if confirm_paste {
+                                theme.accent_fg
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(if confirm_paste { "On" } else { "Off" }),
+                    )
+            })
+            // macOS Secure Keyboard Entry
+            .when(cfg!(target_os = "macos"), |el| {
+                let secure_kb = self.draft.secure_keyboard_entry;
+                el.child(
+                    div()
+                        .id("settings-secure-kb-toggle")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(theme.chrome_bg)
+                        .border_1()
+                        .border_color(theme.chrome_border)
+                        .cursor_pointer()
+                        .hover(|h| h.border_color(theme.accent))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.draft.secure_keyboard_entry =
+                                    !this.draft.secure_keyboard_entry;
+                                this.mark_dirty(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_primary)
+                                        .child("Secure Keyboard Entry (macOS)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_muted)
+                                        .child("Block other non-root apps from observing keystrokes while Fjord is focused"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(if secure_kb {
+                                    theme.accent
+                                } else {
+                                    theme.tab_hover_bg
+                                })
+                                .text_size(px(11.0))
+                                .text_color(if secure_kb {
+                                    theme.accent_fg
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .child(if secure_kb { "On" } else { "Off" }),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -1624,6 +1750,74 @@ impl SettingsModal {
                             .text_color(theme.text_secondary)
                             .child("Remember unlock key in OS Keychain / Credential Manager"),
                     ),
+            )
+            // Auto-lock vault after inactivity
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Auto-Lock Vault After Inactivity"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .child("Automatically wipes the vault key from RAM and clears pooled SSH sessions when idle."),
+                    )
+                    .child({
+                        let current = self.draft.vault_auto_lock_mins;
+                        let presets: &[(u16, &str)] = &[
+                            (0, "Off"),
+                            (5, "5 min"),
+                            (15, "15 min"),
+                            (30, "30 min"),
+                            (60, "60 min"),
+                        ];
+                        let mut row = div().flex().flex_row().flex_wrap().gap(px(6.0));
+                        for &(mins, label) in presets {
+                            let active = current == mins;
+                            row = row.child(
+                                div()
+                                    .id(SharedString::from(format!("vault-autolock-{mins}")))
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(if active {
+                                        theme.tab_active_bg
+                                    } else {
+                                        theme.badge_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        theme.accent
+                                    } else {
+                                        theme.chrome_border
+                                    })
+                                    .text_size(px(11.5))
+                                    .text_color(if active {
+                                        theme.text_primary
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.draft.vault_auto_lock_mins = mins;
+                                            this.mark_dirty(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(label),
+                            );
+                        }
+                        row
+                    }),
             )
             .child(
                 div()
@@ -1808,7 +2002,7 @@ impl SettingsModal {
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child("Trust on First Use (TOFU)"),
+                                    .child("Prompt & Save (Interactive TOFU)"),
                             )
                             .child(
                                 div()

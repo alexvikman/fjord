@@ -139,6 +139,21 @@ impl VaultSidebar {
         self.store.is_unlocked()
     }
 
+    /// Lock the encrypted vault, zeroize in-memory key material, and clear pooled SSH sessions.
+    pub fn lock_vault(&mut self, cx: &mut Context<Self>) {
+        if !self.store.is_unlocked() {
+            return;
+        }
+        self._watcher = None;
+        self._watch_task = None;
+        self.store.lock(false);
+        fjord_ssh::ssh::clear_pooled_sessions();
+        self.mode = SidebarMode::Browse;
+        self.active_input = ActiveInput::Passphrase;
+        cx.emit(SidebarEvent::VaultChanged);
+        cx.notify();
+    }
+
     /// Focus the sidebar search box (or vault passphrase box if locked) when opened via `Cmd+B`.
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mode = SidebarMode::Browse;
@@ -1323,14 +1338,7 @@ impl VaultSidebar {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
-                                            this._watcher = None;
-                                            this._watch_task = None;
-                                            this.store.lock(false);
-                                            fjord_ssh::ssh::clear_pooled_sessions();
-                                            this.mode = SidebarMode::Browse;
-                                            this.active_input = ActiveInput::Passphrase;
-                                            cx.emit(SidebarEvent::VaultChanged);
-                                            cx.notify();
+                                            this.lock_vault(cx);
                                             cx.stop_propagation();
                                         }),
                                     )

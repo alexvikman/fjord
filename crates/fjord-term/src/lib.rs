@@ -43,6 +43,80 @@ pub struct UrlMatch {
     pub end_col: usize,
     /// Validated `http://` or `https://` URL string.
     pub url: String,
+    /// True when the link came from an explicit `OSC 8` escape sequence.
+    pub is_osc8: bool,
+    /// Visible cell text covered by the link (captured for `OSC 8` spoofing detection).
+    pub visible_text: Option<String>,
+}
+
+/// Inspect a `UrlMatch` for phishing/homograph risks before opening it in a browser.
+///
+/// Returns `Some(reason)` when:
+/// - The target host contains Punycode (`xn--`) or non-ASCII characters (IDN homograph risk), or
+/// - An `OSC 8` link displays a visible URL/domain that differs from the actual destination host.
+pub fn suspicious_url_reason(link: &UrlMatch) -> Option<String> {
+    let actual_host = extract_url_host(&link.url)?.to_ascii_lowercase();
+
+    if actual_host.contains("xn--") || !actual_host.is_ascii() {
+        return Some(format!(
+            "Target host `{actual_host}` uses Punycode or non-ASCII characters (potential lookalike domain)."
+        ));
+    }
+
+    if link.is_osc8
+        && let Some(ref visible) = link.visible_text
+    {
+        let trimmed = visible.trim();
+        if let Some(displayed_host) = extract_displayed_host(trimmed) {
+            let disp = displayed_host.to_ascii_lowercase();
+            if disp != actual_host
+                && !actual_host.ends_with(&format!(".{disp}"))
+                && !disp.ends_with(&format!(".{actual_host}"))
+            {
+                return Some(format!(
+                    "Link text appears to point to `{disp}`, but actually opens `{actual_host}`."
+                ));
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_url_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.starts_with('[') {
+        let end = host_port.find(']')?;
+        Some(&host_port[1..end])
+    } else {
+        let host = host_port.split(':').next()?;
+        (!host.is_empty()).then_some(host)
+    }
+}
+
+fn extract_displayed_host(visible: &str) -> Option<&str> {
+    if visible.starts_with("http://") || visible.starts_with("https://") {
+        return extract_url_host(visible);
+    }
+    // Also detect bare domain-like labels such as `github.com/org/repo`.
+    let candidate = visible.split(['/', '?', '#']).next()?.trim();
+    if candidate.contains('.')
+        && !candidate.contains(char::is_whitespace)
+        && candidate
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        let host = candidate.split(':').next()?;
+        let tld = host.rsplit('.').next()?;
+        if tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Some(host);
+        }
+    }
+    None
 }
 
 /// A single search match located inside the terminal's grid + scrollback history.
@@ -1423,11 +1497,20 @@ fn url_at_term_viewport<T>(term: &Term<T>, col: usize, row: usize) -> Option<Url
                     break;
                 }
             }
+            let mut visible = String::with_capacity(end_col.saturating_sub(start_col));
+            for c_idx in start_col..end_col {
+                let cell = &grid_row[Column(c_idx)];
+                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) && cell.c != '\0' {
+                    visible.push(cell.c);
+                }
+            }
             return Some(UrlMatch {
                 row,
                 start_col,
                 end_col,
                 url: uri.to_string(),
+                is_osc8: true,
+                visible_text: Some(visible),
             });
         }
         return None;
@@ -1466,6 +1549,8 @@ fn url_at_term_viewport<T>(term: &Term<T>, col: usize, row: usize) -> Option<Url
                 start_col,
                 end_col,
                 url: trimmed.to_string(),
+                is_osc8: false,
+                visible_text: None,
             });
         }
     }
@@ -2081,5 +2166,48 @@ mod tests {
                 snapshots_taken,
             );
         }
+    }
+
+    #[test]
+    fn flags_osc8_spoofed_domains_and_punycode_hosts() {
+        let benign = UrlMatch {
+            row: 0,
+            start_col: 0,
+            end_col: 10,
+            url: "https://github.com/alexvikman/fjord".to_string(),
+            is_osc8: true,
+            visible_text: Some("Open docs".to_string()),
+        };
+        assert!(suspicious_url_reason(&benign).is_none());
+
+        let matching_domain = UrlMatch {
+            row: 0,
+            start_col: 0,
+            end_col: 20,
+            url: "https://docs.github.com/en".to_string(),
+            is_osc8: true,
+            visible_text: Some("https://github.com/en".to_string()),
+        };
+        assert!(suspicious_url_reason(&matching_domain).is_none());
+
+        let spoofed = UrlMatch {
+            row: 0,
+            start_col: 0,
+            end_col: 24,
+            url: "https://evil.example/login".to_string(),
+            is_osc8: true,
+            visible_text: Some("https://github.com/login".to_string()),
+        };
+        assert!(suspicious_url_reason(&spoofed).is_some());
+
+        let punycode = UrlMatch {
+            row: 0,
+            start_col: 0,
+            end_col: 20,
+            url: "https://xn--pple-43d.com/auth".to_string(),
+            is_osc8: false,
+            visible_text: None,
+        };
+        assert!(suspicious_url_reason(&punycode).is_some());
     }
 }

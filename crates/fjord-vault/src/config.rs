@@ -42,6 +42,15 @@ pub struct LocalAppConfig {
     pub scrollback_lines: usize,
     #[serde(default = "default_true")]
     pub confirm_before_quit: bool,
+    /// Prompt before pasting multiline text or control characters into a terminal.
+    #[serde(default = "default_true")]
+    pub confirm_multiline_paste: bool,
+    /// Enable macOS Secure Keyboard Entry (`EnableSecureEventInput`) while Fjord is active.
+    #[serde(default)]
+    pub secure_keyboard_entry: bool,
+    /// Auto-lock the encrypted vault after this many minutes of inactivity (`0` disables auto-lock).
+    #[serde(default = "default_vault_auto_lock_mins")]
+    pub vault_auto_lock_mins: u16,
     #[serde(default = "default_cursor_style")]
     pub cursor_style: String,
     #[serde(default = "default_host_key_policy")]
@@ -96,6 +105,10 @@ fn default_ssh_keepalive_secs() -> u16 {
     30
 }
 
+fn default_vault_auto_lock_mins() -> u16 {
+    30
+}
+
 impl Default for LocalAppConfig {
     fn default() -> Self {
         Self {
@@ -111,6 +124,9 @@ impl Default for LocalAppConfig {
             font_ligatures: false,
             scrollback_lines: default_scrollback_lines(),
             confirm_before_quit: true,
+            confirm_multiline_paste: true,
+            secure_keyboard_entry: false,
+            vault_auto_lock_mins: default_vault_auto_lock_mins(),
             cursor_style: default_cursor_style(),
             host_key_policy: default_host_key_policy(),
             default_ssh_user: None,

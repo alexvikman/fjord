@@ -8,6 +8,7 @@ mod connection_manager;
 mod ipc;
 mod pane_tree;
 mod quick_connect;
+mod security;
 mod settings_modal;
 mod setup_screen;
 mod sftp_modal;
@@ -92,7 +93,10 @@ fn main() {
     app.run(move |cx: &mut App| {
         let startup_config = LocalAppConfig::load();
         actions::bind_keys_with_overrides(cx, &startup_config.keybindings);
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Quit, cx| {
+            security::set_secure_keyboard_entry(false);
+            cx.quit();
+        });
         cx.on_action(|_: &NewWindow, cx| {
             let (_tx, rx) = async_channel::bounded::<IpcCommand>(1);
             open_fjord_window(cx, None, rx, None);

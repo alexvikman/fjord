@@ -10,14 +10,16 @@ use fjord_term::{
     CellSide, KeyModifiers, MouseButton as TermMouseButton, MouseEventKind, ProgressState,
     RenderCell, RenderSnapshot, SearchMatch, TermCursorShape, TermSelectionType, Terminal,
     TerminalEvent, TerminalNotification, UnderlineKind, UnderlineSpan, UrlMatch, encode_key,
+    suspicious_url_reason,
 };
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges, Element,
     ElementId, Entity, EventEmitter, FocusHandle, Focusable, Font, FontFeatures, FontStyle,
     FontWeight, GlobalElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, RenderImage, ScrollDelta,
-    ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style, Task, TextAlign, TextRun,
-    Window, div, fill, point, prelude::*, px, quad, relative, rgb, rgba, size, transparent_black,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, PromptButton, PromptLevel,
+    RenderImage, ScrollDelta, ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style,
+    Task, TextAlign, TextRun, Window, div, fill, point, prelude::*, px, quad, relative, rgb, rgba,
+    size, transparent_black,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -26,6 +28,7 @@ use crate::actions::{
     ClearTerminal, Copy, NextPrompt, Paste, PrevPrompt, ScrollPageDown, ScrollPageUp,
     ScrollToBottom,
 };
+use crate::security::unsafe_paste_summary;
 use crate::theme::{Theme, rgb_to_hsla};
 
 /// Typography & crisp rendering configuration for a terminal view.
@@ -146,6 +149,7 @@ pub struct TerminalView {
     search_active_idx: usize,
     search_error: Option<String>,
     broadcast_enabled: bool,
+    confirm_multiline_paste: bool,
     progress: ProgressState,
     _event_task: Task<()>,
 }
@@ -378,6 +382,7 @@ impl TerminalView {
             search_active_idx: 0,
             search_error: None,
             broadcast_enabled: false,
+            confirm_multiline_paste: true,
             progress: ProgressState::None,
             _event_task: event_task,
         }
@@ -405,6 +410,10 @@ impl TerminalView {
 
     pub fn set_broadcast_enabled(&mut self, enabled: bool) {
         self.broadcast_enabled = enabled;
+    }
+
+    pub fn set_confirm_multiline_paste(&mut self, enabled: bool) {
+        self.confirm_multiline_paste = enabled;
     }
 
     pub fn write_broadcast_bytes(&self, bytes: &[u8]) {
@@ -956,8 +965,26 @@ impl TerminalView {
         let link_mod = (cfg!(target_os = "macos") && event.modifiers.platform)
             || (!cfg!(target_os = "macos") && event.modifiers.control);
         if link_mod && let Some(url_match) = self.terminal.url_at_viewport(col, row) {
-            cx.open_url(&url_match.url);
             self.hovered_url = None;
+            if let Some(reason) = suspicious_url_reason(&url_match) {
+                let target_url = url_match.url.clone();
+                let detail = format!("{reason}\n\nDestination:\n{target_url}");
+                let prompt = window.prompt(
+                    PromptLevel::Warning,
+                    "Open suspicious link?",
+                    Some(&detail),
+                    &[PromptButton::ok("Open Anyway"), PromptButton::cancel("Cancel")],
+                    cx,
+                );
+                cx.spawn_in(window, async move |_weak, cx| {
+                    if matches!(prompt.await, Ok(0)) {
+                        let _ = cx.update(|_window, cx| cx.open_url(&target_url));
+                    }
+                })
+                .detach();
+            } else {
+                cx.open_url(&url_match.url);
+            }
             cx.notify();
             cx.stop_propagation();
             return;
@@ -1173,14 +1200,39 @@ impl TerminalView {
         }
     }
 
-    fn paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.terminal.paste_text(&text);
-            if self.broadcast_enabled {
-                cx.emit(TerminalViewEvent::BroadcastPaste(text));
-            }
-            cx.notify();
+    fn perform_paste(&mut self, text: String, cx: &mut Context<Self>) {
+        self.terminal.paste_text(&text);
+        if self.broadcast_enabled {
+            cx.emit(TerminalViewEvent::BroadcastPaste(text));
         }
+        cx.notify();
+    }
+
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        if self.confirm_multiline_paste
+            && let Some((title, detail)) = unsafe_paste_summary(&text)
+        {
+            let prompt = window.prompt(
+                PromptLevel::Warning,
+                &title,
+                Some(&detail),
+                &[PromptButton::ok("Paste"), PromptButton::cancel("Cancel")],
+                cx,
+            );
+            cx.spawn_in(window, async move |weak, cx| {
+                if matches!(prompt.await, Ok(0)) {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.perform_paste(text, cx);
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+        self.perform_paste(text, cx);
     }
 
     fn clear_terminal(&mut self, _: &ClearTerminal, _window: &mut Window, cx: &mut Context<Self>) {

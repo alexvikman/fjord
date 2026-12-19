@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fjord_ssh::forward::PortForwardManager;
-use fjord_ssh::ssh::{HostKeyPolicy, SshAuth, SshConfig};
+use fjord_ssh::ssh::{
+    HostKeyPolicy, HostKeyPrompt, SshAuth, SshConfig, set_host_key_prompt_handler,
+};
 use fjord_ssh::ssh_config::{ImportedSshHost, load_default_ssh_config};
 use fjord_term::{ProgressState, TerminalNotification};
 use fjord_vault::{HostGroup, HostProfile, LocalAppConfig, VaultSettings, VaultStore};
@@ -32,6 +34,7 @@ use crate::connection_manager::{ConnectionManagerEvent, ConnectionManagerModal};
 use crate::ipc::{IpcCommand, IpcServerHandle, SplitDirection, resolve_existing_cwd};
 use crate::pane_tree::{PaneNode, SplitAxis};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
+use crate::security::set_secure_keyboard_entry;
 use crate::settings_modal::{SettingsEvent, SettingsModal};
 use crate::setup_screen::{SetupEvent, SetupScreen};
 use crate::sftp_modal::{SftpModal, SftpModalEvent};
@@ -151,9 +154,19 @@ pub struct Workspace {
     rename_focus_handle: FocusHandle,
     dragging_tab: Option<Uuid>,
     last_notification_at: Option<Instant>,
+    last_activity: Instant,
     _export_task: Option<Task<()>>,
     _ipc_server: Option<IpcServerHandle>,
     _ipc_task: Task<()>,
+    _host_key_task: Task<()>,
+    _auto_lock_task: Task<()>,
+    _activation_subscription: Subscription,
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        set_secure_keyboard_entry(false);
+    }
 }
 
 impl Workspace {
@@ -219,6 +232,79 @@ impl Workspace {
             }
         });
 
+        // Interactive SSH host-key verification prompt channel (replaces silent TOFU).
+        let (hk_tx, hk_rx) = async_channel::bounded::<HostKeyPrompt>(8);
+        set_host_key_prompt_handler(Some(Arc::new(move |prompt| {
+            if hk_tx.try_send(prompt).is_err() {
+                warn!("SSH host key prompt queue full; rejecting connection");
+            }
+        })));
+        let host_key_task = window.spawn(cx, async move |cx| {
+            while let Ok(prompt) = hk_rx.recv().await {
+                let target = if prompt.port == 22 {
+                    prompt.host.clone()
+                } else {
+                    format!("{}:{}", prompt.host, prompt.port)
+                };
+                let detail = format!(
+                    "The authenticity of host `{target}` cannot be established.\n\n\
+                     Key type: {}\n\
+                     Fingerprint: {}\n\n\
+                     Trust this host key and add it to ~/.ssh/known_hosts?",
+                    prompt.algorithm, prompt.fingerprint
+                );
+                let answer_rx = cx
+                    .update(|window, cx| {
+                        cx.activate(true);
+                        window.activate_window();
+                        window.prompt(
+                            PromptLevel::Warning,
+                            "Trust new SSH host key?",
+                            Some(&detail),
+                            &[
+                                PromptButton::ok("Trust & Save"),
+                                PromptButton::cancel("Reject"),
+                            ],
+                            cx,
+                        )
+                    })
+                    .ok();
+                let accepted = match answer_rx {
+                    Some(rx) => matches!(rx.await, Ok(0)),
+                    None => false,
+                };
+                prompt.respond(accepted);
+            }
+        });
+
+        // Idle auto-lock background check every 30s.
+        let weak_lock = cx.entity().downgrade();
+        let auto_lock_task = cx.spawn(async move |_weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+                let keep = cx
+                    .update(|cx| {
+                        let Some(entity) = weak_lock.upgrade() else {
+                            return false;
+                        };
+                        entity.update(cx, |this, cx| {
+                            this.check_vault_auto_lock(cx);
+                        });
+                        true
+                    });
+                if !keep {
+                    break;
+                }
+            }
+        });
+
+        let activation_subscription =
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.sync_secure_keyboard_entry(window, cx);
+            });
+
         let mut workspace = Self {
             config,
             schemes,
@@ -242,9 +328,13 @@ impl Workspace {
             rename_focus_handle: cx.focus_handle(),
             dragging_tab: None,
             last_notification_at: None,
+            last_activity: Instant::now(),
             _export_task: None,
             _ipc_server: ipc_server,
             _ipc_task: ipc_task,
+            _host_key_task: host_key_task,
+            _auto_lock_task: auto_lock_task,
+            _activation_subscription: activation_subscription,
         };
 
         let weak_self = cx.entity().downgrade();
@@ -256,6 +346,7 @@ impl Workspace {
         });
 
         sync_native_window_appearance(window, workspace.theme.is_dark());
+        workspace.sync_secure_keyboard_entry(window, cx);
 
         if needs_setup {
             workspace.show_setup_screen(window, cx);
@@ -371,10 +462,42 @@ impl Workspace {
                     view.set_font_config(new_font_cfg.clone(), cx);
                     view.set_scrollback_lines(scrollback_lines);
                     view.set_cursor_style(&cursor_style, cx);
+                    view.set_confirm_multiline_paste(self.config.confirm_multiline_paste);
                 });
             });
         }
+        self.sync_secure_keyboard_entry(window, cx);
         cx.notify();
+    }
+
+    fn sync_secure_keyboard_entry(&self, window: &Window, cx: &App) {
+        if !window.is_window_active() {
+            set_secure_keyboard_entry(false);
+            return;
+        }
+        let sensitive_overlay = self.setup_screen.is_some()
+            || matches!(
+                self.overlay,
+                Some(ActiveOverlay::QuickConnect { .. })
+            )
+            || (matches!(self.overlay, Some(ActiveOverlay::ConnectionManager { .. }))
+                && !self.sidebar.read(cx).is_unlocked());
+        set_secure_keyboard_entry(self.config.secure_keyboard_entry || sensitive_overlay);
+    }
+
+    fn check_vault_auto_lock(&mut self, cx: &mut Context<Self>) {
+        let mins = self.config.vault_auto_lock_mins;
+        if mins == 0 || !self.sidebar.read(cx).is_unlocked() {
+            return;
+        }
+        if self.last_activity.elapsed() >= Duration::from_secs(u64::from(mins) * 60) {
+            info!(
+                idle_mins = mins,
+                "Auto-locking encrypted vault after inactivity timeout"
+            );
+            self.sidebar.update(cx, |sb, cx| sb.lock_vault(cx));
+            cx.notify();
+        }
     }
 
     fn active_pane_view(&self) -> Option<Entity<TerminalView>> {
@@ -567,6 +690,8 @@ impl Workspace {
     ) {
         let tab_id = Uuid::new_v4();
         let pane_id = created.read(cx).id();
+        let confirm_paste = self.config.confirm_multiline_paste;
+        created.update(cx, |v, _| v.set_confirm_multiline_paste(confirm_paste));
         let subscription = self.subscribe_pane(tab_id, pane_id, &created, window, cx);
 
         self.tabs.push(Tab {
@@ -683,6 +808,8 @@ impl Workspace {
             return;
         };
         let new_pane_id = created.read(cx).id();
+        let confirm_paste = self.config.confirm_multiline_paste;
+        created.update(cx, |v, _| v.set_confirm_multiline_paste(confirm_paste));
         let subscription = self.subscribe_pane(tab_id, new_pane_id, &created, window, cx);
 
         if let Some(tab) = self.tabs.get_mut(self.active_tab)
@@ -2965,6 +3092,7 @@ impl Render for Workspace {
         let pane_avail_h =
             (f32::from(viewport.height) - self.theme.titlebar_height - border_inset).max(120.0);
 
+        self.sync_secure_keyboard_entry(window, cx);
         let active_pane_tree = self.tabs.get(self.active_tab).and_then(|tab| {
             tab.root.as_ref().map(|root| {
                 if let Some(zoomed_id) = tab.zoomed_pane
@@ -3006,7 +3134,19 @@ impl Render for Workspace {
             .when(draw_manual_border, |el| {
                 el.border_1().border_color(window_border).overflow_hidden()
             })
-            .on_mouse_move(cx.listener(Self::on_split_mouse_move))
+            .on_mouse_move(cx.listener(|this, event, window, cx| {
+                this.last_activity = Instant::now();
+                this.on_split_mouse_move(event, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.last_activity = Instant::now();
+                }),
+            )
+            .on_key_down(cx.listener(|this, _, _, _| {
+                this.last_activity = Instant::now();
+            }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_split_mouse_up))
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_open_connection_manager))

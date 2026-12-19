@@ -7,10 +7,13 @@
 //!   (`\\.\pipe\openssh-ssh-agent`). Triggers Windows Hello natively with no external tools.
 
 use std::fmt;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
 use russh::keys::agent::client::{AgentClient, AgentStream};
-use tracing::{debug, warn};
+use tracing::debug;
+#[cfg(unix)]
+use tracing::warn;
 
 /// Dynamic boxed SSH agent client unifying Unix sockets and Windows Named Pipes.
 pub type BoxedAgentClient = AgentClient<Box<dyn AgentStream + Send + Unpin + 'static>>;
@@ -148,28 +151,28 @@ pub fn discover_agent_endpoints() -> Vec<AgentEndpoint> {
 
 /// Inspect the local environment for an active SSH agent without prompting for biometrics.
 pub fn detect_agent_status() -> AgentStatus {
-    let endpoints = discover_agent_endpoints();
-
     #[cfg(target_os = "windows")]
     {
         // On Windows, check whether the named pipe exists right now.
         let pipe_exists = std::fs::metadata(WINDOWS_OPENSSH_AGENT_PIPE).is_ok();
         if pipe_exists {
-            return AgentStatus {
+            AgentStatus {
                 available: true,
                 label: "1Password / Windows SSH Agent ready".to_string(),
                 detail: Some(WINDOWS_OPENSSH_AGENT_PIPE.to_string()),
-            };
+            }
+        } else {
+            AgentStatus {
+                available: false,
+                label: "No SSH agent pipe detected".to_string(),
+                detail: Some("Enable SSH Agent in 1Password or start OpenSSH Agent".to_string()),
+            }
         }
-        return AgentStatus {
-            available: false,
-            label: "No SSH agent pipe detected".to_string(),
-            detail: Some("Enable SSH Agent in 1Password or start OpenSSH Agent".to_string()),
-        };
     }
 
     #[cfg(not(target_os = "windows"))]
     {
+        let endpoints = discover_agent_endpoints();
         if let Some(primary) = endpoints.first() {
             let label = match primary.kind {
                 AgentKind::OnePassword => "1Password SSH Agent ready".to_string(),

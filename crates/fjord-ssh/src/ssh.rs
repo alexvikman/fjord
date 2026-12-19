@@ -15,7 +15,7 @@ use russh::keys::known_hosts;
 use russh::{Channel, ChannelMsg, Disconnect};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
@@ -37,6 +37,8 @@ pub(crate) fn runtime() -> &'static Runtime {
 }
 
 const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const SSH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(90);
+const HOST_KEY_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(150);
 const MAX_HAPPY_EYEBALLS_ADDRS: usize = 8;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
@@ -65,6 +67,72 @@ type KeyHintMap = HashMap<KeyHintKey, String>;
 static SSH_POOL: OnceLock<Mutex<HashMap<PoolKey, PooledEntry>>> = OnceLock::new();
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 static LAST_KEY_CACHE: OnceLock<Mutex<KeyHintMap>> = OnceLock::new();
+
+/// Interactive host-key verification prompt dispatched to the UI when connecting to an
+/// unseen SSH server under `HostKeyPolicy::TrustOnFirstUse`.
+pub struct HostKeyPrompt {
+    pub host: String,
+    pub port: u16,
+    pub algorithm: String,
+    pub fingerprint: String,
+    responder: Option<oneshot::Sender<bool>>,
+}
+
+impl HostKeyPrompt {
+    /// Respond `true` to trust and save this host key, or `false` to abort the connection.
+    pub fn respond(mut self, trust: bool) {
+        if let Some(tx) = self.responder.take() {
+            let _ = tx.send(trust);
+        }
+    }
+}
+
+impl Drop for HostKeyPrompt {
+    fn drop(&mut self) {
+        if let Some(tx) = self.responder.take() {
+            let _ = tx.send(false);
+        }
+    }
+}
+
+type HostKeyPromptHandler = Arc<dyn Fn(HostKeyPrompt) + Send + Sync>;
+
+static HOST_KEY_PROMPT_HANDLER: OnceLock<Mutex<Option<HostKeyPromptHandler>>> = OnceLock::new();
+
+/// Register a UI callback to interactively confirm unseen SSH host keys before trusting them.
+pub fn set_host_key_prompt_handler(handler: Option<HostKeyPromptHandler>) {
+    *HOST_KEY_PROMPT_HANDLER
+        .get_or_init(|| Mutex::new(None))
+        .lock() = handler;
+}
+
+async fn confirm_new_host_key(
+    host: &str,
+    port: u16,
+    algorithm: &str,
+    fingerprint: &str,
+) -> Result<bool, &'static str> {
+    let handler = HOST_KEY_PROMPT_HANDLER
+        .get()
+        .and_then(|slot| slot.lock().clone());
+    let Some(handler) = handler else {
+        // Headless/CLI tests without a UI handler fall back to automatic TOFU.
+        return Ok(true);
+    };
+    let (tx, rx) = oneshot::channel();
+    handler(HostKeyPrompt {
+        host: host.to_string(),
+        port,
+        algorithm: algorithm.to_string(),
+        fingerprint: fingerprint.to_string(),
+        responder: Some(tx),
+    });
+    match tokio::time::timeout(HOST_KEY_PROMPT_TIMEOUT, rx).await {
+        Ok(Ok(accepted)) => Ok(accepted),
+        Ok(Err(_)) => Ok(false),
+        Err(_) => Err("Host key verification prompt timed out after 60 seconds."),
+    }
+}
 
 fn ssh_pool() -> &'static Mutex<HashMap<PoolKey, PooledEntry>> {
     SSH_POOL.get_or_init(|| Mutex::new(HashMap::new()))
@@ -568,6 +636,52 @@ impl From<russh::Error> for SshClientError {
     }
 }
 
+impl FjordClientHandler {
+    async fn confirm_and_learn_host_key(
+        &self,
+        pubkey: &russh::keys::PublicKey,
+        safe_host: &str,
+        alg: &str,
+        fingerprint: &str,
+    ) -> Result<bool, SshClientError> {
+        match confirm_new_host_key(safe_host, self.port, alg, fingerprint).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = self.status_tx.send(format!(
+                    "\x1b[31mHost key rejected by user for {safe_host} ({alg} {fingerprint}).\x1b[0m\r\n"
+                ));
+                return Ok(false);
+            }
+            Err(timeout_msg) => {
+                let _ = self.status_tx.send(format!("\x1b[31m{timeout_msg}\x1b[0m\r\n"));
+                return Ok(false);
+            }
+        }
+
+        let learn_host = self.host.clone();
+        let learn_port = self.port;
+        let learn_key = pubkey.clone();
+        let learn_res = tokio::task::spawn_blocking(move || {
+            known_hosts::learn_known_hosts(&learn_host, learn_port, &learn_key)
+        })
+        .await;
+        match learn_res {
+            Ok(Ok(())) => {
+                let _ = self.status_tx.send(format!(
+                    "\x1b[2mTrusted new host key ({alg} {fingerprint}) and added to ~/.ssh/known_hosts.\x1b[0m\r\n"
+                ));
+            }
+            Ok(Err(err)) => {
+                warn!("failed to save host key to known_hosts: {err}");
+            }
+            Err(err) => {
+                warn!("known_hosts save task failed: {err}");
+            }
+        }
+        Ok(true)
+    }
+}
+
 impl Handler for FjordClientHandler {
     type Error = SshClientError;
 
@@ -602,27 +716,8 @@ impl Handler for FjordClientHandler {
             }
             Ok(false) => match self.policy {
                 HostKeyPolicy::TrustOnFirstUse => {
-                    let learn_host = self.host.clone();
-                    let learn_port = self.port;
-                    let learn_key = pubkey.clone();
-                    let learn_res = tokio::task::spawn_blocking(move || {
-                        known_hosts::learn_known_hosts(&learn_host, learn_port, &learn_key)
-                    })
-                    .await;
-                    match learn_res {
-                        Ok(Ok(())) => {
-                            let _ = self.status_tx.send(format!(
-                                "\x1b[2mTrusted new host key ({alg} {fingerprint}) and added to ~/.ssh/known_hosts.\x1b[0m\r\n"
-                            ));
-                        }
-                        Ok(Err(err)) => {
-                            warn!("failed to save host key to known_hosts: {err}");
-                        }
-                        Err(err) => {
-                            warn!("known_hosts save task failed: {err}");
-                        }
-                    }
-                    Ok(true)
+                    self.confirm_and_learn_host_key(&pubkey, &safe_host, &alg, &fingerprint)
+                        .await
                 }
                 HostKeyPolicy::Strict => {
                     let _ = self.status_tx.send(format!(
@@ -644,27 +739,8 @@ impl Handler for FjordClientHandler {
                 if io_err.kind() == std::io::ErrorKind::NotFound
                     && self.policy == HostKeyPolicy::TrustOnFirstUse =>
             {
-                let learn_host = self.host.clone();
-                let learn_port = self.port;
-                let learn_key = pubkey.clone();
-                let learn_res = tokio::task::spawn_blocking(move || {
-                    known_hosts::learn_known_hosts(&learn_host, learn_port, &learn_key)
-                })
-                .await;
-                match learn_res {
-                    Ok(Ok(())) => {
-                        let _ = self.status_tx.send(format!(
-                            "\x1b[2mTrusted new host key ({alg} {fingerprint}) and added to ~/.ssh/known_hosts.\x1b[0m\r\n"
-                        ));
-                    }
-                    Ok(Err(err)) => {
-                        warn!("failed to create known_hosts entry: {err}");
-                    }
-                    Err(err) => {
-                        warn!("known_hosts create task failed: {err}");
-                    }
-                }
-                Ok(true)
+                self.confirm_and_learn_host_key(&pubkey, &safe_host, &alg, &fingerprint)
+                    .await
             }
             Err(err) => {
                 // Fail closed on unexpected known_hosts parse/permission errors.
@@ -824,7 +900,7 @@ where
         let (status_tx, mut status_rx) = mpsc::unbounded_channel::<String>();
         let client_cfg = build_client_config(hop.keepalive_interval_secs);
 
-        let connect_result = match current_session.take() {
+        let connect_result: Result<Handle<FjordClientHandler>, String> = match current_session.take() {
             None => {
                 let handler = FjordClientHandler {
                     host: hop.host.clone(),
@@ -833,13 +909,27 @@ where
                     status_tx,
                     _jump_session: None,
                 };
-                tokio::time::timeout(SSH_CONNECT_TIMEOUT, async {
-                    let tcp = connect_tcp_happy_eyeballs(&hop.host, hop.port).await?;
+                let tcp = match tokio::time::timeout(
+                    SSH_CONNECT_TIMEOUT,
+                    connect_tcp_happy_eyeballs(&hop.host, hop.port),
+                )
+                .await
+                {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(err)) => return Err(format!("Connection failed: {err}")),
+                    Err(_) => return Err("Connection timed out after 15 seconds.".to_string()),
+                };
+                match tokio::time::timeout(SSH_HANDSHAKE_TIMEOUT, async {
                     client::connect_stream(client_cfg, tcp, handler)
                         .await
                         .map_err(|err| err.to_string())
                 })
                 .await
+                {
+                    Ok(Ok(handle)) => Ok(handle),
+                    Ok(Err(err)) => Err(format!("Connection failed: {err}")),
+                    Err(_) => Err("SSH handshake timed out.".to_string()),
+                }
             }
             Some(prev_session) => {
                 let direct_ch = tokio::time::timeout(
@@ -862,12 +952,17 @@ where
                             _jump_session: Some(Box::new(prev_session)),
                         };
                         let stream = channel.into_stream();
-                        tokio::time::timeout(SSH_CONNECT_TIMEOUT, async {
+                        match tokio::time::timeout(SSH_HANDSHAKE_TIMEOUT, async {
                             client::connect_stream(client_cfg, stream, handler)
                                 .await
                                 .map_err(|err| err.to_string())
                         })
                         .await
+                        {
+                            Ok(Ok(handle)) => Ok(handle),
+                            Ok(Err(err)) => Err(format!("Connection failed: {err}")),
+                            Err(_) => Err("SSH handshake timed out.".to_string()),
+                        }
                     }
                     Ok(Err(err)) => {
                         let _ = prev_session
@@ -895,11 +990,7 @@ where
             emit_line(on_output, &msg);
         }
 
-        let mut session = match connect_result {
-            Ok(Ok(handle)) => handle,
-            Ok(Err(err)) => return Err(format!("Connection failed: {err}")),
-            Err(_) => return Err("Connection timed out after 15 seconds.".to_string()),
-        };
+        let mut session = connect_result?;
 
         let used_agent = match authenticate(&mut session, hop, on_output).await {
             Ok(used_agent) => used_agent,

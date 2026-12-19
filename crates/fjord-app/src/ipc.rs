@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
+#[cfg(unix)]
+use tracing::warn;
 
 const MAX_IPC_MESSAGE_BYTES: usize = 16 * 1024;
 const MAX_TARGET_LEN: usize = 256;

@@ -4,25 +4,37 @@ set -euo pipefail
 # Build a native macOS Fjord.app bundle with icon, Info.plist, and fjord:// URL scheme.
 #
 # Usage:
-#   ./scripts/bundle-macos.sh            # Release build -> dist/Fjord.app
-#   ./scripts/bundle-macos.sh --debug    # Debug build   -> dist/Fjord.app
-#   ./scripts/bundle-macos.sh --install  # Release build + install to /Applications/Fjord.app + ~/.local/bin/fjord
+#   ./scripts/bundle-macos.sh                            # Release build -> dist/Fjord.app
+#   ./scripts/bundle-macos.sh --debug                    # Debug build   -> dist/Fjord.app
+#   ./scripts/bundle-macos.sh --install                  # Release build + install to /Applications/Fjord.app
+#   ./scripts/bundle-macos.sh --sign "Developer ID ..."  # Sign with macOS Hardened Runtime
+#   ./scripts/bundle-macos.sh --sign "..." --notarize    # Sign + Apple notarytool + staple
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="release"
 INSTALL=0
+SIGN_IDENTITY=""
+NOTARIZE=0
 
-for arg in "$@"; do
-    case "$arg" in
-        --debug) PROFILE="debug" ;;
-        --release) PROFILE="release" ;;
-        --install) INSTALL=1 ;;
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --debug) PROFILE="debug"; shift ;;
+        --release) PROFILE="release"; shift ;;
+        --install) INSTALL=1; shift ;;
+        --sign)
+            SIGN_IDENTITY="${2:-}"
+            if [[ -z "$SIGN_IDENTITY" ]]; then
+                echo "Missing signing identity after --sign" >&2
+                exit 2
+            fi
+            shift 2 ;;
+        --notarize) NOTARIZE=1; shift ;;
         -h|--help)
-            sed -n '3,9p' "$0"
+            sed -n '3,11p' "$0"
             exit 0
             ;;
         *)
-            echo "Unknown option: $arg" >&2
+            echo "Unknown option: $1" >&2
             exit 2
             ;;
     esac
@@ -215,6 +227,31 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 PLIST
 
 plutil -lint "$CONTENTS_DIR/Info.plist"
+
+if [[ -n "$SIGN_IDENTITY" ]]; then
+    ENTITLEMENTS="$ROOT_DIR/assets/entitlements.plist"
+    plutil -lint "$ENTITLEMENTS"
+    echo "==> Code-signing Fjord.app with Hardened Runtime ($SIGN_IDENTITY)..."
+    codesign --force --deep --options runtime --timestamp \
+        --entitlements "$ENTITLEMENTS" \
+        --sign "$SIGN_IDENTITY" \
+        "$APP_DIR"
+    codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+
+    if [[ "$NOTARIZE" -eq 1 ]]; then
+        echo "==> Submitting Fjord.app for Apple notarization..."
+        NOTARY_ZIP="$TMP_ICON_DIR/Fjord-notarize.zip"
+        ditto -c -k --keepParent "$APP_DIR" "$NOTARY_ZIP"
+        xcrun notarytool submit "$NOTARY_ZIP" \
+            --apple-id "${APPLE_ID:?Set APPLE_ID for notarization}" \
+            --team-id "${APPLE_TEAM_ID:?Set APPLE_TEAM_ID for notarization}" \
+            --password "${APPLE_APP_SPECIFIC_PASSWORD:?Set APPLE_APP_SPECIFIC_PASSWORD for notarization}" \
+            --wait
+        xcrun stapler staple "$APP_DIR"
+        spctl --assess --type exec --verbose=2 "$APP_DIR"
+    fi
+fi
+
 echo "==> Built macOS bundle: $APP_DIR"
 
 if [[ "$INSTALL" -eq 1 ]]; then
