@@ -20,7 +20,7 @@ pub enum SetupEvent {
     },
     /// User completed or skipped onboarding; transition into the main terminal workspace.
     Complete {
-        config: LocalAppConfig,
+        config: Box<LocalAppConfig>,
     },
 }
 
@@ -171,7 +171,7 @@ impl SetupScreen {
                 let _ = self.config.save();
                 self.error = None;
                 cx.emit(SetupEvent::Complete {
-                    config: self.config.clone(),
+                    config: Box::new(self.config.clone()),
                 });
             }
             Err(err) => {
@@ -187,7 +187,7 @@ impl SetupScreen {
         self.config.onboarding_completed = true;
         let _ = self.config.save();
         cx.emit(SetupEvent::Complete {
-            config: self.config.clone(),
+            config: Box::new(self.config.clone()),
         });
     }
 

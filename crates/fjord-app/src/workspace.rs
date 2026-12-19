@@ -388,11 +388,11 @@ impl Workspace {
                     this.apply_config_live(window, cx);
                 }
                 SetupEvent::Complete { config } => {
-                    this.config = config.clone();
+                    this.config = (**config).clone();
                     this.setup_screen = None;
                     this.apply_config_live(window, cx);
                     this.sidebar.update(cx, |sb, cx| {
-                        sb.reload_from_config(config.clone(), cx);
+                        sb.reload_from_config((**config).clone(), cx);
                     });
                     this.sidebar_open = false;
                     if this.tabs.is_empty() {
