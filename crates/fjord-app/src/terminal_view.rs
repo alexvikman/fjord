@@ -6,8 +6,9 @@ use fjord_ssh::pty::LocalPtyConfig;
 use fjord_ssh::ssh::{SshConfig, sanitize_terminal_text};
 use fjord_ssh::{SessionExit, SessionSize};
 use fjord_term::{
-    CellSide, KeyModifiers, RenderCell, RenderSnapshot, SearchMatch, TermCursorShape,
-    TermSelectionType, Terminal, TerminalEvent, UrlMatch, encode_key,
+    CellSide, KeyModifiers, MouseButton as TermMouseButton, MouseEventKind, RenderCell,
+    RenderSnapshot, SearchMatch, TermCursorShape, TermSelectionType, Terminal, TerminalEvent,
+    UrlMatch, encode_key,
 };
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges, Element,
@@ -119,6 +120,8 @@ pub struct TerminalView {
     view_origin: Point<Pixels>,
     context_menu: Option<Point<Pixels>>,
     is_selecting: bool,
+    mouse_reported_button: Option<TermMouseButton>,
+    last_mouse_cell: Option<(usize, usize)>,
     hovered_url: Option<UrlMatch>,
     scroll_pixel_remainder: f32,
     display_offset: usize,
@@ -327,6 +330,8 @@ impl TerminalView {
             view_origin: point(px(0.0), px(0.0)),
             context_menu: None,
             is_selecting: false,
+            mouse_reported_button: None,
+            last_mouse_cell: None,
             hovered_url: None,
             scroll_pixel_remainder: 0.0,
             display_offset: 0,
@@ -847,6 +852,15 @@ impl TerminalView {
         }
     }
 
+    fn gpui_modifiers_to_term(mods: gpui::Modifiers) -> KeyModifiers {
+        KeyModifiers {
+            shift: mods.shift,
+            control: mods.control,
+            alt: mods.alt,
+            platform: mods.platform,
+        }
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -873,6 +887,22 @@ impl TerminalView {
             return;
         }
 
+        if self.terminal.mouse_reporting_active() && !event.modifiers.shift {
+            let mods = Self::gpui_modifiers_to_term(event.modifiers);
+            if self.terminal.send_mouse(
+                TermMouseButton::Left,
+                MouseEventKind::Press,
+                col,
+                row,
+                mods,
+            ) {
+                self.mouse_reported_button = Some(TermMouseButton::Left);
+                self.last_mouse_cell = Some((col, row));
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         let selection_type = match event.click_count {
             2 => TermSelectionType::Semantic,
             3 => TermSelectionType::Lines,
@@ -884,6 +914,34 @@ impl TerminalView {
         cx.notify();
     }
 
+    fn on_middle_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        self.terminal.set_focused(true);
+        self.context_menu = None;
+        cx.emit(TerminalViewEvent::Focused);
+
+        if self.terminal.mouse_reporting_active() && !event.modifiers.shift {
+            let (col, row, _) = self.pixel_to_cell(event.position);
+            let mods = Self::gpui_modifiers_to_term(event.modifiers);
+            if self.terminal.send_mouse(
+                TermMouseButton::Middle,
+                MouseEventKind::Press,
+                col,
+                row,
+                mods,
+            ) {
+                self.mouse_reported_button = Some(TermMouseButton::Middle);
+                self.last_mouse_cell = Some((col, row));
+                cx.stop_propagation();
+            }
+        }
+    }
+
     fn on_right_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -893,6 +951,26 @@ impl TerminalView {
         self.focus_handle.focus(window, cx);
         self.terminal.set_focused(true);
         cx.emit(TerminalViewEvent::Focused);
+
+        // Forward right-click to mouse-aware TUIs unless Shift is held to open the context menu.
+        if self.terminal.mouse_reporting_active() && !event.modifiers.shift {
+            let (col, row, _) = self.pixel_to_cell(event.position);
+            let mods = Self::gpui_modifiers_to_term(event.modifiers);
+            if self.terminal.send_mouse(
+                TermMouseButton::Right,
+                MouseEventKind::Press,
+                col,
+                row,
+                mods,
+            ) {
+                self.context_menu = None;
+                self.mouse_reported_button = Some(TermMouseButton::Right);
+                self.last_mouse_cell = Some((col, row));
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         let local = point(
             (event.position.x - self.view_origin.x).max(px(4.0)),
             (event.position.y - self.view_origin.y).max(px(4.0)),
@@ -919,10 +997,33 @@ impl TerminalView {
             return;
         }
 
+        let (col, row, _) = self.pixel_to_cell(event.position);
+
+        if self.terminal.mouse_reporting_active()
+            && !event.modifiers.shift
+            && self.last_mouse_cell != Some((col, row))
+        {
+            let mods = Self::gpui_modifiers_to_term(event.modifiers);
+            let sent = if let Some(btn) = self.mouse_reported_button {
+                self.terminal
+                    .send_mouse(btn, MouseEventKind::Drag, col, row, mods)
+            } else {
+                self.terminal.send_mouse(
+                    TermMouseButton::None,
+                    MouseEventKind::Move,
+                    col,
+                    row,
+                    mods,
+                )
+            };
+            if sent {
+                self.last_mouse_cell = Some((col, row));
+            }
+        }
+
         let link_mod = (cfg!(target_os = "macos") && event.modifiers.platform)
             || (!cfg!(target_os = "macos") && event.modifiers.control);
         let next_hover = if link_mod {
-            let (col, row, _) = self.pixel_to_cell(event.position);
             self.terminal.url_at_viewport(col, row)
         } else {
             None
@@ -933,8 +1034,20 @@ impl TerminalView {
         }
     }
 
-    fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn on_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
         self.is_selecting = false;
+        if let Some(btn) = self.mouse_reported_button.take() {
+            let (col, row, _) = self.pixel_to_cell(event.position);
+            let mods = Self::gpui_modifiers_to_term(event.modifiers);
+            self.terminal
+                .send_mouse(btn, MouseEventKind::Release, col, row, mods);
+            self.last_mouse_cell = None;
+        }
     }
 
     fn on_scroll(
@@ -956,6 +1069,21 @@ impl TerminalView {
 
         if lines != 0 {
             self.hovered_url = None;
+            if self.terminal.mouse_reporting_active() && !event.modifiers.shift {
+                let (col, row, _) = self.pixel_to_cell(event.position);
+                let mods = Self::gpui_modifiers_to_term(event.modifiers);
+                let btn = if lines > 0 {
+                    TermMouseButton::WheelUp
+                } else {
+                    TermMouseButton::WheelDown
+                };
+                for _ in 0..lines.unsigned_abs().min(10) {
+                    self.terminal
+                        .send_mouse(btn, MouseEventKind::Press, col, row, mods);
+                }
+                cx.stop_propagation();
+                return;
+            }
             self.terminal.scroll_lines(lines);
             cx.notify();
         }
@@ -1028,6 +1156,8 @@ impl Render for TerminalView {
             .bg(theme.terminal_bg)
             .cursor(if hovered_url.is_some() {
                 CursorStyle::PointingHand
+            } else if self.terminal.mouse_reporting_active() {
+                CursorStyle::Arrow
             } else {
                 CursorStyle::IBeam
             })
@@ -1039,9 +1169,12 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::scroll_to_bottom))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(TerminalElement { view: entity })
             .when_some(context_menu, |this, pos| {

@@ -1,6 +1,118 @@
-//! Keyboard input encoding into ANSI/VT escape sequences.
+//! Keyboard and mouse input encoding into ANSI/VT, extended `CSI u`, and SGR/X10 mouse sequences.
 
 use alacritty_terminal::term::TermMode;
+
+/// Mouse button for terminal mouse reporting (`DEC 1000/1002/1003/1006`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+    None,
+}
+
+/// Kind of terminal mouse event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseEventKind {
+    Press,
+    Release,
+    Drag,
+    Move,
+}
+
+/// Returns `true` when the active terminal application has enabled mouse tracking.
+pub fn is_mouse_reporting_mode(mode: TermMode) -> bool {
+    mode.intersects(TermMode::MOUSE_MODE)
+}
+
+/// Encode a mouse event into SGR (`DEC 1006`) or legacy X10/normal terminal escape bytes.
+///
+/// `col` and `row` are 0-based viewport coordinates. Returns `None` if the current `mode`
+/// does not request this kind of mouse event.
+pub fn encode_mouse_event(
+    mode: TermMode,
+    button: MouseButton,
+    kind: MouseEventKind,
+    col: usize,
+    row: usize,
+    modifiers: KeyModifiers,
+) -> Option<Vec<u8>> {
+    if !mode.intersects(TermMode::MOUSE_MODE) {
+        return None;
+    }
+
+    match kind {
+        MouseEventKind::Press => {}
+        MouseEventKind::Release => {
+            if matches!(
+                button,
+                MouseButton::WheelUp | MouseButton::WheelDown | MouseButton::None
+            ) {
+                return None;
+            }
+        }
+        MouseEventKind::Drag => {
+            if !mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+                return None;
+            }
+        }
+        MouseEventKind::Move => {
+            if !mode.contains(TermMode::MOUSE_MOTION) {
+                return None;
+            }
+        }
+    }
+
+    let mut cb: u8 = match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+        MouseButton::None => 3,
+        MouseButton::WheelUp => 64,
+        MouseButton::WheelDown => 65,
+    };
+
+    if matches!(kind, MouseEventKind::Drag | MouseEventKind::Move) {
+        cb |= 32;
+    }
+    if modifiers.shift {
+        cb |= 4;
+    }
+    if modifiers.alt {
+        cb |= 8;
+    }
+    if modifiers.control {
+        cb |= 16;
+    }
+
+    if mode.contains(TermMode::SGR_MOUSE) {
+        let suffix = if kind == MouseEventKind::Release {
+            'm'
+        } else {
+            'M'
+        };
+        Some(format!("\x1b[<{cb};{};{}{suffix}", col + 1, row + 1).into_bytes())
+    } else {
+        // Legacy X10 / normal reporting only encodes 1-based coordinates up to 223 (223 + 32 = 255).
+        if col >= 223 || row >= 223 {
+            return None;
+        }
+        if kind == MouseEventKind::Release {
+            // Release in legacy mode uses button code 3 while preserving modifier bits.
+            cb = (cb & !0b11) | 3;
+        }
+        Some(vec![
+            0x1b,
+            b'[',
+            b'M',
+            cb.saturating_add(32),
+            (col + 1) as u8 + 32,
+            (row + 1) as u8 + 32,
+        ])
+    }
+}
 
 /// Normalized modifier flags for terminal keyboard encoding.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -48,21 +160,33 @@ pub fn encode_key(
 
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
     let mod_param = modifiers.xterm_param();
+    let disambiguate = mode.contains(TermMode::DISAMBIGUATE_ESC_CODES);
+    let report_all = mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC);
+    let csi_u_active = disambiguate || report_all;
 
     match key {
         "enter" => {
+            if csi_u_active && (report_all || modifiers.has_term_modifier()) {
+                return Some(encode_csi_u(13, mod_param));
+            }
             if modifiers.alt {
                 return Some(b"\x1b\r".to_vec());
             }
             return Some(b"\r".to_vec());
         }
         "tab" => {
+            if csi_u_active && (report_all || modifiers.has_term_modifier()) {
+                return Some(encode_csi_u(9, mod_param));
+            }
             if modifiers.shift {
                 return Some(b"\x1b[Z".to_vec());
             }
             return Some(b"\t".to_vec());
         }
         "backspace" => {
+            if csi_u_active && (report_all || modifiers.has_term_modifier()) {
+                return Some(encode_csi_u(127, mod_param));
+            }
             if modifiers.control {
                 return Some(vec![0x08]);
             }
@@ -72,9 +196,15 @@ pub fn encode_key(
             return Some(vec![0x7f]);
         }
         "escape" => {
+            if csi_u_active {
+                return Some(encode_csi_u(27, mod_param));
+            }
             return Some(vec![0x1b]);
         }
         "space" => {
+            if csi_u_active && (report_all || modifiers.control || modifiers.alt) {
+                return Some(encode_csi_u(32, mod_param));
+            }
             if modifiers.control {
                 return Some(vec![0x00]);
             }
@@ -108,14 +238,20 @@ pub fn encode_key(
         _ => {}
     }
 
-    // Handle Control + single ASCII character.
-    if modifiers.control
-        && let Some(ctrl_byte) = encode_control_char(key, modifiers.shift) {
+    // Handle Control + single ASCII character (CSI u when extended keyboard protocol is active).
+    if modifiers.control {
+        if csi_u_active
+            && let Some(cp) = base_key_codepoint(key)
+        {
+            return Some(encode_csi_u(cp, mod_param));
+        }
+        if let Some(ctrl_byte) = encode_control_char(key, modifiers.shift) {
             if modifiers.alt {
                 return Some(vec![0x1b, ctrl_byte]);
             }
             return Some(vec![ctrl_byte]);
         }
+    }
 
     // Handle Alt/Option + key when OS didn't synthesize a composed character (e.g. Option as Meta).
     if modifiers.alt {
@@ -136,6 +272,11 @@ pub fn encode_key(
                 }
             }
         }
+        if csi_u_active
+            && let Some(cp) = base_key_codepoint(key)
+        {
+            return Some(encode_csi_u(cp, mod_param));
+        }
         if key.len() == 1 {
             let b = key.as_bytes()[0];
             let effective = if modifiers.shift {
@@ -145,6 +286,21 @@ pub fn encode_key(
             };
             return Some(vec![0x1b, effective]);
         }
+    }
+
+    // In REPORT_ALL_KEYS_AS_ESCAPE_CODES mode, encode plain printable keys as CSI u too.
+    if report_all
+        && let Some(cp) = key_char
+            .and_then(|s| {
+                let mut chars = s.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) if !c.is_control() => Some(c as u32),
+                    _ => None,
+                }
+            })
+            .or_else(|| base_key_codepoint(key))
+    {
+        return Some(encode_csi_u(cp, mod_param));
     }
 
     // Normal text input.
@@ -158,6 +314,22 @@ pub fn encode_key(
     }
 
     None
+}
+
+fn encode_csi_u(codepoint: u32, mod_param: u8) -> Vec<u8> {
+    if mod_param > 1 {
+        format!("\x1b[{codepoint};{mod_param}u").into_bytes()
+    } else {
+        format!("\x1b[{codepoint}u").into_bytes()
+    }
+}
+
+fn base_key_codepoint(key: &str) -> Option<u32> {
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if !c.is_control() => Some(c.to_ascii_lowercase() as u32),
+        _ => None,
+    }
 }
 
 fn encode_cursor_key(code: u8, app_cursor: bool, mod_param: u8) -> Vec<u8> {
@@ -263,5 +435,66 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(encode_key("c", Some("c"), cmd, TermMode::default()), None);
+    }
+
+    #[test]
+    fn encodes_extended_csi_u_keys_when_disambiguate_enabled() {
+        let mode = TermMode::DISAMBIGUATE_ESC_CODES;
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        let ctrl_shift = KeyModifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        assert_eq!(encode_key("enter", None, shift, mode), Some(b"\x1b[13;2u".to_vec()));
+        assert_eq!(encode_key("enter", None, KeyModifiers::default(), mode), Some(b"\r".to_vec()));
+        assert_eq!(encode_key("escape", None, KeyModifiers::default(), mode), Some(b"\x1b[27u".to_vec()));
+        assert_eq!(encode_key("i", None, ctrl, mode), Some(b"\x1b[105;5u".to_vec()));
+        assert_eq!(encode_key("m", None, ctrl, mode), Some(b"\x1b[109;5u".to_vec()));
+        assert_eq!(encode_key("[", None, ctrl, mode), Some(b"\x1b[91;5u".to_vec()));
+        assert_eq!(encode_key("c", None, ctrl_shift, mode), Some(b"\x1b[99;6u".to_vec()));
+    }
+
+    #[test]
+    fn encodes_sgr_and_legacy_mouse_events() {
+        let sgr_mode = TermMode::MOUSE_REPORT_CLICK | TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE;
+        let none = KeyModifiers::default();
+
+        assert_eq!(
+            encode_mouse_event(sgr_mode, MouseButton::Left, MouseEventKind::Press, 9, 4, none),
+            Some(b"\x1b[<0;10;5M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(sgr_mode, MouseButton::Left, MouseEventKind::Release, 9, 4, none),
+            Some(b"\x1b[<0;10;5m".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(sgr_mode, MouseButton::Left, MouseEventKind::Drag, 10, 4, none),
+            Some(b"\x1b[<32;11;5M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(sgr_mode, MouseButton::WheelUp, MouseEventKind::Press, 9, 4, none),
+            Some(b"\x1b[<64;10;5M".to_vec())
+        );
+        // Move without MOUSE_MOTION should be ignored.
+        assert_eq!(
+            encode_mouse_event(sgr_mode, MouseButton::None, MouseEventKind::Move, 9, 4, none),
+            None
+        );
+
+        // Legacy X10 encoding.
+        let x10_mode = TermMode::MOUSE_REPORT_CLICK;
+        assert_eq!(
+            encode_mouse_event(x10_mode, MouseButton::Left, MouseEventKind::Press, 0, 0, none),
+            Some(vec![0x1b, b'[', b'M', 32, 33, 33])
+        );
     }
 }

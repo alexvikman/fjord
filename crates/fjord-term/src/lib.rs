@@ -56,7 +56,10 @@ pub use alacritty_terminal::index::Side as CellSide;
 pub use alacritty_terminal::selection::SelectionType as TermSelectionType;
 pub use alacritty_terminal::term::TermMode as Mode;
 pub use alacritty_terminal::vte::ansi::CursorShape as TermCursorShape;
-pub use input::{KeyModifiers, encode_key};
+pub use input::{
+    KeyModifiers, MouseButton, MouseEventKind, encode_key, encode_mouse_event,
+    is_mouse_reporting_mode,
+};
 pub use palette::{RgbColor, TerminalPalette};
 
 /// Events forwarded from the terminal engine to the UI layer.
@@ -451,6 +454,33 @@ impl Terminal {
         if let Err(err) = self.transport.write(bytes) {
             debug!("write to terminal transport failed: {err}");
         }
+    }
+
+    /// Returns `true` when the active terminal application has enabled mouse tracking.
+    pub fn mouse_reporting_active(&self) -> bool {
+        !self.is_exited() && is_mouse_reporting_mode(self.mode())
+    }
+
+    /// Forward a mouse event to the terminal when mouse tracking is active.
+    ///
+    /// Returns `true` if the event was encoded and written to the PTY/SSH transport.
+    pub fn send_mouse(
+        &self,
+        button: MouseButton,
+        kind: MouseEventKind,
+        col: usize,
+        row: usize,
+        modifiers: KeyModifiers,
+    ) -> bool {
+        if self.is_exited() {
+            return false;
+        }
+        let mode = self.mode();
+        let Some(bytes) = encode_mouse_event(mode, button, kind, col, row, modifiers) else {
+            return false;
+        };
+        let _ = self.transport.write(&bytes);
+        true
     }
 
     /// Paste UTF-8 text into the terminal, respecting bracketed paste mode
@@ -996,6 +1026,40 @@ fn url_at_term_viewport<T>(term: &Term<T>, col: usize, row: usize) -> Option<Url
     }
 
     let grid_row = &grid[Line(line_idx)];
+
+    // 1) First check explicit OSC 8 embedded hyperlinks on the hovered cell.
+    if let Some(link) = grid_row[Column(col)].hyperlink() {
+        let uri = link.uri();
+        if is_safe_http_url(uri) {
+            let mut start_col = col;
+            while start_col > 0 {
+                let prev = &grid_row[Column(start_col - 1)];
+                if prev.hyperlink().is_some_and(|l| l.uri() == uri) {
+                    start_col -= 1;
+                } else {
+                    break;
+                }
+            }
+            let mut end_col = col + 1;
+            while end_col < cols {
+                let next = &grid_row[Column(end_col)];
+                if next.hyperlink().is_some_and(|l| l.uri() == uri) {
+                    end_col += 1;
+                } else {
+                    break;
+                }
+            }
+            return Some(UrlMatch {
+                row,
+                start_col,
+                end_col,
+                url: uri.to_string(),
+            });
+        }
+        return None;
+    }
+
+    // 2) Fallback: regex-detected raw HTTP(S) URLs on the row.
     let mut row_text = String::with_capacity(cols);
     let mut byte_to_col: Vec<usize> = Vec::with_capacity(cols + 1);
     for col_idx in 0..cols {
@@ -1396,6 +1460,40 @@ mod tests {
         let events = captured.lock();
         assert_eq!(events.len(), 1);
         assert!(matches!(&events[0], TerminalEvent::ClipboardStore(s) if s == "safe-text"));
+    }
+
+    #[test]
+    fn detects_osc8_hyperlinks_and_blocks_unsafe_schemes() {
+        let dims = TermDimensions {
+            columns: 80,
+            screen_lines: 10,
+        };
+        let mut term: Term<alacritty_terminal::event::VoidListener> = Term::new(
+            TermConfig::default(),
+            &dims,
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut parser: ansi::Processor = ansi::Processor::new();
+
+        // Valid HTTPS OSC 8 hyperlink hidden behind short label text "Click docs".
+        parser.advance(
+            &mut term,
+            b"See \x1b]8;;https://example.com/docs\x07Click docs\x1b]8;;\x07 now\r\n",
+        );
+        // Unsafe javascript: and file:// OSC 8 hyperlinks must be rejected.
+        parser.advance(
+            &mut term,
+            b"\x1b]8;;javascript:alert(1)\x07bad\x1b]8;;\x07 \x1b]8;;file:///etc/passwd\x07secret\x1b]8;;\x07",
+        );
+
+        let hit = url_at_term_viewport(&term, 6, 0).expect("OSC 8 https link should match");
+        assert_eq!(hit.url, "https://example.com/docs");
+        assert_eq!(hit.start_col, 4);
+        assert_eq!(hit.end_col, 14);
+
+        assert!(url_at_term_viewport(&term, 0, 0).is_none());
+        assert!(url_at_term_viewport(&term, 1, 1).is_none());
+        assert!(url_at_term_viewport(&term, 6, 1).is_none());
     }
 
     #[test]
