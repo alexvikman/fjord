@@ -520,6 +520,8 @@ pub fn ipc_runtime_dir() -> Result<PathBuf, String> {
                 return Ok(candidate);
             }
         }
+        #[allow(unsafe_code)]
+        // SAFETY: `geteuid()` is a standard POSIX syscall with no preconditions or pointer args.
         let uid = unsafe { libc::geteuid() };
         Ok(PathBuf::from(format!("/tmp/fjord-{uid}")))
     }
@@ -558,7 +560,9 @@ mod platform {
         dir.join("control.sock")
     }
 
+    #[allow(unsafe_code)]
     fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+        // SAFETY: `geteuid()` is a standard POSIX syscall with no preconditions or pointer args.
         let current_uid = unsafe { libc::geteuid() };
         if let Ok(meta) = std::fs::symlink_metadata(dir) {
             if meta.file_type().is_symlink() {
@@ -579,7 +583,10 @@ mod platform {
         Ok(())
     }
 
+    #[allow(unsafe_code)]
     fn verify_peer_same_user(stream: &UnixStream) -> Result<(), String> {
+        // SAFETY: `geteuid()` / `getpeereid()` / `getsockopt(SO_PEERCRED)` operate on the live
+        // `UnixStream` file descriptor and stack-allocated output buffers of matching size.
         let current_uid = unsafe { libc::geteuid() };
         #[cfg(any(
             target_os = "macos",

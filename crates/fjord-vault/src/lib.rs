@@ -4,6 +4,8 @@
 //! 192-bit nonces and UUID-bound AEAD associated data) so each object lives in its own encrypted
 //! file for conflict-free folder syncing (Dropbox, iCloud Drive, OneDrive, Syncthing, Git).
 
+#![forbid(unsafe_code)]
+
 pub mod config;
 pub mod crypto;
 pub mod keychain;

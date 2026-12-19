@@ -1,7 +1,9 @@
 //! Session transport layer for Fjord.
 //!
 //! Provides a unified transport abstraction for both local PTY shells and
-//! future native SSH sessions.
+//! native Rust SSH, SFTP, and port-forwarding sessions.
+
+#![forbid(unsafe_code)]
 
 pub mod agent;
 pub mod forward;

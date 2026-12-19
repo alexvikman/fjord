@@ -1,5 +1,7 @@
 //! Terminal emulation engine for Fjord, built on `alacritty_terminal`.
 
+#![forbid(unsafe_code)]
+
 pub mod graphics;
 pub mod input;
 pub mod palette;

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static SECURE_INPUT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
     fn EnableSecureEventInput() -> i32;
@@ -19,15 +20,19 @@ unsafe extern "C" {
 /// focus or exits so system-wide input tools are never left blocked.
 pub fn set_secure_keyboard_entry(enabled: bool) {
     #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
     {
         if enabled {
             if !SECURE_INPUT_ACTIVE.swap(true, Ordering::SeqCst) {
+                // SAFETY: Carbon `EnableSecureEventInput` takes no arguments and is balanced
+                // with `DisableSecureEventInput` via `SECURE_INPUT_ACTIVE`.
                 let status = unsafe { EnableSecureEventInput() };
                 if status != 0 {
                     SECURE_INPUT_ACTIVE.store(false, Ordering::SeqCst);
                 }
             }
         } else if SECURE_INPUT_ACTIVE.swap(false, Ordering::SeqCst) {
+            // SAFETY: Paired with a prior successful `EnableSecureEventInput` call.
             unsafe {
                 DisableSecureEventInput();
             }

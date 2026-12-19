@@ -848,6 +848,7 @@ pub fn host_color_hex(name: Option<&str>) -> Option<u32> {
 /// system's crisp 1px outer hairline bezel along the exact continuous window corner curve — even
 /// when macOS itself is in Light Mode — and keeps native alerts/shadows aligned with the theme.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 pub fn sync_native_window_appearance(window: &Window, is_dark: bool) {
     use objc2_app_kit::{
         NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
