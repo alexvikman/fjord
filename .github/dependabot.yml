@@ -1,0 +1,8 @@
+# Keeps commit-SHA-pinned GitHub Actions up to date automatically.
+# Rust crates are updated deliberately and audited with `cargo deny`.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

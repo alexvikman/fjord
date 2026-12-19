@@ -5,3 +5,8 @@
 *.swo
 .idea/
 .vscode/
+.env
+.env.*
+*.fjord
+*.pem
+*.p12

@@ -1,0 +1,23 @@
+# Daily RustSec advisory scan against Cargo.lock so newly disclosed vulnerabilities
+# or yanked/malicious crates are flagged even between code pushes.
+name: Advisories
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        run: sudo sh ci/install-cargo-tools.sh cargo-deny
+      - name: Check RustSec advisories
+        run: cargo deny --locked check advisories

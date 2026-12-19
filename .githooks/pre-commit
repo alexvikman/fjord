@@ -1,0 +1,9 @@
+#!/bin/sh
+# Blocks commits that introduce secrets detected by gitleaks using `.gitleaks.toml`.
+# Enable in a fresh clone with: git config core.hooksPath .githooks
+if ! command -v gitleaks >/dev/null 2>&1; then
+    echo "pre-commit: gitleaks is not installed, so staged changes cannot be scanned for secrets." >&2
+    echo "Install it (e.g. brew install gitleaks) and retry the commit." >&2
+    exit 1
+fi
+exec gitleaks git --pre-commit --staged --redact --no-banner --log-level warn .

@@ -1,0 +1,16 @@
+# Secret scanning configuration for gitleaks: enforced before every commit (.githooks/pre-commit)
+# and across full git history in CI. Built-in rules cover private keys, SSH keys, cloud/GitHub
+# tokens, and generic high-entropy secrets; the custom rule below adds Apple notarization tokens.
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "apple-app-specific-password"
+description = "An Apple app-specific password, as used for macOS notarization"
+regex = '''(?i)(?:apple|notar|app[-_ ]?specific|altool)[^\n]{0,60}?\b([a-z]{4}-[a-z]{4}-[a-z]{4}-[a-z]{4})\b'''
+secretGroup = 1
+keywords = ["apple", "notar", "specific", "altool"]
+
+# No paths are allowlisted here so committed files are always scanned.
+# Keep build artifacts, local env files, and vault data out of git via `.gitignore`.

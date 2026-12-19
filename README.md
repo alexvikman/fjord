@@ -136,9 +136,14 @@ cargo run -p fjord-app --features runtime-shaders
 ### Build release binary & run checks
 
 ```bash
+# Enable local pre-commit secret scanning (gitleaks)
+git config core.hooksPath .githooks
+
+# Run the full local check suite (clippy, tests, cargo-deny, shellcheck, gitleaks)
+./ci/check.sh
+
+# Build optimized release binary
 cargo build --release -p fjord-app
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
 ```
 
 ### Native Packaging (macOS `.app` & Windows)
