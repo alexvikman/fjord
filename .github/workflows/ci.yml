@@ -10,6 +10,7 @@ on:
     paths-ignore:
       - "README.md"
       - "docs/**.md"
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -37,13 +38,14 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
+      # Only cache regular CI runs; tag/release builds always compile fresh from scratch.
       - name: Cache Cargo dependencies and build artifacts
+        if: github.workflow == 'CI' && github.ref_type != 'tag'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
             target/
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |

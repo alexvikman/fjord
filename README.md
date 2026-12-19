@@ -78,6 +78,8 @@ Supported `fjord://` URL forms:
 
 ## Security Highlights
 
+See [`SECURITY.md`](SECURITY.md) for the security model, threat boundaries, and vulnerability reporting.
+
 - **No arbitrary command execution over URLs or IPC**: Only safe navigation and SSH/SFTP connection intents are accepted; control characters and unknown JSON fields are rejected.
 - **Authenticated Local IPC**: `0o700` directory, `0o600` socket, symlink refusal, and `getpeereid` / `SO_PEERCRED` same-user checks on Unix/macOS; per-session 256-bit random token (constant-time verified) on Windows.
 - **Hardened Terminal & Graphics Engine**: `OSC 52` clipboard reads disabled and writes size-capped; bracketed paste strips escape injection sequences; `OSC 8` restricted to `http://` and `https://`; `APC G` graphics strictly blocks local file/shared-memory media (`t=f/t/s`) and enforces dimension/memory caps.
