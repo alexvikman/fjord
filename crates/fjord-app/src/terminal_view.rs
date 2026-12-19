@@ -1,5 +1,6 @@
 //! GPU-accelerated GPUI view and custom `Element` for rendering a `fjord_term::Terminal`.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use fjord_ssh::pty::LocalPtyConfig;
@@ -14,9 +15,9 @@ use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges, Element,
     ElementId, Entity, EventEmitter, FocusHandle, Focusable, Font, FontFeatures, FontStyle,
     FontWeight, GlobalElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, ShapedLine,
-    SharedString, StrikethroughStyle, Style, Task, TextAlign, TextRun, Window, div, fill, point,
-    prelude::*, px, quad, relative, rgb, rgba, size, transparent_black,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, RenderImage, ScrollDelta,
+    ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style, Task, TextAlign, TextRun,
+    Window, div, fill, point, prelude::*, px, quad, relative, rgb, rgba, size, transparent_black,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -117,6 +118,7 @@ pub struct TerminalView {
     cached_fonts: [Font; 4],
     cached_metrics: Option<(MetricsKey, Pixels, Pixels)>,
     cached_frame: Option<CachedFrame>,
+    gpu_images: HashMap<u32, Arc<RenderImage>>,
     cell_width: Pixels,
     line_height: Pixels,
     grid_origin: Point<Pixels>,
@@ -334,6 +336,7 @@ impl TerminalView {
             cached_fonts,
             cached_metrics: None,
             cached_frame: None,
+            gpu_images: HashMap::new(),
             cell_width: px(approx_cell_w),
             line_height: px(approx_line_h),
             grid_origin: point(px(pad_x), px(pad_y)),
@@ -1475,12 +1478,22 @@ struct ShapedChunk {
     line: ShapedLine,
 }
 
+struct PaintedImage {
+    image: Arc<RenderImage>,
+    row: i32,
+    col: usize,
+    cols: usize,
+    rows: usize,
+    z_index: i32,
+}
+
 struct TerminalPrepaint {
     origin: Point<Pixels>,
     cell_width: Pixels,
     line_height: Pixels,
     snapshot: Arc<RenderSnapshot>,
     shaped_rows: Arc<Vec<CachedRow>>,
+    images: Vec<PaintedImage>,
 }
 
 impl Element for TerminalElement {
@@ -1711,12 +1724,58 @@ impl Element for TerminalElement {
             }
         };
 
+        let painted_images = self.view.update(cx, |view, _| {
+            if snapshot.images.is_empty() && view.gpu_images.is_empty() {
+                return Vec::new();
+            }
+
+            // Release VRAM textures for images evicted or deleted from the terminal store.
+            if !view.gpu_images.is_empty() {
+                let live_ids: HashSet<u32> = view.terminal.live_image_ids().into_iter().collect();
+                let stale_ids: Vec<u32> = view
+                    .gpu_images
+                    .keys()
+                    .copied()
+                    .filter(|id| !live_ids.contains(id))
+                    .collect();
+                for stale_id in stale_ids {
+                    if let Some(stale_img) = view.gpu_images.remove(&stale_id) {
+                        let _ = window.drop_image(stale_img);
+                    }
+                }
+            }
+
+            let mut out = Vec::with_capacity(snapshot.images.len());
+            for pl in &snapshot.images {
+                let gpu_img = view
+                    .gpu_images
+                    .entry(pl.image.id)
+                    .or_insert_with(|| {
+                        let raw = (*pl.image.bgra).clone();
+                        let buf = image::RgbaImage::from_raw(pl.image.width, pl.image.height, raw)
+                            .unwrap_or_else(|| image::RgbaImage::new(1, 1));
+                        Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
+                    })
+                    .clone();
+                out.push(PaintedImage {
+                    image: gpu_img,
+                    row: pl.row,
+                    col: pl.col,
+                    cols: pl.cols,
+                    rows: pl.rows,
+                    z_index: pl.z_index,
+                });
+            }
+            out
+        });
+
         TerminalPrepaint {
             origin,
             cell_width,
             line_height,
             snapshot,
             shaped_rows,
+            images: painted_images,
         }
     }
 
@@ -1810,6 +1869,24 @@ impl Element for TerminalElement {
                 ));
             }
 
+        // Paint inline terminal images with z_index < 0 behind text glyphs.
+        for img in prepaint.images.iter().filter(|i| i.z_index < 0) {
+            let x = origin.x + cell_w * img.col as f32;
+            let y = origin.y + line_h * img.row as f32;
+            let img_bounds = Bounds::new(
+                point(x, y),
+                size(cell_w * img.cols as f32, line_h * img.rows as f32),
+            );
+            let _ = window.paint_image(
+                bounds,
+                img_bounds,
+                Corners::default(),
+                Arc::clone(&img.image),
+                0,
+                false,
+            );
+        }
+
         // Paint shaped text runs from per-row cache.
         for cached_row in prepaint.shaped_rows.iter() {
             for chunk in cached_row.chunks.iter() {
@@ -1824,6 +1901,24 @@ impl Element for TerminalElement {
         // Paint styled underlines (single, double, curly undercurl, dotted, dashed + CSI 58 color).
         for span in &prepaint.snapshot.underline_spans {
             paint_underline_span(span, origin, cell_w, line_h, window);
+        }
+
+        // Paint inline terminal images with z_index >= 0 above text glyphs.
+        for img in prepaint.images.iter().filter(|i| i.z_index >= 0) {
+            let x = origin.x + cell_w * img.col as f32;
+            let y = origin.y + line_h * img.row as f32;
+            let img_bounds = Bounds::new(
+                point(x, y),
+                size(cell_w * img.cols as f32, line_h * img.rows as f32),
+            );
+            let _ = window.paint_image(
+                bounds,
+                img_bounds,
+                Corners::default(),
+                Arc::clone(&img.image),
+                0,
+                false,
+            );
         }
 
         // Paint accent underline beneath a Cmd/Ctrl-hovered URL.

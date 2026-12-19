@@ -8,8 +8,11 @@ repository.workspace = true
 [dependencies]
 alacritty_terminal.workspace = true
 anyhow.workspace = true
+base64 = "0.22"
+flate2 = "1.1"
 fjord-ssh = { path = "../fjord-ssh" }
 parking_lot.workspace = true
+png = "0.18"
 regex.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

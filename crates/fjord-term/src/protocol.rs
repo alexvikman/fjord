@@ -19,6 +19,9 @@ const MAX_CSI_BUF: usize = 32;
 /// Maximum payload length for OSC sequences inspected by the interceptor.
 const MAX_OSC_BUF: usize = 4096;
 
+/// Maximum single APC G graphics chunk size (4 MiB).
+const MAX_APC_BUF: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScanState {
     Ground,
@@ -26,6 +29,9 @@ enum ScanState {
     Csi,
     Osc,
     OscEsc,
+    ApcStart,
+    ApcG,
+    ApcEsc,
 }
 
 /// Semantic shell integration event parsed from `OSC 133`.
@@ -53,6 +59,8 @@ pub(crate) struct ScanOutcome {
     pub cwd: Option<PathBuf>,
     /// Semantic prompt/command events from `OSC 133` observed in this chunk.
     pub prompt_events: Vec<PromptMarkEvent>,
+    /// Complete `APC G` inline graphics command payloads (`ESC _ G <payload> ESC \`).
+    pub graphics_commands: Vec<Vec<u8>>,
 }
 
 /// Format a DEC 2031 / CSI ? 997 n color scheme notification (`1` = dark, `2` = light).
@@ -69,6 +77,7 @@ pub(crate) struct ProtocolInterceptor {
     state: ScanState,
     csi_buf: Vec<u8>,
     osc_buf: Vec<u8>,
+    apc_buf: Vec<u8>,
     sync_active: bool,
     sync_started_at: Option<Instant>,
     color_scheme_reporting: Arc<AtomicBool>,
@@ -84,6 +93,7 @@ impl ProtocolInterceptor {
             state: ScanState::Ground,
             csi_buf: Vec::with_capacity(MAX_CSI_BUF),
             osc_buf: Vec::with_capacity(256),
+            apc_buf: Vec::new(),
             sync_active: false,
             sync_started_at: None,
             color_scheme_reporting,
@@ -133,6 +143,8 @@ impl ProtocolInterceptor {
                     } else if b == b']' {
                         self.osc_buf.clear();
                         self.state = ScanState::Osc;
+                    } else if b == b'_' {
+                        self.state = ScanState::ApcStart;
                     } else if b == 0x1b {
                         self.state = ScanState::Esc;
                     } else {
@@ -185,6 +197,46 @@ impl ProtocolInterceptor {
                         self.state = ScanState::Osc;
                     } else {
                         self.osc_buf.clear();
+                        self.state = ScanState::Ground;
+                    }
+                }
+                ScanState::ApcStart => {
+                    if b == b'G' {
+                        self.apc_buf.clear();
+                        self.state = ScanState::ApcG;
+                    } else if b == 0x1b {
+                        self.state = ScanState::Esc;
+                    } else {
+                        self.state = ScanState::Ground;
+                    }
+                }
+                ScanState::ApcG => {
+                    if b == 0x1b {
+                        self.state = ScanState::ApcEsc;
+                    } else if self.apc_buf.len() < MAX_APC_BUF {
+                        self.apc_buf.push(b);
+                    } else {
+                        self.apc_buf.clear();
+                        self.state = ScanState::Ground;
+                    }
+                }
+                ScanState::ApcEsc => {
+                    if b == b'\\' {
+                        outcome.graphics_commands.push(std::mem::take(&mut self.apc_buf));
+                        self.state = ScanState::Ground;
+                    } else if b == b'[' {
+                        self.apc_buf.clear();
+                        self.csi_buf.clear();
+                        self.state = ScanState::Csi;
+                    } else if b == b']' {
+                        self.apc_buf.clear();
+                        self.osc_buf.clear();
+                        self.state = ScanState::Osc;
+                    } else if b == b'_' {
+                        self.apc_buf.clear();
+                        self.state = ScanState::ApcStart;
+                    } else {
+                        self.apc_buf.clear();
                         self.state = ScanState::Ground;
                     }
                 }

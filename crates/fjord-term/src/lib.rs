@@ -1,5 +1,6 @@
 //! Terminal emulation engine for Fjord, built on `alacritty_terminal`.
 
+pub mod graphics;
 pub mod input;
 pub mod palette;
 mod protocol;
@@ -59,6 +60,7 @@ pub use alacritty_terminal::index::Side as CellSide;
 pub use alacritty_terminal::selection::SelectionType as TermSelectionType;
 pub use alacritty_terminal::term::TermMode as Mode;
 pub use alacritty_terminal::vte::ansi::CursorShape as TermCursorShape;
+pub use graphics::{RenderImagePlacement, TerminalImage};
 pub use input::{
     KeyModifiers, MouseButton, MouseEventKind, encode_key, encode_mouse_event,
     is_mouse_reporting_mode,
@@ -177,6 +179,7 @@ pub struct RenderSnapshot {
     pub background: RgbColor,
     pub bg_rects: Vec<BgRect>,
     pub underline_spans: Vec<UnderlineSpan>,
+    pub images: Vec<RenderImagePlacement>,
     pub cells: Vec<RenderCell>,
     pub row_ranges: Vec<(usize, usize)>,
     pub row_hashes: Vec<u64>,
@@ -193,6 +196,7 @@ impl Default for RenderSnapshot {
             background: RgbColor::new(0, 0, 0),
             bg_rects: Vec::new(),
             underline_spans: Vec::new(),
+            images: Vec::new(),
             cells: Vec::new(),
             row_ranges: Vec::new(),
             row_hashes: Vec::new(),
@@ -328,6 +332,7 @@ pub struct Terminal {
     command_running: Arc<AtomicBool>,
     color_scheme_reporting: Arc<AtomicBool>,
     is_dark_theme: Arc<AtomicBool>,
+    graphics: Arc<Mutex<graphics::GraphicsStore>>,
     exited: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     wakeup_pending: Arc<AtomicBool>,
@@ -388,6 +393,7 @@ impl Terminal {
         let command_running = Arc::new(AtomicBool::new(false));
         let color_scheme_reporting = Arc::new(AtomicBool::new(false));
         let is_dark_theme = Arc::new(AtomicBool::new(true));
+        let graphics = Arc::new(Mutex::new(graphics::GraphicsStore::new()));
 
         let proxy = EventProxy {
             on_event: Arc::clone(&on_event),
@@ -418,6 +424,8 @@ impl Terminal {
         let reader_cwd = Arc::clone(&current_working_dir);
         let reader_prompts = Arc::clone(&prompt_marks);
         let reader_cmd_running = Arc::clone(&command_running);
+        let reader_graphics = Arc::clone(&graphics);
+        let reader_size = Arc::clone(&size);
         let mut parser: ansi::Processor = ansi::Processor::new();
         let mut interceptor = protocol::ProtocolInterceptor::new(
             Arc::clone(&color_scheme_reporting),
@@ -440,7 +448,7 @@ impl Terminal {
                 *reader_cwd.lock() = Some(cwd);
             }
 
-            let (scrolled_lines, cursor_line, min_history_line) = {
+            let (scrolled_lines, cursor_line, cursor_col, min_history_line, screen_cols) = {
                 let mut locked = reader_term.lock();
                 let was_alt = locked.mode().contains(TermMode::ALT_SCREEN);
                 let prev_history = locked.history_size();
@@ -452,6 +460,8 @@ impl Terminal {
                 let is_alt = locked.mode().contains(TermMode::ALT_SCREEN);
                 let new_history = locked.history_size();
                 let new_cursor_line = locked.grid().cursor.point.line.0;
+                let new_cursor_col = locked.grid().cursor.point.column.0;
+                let cols = locked.columns();
 
                 let scrolled = if !was_alt && !is_alt {
                     if new_history > prev_history {
@@ -465,8 +475,59 @@ impl Terminal {
                 } else {
                     0
                 };
-                (scrolled, new_cursor_line, -(new_history as i32))
+                (
+                    scrolled,
+                    new_cursor_line,
+                    new_cursor_col,
+                    -(new_history as i32),
+                    cols,
+                )
             };
+
+            if scrolled_lines > 0 {
+                reader_graphics
+                    .lock()
+                    .on_scroll(scrolled_lines, min_history_line);
+            }
+
+            let mut graphics_dirty = false;
+            if !scan.graphics_commands.is_empty() {
+                let sz = *reader_size.lock();
+                let cell_w = (sz.pixel_width / sz.cols.max(1)).max(8);
+                let cell_h = (sz.pixel_height / sz.rows.max(1)).max(16);
+                let mut cur_line = cursor_line;
+                for cmd in &scan.graphics_commands {
+                    let g_out = reader_graphics.lock().handle_apc_command(
+                        cmd,
+                        cur_line,
+                        cursor_col,
+                        cell_w,
+                        cell_h,
+                        screen_cols,
+                    );
+                    graphics_dirty |= g_out.dirty;
+                    if let Some(reply) = g_out.reply
+                        && let Some(t) = reader_transport.lock().as_ref()
+                    {
+                        let _ = t.write(&reply);
+                    }
+                    if g_out.cursor_advance_rows > 0 {
+                        let newlines = "\r\n".repeat(g_out.cursor_advance_rows.min(200));
+                        let (extra_scroll, next_line, next_min) = {
+                            let mut locked = reader_term.lock();
+                            let prev_h = locked.history_size();
+                            parser.advance(&mut *locked, newlines.as_bytes());
+                            let new_h = locked.history_size();
+                            let delta = new_h.saturating_sub(prev_h) as i32;
+                            (delta, locked.grid().cursor.point.line.0, -(new_h as i32))
+                        };
+                        if extra_scroll > 0 {
+                            reader_graphics.lock().on_scroll(extra_scroll, next_min);
+                        }
+                        cur_line = next_line;
+                    }
+                }
+            }
 
             if scrolled_lines > 0 || !scan.prompt_events.is_empty() {
                 let mut marks = reader_prompts.lock();
@@ -499,7 +560,7 @@ impl Terminal {
                 }
             }
 
-            if !scan.suppress_wakeup {
+            if !scan.suppress_wakeup || graphics_dirty {
                 reader_gen.fetch_add(1, Ordering::Release);
                 // Coalesce bursty reader wakeups so heavy output floods don't hammer the UI channel.
                 if !reader_wakeup.swap(true, Ordering::AcqRel) {
@@ -527,6 +588,7 @@ impl Terminal {
             command_running,
             color_scheme_reporting,
             is_dark_theme,
+            graphics,
             exited,
             generation,
             wakeup_pending,
@@ -917,6 +979,11 @@ impl Terminal {
         out
     }
 
+    /// IDs of all inline images currently resident in this terminal's bounded image store.
+    pub fn live_image_ids(&self) -> Vec<u32> {
+        self.graphics.lock().live_image_ids()
+    }
+
     /// Populate `out` in place, reusing its existing `Vec` capacities for zero heap allocations per frame.
     pub fn snapshot_into(&self, palette: &TerminalPalette, out: &mut RenderSnapshot) {
         // Clear coalesced wakeup flag before locking so any concurrent output arriving during
@@ -924,6 +991,12 @@ impl Terminal {
         self.wakeup_pending.store(false, Ordering::Release);
         let term = self.term.lock();
         build_render_snapshot_into(&term, palette, out);
+        let display_offset = out.display_offset;
+        let rows = out.rows;
+        drop(term);
+        self.graphics
+            .lock()
+            .visible_placements(display_offset, rows, &mut out.images);
     }
 
     /// Close the underlying session transport cleanly.
