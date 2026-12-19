@@ -1,0 +1,579 @@
+//! Native Rust SFTP v3 client over `russh` channels.
+//!
+//! Uses Fjord's existing `russh` + 1Password SSH agent authentication with zero external SFTP crates.
+
+use std::path::{Path, PathBuf};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::ssh::{SshConfig, connect_and_authenticate, runtime};
+
+// SFTP v3 packet types (draft-ietf-secsh-filexfer-02).
+const SSH_FXP_INIT: u8 = 1;
+const SSH_FXP_VERSION: u8 = 2;
+const SSH_FXP_OPEN: u8 = 3;
+const SSH_FXP_CLOSE: u8 = 4;
+const SSH_FXP_READ: u8 = 5;
+const SSH_FXP_WRITE: u8 = 6;
+const SSH_FXP_OPENDIR: u8 = 11;
+const SSH_FXP_READDIR: u8 = 12;
+const SSH_FXP_REALPATH: u8 = 16;
+const SSH_FXP_STATUS: u8 = 101;
+const SSH_FXP_HANDLE: u8 = 102;
+const SSH_FXP_DATA: u8 = 103;
+const SSH_FXP_NAME: u8 = 104;
+
+const SSH_FX_OK: u32 = 0;
+const SSH_FX_EOF: u32 = 1;
+
+const SSH_FXF_READ: u32 = 0x0000_0001;
+const SSH_FXF_WRITE: u32 = 0x0000_0002;
+const SSH_FXF_CREAT: u32 = 0x0000_0008;
+const SSH_FXF_TRUNC: u32 = 0x0000_0010;
+
+const SSH_FILEXFER_ATTR_SIZE: u32 = 0x0000_0001;
+const SSH_FILEXFER_ATTR_UIDGID: u32 = 0x0000_0002;
+const SSH_FILEXFER_ATTR_PERMISSIONS: u32 = 0x0000_0004;
+const SSH_FILEXFER_ATTR_ACMODTIME: u32 = 0x0000_0008;
+const SSH_FILEXFER_ATTR_EXTENDED: u32 = 0x8000_0000;
+
+const MAX_SFTP_PACKET: usize = 4 * 1024 * 1024;
+const CHUNK_SIZE: usize = 64 * 1024;
+
+/// A single directory entry returned by SFTP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SftpEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub permissions: u32,
+}
+
+impl SftpEntry {
+    pub fn formatted_size(&self) -> String {
+        if self.is_dir {
+            return "DIR".to_string();
+        }
+        const KB: u64 = 1024;
+        const MB: u64 = KB * 1024;
+        const GB: u64 = MB * 1024;
+        if self.size >= GB {
+            format!("{:.1} GB", self.size as f64 / GB as f64)
+        } else if self.size >= MB {
+            format!("{:.1} MB", self.size as f64 / MB as f64)
+        } else if self.size >= KB {
+            format!("{:.1} KB", self.size as f64 / KB as f64)
+        } else {
+            format!("{} B", self.size)
+        }
+    }
+}
+
+/// Directory listing result including the server-resolved canonical path.
+#[derive(Debug, Clone)]
+pub struct SftpListing {
+    pub path: String,
+    pub entries: Vec<SftpEntry>,
+}
+
+/// List a remote directory over SFTP on the shared Tokio runtime.
+pub fn list_directory_blocking(config: SshConfig, remote_path: String) -> Result<SftpListing, String> {
+    runtime().block_on(list_directory(config, &remote_path))
+}
+
+/// Download a remote file safely into `dest_dir`, sanitizing the filename against path traversal.
+pub fn download_file_blocking(
+    config: SshConfig,
+    remote_path: String,
+    dest_dir: PathBuf,
+) -> Result<PathBuf, String> {
+    runtime().block_on(download_file(config, &remote_path, &dest_dir))
+}
+
+/// Upload a local file to `remote_path` over SFTP.
+pub fn upload_file_blocking(
+    config: SshConfig,
+    local_path: PathBuf,
+    remote_path: String,
+) -> Result<(), String> {
+    runtime().block_on(upload_file(config, &local_path, &remote_path))
+}
+
+/// Sanitize a remote filename so downloading cannot escape `dest_dir` via `..` or path separators.
+pub fn sanitize_download_name(remote_path: &str) -> Result<String, String> {
+    let candidate = remote_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if candidate.is_empty() || candidate == "." || candidate == ".." || candidate.contains('\0') {
+        return Err("Refusing unsafe remote filename".to_string());
+    }
+    Ok(candidate.to_string())
+}
+
+async fn open_sftp(config: &SshConfig) -> Result<SftpClient, String> {
+    let session = connect_and_authenticate(config).await?;
+    let channel = session
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("Failed to open SFTP channel: {e}"))?;
+    channel
+        .request_subsystem(true, "sftp")
+        .await
+        .map_err(|e| format!("Failed to start SFTP subsystem: {e}"))?;
+
+    let mut client = SftpClient {
+        _session: session,
+        stream: channel.into_stream(),
+        next_id: 1,
+    };
+
+    // Send SSH_FXP_INIT (version 3).
+    let mut init = Vec::with_capacity(5);
+    init.push(SSH_FXP_INIT);
+    init.extend_from_slice(&3u32.to_be_bytes());
+    client.write_packet(&init).await?;
+
+    let reply = client.read_packet().await?;
+    if reply.first() != Some(&SSH_FXP_VERSION) {
+        return Err("Unexpected SFTP server handshake response".to_string());
+    }
+    Ok(client)
+}
+
+pub async fn list_directory(config: SshConfig, remote_path: &str) -> Result<SftpListing, String> {
+    let mut client = open_sftp(&config).await?;
+    let canonical = client
+        .realpath(if remote_path.is_empty() { "." } else { remote_path })
+        .await?;
+    let handle = client.opendir(&canonical).await?;
+
+    let mut entries = Vec::new();
+    loop {
+        match client.readdir(&handle).await? {
+            Some(batch) => {
+                for entry in batch {
+                    if entry.name != "." && entry.name != ".." {
+                        entries.push(entry);
+                    }
+                }
+            }
+            None => break,
+        }
+    }
+    let _ = client.close_handle(&handle).await;
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    Ok(SftpListing {
+        path: canonical,
+        entries,
+    })
+}
+
+pub async fn download_file(
+    config: SshConfig,
+    remote_path: &str,
+    dest_dir: &Path,
+) -> Result<PathBuf, String> {
+    let safe_name = sanitize_download_name(remote_path)?;
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Could not create download directory: {e}"))?;
+    let dest_path = dest_dir.join(safe_name);
+
+    let mut client = open_sftp(&config).await?;
+    let handle = client.open_file(remote_path, SSH_FXF_READ).await?;
+
+    let mut file = tokio::fs::File::create(&dest_path)
+        .await
+        .map_err(|e| format!("Could not create {}: {e}", dest_path.display()))?;
+
+    let mut offset = 0u64;
+    loop {
+        match client.read_chunk(&handle, offset, CHUNK_SIZE as u32).await? {
+            Some(bytes) if !bytes.is_empty() => {
+                file.write_all(&bytes)
+                    .await
+                    .map_err(|e| format!("Write failed: {e}"))?;
+                offset += bytes.len() as u64;
+            }
+            _ => break,
+        }
+    }
+    let _ = file.flush().await;
+    let _ = client.close_handle(&handle).await;
+    Ok(dest_path)
+}
+
+pub async fn upload_file(
+    config: SshConfig,
+    local_path: &Path,
+    remote_path: &str,
+) -> Result<(), String> {
+    let mut file = tokio::fs::File::open(local_path)
+        .await
+        .map_err(|e| format!("Could not open {}: {e}", local_path.display()))?;
+
+    let mut client = open_sftp(&config).await?;
+    let handle = client
+        .open_file(
+            remote_path,
+            SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
+        )
+        .await?;
+
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut offset = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("Local read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        client.write_chunk(&handle, offset, &buf[..n]).await?;
+        offset += n as u64;
+    }
+
+    let _ = client.close_handle(&handle).await;
+    Ok(())
+}
+
+struct SftpClient {
+    _session: russh::client::Handle<crate::ssh::FjordClientHandler>,
+    stream: russh::ChannelStream<russh::client::Msg>,
+    next_id: u32,
+}
+
+impl SftpClient {
+    fn take_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    async fn write_packet(&mut self, payload: &[u8]) -> Result<(), String> {
+        let len = payload.len() as u32;
+        self.stream
+            .write_all(&len.to_be_bytes())
+            .await
+            .map_err(|e| format!("SFTP write failed: {e}"))?;
+        self.stream
+            .write_all(payload)
+            .await
+            .map_err(|e| format!("SFTP write failed: {e}"))?;
+        self.stream
+            .flush()
+            .await
+            .map_err(|e| format!("SFTP flush failed: {e}"))?;
+        Ok(())
+    }
+
+    async fn read_packet(&mut self) -> Result<Vec<u8>, String> {
+        let mut len_buf = [0u8; 4];
+        self.stream
+            .read_exact(&mut len_buf)
+            .await
+            .map_err(|e| format!("SFTP read failed: {e}"))?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_SFTP_PACKET {
+            return Err(format!("Invalid SFTP packet size: {len}"));
+        }
+        let mut payload = vec![0u8; len];
+        self.stream
+            .read_exact(&mut payload)
+            .await
+            .map_err(|e| format!("SFTP body read failed: {e}"))?;
+        Ok(payload)
+    }
+
+    async fn realpath(&mut self, path: &str) -> Result<String, String> {
+        let id = self.take_id();
+        let mut pkt = Vec::new();
+        pkt.push(SSH_FXP_REALPATH);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_str(&mut pkt, path);
+        self.write_packet(&pkt).await?;
+
+        let reply = self.read_packet().await?;
+        let mut rd = PacketReader::new(&reply);
+        let ptype = rd.u8()?;
+        let _rid = rd.u32()?;
+        match ptype {
+            SSH_FXP_NAME => {
+                let count = rd.u32()?;
+                if count == 0 {
+                    return Err("SFTP realpath returned empty result".to_string());
+                }
+                rd.string()
+            }
+            SSH_FXP_STATUS => Err(parse_status_error(&mut rd)),
+            other => Err(format!("Unexpected SFTP realpath packet: {other}")),
+        }
+    }
+
+    async fn opendir(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        let id = self.take_id();
+        let mut pkt = Vec::new();
+        pkt.push(SSH_FXP_OPENDIR);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_str(&mut pkt, path);
+        self.write_packet(&pkt).await?;
+
+        let reply = self.read_packet().await?;
+        let mut rd = PacketReader::new(&reply);
+        let ptype = rd.u8()?;
+        let _rid = rd.u32()?;
+        match ptype {
+            SSH_FXP_HANDLE => rd.bytes(),
+            SSH_FXP_STATUS => Err(parse_status_error(&mut rd)),
+            other => Err(format!("Unexpected SFTP opendir packet: {other}")),
+        }
+    }
+
+    async fn readdir(&mut self, handle: &[u8]) -> Result<Option<Vec<SftpEntry>>, String> {
+        let id = self.take_id();
+        let mut pkt = Vec::new();
+        pkt.push(SSH_FXP_READDIR);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_bytes(&mut pkt, handle);
+        self.write_packet(&pkt).await?;
+
+        let reply = self.read_packet().await?;
+        let mut rd = PacketReader::new(&reply);
+        let ptype = rd.u8()?;
+        let _rid = rd.u32()?;
+        match ptype {
+            SSH_FXP_NAME => {
+                let count = rd.u32()?;
+                let mut out = Vec::with_capacity(count.min(4096) as usize);
+                for _ in 0..count {
+                    let name = rd.string()?;
+                    let longname = rd.string()?;
+                    let (size, permissions) = rd.attrs()?;
+                    let is_dir = (permissions & 0o170000) == 0o040000
+                        || longname.starts_with('d');
+                    out.push(SftpEntry {
+                        name,
+                        is_dir,
+                        size,
+                        permissions,
+                    });
+                }
+                Ok(Some(out))
+            }
+            SSH_FXP_STATUS => {
+                let code = rd.u32()?;
+                if code == SSH_FX_EOF {
+                    Ok(None)
+                } else {
+                    let msg = rd.string().unwrap_or_else(|_| format!("status {code}"));
+                    Err(format!("SFTP readdir error ({code}): {msg}"))
+                }
+            }
+            other => Err(format!("Unexpected SFTP readdir packet: {other}")),
+        }
+    }
+
+    async fn open_file(&mut self, path: &str, pflags: u32) -> Result<Vec<u8>, String> {
+        let id = self.take_id();
+        let mut pkt = Vec::new();
+        pkt.push(SSH_FXP_OPEN);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_str(&mut pkt, path);
+        pkt.extend_from_slice(&pflags.to_be_bytes());
+        pkt.extend_from_slice(&0u32.to_be_bytes()); // empty ATTRS
+        self.write_packet(&pkt).await?;
+
+        let reply = self.read_packet().await?;
+        let mut rd = PacketReader::new(&reply);
+        let ptype = rd.u8()?;
+        let _rid = rd.u32()?;
+        match ptype {
+            SSH_FXP_HANDLE => rd.bytes(),
+            SSH_FXP_STATUS => Err(parse_status_error(&mut rd)),
+            other => Err(format!("Unexpected SFTP open packet: {other}")),
+        }
+    }
+
+    async fn read_chunk(
+        &mut self,
+        handle: &[u8],
+        offset: u64,
+        len: u32,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let id = self.take_id();
+        let mut pkt = Vec::new();
+        pkt.push(SSH_FXP_READ);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_bytes(&mut pkt, handle);
+        pkt.extend_from_slice(&offset.to_be_bytes());
+        pkt.extend_from_slice(&len.to_be_bytes());
+        self.write_packet(&pkt).await?;
+
+        let reply = self.read_packet().await?;
+        let mut rd = PacketReader::new(&reply);
+        let ptype = rd.u8()?;
+        let _rid = rd.u32()?;
+        match ptype {
+            SSH_FXP_DATA => Ok(Some(rd.bytes()?)),
+            SSH_FXP_STATUS => {
+                let code = rd.u32()?;
+                if code == SSH_FX_EOF {
+                    Ok(None)
+                } else {
+                    let msg = rd.string().unwrap_or_else(|_| format!("status {code}"));
+                    Err(format!("SFTP read error ({code}): {msg}"))
+                }
+            }
+            other => Err(format!("Unexpected SFTP read packet: {other}")),
+        }
+    }
+
+    async fn write_chunk(&mut self, handle: &[u8], offset: u64, data: &[u8]) -> Result<(), String> {
+        let id = self.take_id();
+        let mut pkt = Vec::with_capacity(24 + handle.len() + data.len());
+        pkt.push(SSH_FXP_WRITE);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_bytes(&mut pkt, handle);
+        pkt.extend_from_slice(&offset.to_be_bytes());
+        put_bytes(&mut pkt, data);
+        self.write_packet(&pkt).await?;
+
+        let reply = self.read_packet().await?;
+        let mut rd = PacketReader::new(&reply);
+        let ptype = rd.u8()?;
+        let _rid = rd.u32()?;
+        if ptype == SSH_FXP_STATUS {
+            let code = rd.u32()?;
+            if code == SSH_FX_OK {
+                return Ok(());
+            }
+            let msg = rd.string().unwrap_or_else(|_| format!("status {code}"));
+            return Err(format!("SFTP write error ({code}): {msg}"));
+        }
+        Err(format!("Unexpected SFTP write packet: {ptype}"))
+    }
+
+    async fn close_handle(&mut self, handle: &[u8]) -> Result<(), String> {
+        let id = self.take_id();
+        let mut pkt = Vec::new();
+        pkt.push(SSH_FXP_CLOSE);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_bytes(&mut pkt, handle);
+        self.write_packet(&pkt).await?;
+        let _ = self.read_packet().await;
+        Ok(())
+    }
+}
+
+fn put_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn put_str(buf: &mut Vec<u8>, s: &str) {
+    put_bytes(buf, s.as_bytes());
+}
+
+fn parse_status_error(rd: &mut PacketReader<'_>) -> String {
+    let code = rd.u32().unwrap_or(0);
+    let msg = rd.string().unwrap_or_else(|_| "SFTP error".to_string());
+    format!("SFTP error ({code}): {msg}")
+}
+
+struct PacketReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> PacketReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.pos.saturating_add(n) > self.data.len() {
+            return Err("Truncated SFTP packet".to_string());
+        }
+        let slice = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        let b = self.take(4)?;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, String> {
+        let b = self.take(8)?;
+        Ok(u64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn bytes(&mut self) -> Result<Vec<u8>, String> {
+        let len = self.u32()? as usize;
+        Ok(self.take(len)?.to_vec())
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        let b = self.bytes()?;
+        Ok(String::from_utf8_lossy(&b).into_owned())
+    }
+
+    fn attrs(&mut self) -> Result<(u64, u32), String> {
+        let flags = self.u32()?;
+        let mut size = 0u64;
+        let mut permissions = 0u32;
+
+        if flags & SSH_FILEXFER_ATTR_SIZE != 0 {
+            size = self.u64()?;
+        }
+        if flags & SSH_FILEXFER_ATTR_UIDGID != 0 {
+            let _uid = self.u32()?;
+            let _gid = self.u32()?;
+        }
+        if flags & SSH_FILEXFER_ATTR_PERMISSIONS != 0 {
+            permissions = self.u32()?;
+        }
+        if flags & SSH_FILEXFER_ATTR_ACMODTIME != 0 {
+            let _atime = self.u32()?;
+            let _mtime = self.u32()?;
+        }
+        if flags & SSH_FILEXFER_ATTR_EXTENDED != 0 {
+            let ext_count = self.u32()?;
+            for _ in 0..ext_count {
+                let _k = self.bytes()?;
+                let _v = self.bytes()?;
+            }
+        }
+        Ok((size, permissions))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_sftp_download_filenames_against_traversal() {
+        assert_eq!(sanitize_download_name("/var/log/nginx/access.log").unwrap(), "access.log");
+        assert_eq!(sanitize_download_name("..\\..\\evil.txt").unwrap(), "evil.txt");
+        assert!(sanitize_download_name("..").is_err());
+        assert!(sanitize_download_name(".").is_err());
+        assert!(sanitize_download_name("").is_err());
+        assert!(sanitize_download_name("bad\0name").is_err());
+    }
+}

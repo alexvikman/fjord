@@ -17,13 +17,17 @@ Fjord is organized as a Cargo workspace:
 - **Local Terminal**: Powered by `alacritty_terminal` and `portable-pty` (`zsh`/`bash` on macOS, PowerShell/WSL on Windows) with tabs, scrollback, text selection, clipboard, and font zoom.
 - **Native Rust SSH + 1Password SSH Agent**: Built-in `russh` client that speaks directly to 1Password's SSH agent on both macOS (`~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock`) and Windows (`\\.\pipe\openssh-ssh-agent`), triggering Touch ID / Windows Hello natively with no external bridge tools.
 - **Encrypted File-Per-Object Vault & Conflict-Free Sync**: Saved hosts, groups, snippets, port forwards, and preferences are end-to-end encrypted (`Argon2id` + `XChaCha20-Poly1305` with UUID-bound AEAD associated data). Each object lives in its own `.fjord` file with atomic writes and live file watching so you can sync seamlessly via Dropbox, iCloud Drive, OneDrive, Syncthing, or Git without conflicts. Optional unlock key storage uses macOS Keychain and Windows Credential Manager.
+- **Command Palette, SFTP, Snippets, Port Forwarding & SSH Config Import**: Press `Cmd+K` / `Ctrl+K` to jump to any saved host, snippet, or action; browse and download remote files over native SFTP; run encrypted snippets; manage live SSH port-forwarding tunnels; import hosts from `~/.ssh/config`; and use the right-click terminal context menu.
 
 ## Keyboard Shortcuts
 
 | Action | macOS | Windows |
 | --- | --- | --- |
+| Command Palette | `Cmd+K` | `Ctrl+K` |
 | New Local Tab | `Cmd+T` | `Ctrl+Shift+T` |
 | Quick Connect SSH | `Cmd+Shift+S` | `Ctrl+Shift+S` |
+| SFTP File Browser | `Cmd+Shift+F` | `Ctrl+Shift+F` |
+| Snippets & Port Forwards | `Cmd+Shift+P` | `Ctrl+Shift+P` |
 | Toggle Hosts Sidebar | `Cmd+B` | `Ctrl+B` |
 | Close Tab | `Cmd+W` | `Ctrl+Shift+W` |
 | Switch Tabs | `Cmd+1..9`, `Ctrl+Tab` | `Alt+1..9`, `Ctrl+Tab` |

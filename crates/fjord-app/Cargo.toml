@@ -12,6 +12,7 @@ runtime-shaders = ["gpui_platform/runtime_shaders"]
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true
+dirs.workspace = true
 fjord-ssh = { path = "../fjord-ssh" }
 fjord-term = { path = "../fjord-term" }
 fjord-vault = { path = "../fjord-vault" }

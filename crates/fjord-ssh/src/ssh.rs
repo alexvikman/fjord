@@ -19,7 +19,7 @@ use crate::{SessionError, SessionExit, SessionSize, SessionTransport};
 
 static SSH_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
-fn runtime() -> &'static Runtime {
+pub(crate) fn runtime() -> &'static Runtime {
     SSH_RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -224,15 +224,15 @@ impl Drop for SshSession {
     }
 }
 
-struct FjordClientHandler {
-    host: String,
-    port: u16,
-    policy: HostKeyPolicy,
-    status_tx: mpsc::UnboundedSender<String>,
+pub(crate) struct FjordClientHandler {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) policy: HostKeyPolicy,
+    pub(crate) status_tx: mpsc::UnboundedSender<String>,
 }
 
 #[derive(Debug)]
-struct SshClientError(String);
+pub(crate) struct SshClientError(pub(crate) String);
 
 impl fmt::Display for SshClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -505,6 +505,39 @@ where
         .await;
 
     SessionExit { code: exit_code }
+}
+
+/// Connect and authenticate a standalone `russh` session (used by SFTP and port forwarding).
+pub(crate) async fn connect_and_authenticate(
+    config: &SshConfig,
+) -> Result<Handle<FjordClientHandler>, String> {
+    let (status_tx, _status_rx) = mpsc::unbounded_channel::<String>();
+    let mut client_cfg = client::Config {
+        inactivity_timeout: Some(Duration::from_secs(60 * 60)),
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 3,
+        ..Default::default()
+    };
+    client_cfg.window_size = 2 * 1024 * 1024;
+
+    let handler = FjordClientHandler {
+        host: config.host.clone(),
+        port: config.port,
+        policy: config.host_key_policy,
+        status_tx,
+    };
+
+    let mut session = tokio::time::timeout(
+        Duration::from_secs(15),
+        client::connect(Arc::new(client_cfg), (config.host.as_str(), config.port), handler),
+    )
+    .await
+    .map_err(|_| "SSH connection timed out".to_string())?
+    .map_err(|err| format!("SSH connection failed: {err}"))?;
+
+    let mut sink = |_bytes: &[u8]| {};
+    authenticate(&mut session, config, &mut sink).await?;
+    Ok(session)
 }
 
 async fn authenticate<F>(

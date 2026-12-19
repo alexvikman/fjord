@@ -1,23 +1,31 @@
-//! Top-level Fjord window workspace: integrated titlebar, tab strip, and active terminal.
+//! Top-level Fjord window workspace: integrated titlebar, tab strip, vault sidebar, active terminal, and modals.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use fjord_ssh::forward::PortForwardManager;
 use fjord_ssh::ssh::{SshAuth, SshConfig};
-use fjord_vault::HostProfile;
+use fjord_ssh::ssh_config::load_default_ssh_config;
+use fjord_vault::{HostGroup, HostProfile};
 use gpui::{
-    App, Context, Entity, SharedString, Subscription, Window, WindowControlArea, div, prelude::*,
-    px,
+    AnyElement, App, Context, Entity, SharedString, Subscription, Window, WindowControlArea, div,
+    prelude::*, px,
 };
-use tracing::error;
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::actions::{
-    CloseTab, NewTab, NextTab, PrevTab, QuickConnect, SelectTab1, SelectTab2, SelectTab3,
-    SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, ToggleSidebar, ZoomIn,
-    ZoomOut, ZoomReset,
+    CloseTab, ImportSshConfig, NewTab, NextTab, OpenCommandPalette, OpenSftp, OpenTools, PrevTab,
+    QuickConnect, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6,
+    SelectTab7, SelectTab8, SelectTab9, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
+use crate::command_palette::{CommandPalette, PaletteCommand, PaletteEvent};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
+use crate::sftp_modal::{SftpModal, SftpModalEvent};
 use crate::sidebar::{SidebarEvent, VaultSidebar};
 use crate::terminal_view::{SessionKind, TerminalView, TerminalViewEvent};
 use crate::theme::{Theme, resolve_mono_font_family, resolve_ui_font_family};
+use crate::tools_modal::{ToolsModal, ToolsModalEvent};
 
 const DEFAULT_FONT_SIZE: f32 = 13.5;
 const MIN_FONT_SIZE: f32 = 9.0;
@@ -30,9 +38,23 @@ struct Tab {
     _subscription: Subscription,
 }
 
-struct ActiveModal {
-    view: Entity<QuickConnectModal>,
-    _subscription: Subscription,
+enum ActiveOverlay {
+    QuickConnect {
+        view: Entity<QuickConnectModal>,
+        _sub: Subscription,
+    },
+    CommandPalette {
+        view: Entity<CommandPalette>,
+        _sub: Subscription,
+    },
+    Sftp {
+        view: Entity<SftpModal>,
+        _sub: Subscription,
+    },
+    Tools {
+        view: Entity<ToolsModal>,
+        _sub: Subscription,
+    },
 }
 
 /// Main window view hosting the tab bar, collapsible vault sidebar, active terminal, and overlays.
@@ -46,7 +68,8 @@ pub struct Workspace {
     sidebar: Entity<VaultSidebar>,
     _sidebar_subscription: Subscription,
     sidebar_open: bool,
-    quick_connect: Option<ActiveModal>,
+    forwards: Arc<PortForwardManager>,
+    overlay: Option<ActiveOverlay>,
 }
 
 impl Workspace {
@@ -66,19 +89,13 @@ impl Workspace {
                     this.connect_saved_host(profile, window, cx);
                 }
                 SidebarEvent::RunSnippet(snippet) => {
-                    if let Some(tab) = this.tabs.get(this.active_tab) {
-                        let cmd = if snippet.command.ends_with('\n') || snippet.command.ends_with('\r') {
-                            snippet.command.clone()
-                        } else {
-                            format!("{}\r", snippet.command)
-                        };
-                        tab.view.update(cx, |view, cx| {
-                            view.send_text(&cmd);
-                            view.focus(window, cx);
-                        });
-                    }
+                    this.run_snippet_text(&snippet.command, window, cx);
                 }
                 SidebarEvent::VaultChanged => {
+                    if let Some(ActiveOverlay::Tools { view, .. }) = &this.overlay {
+                        let snap = this.sidebar.read(cx).snapshot().clone();
+                        view.update(cx, |tools, cx| tools.update_snapshot(snap, cx));
+                    }
                     cx.notify();
                 }
             },
@@ -94,11 +111,38 @@ impl Workspace {
             sidebar,
             _sidebar_subscription: sidebar_subscription,
             sidebar_open: true,
-            quick_connect: None,
+            forwards: Arc::new(PortForwardManager::new()),
+            overlay: None,
         };
 
         workspace.add_local_tab(window, cx);
         workspace
+    }
+
+    fn focus_active_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            tab.view.update(cx, |view, cx| view.focus(window, cx));
+        }
+    }
+
+    fn active_ssh_config(&self, cx: &App) -> Option<SshConfig> {
+        self.tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.view.read(cx).ssh_config().cloned())
+    }
+
+    fn run_snippet_text(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            let payload = if command.ends_with('\n') || command.ends_with('\r') {
+                command.to_string()
+            } else {
+                format!("{command}\r")
+            };
+            tab.view.update(cx, |view, cx| {
+                view.send_text(&payload);
+                view.focus(window, cx);
+            });
+        }
     }
 
     fn add_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -163,34 +207,248 @@ impl Workspace {
         cx.notify();
     }
 
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = None;
+        self.focus_active_terminal(window, cx);
+        cx.notify();
+    }
+
     fn open_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let theme = self.theme.clone();
         let ui_font = self.ui_font_family.clone();
         let modal = cx.new(|cx| QuickConnectModal::new(theme, ui_font, window, cx));
-        let subscription = cx.subscribe_in(
+        let sub = cx.subscribe_in(
             &modal,
             window,
             |this, _, event: &QuickConnectEvent, window, cx| match event {
                 QuickConnectEvent::Connect(config) => {
                     let config = config.clone();
-                    this.quick_connect = None;
+                    this.overlay = None;
                     this.add_ssh_tab(config, window, cx);
                 }
                 QuickConnectEvent::Cancel => {
-                    this.quick_connect = None;
-                    if let Some(tab) = this.tabs.get(this.active_tab) {
-                        tab.view.update(cx, |view, cx| view.focus(window, cx));
-                    }
-                    cx.notify();
+                    this.close_overlay(window, cx);
                 }
             },
         );
-
-        self.quick_connect = Some(ActiveModal {
+        self.overlay = Some(ActiveOverlay::QuickConnect {
             view: modal,
-            _subscription: subscription,
+            _sub: sub,
         });
         cx.notify();
+    }
+
+    fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let theme = self.theme.clone();
+        let ui_font = self.ui_font_family.clone();
+        let has_ssh = self.active_ssh_config(cx).is_some();
+        let vault_snap = {
+            let sb = self.sidebar.read(cx);
+            sb.is_unlocked().then(|| sb.snapshot().clone())
+        };
+
+        let palette = cx.new(|cx| {
+            CommandPalette::new(theme, ui_font, vault_snap.as_ref(), has_ssh, window, cx)
+        });
+        let sub = cx.subscribe_in(
+            &palette,
+            window,
+            |this, _, event: &PaletteEvent, window, cx| match event {
+                PaletteEvent::Cancel => this.close_overlay(window, cx),
+                PaletteEvent::Execute(cmd) => {
+                    let cmd = cmd.clone();
+                    this.overlay = None;
+                    this.execute_palette_command(cmd, window, cx);
+                }
+            },
+        );
+        self.overlay = Some(ActiveOverlay::CommandPalette {
+            view: palette,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn open_sftp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ssh_cfg) = self.active_ssh_config(cx) else {
+            return;
+        };
+        let theme = self.theme.clone();
+        let ui_font = self.ui_font_family.clone();
+        let modal = cx.new(|cx| SftpModal::new(ssh_cfg, theme, ui_font, window, cx));
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _, event: &SftpModalEvent, window, cx| match event {
+                SftpModalEvent::Close => this.close_overlay(window, cx),
+            },
+        );
+        self.overlay = Some(ActiveOverlay::Sftp {
+            view: modal,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn open_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sidebar.read(cx).is_unlocked() {
+            self.sidebar_open = true;
+            cx.notify();
+            return;
+        }
+        let theme = self.theme.clone();
+        let ui_font = self.ui_font_family.clone();
+        let snapshot = self.sidebar.read(cx).snapshot().clone();
+        let active_ssh = self.active_ssh_config(cx);
+        let forwards = Arc::clone(&self.forwards);
+
+        let modal = cx.new(|cx| {
+            ToolsModal::new(theme, ui_font, snapshot, active_ssh, forwards, window, cx)
+        });
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _, event: &ToolsModalEvent, window, cx| match event {
+                ToolsModalEvent::SaveSnippet(snippet) => {
+                    let s = snippet.clone();
+                    this.sidebar.update(cx, |sb, cx| {
+                        let _ = sb.save_snippet(s, cx);
+                    });
+                }
+                ToolsModalEvent::DeleteSnippet(id) => {
+                    let id = *id;
+                    this.sidebar.update(cx, |sb, cx| {
+                        let _ = sb.delete_snippet(id, cx);
+                    });
+                }
+                ToolsModalEvent::RunSnippet(snippet) => {
+                    let cmd = snippet.command.clone();
+                    this.overlay = None;
+                    this.run_snippet_text(&cmd, window, cx);
+                    cx.notify();
+                }
+                ToolsModalEvent::SaveForward(rule) => {
+                    let r = rule.clone();
+                    this.sidebar.update(cx, |sb, cx| {
+                        let _ = sb.save_forward(r, cx);
+                    });
+                }
+                ToolsModalEvent::DeleteForward(id) => {
+                    let id = *id;
+                    this.sidebar.update(cx, |sb, cx| {
+                        let _ = sb.delete_forward(id, cx);
+                    });
+                }
+                ToolsModalEvent::Close => this.close_overlay(window, cx),
+            },
+        );
+        self.overlay = Some(ActiveOverlay::Tools {
+            view: modal,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn import_ssh_config(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sidebar.read(cx).is_unlocked() {
+            self.sidebar_open = true;
+            cx.notify();
+            return;
+        }
+        let entries = match load_default_ssh_config() {
+            Ok(list) => list,
+            Err(err) => {
+                warn!("~/.ssh/config import skipped: {err}");
+                return;
+            }
+        };
+        if entries.is_empty() {
+            return;
+        }
+
+        self.sidebar.update(cx, |sb, cx| {
+            let existing_keys: HashSet<String> = sb
+                .snapshot()
+                .hosts
+                .iter()
+                .map(|h| format!("{}:{}:{}", h.hostname.to_lowercase(), h.port, h.name.to_lowercase()))
+                .collect();
+
+            let group_id = if let Some(existing) = sb
+                .snapshot()
+                .groups
+                .iter()
+                .find(|g| g.name.eq_ignore_ascii_case("SSH Config"))
+            {
+                existing.id
+            } else {
+                let group = HostGroup::new("SSH Config", None);
+                let id = group.id;
+                let _ = sb.save_group(group, cx);
+                id
+            };
+
+            let mut imported = 0usize;
+            for entry in entries {
+                let key = format!(
+                    "{}:{}:{}",
+                    entry.hostname.to_lowercase(),
+                    entry.port,
+                    entry.alias.to_lowercase()
+                );
+                if existing_keys.contains(&key) {
+                    continue;
+                }
+                let profile = HostProfile::new(
+                    entry.alias,
+                    entry.hostname,
+                    entry.port,
+                    entry.username,
+                    Some(group_id),
+                );
+                if sb.save_host(profile, cx).is_ok() {
+                    imported += 1;
+                }
+            }
+            info!(imported, "imported hosts from ~/.ssh/config into encrypted vault");
+        });
+        self.sidebar_open = true;
+        cx.notify();
+    }
+
+    fn execute_palette_command(
+        &mut self,
+        cmd: PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            PaletteCommand::NewLocalTab => self.add_local_tab(window, cx),
+            PaletteCommand::QuickConnectSsh => self.open_quick_connect(window, cx),
+            PaletteCommand::OpenSftp => self.open_sftp(window, cx),
+            PaletteCommand::OpenSnippetsAndForwards => self.open_tools(window, cx),
+            PaletteCommand::ImportSshConfig => self.import_ssh_config(window, cx),
+            PaletteCommand::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+                self.focus_active_terminal(window, cx);
+                cx.notify();
+            }
+            PaletteCommand::ClearTerminal => {
+                if let Some(tab) = self.tabs.get(self.active_tab) {
+                    tab.view.update(cx, |v, cx| {
+                        v.send_text("\x0c");
+                        v.focus(window, cx);
+                    });
+                }
+            }
+            PaletteCommand::ZoomIn => self.update_font_size(self.font_size + 1.0, cx),
+            PaletteCommand::ZoomOut => self.update_font_size(self.font_size - 1.0, cx),
+            PaletteCommand::ZoomReset => self.update_font_size(DEFAULT_FONT_SIZE, cx),
+            PaletteCommand::ConnectHost(profile) => self.connect_saved_host(&profile, window, cx),
+            PaletteCommand::RunSnippet(snippet) => {
+                self.run_snippet_text(&snippet.command, window, cx);
+            }
+        }
     }
 
     fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -292,23 +550,55 @@ impl Workspace {
     fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
         if !self.sidebar_open {
-            if let Some(tab) = self.tabs.get(this_active_tab(self.active_tab, self.tabs.len())) {
-                tab.view.update(cx, |view, cx| view.focus(window, cx));
-            }
+            self.focus_active_terminal(window, cx);
         }
         cx.notify();
     }
 
     fn on_quick_connect(&mut self, _: &QuickConnect, window: &mut Window, cx: &mut Context<Self>) {
-        if self.quick_connect.is_some() {
-            self.quick_connect = None;
-            if let Some(tab) = self.tabs.get(self.active_tab) {
-                tab.view.update(cx, |view, cx| view.focus(window, cx));
-            }
-            cx.notify();
+        if matches!(self.overlay, Some(ActiveOverlay::QuickConnect { .. })) {
+            self.close_overlay(window, cx);
         } else {
             self.open_quick_connect(window, cx);
         }
+    }
+
+    fn on_open_palette(
+        &mut self,
+        _: &OpenCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.overlay, Some(ActiveOverlay::CommandPalette { .. })) {
+            self.close_overlay(window, cx);
+        } else {
+            self.open_command_palette(window, cx);
+        }
+    }
+
+    fn on_open_sftp(&mut self, _: &OpenSftp, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.overlay, Some(ActiveOverlay::Sftp { .. })) {
+            self.close_overlay(window, cx);
+        } else {
+            self.open_sftp(window, cx);
+        }
+    }
+
+    fn on_open_tools(&mut self, _: &OpenTools, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.overlay, Some(ActiveOverlay::Tools { .. })) {
+            self.close_overlay(window, cx);
+        } else {
+            self.open_tools(window, cx);
+        }
+    }
+
+    fn on_import_ssh_config(
+        &mut self,
+        _: &ImportSshConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.import_ssh_config(window, cx);
     }
 
     fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -350,6 +640,8 @@ impl Workspace {
         let active_idx = self.active_tab;
         let show_zoom_badge = (self.font_size - DEFAULT_FONT_SIZE).abs() > 0.1;
         let zoom_percent = ((self.font_size / DEFAULT_FONT_SIZE) * 100.0).round() as u32;
+        let has_active_ssh = self.active_ssh_config(cx).is_some();
+        let active_tunnels = self.forwards.active_summaries().len();
 
         let tab_items: Vec<_> = self
             .tabs
@@ -400,7 +692,6 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(idx, window, cx);
                     }))
-                    // Subtle top accent line on active tab
                     .when(is_active, |s| {
                         s.child(
                             div()
@@ -413,7 +704,6 @@ impl Workspace {
                                 .bg(tab_theme.accent),
                         )
                     })
-                    // Session status dot
                     .child(
                         div()
                             .flex_none()
@@ -422,7 +712,6 @@ impl Workspace {
                             .rounded_full()
                             .bg(dot_color),
                     )
-                    // Tab title
                     .child(
                         div()
                             .flex_1()
@@ -432,7 +721,6 @@ impl Workspace {
                             .text_size(px(12.0))
                             .child(title),
                     )
-                    // Close button
                     .child(
                         div()
                             .id(("tab-close", tab_id.as_u128() as usize))
@@ -469,14 +757,12 @@ impl Workspace {
             .border_b_1()
             .border_color(theme.chrome_border)
             .font_family(self.ui_font_family.clone())
-            // Reserve left gutter for macOS traffic light buttons.
             .when(cfg!(target_os = "macos"), |s| {
                 s.child(div().flex_none().w(px(78.0)).h_full())
             })
             .when(!cfg!(target_os = "macos"), |s| {
                 s.child(div().flex_none().w(px(10.0)).h_full())
             })
-            // Tabs container
             .child(
                 div()
                     .flex()
@@ -486,7 +772,6 @@ impl Workspace {
                     .overflow_hidden()
                     .children(tab_items),
             )
-            // New tab `+` button
             .child(
                 div()
                     .id("new-tab-button")
@@ -511,17 +796,16 @@ impl Workspace {
                     }))
                     .child("+"),
             )
-            // Draggable spacer
             .child(div().flex_1().h_full())
-            // Right utility area (zoom indicator + Quick Connect SSH button)
+            // Right utility bar
             .child(
                 div()
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .h_full()
-                    .pr(px(12.0))
+                    .pr(px(10.0))
                     .when(show_zoom_badge, |s| {
                         s.child(
                             div()
@@ -543,12 +827,69 @@ impl Workspace {
                                 .child(format!("{zoom_percent}%")),
                         )
                     })
+                    .when(has_active_ssh, |s| {
+                        s.child(
+                            div()
+                                .id("open-sftp-btn")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(theme.tab_hover_bg)
+                                .border_1()
+                                .border_color(theme.tab_border)
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .hover(|h| {
+                                    h.bg(theme.button_hover_bg)
+                                        .text_color(theme.text_primary)
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_sftp(window, cx);
+                                }))
+                                .child("SFTP"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("open-tools-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(theme.tab_hover_bg)
+                            .border_1()
+                            .border_color(theme.tab_border)
+                            .text_size(px(11.0))
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .hover(|h| {
+                                h.bg(theme.button_hover_bg)
+                                    .text_color(theme.text_primary)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_tools(window, cx);
+                            }))
+                            .when(active_tunnels > 0, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(theme.status_active),
+                                )
+                            })
+                            .child(if active_tunnels > 0 {
+                                format!("Tools ({active_tunnels})")
+                            } else {
+                                "Tools".to_string()
+                            }),
+                    )
                     .child(
                         div()
                             .id("toggle-sidebar-btn")
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(5.0))
@@ -559,7 +900,7 @@ impl Workspace {
                             })
                             .border_1()
                             .border_color(theme.tab_border)
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .text_color(if self.sidebar_open {
                                 theme.text_primary
                             } else {
@@ -573,9 +914,7 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.sidebar_open = !this.sidebar_open;
                                 if !this.sidebar_open {
-                                    if let Some(tab) = this.tabs.get(this.active_tab) {
-                                        tab.view.update(cx, |v, cx| v.focus(window, cx));
-                                    }
+                                    this.focus_active_terminal(window, cx);
                                 }
                                 cx.notify();
                             }))
@@ -593,7 +932,7 @@ impl Workspace {
                             .bg(theme.tab_hover_bg)
                             .border_1()
                             .border_color(theme.tab_border)
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .text_color(theme.text_secondary)
                             .cursor_pointer()
                             .hover(|h| {
@@ -614,7 +953,6 @@ impl Workspace {
                     ),
             );
 
-        // On Windows, add native-styled client-side window control buttons (Min / Max / Close).
         #[cfg(target_os = "windows")]
         let titlebar = titlebar.child(
             div()
@@ -668,12 +1006,24 @@ impl Workspace {
 
         titlebar
     }
+
+    fn render_overlay(&self) -> Option<AnyElement> {
+        match &self.overlay {
+            Some(ActiveOverlay::QuickConnect { view, .. }) => Some(view.clone().into_any_element()),
+            Some(ActiveOverlay::CommandPalette { view, .. }) => {
+                Some(view.clone().into_any_element())
+            }
+            Some(ActiveOverlay::Sftp { view, .. }) => Some(view.clone().into_any_element()),
+            Some(ActiveOverlay::Tools { view, .. }) => Some(view.clone().into_any_element()),
+            None => None,
+        }
+    }
 }
 
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_view = self.tabs.get(self.active_tab).map(|tab| tab.view.clone());
-        let modal_view = self.quick_connect.as_ref().map(|m| m.view.clone());
+        let overlay = self.render_overlay();
 
         div()
             .relative()
@@ -683,6 +1033,10 @@ impl Render for Workspace {
             .bg(self.theme.terminal_bg)
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_quick_connect))
+            .on_action(cx.listener(Self::on_open_palette))
+            .on_action(cx.listener(Self::on_open_sftp))
+            .on_action(cx.listener(Self::on_open_tools))
+            .on_action(cx.listener(Self::on_import_ssh_config))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))
@@ -720,10 +1074,6 @@ impl Render for Workspace {
                             .when_some(active_view, |container, view| container.child(view)),
                     ),
             )
-            .when_some(modal_view, |root, modal| root.child(modal))
+            .when_some(overlay, |root, ov| root.child(ov))
     }
-}
-
-fn this_active_tab(active: usize, len: usize) -> usize {
-    if len == 0 { 0 } else { active.min(len - 1) }
 }

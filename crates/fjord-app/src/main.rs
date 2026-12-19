@@ -3,10 +3,13 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod actions;
+mod command_palette;
 mod quick_connect;
+mod sftp_modal;
 mod sidebar;
 mod terminal_view;
 mod theme;
+mod tools_modal;
 mod workspace;
 
 use gpui::{
@@ -16,8 +19,8 @@ use gpui::{
 use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
-    ClearTerminal, CloseTab, Copy, NewTab, NextTab, Paste, PrevTab, QuickConnect, Quit,
-    ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
+    ClearTerminal, CloseTab, Copy, ImportSshConfig, NewTab, NextTab, OpenCommandPalette, OpenSftp,
+    OpenTools, Paste, PrevTab, QuickConnect, Quit, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::workspace::Workspace;
 
@@ -72,8 +75,13 @@ fn configure_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action("New Tab", NewTab),
                 MenuItem::action("Quick Connect SSH…", QuickConnect),
-                MenuItem::action("Close Tab", CloseTab),
+                MenuItem::action("Command Palette…", OpenCommandPalette),
                 MenuItem::separator(),
+                MenuItem::action("Open SFTP File Browser…", OpenSftp),
+                MenuItem::action("Snippets & Port Forwards…", OpenTools),
+                MenuItem::action("Import ~/.ssh/config", ImportSshConfig),
+                MenuItem::separator(),
+                MenuItem::action("Close Tab", CloseTab),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PrevTab),
             ],

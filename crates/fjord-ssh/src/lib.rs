@@ -4,8 +4,11 @@
 //! future native SSH sessions.
 
 pub mod agent;
+pub mod forward;
 pub mod pty;
+pub mod sftp;
 pub mod ssh;
+pub mod ssh_config;
 
 use std::fmt;
 use thiserror::Error;

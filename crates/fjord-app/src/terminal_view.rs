@@ -44,6 +44,7 @@ pub enum SessionKind {
 pub struct TerminalView {
     id: Uuid,
     kind: SessionKind,
+    ssh_config: Option<SshConfig>,
     terminal: Terminal,
     title: SharedString,
     exited: Option<SessionExit>,
@@ -54,6 +55,8 @@ pub struct TerminalView {
     cell_width: Pixels,
     line_height: Pixels,
     grid_origin: Point<Pixels>,
+    view_origin: Point<Pixels>,
+    context_menu: Option<Point<Pixels>>,
     is_selecting: bool,
     scroll_pixel_remainder: f32,
     display_offset: usize,
@@ -76,9 +79,15 @@ impl TerminalView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<Self> {
-        Self::spawn_with(SessionKind::Local, font_family, font_size, theme, cx, |cb| {
-            Terminal::spawn_local(LocalPtyConfig::default(), cb)
-        })
+        Self::spawn_with(
+            SessionKind::Local,
+            None,
+            font_family,
+            font_size,
+            theme,
+            cx,
+            |cb| Terminal::spawn_local(LocalPtyConfig::default(), cb),
+        )
     }
 
     /// Spawn a new native SSH terminal view.
@@ -89,13 +98,21 @@ impl TerminalView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<Self> {
-        Self::spawn_with(SessionKind::Ssh, font_family, font_size, theme, cx, |cb| {
-            Terminal::spawn_ssh(config, cb)
-        })
+        let saved_cfg = config.clone();
+        Self::spawn_with(
+            SessionKind::Ssh,
+            Some(saved_cfg),
+            font_family,
+            font_size,
+            theme,
+            cx,
+            |cb| Terminal::spawn_ssh(config, cb),
+        )
     }
 
     fn spawn_with<F>(
         kind: SessionKind,
+        ssh_config: Option<SshConfig>,
         font_family: SharedString,
         font_size: f32,
         theme: Theme,
@@ -177,6 +194,7 @@ impl TerminalView {
         Ok(Self {
             id: Uuid::new_v4(),
             kind,
+            ssh_config,
             terminal,
             title: initial_title,
             exited: None,
@@ -187,6 +205,8 @@ impl TerminalView {
             cell_width: px(font_size * 0.6),
             line_height: px((font_size * LINE_HEIGHT_RATIO).ceil()),
             grid_origin: point(px(TERMINAL_PAD_X), px(TERMINAL_PAD_Y)),
+            view_origin: point(px(0.0), px(0.0)),
+            context_menu: None,
             is_selecting: false,
             scroll_pixel_remainder: 0.0,
             display_offset: 0,
@@ -200,6 +220,10 @@ impl TerminalView {
 
     pub fn kind(&self) -> SessionKind {
         self.kind
+    }
+
+    pub fn ssh_config(&self) -> Option<&SshConfig> {
+        self.ssh_config.as_ref()
     }
 
     pub fn title(&self) -> SharedString {
@@ -262,6 +286,16 @@ impl TerminalView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.is_some() {
+            if event.keystroke.key == "escape" {
+                self.context_menu = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            self.context_menu = None;
+        }
+
         if self.exited.is_some() {
             if event.keystroke.key == "enter" || event.keystroke.key == "escape" {
                 cx.emit(TerminalViewEvent::RequestClose);
@@ -296,6 +330,7 @@ impl TerminalView {
     ) {
         self.focus_handle.focus(window, cx);
         self.terminal.set_focused(true);
+        self.context_menu = None;
 
         if event.button != MouseButton::Left {
             return;
@@ -311,6 +346,23 @@ impl TerminalView {
         self.is_selecting = true;
         self.terminal.start_selection(col, row, side, selection_type);
         cx.notify();
+    }
+
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        self.terminal.set_focused(true);
+        let local = point(
+            (event.position.x - self.view_origin.x).max(px(4.0)),
+            (event.position.y - self.view_origin.y).max(px(4.0)),
+        );
+        self.context_menu = Some(local);
+        cx.notify();
+        cx.stop_propagation();
     }
 
     fn on_mouse_move(
@@ -410,6 +462,8 @@ impl Render for TerminalView {
         let theme = self.theme.clone();
         let display_offset = self.display_offset;
         let exited = self.exited;
+        let context_menu = self.context_menu;
+        let has_selection = self.terminal.selection_text().is_some();
         let entity = cx.entity().clone();
 
         div()
@@ -429,10 +483,113 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::scroll_to_bottom))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(TerminalElement { view: entity })
+            .when_some(context_menu, |this, pos| {
+                let menu_theme = theme.clone();
+                this.child(
+                    div()
+                        .id("terminal-context-menu")
+                        .occlude()
+                        .absolute()
+                        .left(pos.x)
+                        .top(pos.y)
+                        .w(px(164.0))
+                        .p(px(4.0))
+                        .rounded(px(7.0))
+                        .bg(menu_theme.tab_active_bg)
+                        .border_1()
+                        .border_color(menu_theme.tab_border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .text_size(px(12.0))
+                        .cursor_default()
+                        .child(
+                            div()
+                                .id("ctx-copy")
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .text_color(if has_selection {
+                                    menu_theme.text_primary
+                                } else {
+                                    menu_theme.text_muted
+                                })
+                                .cursor_pointer()
+                                .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.context_menu = None;
+                                        this.copy(&Copy, window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Copy"),
+                        )
+                        .child(
+                            div()
+                                .id("ctx-paste")
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .text_color(menu_theme.text_primary)
+                                .cursor_pointer()
+                                .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.context_menu = None;
+                                        this.paste(&Paste, window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Paste"),
+                        )
+                        .child(
+                            div()
+                                .id("ctx-clear")
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .text_color(menu_theme.text_primary)
+                                .cursor_pointer()
+                                .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.context_menu = None;
+                                        this.clear_terminal(&ClearTerminal, window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Clear Terminal"),
+                        )
+                        .child(
+                            div()
+                                .id("ctx-bottom")
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .text_color(menu_theme.text_secondary)
+                                .cursor_pointer()
+                                .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.context_menu = None;
+                                        this.scroll_to_bottom(&ScrollToBottom, window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Scroll to Bottom"),
+                        ),
+                )
+            })
             .when(display_offset > 0, |this| {
                 this.child(
                     div()
@@ -590,6 +747,7 @@ impl Element for TerminalElement {
         let snapshot = self.view.update(cx, |view, _| {
             view.cell_width = cell_width;
             view.line_height = line_height;
+            view.view_origin = bounds.origin;
             view.grid_origin = origin;
             view.terminal.set_focused(focused);
             view.terminal.resize(SessionSize::with_pixels(
