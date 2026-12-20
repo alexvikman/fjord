@@ -13,8 +13,8 @@ use russh::client::{self, AuthResult, ChannelOpenHandle, Handle, Handler};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKeyOrCertificate, known_hosts};
 use russh::{
-    Channel, ChannelMsg, ChannelOpenFailure, Disconnect, MethodKind, MethodSet, Preferred, Pty,
-    Sig, cipher, compression, kex, mac,
+    Channel, ChannelMsg, ChannelOpenFailure, Disconnect, Limits, MethodKind, MethodSet, Preferred,
+    Pty, Sig, cipher, compression, kex, mac,
 };
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
@@ -23,7 +23,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
-use crate::agent::{connect_agent, discover_agent_endpoints};
+use crate::agent::{connect_agent, connect_raw_agent_stream, discover_agent_endpoints};
 use crate::known_hosts::{
     CertCheckOutcome, check_revoked, has_cert_authority_for_host, verify_server_certificate,
 };
@@ -48,6 +48,10 @@ const HOST_KEY_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 const KEYBOARD_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_AUTH_BANNER_BYTES: usize = 8 * 1024;
 const MAX_REMOTE_FORWARD_CONNS: usize = 64;
+const MAX_AGENT_FORWARD_CONNS: usize = 16;
+/// RFC 4253 §9: rekey SSH transport at least every 1 GiB transferred or every 1 hour.
+const SSH_REKEY_BYTE_LIMIT: usize = 1 << 30;
+const SSH_REKEY_TIME_LIMIT: Duration = Duration::from_secs(60 * 60);
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(150);
 const MAX_HAPPY_EYEBALLS_ADDRS: usize = 8;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
@@ -61,6 +65,7 @@ pub(crate) struct PoolKey {
     port: u16,
     username: String,
     host_key_policy: HostKeyPolicy,
+    forward_agent: bool,
     jump_chain: Option<String>,
 }
 
@@ -279,6 +284,7 @@ fn pool_key_for(config: &SshConfig) -> Option<PoolKey> {
             port: config.port,
             username: config.username.clone(),
             host_key_policy: config.host_key_policy,
+            forward_agent: config.forward_agent,
             jump_chain: config.jump_chain_key(),
         }),
         SshAuth::Password(_) => None,
@@ -445,6 +451,8 @@ pub struct SshConfig {
     pub size: SessionSize,
     /// SSH keepalive interval in seconds (`0` disables keepalives).
     pub keepalive_interval_secs: u16,
+    /// Opt-in per-host SSH agent forwarding (`auth-agent-req@openssh.com`). Always `false` by default.
+    pub forward_agent: bool,
     /// Optional bastion / jump host (`ProxyJump`) to tunnel this SSH connection through.
     pub jump_host: Option<Box<SshConfig>>,
 }
@@ -567,6 +575,7 @@ impl SshConfig {
             term: self.term.clone(),
             size: self.size,
             keepalive_interval_secs: self.keepalive_interval_secs,
+            forward_agent: self.forward_agent,
             jump_host: self
                 .jump_host
                 .as_deref()
@@ -603,6 +612,7 @@ impl SshConfig {
             term: "xterm-256color".to_string(),
             size: SessionSize::default(),
             keepalive_interval_secs: 30,
+            forward_agent: false,
             jump_host: None,
         };
         cfg.validate()?;
@@ -743,6 +753,9 @@ pub(crate) struct FjordClientHandler {
     pub(crate) port: u16,
     pub(crate) policy: HostKeyPolicy,
     pub(crate) status_tx: mpsc::UnboundedSender<String>,
+    /// Opt-in flag permitting `auth-agent@openssh.com` channels on this session; `false` rejects fail-closed.
+    pub(crate) allow_agent_forwarding: bool,
+    pub(crate) agent_forward_permits: Arc<Semaphore>,
     /// Optional `-R` remote port-forwarding target registry; `None` rejects all server-initiated forwards.
     pub(crate) remote_forward: Option<Arc<RemoteForwardRegistry>>,
     /// Keeps any underlying bastion/jump SSH session alive for the lifetime of this session.
@@ -894,6 +907,48 @@ impl Handler for FjordClientHandler {
                     let _ = channel.close().await;
                 }
             }
+        });
+        Ok(())
+    }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: Channel<client::Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if !self.allow_agent_forwarding {
+            warn!(
+                host = %self.host,
+                "rejecting unsolicited SSH agent forwarding channel (ForwardAgent is disabled)"
+            );
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        let Ok(permit) = Arc::clone(&self.agent_forward_permits).try_acquire_owned() else {
+            warn!(
+                host = %self.host,
+                "SSH agent forwarding concurrency limit ({MAX_AGENT_FORWARD_CONNS}) reached; rejecting"
+            );
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        };
+        let mut local_agent = match connect_raw_agent_stream().await {
+            Ok(stream) => stream,
+            Err(err) => {
+                debug!(host = %self.host, "local SSH agent unavailable for forwarding: {err}");
+                reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                return Ok(());
+            }
+        };
+
+        reply.accept().await;
+        tokio::spawn(async move {
+            let _permit = permit;
+            let mut ssh_stream = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut local_agent, &mut ssh_stream).await;
         });
         Ok(())
     }
@@ -1130,6 +1185,11 @@ fn build_client_config(
         nodelay: true,
         channel_buffer_size: 256,
         preferred: hardened_preferred(advertise_host_certs),
+        limits: Limits::new(
+            SSH_REKEY_BYTE_LIMIT,
+            SSH_REKEY_BYTE_LIMIT,
+            SSH_REKEY_TIME_LIMIT,
+        ),
         ..Default::default()
     };
     client_cfg.window_size = 4 * 1024 * 1024;
@@ -1307,6 +1367,8 @@ where
                     port: hop.port,
                     policy: hop.host_key_policy,
                     status_tx,
+                    allow_agent_forwarding: is_final && hop.forward_agent,
+                    agent_forward_permits: Arc::new(Semaphore::new(MAX_AGENT_FORWARD_CONNS)),
                     remote_forward: hop_remote_forward,
                     _jump_session: None,
                 };
@@ -1350,6 +1412,10 @@ where
                             port: hop.port,
                             policy: hop.host_key_policy,
                             status_tx,
+                            allow_agent_forwarding: is_final && hop.forward_agent,
+                            agent_forward_permits: Arc::new(Semaphore::new(
+                                MAX_AGENT_FORWARD_CONNS,
+                            )),
                             remote_forward: hop_remote_forward,
                             _jump_session: Some(Box::new(prev_session)),
                         };
@@ -1605,6 +1671,9 @@ where
     let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
     if let Some(locale) = detect_utf8_locale_env() {
         let _ = channel.set_env(false, "LANG", locale).await;
+    }
+    if config.forward_agent {
+        let _ = channel.agent_forward(false).await;
     }
 
     if let Err(err) = channel.request_shell(true).await {
@@ -2329,6 +2398,18 @@ mod tests {
         let with_certs = hardened_preferred(true);
         assert!(!with_certs.host_key_certificates.is_empty());
         assert!(with_certs.host_key_certificates.contains(&Algorithm::Ed25519));
+
+        // RFC 4253 §9 explicit rekey limits (1 GiB / 1 hour).
+        let cfg = build_client_config(30, false);
+        assert_eq!(cfg.limits.rekey_write_limit, 1 << 30);
+        assert_eq!(cfg.limits.rekey_read_limit, 1 << 30);
+        assert_eq!(cfg.limits.rekey_time_limit, Duration::from_secs(3600));
+
+        // ForwardAgent sessions never share a pooled transport with non-forwarding sessions.
+        let plain_ssh = SshConfig::parse_target("alice@prod.example.com").unwrap();
+        let mut fwd_ssh = plain_ssh.clone();
+        fwd_ssh.forward_agent = true;
+        assert_ne!(pool_key_for(&plain_ssh), pool_key_for(&fwd_ssh));
     }
 
     #[test]

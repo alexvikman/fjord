@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use fjord_ssh::forward::{LocalForwardSpec, PortForwardManager, RemoteForwardSpec};
+use fjord_ssh::forward::{
+    DynamicForwardSpec, LocalForwardSpec, PortForwardManager, RemoteForwardSpec,
+};
 use fjord_ssh::ssh::SshConfig;
 use fjord_vault::{ForwardDirection, PortForwardRule, Snippet, VaultSnapshot};
 use gpui::{
@@ -142,39 +144,51 @@ impl ToolsModal {
         let port: u16 = match self.fwd_local_port.trim().parse() {
             Ok(p) if p > 0 => p,
             _ => {
-                self.error = Some("Invalid local port".to_string());
+                self.error = Some("Invalid bind port".to_string());
                 cx.notify();
                 return;
             }
         };
-        let Some((target_host, target_port_str)) = self.fwd_target.trim().rsplit_once(':') else {
-            self.error = Some("Target must be host:port (e.g. 127.0.0.1:5432)".to_string());
-            cx.notify();
-            return;
-        };
-        let target_port: u16 = match target_port_str.parse() {
-            Ok(p) if p > 0 => p,
-            _ => {
-                self.error = Some("Invalid target port".to_string());
-                cx.notify();
-                return;
-            }
-        };
-        let name = if self.fwd_name.trim().is_empty() {
-            let prefix = match self.fwd_direction {
-                ForwardDirection::Local => "Local",
-                ForwardDirection::Remote => "Remote",
+        let rule = if self.fwd_direction == ForwardDirection::Dynamic {
+            let name = if self.fwd_name.trim().is_empty() {
+                format!("SOCKS5 127.0.0.1:{port}")
+            } else {
+                self.fwd_name.trim().to_string()
             };
-            format!("{prefix} {port} -> {target_host}:{target_port}")
+            PortForwardRule::new_dynamic(name, None, port)
         } else {
-            self.fwd_name.trim().to_string()
-        };
-        let rule = match self.fwd_direction {
-            ForwardDirection::Local => {
-                PortForwardRule::new_local(name, None, port, target_host.trim(), target_port)
-            }
-            ForwardDirection::Remote => {
-                PortForwardRule::new_remote(name, None, port, target_host.trim(), target_port)
+            let Some((target_host, target_port_str)) = self.fwd_target.trim().rsplit_once(':')
+            else {
+                self.error = Some("Target must be host:port (e.g. 127.0.0.1:5432)".to_string());
+                cx.notify();
+                return;
+            };
+            let target_port: u16 = match target_port_str.parse() {
+                Ok(p) if p > 0 => p,
+                _ => {
+                    self.error = Some("Invalid target port".to_string());
+                    cx.notify();
+                    return;
+                }
+            };
+            let name = if self.fwd_name.trim().is_empty() {
+                let prefix = match self.fwd_direction {
+                    ForwardDirection::Local => "Local",
+                    ForwardDirection::Remote => "Remote",
+                    ForwardDirection::Dynamic => "SOCKS5",
+                };
+                format!("{prefix} {port} -> {target_host}:{target_port}")
+            } else {
+                self.fwd_name.trim().to_string()
+            };
+            match self.fwd_direction {
+                ForwardDirection::Local => {
+                    PortForwardRule::new_local(name, None, port, target_host.trim(), target_port)
+                }
+                ForwardDirection::Remote => {
+                    PortForwardRule::new_remote(name, None, port, target_host.trim(), target_port)
+                }
+                ForwardDirection::Dynamic => PortForwardRule::new_dynamic(name, None, port),
             }
         };
         self.fwd_name.clear();
@@ -235,6 +249,12 @@ impl ToolsModal {
                                 local_target_port: target_port,
                             })
                             .map(|_| ()),
+                        ForwardDirection::Dynamic => forwards.start_dynamic(DynamicForwardSpec {
+                            id,
+                            ssh: ssh_cfg,
+                            bind_host,
+                            bind_port,
+                        }),
                     }
                 })
                 .await;
@@ -608,11 +628,15 @@ impl Render for ToolsModal {
             ActiveInput::FwdName,
             cx,
         );
+        let is_local = self.fwd_direction == ForwardDirection::Local;
         let is_remote = self.fwd_direction == ForwardDirection::Remote;
+        let is_dynamic = self.fwd_direction == ForwardDirection::Dynamic;
         let fwd_port_field = self.render_field(
             "fwd-port-in",
             &self.fwd_local_port,
-            if is_remote {
+            if is_dynamic {
+                "SOCKS5 port (e.g. 1080)"
+            } else if is_remote {
                 "Remote port (e.g. 9000)"
             } else {
                 "Local port (e.g. 5432)"
@@ -825,18 +849,18 @@ impl Render for ToolsModal {
                                                 .h(px(26.0))
                                                 .rounded(px(6.0))
                                                 .border_1()
-                                                .border_color(if !is_remote {
+                                                .border_color(if is_local {
                                                     theme.accent
                                                 } else {
                                                     theme.chrome_border
                                                 })
-                                                .bg(if !is_remote {
+                                                .bg(if is_local {
                                                     theme.tab_active_bg
                                                 } else {
                                                     theme.chrome_bg
                                                 })
                                                 .text_size(px(11.5))
-                                                .text_color(if !is_remote {
+                                                .text_color(if is_local {
                                                     theme.text_primary
                                                 } else {
                                                     theme.text_muted
@@ -890,6 +914,48 @@ impl Render for ToolsModal {
                                                     }),
                                                 )
                                                 .child("Remote (-R)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("fwd-dir-dynamic")
+                                                .flex_1()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .h(px(26.0))
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(if is_dynamic {
+                                                    theme.accent
+                                                } else {
+                                                    theme.chrome_border
+                                                })
+                                                .bg(if is_dynamic {
+                                                    theme.tab_active_bg
+                                                } else {
+                                                    theme.chrome_bg
+                                                })
+                                                .text_size(px(11.5))
+                                                .text_color(if is_dynamic {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.fwd_direction =
+                                                            ForwardDirection::Dynamic;
+                                                        if this.fwd_local_port == "8080" {
+                                                            this.fwd_local_port =
+                                                                "1080".to_string();
+                                                        }
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("SOCKS5 (-D)"),
                                         ),
                                 )
                                 .child(fwd_name_field)
@@ -897,8 +963,15 @@ impl Render for ToolsModal {
                                     div()
                                         .flex()
                                         .gap(px(8.0))
-                                        .child(div().w(px(150.0)).child(fwd_port_field))
-                                        .child(div().flex_1().child(fwd_target_field)),
+                                        .child(
+                                            div()
+                                                .when(is_dynamic, |el| el.flex_1())
+                                                .when(!is_dynamic, |el| el.w(px(150.0)))
+                                                .child(fwd_port_field),
+                                        )
+                                        .when(!is_dynamic, |row| {
+                                            row.child(div().flex_1().child(fwd_target_field))
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -919,7 +992,9 @@ impl Render for ToolsModal {
                                                 cx.stop_propagation();
                                             }),
                                         )
-                                        .child(if is_remote {
+                                        .child(if is_dynamic {
+                                            "Add SOCKS5 Proxy (-D)"
+                                        } else if is_remote {
                                             "Add Remote Forward (-R)"
                                         } else {
                                             "Add Local Forward (-L)"

@@ -30,6 +30,9 @@ pub struct HostProfile {
     /// Optional bastion / jump host UUID from this vault (`ProxyJump`).
     #[serde(default)]
     pub jump_host_id: Option<Uuid>,
+    /// Opt-in SSH agent forwarding (`ForwardAgent`, `auth-agent-req@openssh.com`). Off by default.
+    #[serde(default)]
+    pub forward_agent: bool,
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
@@ -56,6 +59,7 @@ impl HostProfile {
             tags: Vec::new(),
             color: None,
             jump_host_id: None,
+            forward_agent: false,
             notes: String::new(),
             updated_at: now_millis(),
             deleted: false,
@@ -140,6 +144,8 @@ pub enum ForwardDirection {
     Local,
     /// Remote port forward (`ssh -R bind_host:bind_port:target_host:target_port`).
     Remote,
+    /// Dynamic SOCKS5 proxy (`ssh -D bind_host:bind_port`, RFC 1928).
+    Dynamic,
 }
 
 /// Saved SSH port-forwarding rule (`forwards/<id>.fjord`).
@@ -202,15 +208,39 @@ impl PortForwardRule {
         }
     }
 
+    pub fn new_dynamic(
+        name: impl Into<String>,
+        host_id: Option<Uuid>,
+        bind_port: u16,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            host_id,
+            direction: ForwardDirection::Dynamic,
+            bind_host: "127.0.0.1".to_string(),
+            bind_port,
+            target_host: String::new(),
+            target_port: 0,
+            updated_at: now_millis(),
+            deleted: false,
+        }
+    }
+
     pub fn summary(&self) -> String {
-        let arrow = match self.direction {
-            ForwardDirection::Local => "L",
-            ForwardDirection::Remote => "R",
-        };
-        format!(
-            "-{arrow} {}:{} -> {}:{}",
-            self.bind_host, self.bind_port, self.target_host, self.target_port
-        )
+        match self.direction {
+            ForwardDirection::Local => format!(
+                "-L {}:{} -> {}:{}",
+                self.bind_host, self.bind_port, self.target_host, self.target_port
+            ),
+            ForwardDirection::Remote => format!(
+                "-R {}:{} -> {}:{}",
+                self.bind_host, self.bind_port, self.target_host, self.target_port
+            ),
+            ForwardDirection::Dynamic => {
+                format!("-D {}:{} (SOCKS5)", self.bind_host, self.bind_port)
+            }
+        }
     }
 }
 

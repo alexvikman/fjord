@@ -83,6 +83,7 @@ pub struct ConnectionManagerModal {
     edit_group_id: Option<Uuid>,
     edit_color: Option<String>,
     edit_jump_host_id: Option<Uuid>,
+    edit_forward_agent: bool,
     edit_tags: String,
     edit_notes: String,
 
@@ -144,6 +145,7 @@ impl ConnectionManagerModal {
             edit_group_id: None,
             edit_color: None,
             edit_jump_host_id: None,
+            edit_forward_agent: false,
             edit_tags: String::new(),
             edit_notes: String::new(),
             status: None,
@@ -207,6 +209,7 @@ impl ConnectionManagerModal {
         };
         self.edit_color = None;
         self.edit_jump_host_id = None;
+        self.edit_forward_agent = false;
         self.edit_tags.clear();
         self.edit_notes.clear();
         self.error = None;
@@ -227,6 +230,7 @@ impl ConnectionManagerModal {
         self.edit_group_id = host.group_id;
         self.edit_color = host.color.clone();
         self.edit_jump_host_id = host.jump_host_id;
+        self.edit_forward_agent = host.forward_agent;
         self.edit_tags = host.tags.join(", ");
         self.edit_notes = host.notes.clone();
         self.error = None;
@@ -303,6 +307,7 @@ impl ConnectionManagerModal {
             tags,
             color: self.edit_color.clone(),
             jump_host_id,
+            forward_agent: self.edit_forward_agent,
             notes,
             updated_at: 0,
             deleted: false,
@@ -1193,6 +1198,66 @@ impl ConnectionManagerModal {
                         ActiveField::EditNotes,
                         cx,
                     ))
+                    .child({
+                        let fwd_agent = self.edit_forward_agent;
+                        div()
+                            .id("conn-edit-forward-agent")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(theme.modal_input_bg())
+                            .border_1()
+                            .border_color(theme.modal_border())
+                            .cursor_pointer()
+                            .hover(|h| h.border_color(theme.accent))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.edit_forward_agent = !this.edit_forward_agent;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_primary)
+                                            .child("Forward SSH Agent (ForwardAgent)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child("Opt-in per host: allow remote git/ssh to request signatures from your local agent"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(if fwd_agent {
+                                        theme.accent
+                                    } else {
+                                        theme.tab_hover_bg
+                                    })
+                                    .text_size(px(11.0))
+                                    .text_color(if fwd_agent {
+                                        theme.accent_fg
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .child(if fwd_agent { "On" } else { "Off" }),
+                            )
+                    })
                     .when_some(self.error.clone(), |el, err| {
                         el.child(
                             div()

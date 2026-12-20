@@ -457,6 +457,12 @@ impl ProtocolInterceptor {
                     .replies
                     .push(format_color_scheme_report(is_dark).to_vec());
             }
+            // XTVERSION (`CSI > 0 q` or `CSI > q`) -> reply `DCS > | Fjord <version> ST`
+            (b">" | b">0", b'q') => {
+                outcome.replies.push(
+                    format!("\x1bP>|Fjord {}\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes(),
+                );
+            }
             // DECRQM query for DEC mode 2048 (`CSI ? 2048 $ p`)
             (b"?2048$", b'p') => {
                 let enabled = self.in_band_resize_reporting.load(Ordering::Acquire);
@@ -896,6 +902,11 @@ mod tests {
                 b"\x1bP0+r464F4F\x1b\\".to_vec(),
             ]
         );
+
+        // XTVERSION (`CSI > 0 q` and `CSI > q`) reports Fjord version.
+        let expected_ver = format!("\x1bP>|Fjord {}\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes();
+        let r4 = interceptor.scan(b"\x1b[>0q\x1b[>q");
+        assert_eq!(r4.replies, vec![expected_ver.clone(), expected_ver]);
     }
 
     #[test]

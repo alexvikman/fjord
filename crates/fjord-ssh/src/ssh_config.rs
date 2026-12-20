@@ -18,6 +18,7 @@ pub struct ImportedSshHost {
     pub port: u16,
     pub username: Option<String>,
     pub proxy_jump: Option<String>,
+    pub forward_agent: bool,
 }
 
 /// Default location of the user's OpenSSH config (`~/.ssh/config`).
@@ -95,6 +96,7 @@ struct BlockState {
     user: Option<String>,
     port: Option<u16>,
     proxy_jump: Option<String>,
+    forward_agent: Option<bool>,
 }
 
 /// Parse OpenSSH config text into concrete (non-wildcard) host definitions.
@@ -146,6 +148,7 @@ pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
                 port,
                 username,
                 proxy_jump,
+                forward_agent: block.forward_agent.unwrap_or(false),
             });
         }
     };
@@ -201,6 +204,18 @@ pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
                     let trimmed = value.trim_matches('"').trim();
                     if !trimmed.is_empty() && !trimmed.chars().any(|c| c.is_control()) {
                         block.proxy_jump = Some(trimmed.to_string());
+                    }
+                }
+            }
+            "forwardagent" => {
+                if let Some(block) = current.as_mut()
+                    && block.forward_agent.is_none()
+                {
+                    let trimmed = value.trim_matches('"').trim();
+                    if trimmed.eq_ignore_ascii_case("yes") {
+                        block.forward_agent = Some(true);
+                    } else if trimmed.eq_ignore_ascii_case("no") {
+                        block.forward_agent = Some(false);
                     }
                 }
             }

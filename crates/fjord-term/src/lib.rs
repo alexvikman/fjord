@@ -374,7 +374,7 @@ impl TransportSlot {
 struct EventProxy {
     on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync>,
     transport: Arc<Mutex<TransportSlot>>,
-    palette: Arc<TerminalPalette>,
+    palette: Arc<Mutex<TerminalPalette>>,
     size: Arc<Mutex<SessionSize>>,
 }
 
@@ -408,7 +408,7 @@ impl EventListener for EventProxy {
                 }
             }
             Event::ColorRequest(index, formatter) => {
-                let rgb = self.palette.color_for_index(index).to_vte_rgb();
+                let rgb = self.palette.lock().color_for_index(index).to_vte_rgb();
                 let response = formatter(rgb);
                 if response.len() <= MAX_PTY_WRITE_REPLY_BYTES {
                     TransportSlot::write_or_queue(&self.transport, response.as_bytes());
@@ -449,6 +449,7 @@ const MAX_PROMPT_MARKS: usize = 512;
 pub struct Terminal {
     term: Arc<Mutex<Term<EventProxy>>>,
     transport: Arc<dyn SessionTransport>,
+    palette: Arc<Mutex<TerminalPalette>>,
     size: Arc<Mutex<SessionSize>>,
     scrollback_lines: Mutex<usize>,
     cursor_shape: Mutex<CursorShape>,
@@ -520,7 +521,7 @@ impl Terminal {
 
         let on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync> = Arc::new(on_event);
         let transport_slot = Arc::new(Mutex::new(TransportSlot::default()));
-        let palette = Arc::new(TerminalPalette::default());
+        let palette = Arc::new(Mutex::new(TerminalPalette::default()));
         let size = Arc::new(Mutex::new(initial_size));
         let current_working_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
         let prompt_marks: Arc<Mutex<VecDeque<i32>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -533,7 +534,7 @@ impl Terminal {
         let proxy = EventProxy {
             on_event: Arc::clone(&on_event),
             transport: Arc::clone(&transport_slot),
-            palette,
+            palette: Arc::clone(&palette),
             size: Arc::clone(&size),
         };
 
@@ -739,6 +740,7 @@ impl Terminal {
         Ok(Self {
             term,
             transport,
+            palette,
             size,
             scrollback_lines: Mutex::new(10_000),
             cursor_shape: Mutex::new(CursorShape::Block),
@@ -1105,6 +1107,11 @@ impl Terminal {
     /// Returns `true` if shell integration (`OSC 133;C`) reports a foreground command is running.
     pub fn is_command_running(&self) -> bool {
         self.command_running.load(Ordering::Acquire)
+    }
+
+    /// Update the live terminal palette used to answer `OSC 10 / 11 / 12` color queries.
+    pub fn set_palette(&self, palette: TerminalPalette) {
+        *self.palette.lock() = palette;
     }
 
     /// Update the terminal's active light/dark theme flag and push a `DEC 2031` (`CSI ? 997 n`)
@@ -2049,7 +2056,7 @@ mod tests {
         let proxy = EventProxy {
             on_event: Arc::new(move |ev| sink.lock().push(ev)),
             transport: Arc::new(Mutex::new(TransportSlot::default())),
-            palette: Arc::new(TerminalPalette::default()),
+            palette: Arc::new(Mutex::new(TerminalPalette::default())),
             size: Arc::new(Mutex::new(SessionSize::default())),
         };
 

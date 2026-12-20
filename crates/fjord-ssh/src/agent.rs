@@ -217,6 +217,37 @@ pub async fn connect_agent(endpoint: &AgentEndpoint) -> Result<BoxedAgentClient,
     }
 }
 
+/// Raw bidirectional stream connected to the local SSH agent (used for opt-in `ForwardAgent`).
+pub trait RawAgentStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> RawAgentStream for T {}
+
+/// Open a raw stream to the first available local SSH agent endpoint for `auth-agent@openssh.com` forwarding.
+pub async fn connect_raw_agent_stream() -> Result<Box<dyn RawAgentStream>, String> {
+    let endpoints = discover_agent_endpoints();
+    let mut last_err = "No local SSH agent found".to_string();
+    for endpoint in endpoints {
+        #[cfg(unix)]
+        {
+            if let Err(reason) = verify_unix_agent_socket(Path::new(&endpoint.address)) {
+                last_err = reason;
+                continue;
+            }
+            match tokio::net::UnixStream::connect(&endpoint.address).await {
+                Ok(stream) => return Ok(Box::new(stream)),
+                Err(err) => last_err = err.to_string(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(&endpoint.address) {
+                Ok(pipe) => return Ok(Box::new(pipe)),
+                Err(err) => last_err = err.to_string(),
+            }
+        }
+    }
+    Err(last_err)
+}
+
 /// Verify that a Unix SSH agent path is a real Unix domain socket (not a symlink or file)
 /// owned by the current user.
 #[cfg(unix)]

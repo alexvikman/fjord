@@ -2147,6 +2147,7 @@ impl Workspace {
             term: "xterm-256color".to_string(),
             size: Default::default(),
             keepalive_interval_secs: self.config.ssh_keepalive_secs,
+            forward_agent: profile.forward_agent,
             jump_host,
         }
     }
@@ -2221,6 +2222,7 @@ impl Workspace {
             term: "xterm-256color".to_string(),
             size: Default::default(),
             keepalive_interval_secs: self.config.ssh_keepalive_secs,
+            forward_agent: entry.forward_agent,
             jump_host,
         };
         cfg.validate()?;

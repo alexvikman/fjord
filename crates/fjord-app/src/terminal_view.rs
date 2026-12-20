@@ -205,6 +205,7 @@ impl TerminalView {
         };
         let terminal = Terminal::spawn_local(pty_cfg, make_event_sink(tx))?;
         terminal.set_dark_theme(theme.is_dark());
+        terminal.set_palette(theme.terminal_palette.clone());
         let cursor = cursor_style.to_string();
         Ok(cx.new(|cx| {
             let mut view = Self::from_terminal(
@@ -241,6 +242,7 @@ impl TerminalView {
         let (tx, rx) = async_channel::bounded::<TerminalEvent>(512);
         let terminal = Terminal::spawn_ssh(config, make_event_sink(tx))?;
         terminal.set_dark_theme(theme.is_dark());
+        terminal.set_palette(theme.terminal_palette.clone());
         let cursor = cursor_style.to_string();
         Ok(cx.new(|cx| {
             let mut view = Self::from_terminal(
@@ -538,6 +540,7 @@ impl TerminalView {
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.terminal.set_dark_theme(theme.is_dark());
+        self.terminal.set_palette(theme.terminal_palette.clone());
         self.theme = theme;
         self.cached_frame = None;
         cx.notify();

@@ -8,6 +8,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -17,6 +18,7 @@ use sha2::{Digest, Sha256};
 /// GitHub repository serving Fjord releases.
 pub const REPOSITORY: &str = "alexvikman/fjord";
 const MAX_FEED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ETAG_BYTES: usize = 256;
 const MAX_SUMS_BYTES: usize = 1024 * 1024;
 const MAX_SIG_BYTES: usize = 64 * 1024;
 const MAX_PACKAGE_BYTES: usize = 256 * 1024 * 1024;
@@ -508,19 +510,11 @@ fn http_agent() -> ureq::Agent {
         .into()
 }
 
-fn http_get_bounded(
-    agent: &ureq::Agent,
-    url: &str,
+fn read_bounded_response(
+    response: ureq::http::Response<ureq::Body>,
     max_bytes: usize,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<Vec<u8>> {
-    validate_download_url(url)?;
-    let response = agent
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .with_context(|| format!("HTTP request failed for {url}"))?;
-
     let content_len = response
         .headers()
         .get("content-length")
@@ -552,6 +546,107 @@ fn http_get_bounded(
         on_progress(out.len() as u64, content_len);
     }
     Ok(out)
+}
+
+fn http_get_bounded(
+    agent: &ureq::Agent,
+    url: &str,
+    max_bytes: usize,
+    on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<Vec<u8>> {
+    validate_download_url(url)?;
+    let response = agent
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .with_context(|| format!("HTTP request failed for {url}"))?;
+    read_bounded_response(response, max_bytes, on_progress)
+}
+
+/// Validate and normalize an RFC 9110 §8.8.3 `ETag` header value (`"..."` or `W/"..."`).
+fn sanitize_etag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ETAG_BYTES {
+        return None;
+    }
+    let quoted = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+    let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
+    if !inner.bytes().all(|b| b == 0x21 || (0x23..=0x7E).contains(&b)) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+#[derive(Debug, Default)]
+struct FeedCache {
+    etag: Option<String>,
+    releases: Option<Vec<ReleaseInfo>>,
+}
+
+impl FeedCache {
+    fn cached_etag(&self) -> Option<String> {
+        if self.releases.is_some() {
+            self.etag.clone()
+        } else {
+            None
+        }
+    }
+
+    fn apply_not_modified(&self) -> Result<Vec<ReleaseInfo>> {
+        self.releases
+            .clone()
+            .context("received HTTP 304 Not Modified without cached releases")
+    }
+
+    fn store(&mut self, etag: Option<String>, releases: Vec<ReleaseInfo>) {
+        self.etag = etag.and_then(|raw| sanitize_etag(&raw));
+        self.releases = Some(releases);
+    }
+}
+
+static RELEASES_FEED_CACHE: OnceLock<Mutex<FeedCache>> = OnceLock::new();
+
+fn releases_feed_cache() -> &'static Mutex<FeedCache> {
+    RELEASES_FEED_CACHE.get_or_init(|| Mutex::new(FeedCache::default()))
+}
+
+enum ConditionalResponse {
+    NotModified,
+    Ok {
+        body: Vec<u8>,
+        etag: Option<String>,
+    },
+}
+
+fn http_get_conditional(
+    agent: &ureq::Agent,
+    url: &str,
+    if_none_match: Option<&str>,
+    max_bytes: usize,
+) -> Result<ConditionalResponse> {
+    validate_download_url(url)?;
+    let mut req = agent
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(etag) = if_none_match {
+        req = req.header("If-None-Match", etag);
+    }
+    let response = req
+        .call()
+        .with_context(|| format!("HTTP request failed for {url}"))?;
+
+    if response.status().as_u16() == 304 {
+        return Ok(ConditionalResponse::NotModified);
+    }
+
+    let etag = response
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .and_then(sanitize_etag);
+    let body = read_bounded_response(response, max_bytes, |_, _| {})?;
+    Ok(ConditionalResponse::Ok { body, etag })
 }
 
 /// Select the best candidate release from a GitHub Releases list for `channel`.
@@ -593,12 +688,33 @@ pub fn select_release_for_channel(
 }
 
 /// Query GitHub Releases for an update on `channel`.
+///
+/// Uses RFC 9110 §13 conditional requests (`ETag` / `If-None-Match` → `304 Not Modified`)
+/// so repeated checks reuse the cached release list without consuming GitHub's
+/// unauthenticated API rate limit.
 pub fn check_for_update(channel: UpdateChannel) -> Result<Option<ReleaseInfo>> {
     let agent = http_agent();
     let url = format!("https://api.github.com/repos/{REPOSITORY}/releases?per_page=30");
-    let body = http_get_bounded(&agent, &url, MAX_FEED_BYTES, |_, _| {})?;
-    let releases: Vec<ReleaseInfo> =
-        serde_json::from_slice(&body).context("failed to parse GitHub Releases response")?;
+    let cached_etag = releases_feed_cache()
+        .lock()
+        .ok()
+        .and_then(|c| c.cached_etag());
+
+    let releases = match http_get_conditional(&agent, &url, cached_etag.as_deref(), MAX_FEED_BYTES)?
+    {
+        ConditionalResponse::NotModified => releases_feed_cache()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("releases feed cache lock poisoned"))?
+            .apply_not_modified()?,
+        ConditionalResponse::Ok { body, etag } => {
+            let parsed: Vec<ReleaseInfo> = serde_json::from_slice(&body)
+                .context("failed to parse GitHub Releases response")?;
+            if let Ok(mut cache) = releases_feed_cache().lock() {
+                cache.store(etag, parsed.clone());
+            }
+            parsed
+        }
+    };
 
     let candidate = select_release_for_channel(&releases, channel);
     let running_semver = current_semver();
@@ -1320,5 +1436,40 @@ mod tests {
             assert!(matches!(pk.algorithm(), ssh_key::Algorithm::Ed25519));
         }
         assert_ne!(RELEASE_KEYS, NIGHTLY_KEYS);
+    }
+
+    #[test]
+    fn rfc9110_etag_validation_and_feed_cache_handle_not_modified() {
+        // Strong and weak entity-tags per RFC 9110 §8.8.3 are accepted.
+        assert_eq!(
+            sanitize_etag("  W/\"abc123-def\"  "),
+            Some("W/\"abc123-def\"".to_string())
+        );
+        assert_eq!(sanitize_etag("\"0123456789\""), Some("\"0123456789\"".to_string()));
+
+        // Malformed, unquoted, oversized, or header-injecting values are rejected.
+        assert_eq!(sanitize_etag(""), None);
+        assert_eq!(sanitize_etag("unquoted"), None);
+        assert_eq!(sanitize_etag("\"has\r\ninjection\""), None);
+        assert_eq!(sanitize_etag("\"has space\""), None);
+        assert_eq!(sanitize_etag(&format!("\"{}\"", "a".repeat(300))), None);
+
+        let mut cache = FeedCache::default();
+        assert_eq!(cache.cached_etag(), None);
+        assert!(cache.apply_not_modified().is_err());
+
+        let r1 = fake_release("v0.2.0", "main", false, "2026-04-10T00:00:00Z");
+        cache.store(Some("W/\"etag-1\"".to_string()), vec![r1.clone()]);
+        assert_eq!(cache.cached_etag().as_deref(), Some("W/\"etag-1\""));
+        let reused = cache.apply_not_modified().expect("304 reuses cached feed");
+        assert_eq!(reused.len(), 1);
+        assert_eq!(reused[0].tag_name, "v0.2.0");
+
+        // Replacing cache with a response lacking an ETag clears the stale ETag.
+        let r2 = fake_release("v0.3.0", "main", false, "2026-04-11T00:00:00Z");
+        cache.store(None, vec![r2]);
+        assert_eq!(cache.cached_etag(), None);
+        let updated = cache.apply_not_modified().expect("updated feed present");
+        assert_eq!(updated[0].tag_name, "v0.3.0");
     }
 }
