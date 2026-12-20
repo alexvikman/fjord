@@ -22,6 +22,10 @@ pub struct LocalAppConfig {
     pub vault_dir: PathBuf,
     #[serde(default = "default_true")]
     pub remember_in_keychain: bool,
+    /// Prompt for Touch ID (macOS) / Windows Hello (Windows) before reading the saved unlock key
+    /// from the OS keychain on launch or after locking the vault.
+    #[serde(default)]
+    pub require_biometric_unlock: bool,
     #[serde(default)]
     pub onboarding_completed: bool,
     #[serde(default = "default_ui_theme")]
@@ -137,6 +141,7 @@ impl Default for LocalAppConfig {
         Self {
             vault_dir: default_vault_dir(),
             remember_in_keychain: true,
+            require_biometric_unlock: false,
             onboarding_completed: false,
             ui_theme: default_ui_theme(),
             color_scheme: default_color_scheme(),

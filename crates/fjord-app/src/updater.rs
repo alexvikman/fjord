@@ -1290,13 +1290,23 @@ fn launch_windows_msi_upgrade(exe: &Path, staging_msi: &Path) -> Result<()> {
         .join("v1.0")
         .join("powershell.exe");
 
+    let staging_msi_str = staging_msi.to_string_lossy();
+    if staging_msi_str.contains('"') || staging_msi_str.contains('\0') {
+        bail!("staged MSI path contains disallowed characters");
+    }
+
+    // PowerShell's `Start-Process -ArgumentList @(...)` joins array elements with spaces without
+    // quoting paths that contain spaces (e.g. `C:\Users\Alexander Vikman\...`), causing
+    // `msiexec.exe` to fail with its usage dialog. Explicitly wrap `$env:FJORD_UPDATE_MSI` in
+    // double quotes after rejecting embedded quotes above.
     const UPGRADE_SCRIPT: &str = "\
         $ErrorActionPreference='Stop'; \
         try { Wait-Process -Id ([int]$env:FJORD_UPDATE_PID) -Timeout 30 } catch {}; \
         $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $env:FJORD_UPDATE_MSI).Hash.ToLowerInvariant(); \
         if ($actual -ne $env:FJORD_UPDATE_SHA256) { exit 2 }; \
         $msiexec = Join-Path $env:SystemRoot 'System32\\msiexec.exe'; \
-        $p = Start-Process -FilePath $msiexec -ArgumentList @('/i', $env:FJORD_UPDATE_MSI, '/passive', '/norestart') -Wait -PassThru; \
+        $quotedMsi = '\"' + $env:FJORD_UPDATE_MSI + '\"'; \
+        $p = Start-Process -FilePath $msiexec -ArgumentList @('/i', $quotedMsi, '/passive', '/norestart') -Wait -PassThru; \
         if ($p -and $p.ExitCode -eq 0 -and (Test-Path -LiteralPath $env:FJORD_UPDATE_EXE)) { \
             Start-Process -FilePath $env:FJORD_UPDATE_EXE \
         }";

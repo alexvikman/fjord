@@ -55,6 +55,10 @@ pub struct VaultSidebar {
     _watcher: Option<VaultWatcher>,
     _watch_task: Option<Task<()>>,
     _browse_task: Option<Task<()>>,
+    _biometric_probe_task: Option<Task<()>>,
+    _biometric_task: Option<Task<()>>,
+    biometrics_available: bool,
+    biometric_verifying: bool,
 
     mode: SidebarMode,
     active_input: ActiveInput,
@@ -94,7 +98,7 @@ impl VaultSidebar {
         let sync_path_buf = config.vault_dir.to_string_lossy().into_owned();
         let mut store = VaultStore::open(&config.vault_dir);
 
-        if config.remember_in_keychain && store.exists() {
+        if config.remember_in_keychain && !config.require_biometric_unlock && store.exists() {
             match store.try_unlock_from_keychain() {
                 Ok(true) => debug!("unlocked vault silently from OS keychain"),
                 Ok(false) => {}
@@ -112,6 +116,10 @@ impl VaultSidebar {
             _watcher: None,
             _watch_task: None,
             _browse_task: None,
+            _biometric_probe_task: None,
+            _biometric_task: None,
+            biometrics_available: false,
+            biometric_verifying: false,
             mode: SidebarMode::Browse,
             active_input: ActiveInput::None,
             needs_focus_on_open: false,
@@ -131,6 +139,22 @@ impl VaultSidebar {
         if sidebar.store.is_unlocked() {
             sidebar.start_watcher(cx);
         }
+
+        let probe_task = cx.spawn(async move |weak, cx| {
+            let available = cx
+                .background_executor()
+                .spawn(async { crate::security::biometric_unlock_available() })
+                .await;
+            cx.update(|cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.biometrics_available = available;
+                        cx.notify();
+                    });
+                }
+            });
+        });
+        sidebar._biometric_probe_task = Some(probe_task);
 
         sidebar
     }
@@ -224,6 +248,82 @@ impl VaultSidebar {
         self.store.root().to_path_buf()
     }
 
+    pub fn can_biometric_unlock(&self) -> bool {
+        self.store.exists() && self.config.remember_in_keychain && self.biometrics_available
+    }
+
+    pub fn biometric_verifying(&self) -> bool {
+        self.biometric_verifying
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.error_message.as_deref()
+    }
+
+    pub fn sync_config_flags(
+        &mut self,
+        remember_in_keychain: bool,
+        require_biometric_unlock: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.remember_in_keychain = remember_in_keychain;
+        self.config.require_biometric_unlock = require_biometric_unlock;
+        cx.notify();
+    }
+
+    /// Trigger OS-native Touch ID (macOS) / Windows Hello (Windows) verification on a background
+    /// thread and unlock the vault from the OS keychain upon success.
+    pub fn start_biometric_unlock(&mut self, cx: &mut Context<Self>) {
+        if self.store.is_unlocked() || self.biometric_verifying || !self.can_biometric_unlock() {
+            return;
+        }
+        self.biometric_verifying = true;
+        self.error_message = None;
+        cx.notify();
+
+        let bio_name = crate::security::biometric_unlock_label();
+        let reason = "Unlock your Fjord connection vault".to_string();
+        let task = cx.spawn(async move |weak, cx| {
+            let auth_result = cx
+                .background_executor()
+                .spawn(async move { crate::security::verify_biometric_owner(&reason) })
+                .await;
+            cx.update(|cx| {
+                let Some(entity) = weak.upgrade() else {
+                    return;
+                };
+                entity.update(cx, |this, cx| {
+                    this.biometric_verifying = false;
+                    this._biometric_task = None;
+                    match auth_result {
+                        Ok(()) => match this.store.try_unlock_from_keychain() {
+                            Ok(true) => {
+                                this.passphrase_buf.zeroize();
+                                this.error_message = None;
+                                this.status_message = None;
+                                this.start_watcher(cx);
+                                cx.emit(SidebarEvent::VaultChanged);
+                            }
+                            Ok(false) => {
+                                this.error_message = Some(format!(
+                                    "Unlock once with your master passphrase to save the key for {bio_name}."
+                                ));
+                            }
+                            Err(err) => {
+                                this.error_message = Some(format!("Keychain error: {err}"));
+                            }
+                        },
+                        Err(err) => {
+                            this.error_message = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        });
+        self._biometric_task = Some(task);
+    }
+
     pub fn unlock_with_passphrase(
         &mut self,
         passphrase: &str,
@@ -289,7 +389,7 @@ impl VaultSidebar {
         self._watch_task = None;
         self.sync_path_buf = config.vault_dir.to_string_lossy().into_owned();
         self.store = VaultStore::open(&config.vault_dir);
-        if config.remember_in_keychain && self.store.exists() {
+        if config.remember_in_keychain && !config.require_biometric_unlock && self.store.exists() {
             let _ = self.store.try_unlock_from_keychain();
         }
         if self.store.is_unlocked() {
@@ -564,7 +664,10 @@ impl VaultSidebar {
         self._watcher = None;
         self._watch_task = None;
         self.store = VaultStore::open(&expanded);
-        if self.config.remember_in_keychain && self.store.exists() {
+        if self.config.remember_in_keychain
+            && !self.config.require_biometric_unlock
+            && self.store.exists()
+        {
             let _ = self.store.try_unlock_from_keychain();
         }
         if self.store.is_unlocked() {
@@ -898,7 +1001,7 @@ impl VaultSidebar {
                     .rounded(px(6.0))
                     .bg(theme.accent)
                     .text_size(px(12.0))
-                    .text_color(gpui::rgb(0x0f1218))
+                    .text_color(theme.accent_fg)
                     .cursor_pointer()
                     .hover(|h| h.opacity(0.9))
                     .on_mouse_down(
@@ -910,6 +1013,38 @@ impl VaultSidebar {
                     )
                     .child(btn_label),
             )
+            .when(self.can_biometric_unlock(), |el| {
+                let bio_name = crate::security::biometric_unlock_label();
+                let verifying = self.biometric_verifying;
+                el.child(
+                    div()
+                        .id("vault-biometric-unlock")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(30.0))
+                        .rounded(px(6.0))
+                        .bg(theme.pill_tab_active_bg())
+                        .border_1()
+                        .border_color(theme.pill_tab_active_border())
+                        .text_size(px(12.0))
+                        .text_color(theme.text_primary)
+                        .cursor_pointer()
+                        .hover(|h| h.bg(theme.button_hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.start_biometric_unlock(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(if verifying {
+                            format!("Verifying {bio_name}…")
+                        } else {
+                            format!("Unlock with {bio_name}")
+                        }),
+                )
+            })
             .child(
                 div()
                     .pt(px(8.0))

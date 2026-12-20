@@ -2144,6 +2144,9 @@ impl SettingsModal {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             this.draft.remember_in_keychain = !this.draft.remember_in_keychain;
+                            if !this.draft.remember_in_keychain {
+                                this.draft.require_biometric_unlock = false;
+                            }
                             this.mark_dirty(cx);
                             cx.stop_propagation();
                         }),
@@ -2175,9 +2178,83 @@ impl SettingsModal {
                         div()
                             .text_size(px(12.0))
                             .text_color(theme.text_secondary)
-                            .child("Remember unlock key in OS Keychain / Credential Manager"),
+                            .child(if cfg!(target_os = "macos") {
+                                "Remember unlock key in macOS Keychain"
+                            } else if cfg!(target_os = "windows") {
+                                "Remember unlock key in Windows Credential Manager"
+                            } else {
+                                "Remember unlock key in OS Keyring"
+                            }),
                     ),
             )
+            .when(cfg!(any(target_os = "macos", target_os = "windows")), |el| {
+                let bio_on = self.draft.require_biometric_unlock;
+                let bio_name = crate::security::biometric_unlock_label();
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .id("settings-biometric-unlock")
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.draft.require_biometric_unlock =
+                                            !this.draft.require_biometric_unlock;
+                                        if this.draft.require_biometric_unlock {
+                                            this.draft.remember_in_keychain = true;
+                                        }
+                                        this.mark_dirty(cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(14.0))
+                                        .h(px(14.0))
+                                        .rounded(px(3.5))
+                                        .border_1()
+                                        .border_color(if bio_on {
+                                            theme.accent
+                                        } else {
+                                            theme.tab_border
+                                        })
+                                        .bg(if bio_on {
+                                            theme.accent
+                                        } else {
+                                            theme.chrome_bg
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.accent_fg)
+                                        .when(bio_on, |el| el.child("✓")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_primary)
+                                        .child(format!("Require {bio_name} to unlock vault")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pl(px(22.0))
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child(format!(
+                                    "Prompt for {bio_name} before reading the saved key on launch or after locking the vault."
+                                )),
+                        ),
+                )
+            })
             // Auto-lock vault after inactivity
             .child(
                 div()

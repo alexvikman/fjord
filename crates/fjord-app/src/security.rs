@@ -75,6 +75,205 @@ pub fn set_secure_keyboard_entry(enabled: bool) {
     apply_secure_keyboard_entry_state(enabled);
 }
 
+/// Platform-appropriate display label for biometric vault unlock.
+pub fn biometric_unlock_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Touch ID"
+    } else if cfg!(target_os = "windows") {
+        "Windows Hello"
+    } else {
+        "Biometrics"
+    }
+}
+
+/// Returns `true` when native OS biometric / device-owner verification is available on this machine.
+///
+/// Intended to be called lazily or off the UI hot path.
+pub fn biometric_unlock_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_biometric_available()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_biometric_available()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Prompt the OS native biometric / device-owner verifier (Touch ID on macOS, Windows Hello on
+/// Windows). Must be invoked on a background thread so the GPUI event loop stays responsive.
+pub fn verify_biometric_owner(reason: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_verify_owner(reason)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_verify_owner(reason)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = reason;
+        Err("Biometric unlock is not supported on this platform.".to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+#[link(name = "LocalAuthentication", kind = "framework")]
+unsafe extern "C" {}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn macos_biometric_available() -> bool {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2_foundation::NSError;
+
+    // `LAPolicyDeviceOwnerAuthentication` (2): Touch ID / Apple Watch with system password fallback.
+    const LA_POLICY_DEVICE_OWNER_AUTH: isize = 2;
+
+    let Some(cls) = AnyClass::get(c"LAContext") else {
+        return false;
+    };
+    // SAFETY: `LAContext` is a standard LocalAuthentication Objective-C class supporting `alloc`/`init`
+    // and `canEvaluatePolicy:error:` with a nullable `NSError**` out-parameter.
+    unsafe {
+        let raw: *mut AnyObject = msg_send![cls, alloc];
+        let raw: *mut AnyObject = msg_send![raw, init];
+        let Some(ctx) = Retained::from_raw(raw) else {
+            return false;
+        };
+        let mut err: *mut NSError = std::ptr::null_mut();
+        let ok: Bool = msg_send![&*ctx, canEvaluatePolicy: LA_POLICY_DEVICE_OWNER_AUTH, error: &mut err];
+        ok.as_bool()
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn macos_verify_owner(reason: &str) -> Result<(), String> {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    use block2::RcBlock;
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2_foundation::{NSError, NSString};
+
+    const LA_POLICY_DEVICE_OWNER_AUTH: isize = 2;
+
+    let Some(cls) = AnyClass::get(c"LAContext") else {
+        return Err("Touch ID is unavailable on this Mac.".to_string());
+    };
+    let ns_reason = NSString::from_str(reason);
+    let (tx, rx) = mpsc::channel::<Result<(), String>>();
+    let tx_slot = Arc::new(Mutex::new(Some(tx)));
+
+    // SAFETY: `LAContext` calls `reply` once asynchronously with `(BOOL success, NSError *error)`.
+    // We guard the channel sender with a `Mutex<Option<_>>` so it is consumed at most once and
+    // copy any error string synchronously before returning from the block.
+    unsafe {
+        let raw: *mut AnyObject = msg_send![cls, alloc];
+        let raw: *mut AnyObject = msg_send![raw, init];
+        let Some(ctx) = Retained::from_raw(raw) else {
+            return Err("Could not initialize Touch ID context.".to_string());
+        };
+        let mut err: *mut NSError = std::ptr::null_mut();
+        let can_eval: Bool =
+            msg_send![&*ctx, canEvaluatePolicy: LA_POLICY_DEVICE_OWNER_AUTH, error: &mut err];
+        if !can_eval.as_bool() {
+            return Err("Touch ID / system authentication is not available.".to_string());
+        }
+
+        let tx_block = Arc::clone(&tx_slot);
+        let block = RcBlock::new(move |success: Bool, error_ptr: *mut NSError| {
+            let outcome = if success.as_bool() {
+                Ok(())
+            } else if !error_ptr.is_null() {
+                let desc = (&*error_ptr).localizedDescription().to_string();
+                if desc.trim().is_empty() {
+                    Err("Touch ID authentication canceled.".to_string())
+                } else {
+                    Err(desc)
+                }
+            } else {
+                Err("Touch ID authentication canceled.".to_string())
+            };
+            if let Ok(mut guard) = tx_block.lock()
+                && let Some(sender) = guard.take()
+            {
+                let _ = sender.send(outcome);
+            }
+        });
+
+        let _: () = msg_send![
+            &*ctx,
+            evaluatePolicy: LA_POLICY_DEVICE_OWNER_AUTH,
+            localizedReason: &*ns_reason,
+            reply: &*block
+        ];
+
+        match rx.recv_timeout(Duration::from_secs(120)) {
+            Ok(res) => res,
+            Err(_) => {
+                let _: () = msg_send![&*ctx, invalidate];
+                Err("Touch ID verification timed out.".to_string())
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_biometric_available() -> bool {
+    use windows::Security::Credentials::UI::{
+        UserConsentVerifier, UserConsentVerifierAvailability,
+    };
+
+    UserConsentVerifier::CheckAvailabilityAsync()
+        .and_then(|op| op.join())
+        .is_ok_and(|avail| avail == UserConsentVerifierAvailability::Available)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_verify_owner(reason: &str) -> Result<(), String> {
+    use windows::Security::Credentials::UI::{
+        UserConsentVerificationResult, UserConsentVerifier,
+    };
+    use windows::core::HSTRING;
+
+    let msg = HSTRING::from(reason);
+    let result = UserConsentVerifier::RequestVerificationAsync(&msg)
+        .and_then(|op| op.join())
+        .map_err(|err| format!("Windows Hello failed: {err}"))?;
+
+    match result {
+        UserConsentVerificationResult::Verified => Ok(()),
+        UserConsentVerificationResult::Canceled => {
+            Err("Windows Hello authentication canceled.".to_string())
+        }
+        UserConsentVerificationResult::NotConfiguredForUser => {
+            Err("Windows Hello is not set up for this account.".to_string())
+        }
+        UserConsentVerificationResult::DisabledByPolicy => {
+            Err("Windows Hello is disabled by system policy.".to_string())
+        }
+        UserConsentVerificationResult::DeviceBusy => {
+            Err("Windows Hello device is busy. Try again.".to_string())
+        }
+        UserConsentVerificationResult::RetriesExhausted => {
+            Err("Too many Windows Hello attempts. Use your master passphrase.".to_string())
+        }
+        _ => Err("Windows Hello is not available on this device.".to_string()),
+    }
+}
+
 fn is_bidi_or_line_sep(c: char) -> bool {
     matches!(
         c,

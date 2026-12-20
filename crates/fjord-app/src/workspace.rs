@@ -1433,6 +1433,12 @@ impl Workspace {
                         this.sidebar.update(cx, |sb, cx| {
                             sb.reload_from_config(cfg, cx);
                         });
+                    } else {
+                        let remember = this.config.remember_in_keychain;
+                        let require_bio = this.config.require_biometric_unlock;
+                        this.sidebar.update(cx, |sb, cx| {
+                            sb.sync_config_flags(remember, require_bio, cx);
+                        });
                     }
                     this.close_settings_tab(false, window, cx);
                 }

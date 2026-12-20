@@ -6,7 +6,7 @@ use fjord_ssh::ssh::{sanitize_terminal_text, validate_ssh_host, validate_ssh_use
 use fjord_vault::{HostGroup, HostProfile};
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, KeyDownEvent,
-    MouseButton, SharedString, Window, div, prelude::*, px, rgb, rgba,
+    MouseButton, SharedString, Subscription, Window, div, prelude::*, px, rgb, rgba,
 };
 use uuid::Uuid;
 use zeroize::Zeroize;
@@ -58,6 +58,7 @@ pub struct ConnectionManagerModal {
     focus_handle: FocusHandle,
     needs_initial_focus: bool,
     sidebar: Entity<VaultSidebar>,
+    _sidebar_obs: Subscription,
 
     view: ManagerView,
     group_filter: GroupFilter,
@@ -116,6 +117,14 @@ impl ConnectionManagerModal {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let unlocked = sidebar.read(cx).is_unlocked();
+        let sidebar_obs = cx.observe(&sidebar, |this, sb, cx| {
+            if sb.read(cx).is_unlocked() && this.active_field == ActiveField::VaultPassphrase {
+                this.active_field = ActiveField::None;
+                this.passphrase_buf.zeroize();
+                this.error = None;
+            }
+            cx.notify();
+        });
 
         Self {
             theme,
@@ -123,6 +132,7 @@ impl ConnectionManagerModal {
             focus_handle,
             needs_initial_focus: true,
             sidebar,
+            _sidebar_obs: sidebar_obs,
             view: ManagerView::List,
             group_filter: GroupFilter::All,
             active_field: if unlocked {
@@ -709,6 +719,12 @@ impl ConnectionManagerModal {
         let theme = &self.theme;
         let sb = self.sidebar.read(cx);
         let exists = sb.vault_exists();
+        let can_bio = sb.can_biometric_unlock();
+        let bio_verifying = sb.biometric_verifying();
+        let combined_err = self
+            .error
+            .clone()
+            .or_else(|| sb.last_error().map(ToString::to_string));
         let vault_path = sb.vault_dir().to_string_lossy().into_owned();
         let remember = self.remember_in_keychain;
 
@@ -811,7 +827,7 @@ impl ConnectionManagerModal {
                                     }),
                             ),
                     )
-                    .when_some(self.error.clone(), |el, err| {
+                    .when_some(combined_err, |el, err| {
                         el.child(
                             div()
                                 .text_size(px(11.5))
@@ -826,6 +842,41 @@ impl ConnectionManagerModal {
                             .justify_end()
                             .gap(px(8.0))
                             .pt(px(4.0))
+                            .when(can_bio, |row| {
+                                let bio_name = crate::security::biometric_unlock_label();
+                                row.child(
+                                    div()
+                                        .id("conn-mgr-biometric-btn")
+                                        .px(px(14.0))
+                                        .h(px(32.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.pill_tab_active_bg())
+                                        .border_1()
+                                        .border_color(theme.pill_tab_active_border())
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_primary)
+                                        .cursor_pointer()
+                                        .hover(|h| h.bg(theme.button_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.error = None;
+                                                this.sidebar.update(cx, |sb, cx| {
+                                                    sb.start_biometric_unlock(cx);
+                                                });
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(if bio_verifying {
+                                            format!("Verifying {bio_name}…")
+                                        } else {
+                                            format!("Unlock with {bio_name}")
+                                        }),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("conn-mgr-unlock-btn")
@@ -836,7 +887,7 @@ impl ConnectionManagerModal {
                                     .flex()
                                     .items_center()
                                     .text_size(px(12.5))
-                                    .text_color(rgb(0x0b0e14))
+                                    .text_color(theme.accent_fg)
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
