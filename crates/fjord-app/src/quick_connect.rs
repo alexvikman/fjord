@@ -406,6 +406,7 @@ impl Render for QuickConnectModal {
                             .child(
                                 div()
                                     .id("ssh-target-input")
+                                    .relative()
                                     .flex()
                                     .items_center()
                                     .h(px(34.0))
@@ -432,9 +433,11 @@ impl Render for QuickConnectModal {
                                     .when(target_focused && target_empty, |el| {
                                         el.child(
                                             div()
+                                                .absolute()
+                                                .left(px(8.0))
+                                                .top(px(8.5))
                                                 .w(px(1.5))
                                                 .h(px(15.0))
-                                                .mr(px(2.0))
                                                 .bg(theme.accent),
                                         )
                                     })
@@ -478,6 +481,7 @@ impl Render for QuickConnectModal {
                             .child(
                                 div()
                                     .id("ssh-password-input")
+                                    .relative()
                                     .flex()
                                     .items_center()
                                     .h(px(34.0))
@@ -504,9 +508,11 @@ impl Render for QuickConnectModal {
                                     .when(password_focused && password_empty, |el| {
                                         el.child(
                                             div()
+                                                .absolute()
+                                                .left(px(8.0))
+                                                .top(px(8.5))
                                                 .w(px(1.5))
                                                 .h(px(15.0))
-                                                .mr(px(2.0))
                                                 .bg(theme.accent),
                                         )
                                     })
@@ -598,6 +604,7 @@ impl Render for QuickConnectModal {
                                     inner.child(
                                         div()
                                             .id("ssh-save-name-input")
+                                            .relative()
                                             .flex()
                                             .items_center()
                                             .h(px(32.0))
@@ -624,9 +631,11 @@ impl Render for QuickConnectModal {
                                             .when(save_name_focused && save_name_empty, |f| {
                                                 f.child(
                                                     div()
+                                                        .absolute()
+                                                        .left(px(8.0))
+                                                        .top(px(8.0))
                                                         .w(px(1.5))
                                                         .h(px(14.0))
-                                                        .mr(px(1.0))
                                                         .bg(theme.accent),
                                                 )
                                             })

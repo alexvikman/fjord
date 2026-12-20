@@ -850,6 +850,7 @@ impl VaultSidebar {
 
         div()
             .id(id)
+            .relative()
             .flex()
             .items_center()
             .h(px(30.0))
@@ -876,10 +877,21 @@ impl VaultSidebar {
                 }),
             )
             .when(focused && empty, |el| {
-                el.child(div().w(px(1.5)).h(px(13.0)).mr(px(2.0)).bg(theme.accent))
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(6.5))
+                        .top(px(7.5))
+                        .w(px(1.5))
+                        .h(px(13.0))
+                        .bg(theme.accent),
+                )
             })
             .child(
                 div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .text_color(if empty {
                         theme.text_muted
                     } else {
@@ -888,7 +900,7 @@ impl VaultSidebar {
                     .child(display),
             )
             .when(focused && !empty, |el| {
-                el.child(div().w(px(1.5)).h(px(13.0)).ml(px(1.0)).bg(theme.accent))
+                el.child(div().flex_none().w(px(1.5)).h(px(13.0)).ml(px(1.0)).bg(theme.accent))
             })
     }
 

@@ -35,6 +35,12 @@ pub struct HostProfile {
     /// Opt-in SSH agent forwarding (`ForwardAgent`, `auth-agent-req@openssh.com`). Off by default.
     #[serde(default)]
     pub forward_agent: bool,
+    /// Optional SHA-256 fingerprint (`SHA256:...`) pinning authentication to a specific SSH agent key.
+    #[serde(default)]
+    pub ssh_key_fingerprint: Option<String>,
+    /// Cached display name for the pinned SSH key (e.g. `id_ed25519` from 1Password SSH Agent).
+    #[serde(default)]
+    pub ssh_key_label: Option<String>,
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
@@ -62,6 +68,8 @@ impl HostProfile {
             color: None,
             jump_host_id: None,
             forward_agent: false,
+            ssh_key_fingerprint: None,
+            ssh_key_label: None,
             notes: String::new(),
             updated_at: now_millis(),
             deleted: false,
@@ -119,6 +127,12 @@ impl Zeroize for HostProfile {
         self.jump_host_id = None;
         self.forward_agent = false;
         self.notes.zeroize();
+        if let Some(fp) = &mut self.ssh_key_fingerprint {
+            fp.zeroize();
+        }
+        if let Some(lbl) = &mut self.ssh_key_label {
+            lbl.zeroize();
+        }
     }
 }
 

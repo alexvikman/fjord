@@ -74,6 +74,7 @@ pub(crate) struct PoolKey {
     port: u16,
     username: String,
     host_key_policy: HostKeyPolicy,
+    preferred_key_fingerprint: Option<String>,
     jump_chain: Vec<(String, String, u16, HostKeyPolicy)>,
 }
 
@@ -355,6 +356,7 @@ fn pool_key_for(config: &SshConfig) -> Option<PoolKey> {
         port: config.port,
         username: config.username.clone(),
         host_key_policy: config.host_key_policy,
+        preferred_key_fingerprint: config.preferred_key_fingerprint.clone(),
         jump_chain: config.jump_chain_key(),
     })
 }
@@ -522,6 +524,8 @@ pub struct SshConfig {
     pub keepalive_interval_secs: u16,
     /// Opt-in per-host SSH agent forwarding (`auth-agent-req@openssh.com`). Always `false` by default.
     pub forward_agent: bool,
+    /// Optional SHA-256 fingerprint (`SHA256:...`) pinning authentication to a specific SSH agent key.
+    pub preferred_key_fingerprint: Option<String>,
     /// Optional bastion / jump host (`ProxyJump`) to tunnel this SSH connection through.
     pub jump_host: Option<Box<SshConfig>>,
 }
@@ -642,6 +646,7 @@ impl SshConfig {
             size: self.size,
             keepalive_interval_secs: self.keepalive_interval_secs,
             forward_agent: self.forward_agent,
+            preferred_key_fingerprint: self.preferred_key_fingerprint.clone(),
             jump_host: self
                 .jump_host
                 .as_deref()
@@ -679,6 +684,7 @@ impl SshConfig {
             size: SessionSize::default(),
             keepalive_interval_secs: 30,
             forward_agent: false,
+            preferred_key_fingerprint: None,
             jump_host: None,
         };
         cfg.validate()?;
@@ -2042,16 +2048,7 @@ fn detect_utf8_locale_env() -> Option<String> {
 }
 
 fn identity_fingerprint(identity: &AgentIdentity) -> String {
-    match identity {
-        AgentIdentity::PublicKey { key, .. } => {
-            key.fingerprint(russh::keys::HashAlg::Sha256).to_string()
-        }
-        AgentIdentity::Certificate { certificate, .. } => {
-            russh::keys::PublicKey::from(certificate.public_key().clone())
-                .fingerprint(russh::keys::HashAlg::Sha256)
-                .to_string()
-        }
-    }
+    crate::agent::agent_identity_fingerprint(identity)
 }
 
 fn cache_key_hint(host: &str, port: u16, username: &str, fp: String) {
@@ -2165,8 +2162,30 @@ where
                     continue;
                 }
 
-                // Try the last-accepted key for this host first to avoid N-1 extra auth RTTs.
-                prioritize_by_fingerprint(&mut identities, preferred_fp.as_deref(), identity_fingerprint);
+                // When the user pinned a specific SSH key for this host (e.g. from 1Password),
+                // offer ONLY that exact key so we never hit server MaxAuthTries or prompt for
+                // unrelated keys.
+                if let Some(pinned_fp) = config
+                    .preferred_key_fingerprint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    identities.retain(|id| identity_fingerprint(id) == pinned_fp);
+                    if identities.is_empty() {
+                        agent_notes.push(format!(
+                            "{endpoint}: pinned SSH key ({pinned_fp}) not found"
+                        ));
+                        continue;
+                    }
+                } else {
+                    // Try the last-accepted key for this host first to avoid N-1 extra auth RTTs.
+                    prioritize_by_fingerprint(
+                        &mut identities,
+                        preferred_fp.as_deref(),
+                        identity_fingerprint,
+                    );
+                }
 
                 for identity in identities {
                     let fp = identity_fingerprint(&identity);

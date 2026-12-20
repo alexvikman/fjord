@@ -215,6 +215,7 @@ impl Render for MfaModal {
                     .child(
                         div()
                             .id(("mfa-field", idx))
+                            .relative()
                             .flex()
                             .items_center()
                             .h(px(32.0))
@@ -243,12 +244,28 @@ impl Render for MfaModal {
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child(if display_val.is_empty() {
-                                if is_active { "|".to_string() } else { String::new() }
-                            } else if is_active {
-                                format!("{display_val}|")
-                            } else {
-                                display_val
+                            .when(is_active && display_val.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(8.0))
+                                        .top(px(8.0))
+                                        .w(px(1.5))
+                                        .h(px(14.0))
+                                        .bg(theme.accent),
+                                )
+                            })
+                            .when(!display_val.is_empty(), |el| {
+                                el.child(div().child(display_val)).when(is_active, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(1.5))
+                                            .h(px(14.0))
+                                            .ml(px(1.0))
+                                            .bg(theme.accent),
+                                    )
+                                })
                             }),
                     ),
             );

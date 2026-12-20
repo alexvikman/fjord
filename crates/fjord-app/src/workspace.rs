@@ -2559,6 +2559,7 @@ impl Workspace {
             size: Default::default(),
             keepalive_interval_secs: self.config.ssh_keepalive_secs,
             forward_agent: profile.forward_agent,
+            preferred_key_fingerprint: profile.ssh_key_fingerprint.clone(),
             jump_host,
         }
     }
@@ -2634,6 +2635,7 @@ impl Workspace {
             size: Default::default(),
             keepalive_interval_secs: self.config.ssh_keepalive_secs,
             forward_agent: entry.forward_agent,
+            preferred_key_fingerprint: None,
             jump_host,
         };
         cfg.validate()?;

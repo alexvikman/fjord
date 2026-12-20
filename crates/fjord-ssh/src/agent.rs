@@ -6,10 +6,13 @@
 //! - **Windows**: Connects directly to the Windows OpenSSH / 1Password Named Pipe
 //!   (`\\.\pipe\openssh-ssh-agent`). Triggers Windows Hello natively with no external tools.
 
+use std::collections::HashSet;
 use std::fmt;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::{AgentClient, AgentStream};
 use tracing::debug;
 #[cfg(unix)]
@@ -62,6 +65,149 @@ pub struct AgentStatus {
     pub available: bool,
     pub label: String,
     pub detail: Option<String>,
+}
+
+/// Public metadata for one SSH identity currently offered by 1Password or another SSH agent.
+///
+/// Listing public keys via `SSH_AGENTC_REQUEST_IDENTITIES` never requires signing and therefore
+/// does not trigger Touch ID or Windows Hello prompts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentKeyInfo {
+    pub fingerprint: String,
+    pub comment: String,
+    pub algorithm: String,
+    pub source: String,
+}
+
+impl AgentKeyInfo {
+    /// Human-friendly primary display name for UI dropdowns (prefers the key's comment/title).
+    pub fn display_label(&self) -> String {
+        let trimmed = self.comment.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            format!("{} ({})", self.algorithm, self.short_fingerprint())
+        }
+    }
+
+    /// Shortened SHA-256 fingerprint preview (e.g. `SHA256:abc123def4…`).
+    pub fn short_fingerprint(&self) -> String {
+        let chars: Vec<char> = self.fingerprint.chars().collect();
+        if chars.len() > 20 {
+            let prefix: String = chars[..19].iter().collect();
+            format!("{prefix}…")
+        } else {
+            self.fingerprint.clone()
+        }
+    }
+}
+
+/// Compute the canonical `SHA256:...` fingerprint for an SSH agent identity (key or certificate).
+pub fn agent_identity_fingerprint(identity: &AgentIdentity) -> String {
+    match identity {
+        AgentIdentity::PublicKey { key, .. } => {
+            key.fingerprint(russh::keys::HashAlg::Sha256).to_string()
+        }
+        AgentIdentity::Certificate { certificate, .. } => {
+            russh::keys::PublicKey::from(certificate.public_key().clone())
+                .fingerprint(russh::keys::HashAlg::Sha256)
+                .to_string()
+        }
+    }
+}
+
+/// Synchronously query all discovered local SSH agents (1Password first) and return deduplicated
+/// public key metadata. Safe to invoke on a background worker thread.
+pub fn list_agent_keys_blocking() -> Result<Vec<AgentKeyInfo>, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("Could not initialize SSH agent runtime: {err}"))?;
+    rt.block_on(list_agent_keys())
+}
+
+/// Query all discovered local SSH agents (1Password first) and return deduplicated public keys.
+pub async fn list_agent_keys() -> Result<Vec<AgentKeyInfo>, String> {
+    let endpoints = discover_agent_endpoints();
+    if endpoints.is_empty() {
+        return Err("No SSH agent detected".to_string());
+    }
+
+    let mut keys = Vec::new();
+    let mut seen_fps = HashSet::new();
+    let mut any_connected = false;
+    let mut last_err = None;
+
+    for endpoint in &endpoints {
+        let connect_res = tokio::time::timeout(
+            Duration::from_millis(2500),
+            connect_agent(endpoint),
+        )
+        .await;
+        let mut client = match connect_res {
+            Ok(Ok(client)) => {
+                any_connected = true;
+                client
+            }
+            Ok(Err(err)) => {
+                last_err = Some(format!("{endpoint}: {err}"));
+                continue;
+            }
+            Err(_) => {
+                last_err = Some(format!("{endpoint}: timed out"));
+                continue;
+            }
+        };
+
+        let ids_res = tokio::time::timeout(
+            Duration::from_millis(2500),
+            client.request_identities(),
+        )
+        .await;
+        let identities = match ids_res {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(err)) => {
+                last_err = Some(format!("{endpoint}: {err}"));
+                continue;
+            }
+            Err(_) => {
+                last_err = Some(format!("{endpoint}: listing keys timed out"));
+                continue;
+            }
+        };
+
+        for identity in identities {
+            let fingerprint = agent_identity_fingerprint(&identity);
+            if !seen_fps.insert(fingerprint.clone()) {
+                continue;
+            }
+            let (raw_comment, algorithm) = match identity {
+                AgentIdentity::PublicKey { key, comment } => {
+                    (comment, key.algorithm().as_str().to_string())
+                }
+                AgentIdentity::Certificate {
+                    certificate,
+                    comment,
+                } => (comment, format!("{} (cert)", certificate.algorithm().as_str())),
+            };
+            let clean_comment: String = crate::ssh::sanitize_terminal_text(&raw_comment)
+                .trim()
+                .chars()
+                .take(128)
+                .collect();
+            keys.push(AgentKeyInfo {
+                fingerprint,
+                comment: clean_comment,
+                algorithm,
+                source: endpoint.kind.display_name().to_string(),
+            });
+        }
+    }
+
+    if !any_connected && keys.is_empty() {
+        return Err(last_err.unwrap_or_else(|| "Could not connect to SSH agent".to_string()));
+    }
+    Ok(keys)
 }
 
 /// Discover all candidate SSH agent endpoints in priority order (1Password first).

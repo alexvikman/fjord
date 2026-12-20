@@ -392,6 +392,7 @@ impl SettingsModal {
 
         div()
             .id(id)
+            .relative()
             .flex()
             .items_center()
             .w_full()
@@ -419,11 +420,18 @@ impl SettingsModal {
                 }),
             )
             .when(focused && empty, |el| {
-                el.child(div().w(px(1.5)).h(px(14.0)).mr(px(2.0)).bg(theme.accent))
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(8.0))
+                        .top(px(8.0))
+                        .w(px(1.5))
+                        .h(px(14.0))
+                        .bg(theme.accent),
+                )
             })
             .child(
                 div()
-                    .flex_1()
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
@@ -436,7 +444,7 @@ impl SettingsModal {
                     .child(display),
             )
             .when(focused && !empty, |el| {
-                el.child(div().w(px(1.5)).h(px(14.0)).ml(px(1.0)).bg(theme.accent))
+                el.child(div().flex_none().w(px(1.5)).h(px(14.0)).ml(px(1.0)).bg(theme.accent))
             })
             .into_any_element()
     }
@@ -886,21 +894,9 @@ impl SettingsModal {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .flex()
-                            .items_baseline()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(theme.text_primary)
-                                    .child("Live Preview"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(theme.text_muted)
-                                    .child("Updates immediately as you select themes — Save to keep, Cancel to revert"),
-                            ),
+                            .text_size(px(12.5))
+                            .text_color(theme.text_primary)
+                            .child("Live Preview"),
                     )
                     .child(live_preview),
             )
