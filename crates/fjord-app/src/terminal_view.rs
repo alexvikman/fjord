@@ -402,13 +402,18 @@ impl TerminalView {
                         }
                         if needs_redraw {
                             // First wakeup after idle paints immediately (0 ms latency). Back-to-back
-                            // output bursts within 4 ms coalesce so fragmented ConPTY / SSH reads
-                            // paint one crisp frame without cursor jitter.
-                            const BURST_COALESCE: Duration = Duration::from_millis(4);
+                            // output bursts coalesce so fragmented ConPTY / SSH reads paint one crisp
+                            // frame without cursor jitter.
+                            const BURST_COALESCE: Duration = if cfg!(windows) {
+                                Duration::from_millis(8)
+                            } else {
+                                Duration::from_millis(4)
+                            };
                             let elapsed = this.last_redraw_at.elapsed();
                             if elapsed >= BURST_COALESCE {
                                 this.deferred_flush_task = None;
                                 this.deferred_flush_deadline = None;
+                                this.terminal.flush_deferred();
                                 this.last_redraw_at = Instant::now();
                                 cx.notify();
                             } else {
@@ -554,6 +559,7 @@ impl TerminalView {
                     view.update(cx, |this, cx| {
                         this.deferred_flush_deadline = None;
                         this.deferred_flush_task = None;
+                        this.terminal.flush_deferred();
                         this.last_redraw_at = Instant::now();
                         cx.notify();
                     });

@@ -933,7 +933,9 @@ impl Terminal {
                     (reader_on_event)(TerminalEvent::Wakeup);
                 }
             } else {
-                reader_gen.fetch_add(1, Ordering::Release);
+                // Keep `reader_gen` frozen while an explicit or implicit redraw frame is in flight
+                // so unrelated UI repaints (e.g. mouse move) keep displaying the clean previous
+                // frame instead of snapshotting a torn mid-redraw cursor position.
                 if let Some(delay) = scan.defer_wakeup_for
                     && !reader_wakeup.load(Ordering::Acquire)
                     && !reader_deferred.swap(true, Ordering::AcqRel)
@@ -979,6 +981,14 @@ impl Terminal {
     #[inline]
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    /// Release any deferred frame held during a synchronized/redraw-coalesced window so the
+    /// next UI paint snapshots the completed terminal state.
+    pub fn flush_deferred(&self) {
+        if self.deferred_wakeup_pending.swap(false, Ordering::AcqRel) {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
     }
 
     #[inline]

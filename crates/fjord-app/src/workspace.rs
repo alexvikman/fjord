@@ -3641,7 +3641,6 @@ impl Workspace {
             .map(|(idx, tab)| {
                 let is_active = idx == active_idx;
                 let is_settings = tab.is_settings();
-                let pane_count = tab.pane_count();
                 let (auto_title, is_exited, kind, any_busy) = if is_settings {
                     ("Settings".into(), false, SessionKind::Local, false)
                 } else if let Some(view_entity) = tab.active_view() {
@@ -3726,9 +3725,6 @@ impl Workspace {
                         }
                     } else if is_activity {
                         parts.push("New output".to_string());
-                    }
-                    if pane_count > 1 {
-                        parts.push(format!("{pane_count} panes"));
                     }
                     (!parts.is_empty()).then(|| parts.join(" · "))
                 };
@@ -3907,21 +3903,6 @@ impl Workspace {
                                 .text_size(px(9.5))
                                 .text_color(badge_color)
                                 .child(badge_text),
-                        )
-                    })
-                    .when(pane_count > 1, |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .px(px(4.0))
-                                .py(px(0.5))
-                                .rounded(px(3.5))
-                                .bg(tab_theme.chrome_bg)
-                                .border_1()
-                                .border_color(tab_theme.tab_border)
-                                .text_size(px(9.5))
-                                .text_color(tab_theme.text_muted)
-                                .child(format!("{pane_count}")),
                         )
                     })
                     .when(tab_count > 1 || is_settings, |el| {

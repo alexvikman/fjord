@@ -24,6 +24,11 @@ const SYNC_OUTPUT_MAX_DURATION: Duration = Duration::from_millis(150);
 /// frames for at most one frame prevents cursor flicker without delaying intentional hidden cursors.
 const DECTCEM_SYNC_WINDOW: Duration = Duration::from_millis(20);
 
+/// Short coalescing window for cursor-reposition / line-erase redraws (e.g. `CSI A/H/K/J`
+/// or bare `\r` without `\n`) that ConPTY and CLI progress bars (such as Docker Compose)
+/// split across back-to-back pipe reads without emitting `DEC 2026` or `CSI ? 25 l`.
+const REDRAW_COALESCE_WINDOW: Duration = Duration::from_millis(12);
+
 /// Maximum parameter buffer length for CSI sequences inspected by the interceptor.
 const MAX_CSI_BUF: usize = 32;
 
@@ -138,6 +143,7 @@ pub(crate) struct ProtocolInterceptor {
     sync_started_at: Option<Instant>,
     cursor_hidden: bool,
     dectcem_hidden_at: Option<Instant>,
+    redraw_coalesce_until: Option<Instant>,
     color_scheme_reporting: Arc<AtomicBool>,
     is_dark_theme: Arc<AtomicBool>,
     in_band_resize_reporting: Arc<AtomicBool>,
@@ -163,6 +169,7 @@ impl ProtocolInterceptor {
             sync_started_at: None,
             cursor_hidden: false,
             dectcem_hidden_at: None,
+            redraw_coalesce_until: None,
             color_scheme_reporting,
             is_dark_theme,
             in_band_resize_reporting,
@@ -211,7 +218,20 @@ impl ProtocolInterceptor {
             // subsequent frames until cursor becomes visible and hides again.
             self.dectcem_hidden_at = None;
         }
+        if let Some(until) = self.redraw_coalesce_until {
+            if now < until {
+                return Some(until.saturating_duration_since(now));
+            }
+            self.redraw_coalesce_until = None;
+        }
         None
+    }
+
+    fn arm_redraw_coalesce(&mut self, now: Instant) {
+        // Never push an active deadline forward so rapid output streams always flush on time.
+        if self.redraw_coalesce_until.is_none_or(|until| now >= until) {
+            self.redraw_coalesce_until = Some(now + REDRAW_COALESCE_WINDOW);
+        }
     }
 
     /// Scan an incoming PTY/SSH output chunk.
@@ -223,6 +243,10 @@ impl ProtocolInterceptor {
         let mut outcome = ScanOutcome::default();
 
         if self.state == ScanState::Ground && !chunk.contains(&0x1b) {
+            // Bare CR without LF (e.g. inline progress bar overwrite) often precedes a follow-up write.
+            if chunk.contains(&b'\r') && !chunk.contains(&b'\n') {
+                self.arm_redraw_coalesce(now);
+            }
             if let Some(delay) = self.sync_defer_remaining(now) {
                 outcome.suppress_wakeup = true;
                 outcome.defer_wakeup_for = Some(delay);
@@ -415,6 +439,7 @@ impl ProtocolInterceptor {
                     (b"25", true) => {
                         let was_transient = self.dectcem_hidden_at.take().is_some();
                         self.cursor_hidden = false;
+                        self.redraw_coalesce_until = None;
                         if was_transient && !self.sync_active {
                             outcome.sync_ended = true;
                         }
@@ -430,6 +455,7 @@ impl ProtocolInterceptor {
                         if self.sync_active {
                             self.sync_active = false;
                             self.sync_started_at = None;
+                            self.redraw_coalesce_until = None;
                             outcome.sync_ended = true;
                         }
                     }
@@ -495,6 +521,14 @@ impl ProtocolInterceptor {
                 outcome
                     .replies
                     .push(vec![0x1b, b'[', b'?', b'2', b'0', b'4', b'8', b';', ps, b'$', b'y']);
+            }
+            // Cursor vertical/absolute repositioning or line/screen erase: coalesce split
+            // ConPTY / progress-bar redraws into one atomic frame so the cursor never visibly
+            // jumps between rows mid-update.
+            (params, b'A' | b'B' | b'E' | b'F' | b'G' | b'H' | b'f' | b'd' | b'J' | b'K' | b's' | b'u')
+                if !params.starts_with(b"?") && !params.starts_with(b">") =>
+            {
+                self.arm_redraw_coalesce(now);
             }
             _ => {}
         }
@@ -929,6 +963,20 @@ mod tests {
         let r3 = interceptor.scan(b"\x1b[?25lredraw\x1b[?25h");
         assert!(!r3.suppress_wakeup);
         assert!(r3.sync_ended);
+
+        // Plain printable text flushes immediately (0 ms keystroke echo latency).
+        let r4 = interceptor.scan(b"a");
+        assert!(!r4.suppress_wakeup);
+        assert!(r4.defer_wakeup_for.is_none());
+
+        // Split ConPTY / Docker Compose cursor-up + follow-up text redraw without DECTCEM
+        // coalesces both chunks into one deferred atomic frame so cursor never jumps rows.
+        let r5 = interceptor.scan(b"\x1b[1A");
+        assert!(r5.suppress_wakeup);
+        assert!(r5.defer_wakeup_for.is_some());
+        let r6 = interceptor.scan(b"[+] Building 0.2s\r\n");
+        assert!(r6.suppress_wakeup);
+        assert!(r6.defer_wakeup_for.is_some());
     }
 
     #[test]
