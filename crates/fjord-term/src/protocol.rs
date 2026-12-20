@@ -987,13 +987,25 @@ mod tests {
         let (mut interceptor, _, _) = make_interceptor(true);
 
         // OSC 7 with empty/localhost host and percent-encoded space, plus OSC 133;A/C/D.
-        let r = interceptor.scan(
-            b"\x1b]7;file://localhost/Users/alice/My%20Projects/fjord\x07\x1b]133;A\x1b\\\x1b]133;C\x07\x1b]133;D;0\x1b\\",
+        #[cfg(windows)]
+        let (osc7_seq, expected_cwd, host_uri, empty_host_uri, expected_host_cwd) = (
+            b"\x1b]7;file://localhost/C:/Users/alice/My%20Projects/fjord\x07\x1b]133;A\x1b\\\x1b]133;C\x07\x1b]133;D;0\x1b\\".as_slice(),
+            PathBuf::from("C:/Users/alice/My Projects/fjord"),
+            "file://MacBook.local/C:/Users/alice/code",
+            "file:///C:/Users/alice/code",
+            PathBuf::from("C:/Users/alice/code"),
         );
-        assert_eq!(
-            r.cwd,
-            Some(PathBuf::from("/Users/alice/My Projects/fjord"))
+        #[cfg(not(windows))]
+        let (osc7_seq, expected_cwd, host_uri, empty_host_uri, expected_host_cwd) = (
+            b"\x1b]7;file://localhost/Users/alice/My%20Projects/fjord\x07\x1b]133;A\x1b\\\x1b]133;C\x07\x1b]133;D;0\x1b\\".as_slice(),
+            PathBuf::from("/Users/alice/My Projects/fjord"),
+            "file://MacBook.local/Users/alice/code",
+            "file:///Users/alice/code",
+            PathBuf::from("/Users/alice/code"),
         );
+
+        let r = interceptor.scan(osc7_seq);
+        assert_eq!(r.cwd, Some(expected_cwd));
         assert_eq!(
             r.prompt_events,
             vec![
@@ -1005,18 +1017,20 @@ mod tests {
 
         // RFC 8089 §2 host validation: accept matching local host, reject remote SSH hosts.
         assert_eq!(
-            parse_osc7_cwd_for_host(
-                "file://MacBook.local/Users/alice/code",
-                Some("MacBook.local")
-            ),
-            Some(PathBuf::from("/Users/alice/code"))
+            parse_osc7_cwd_for_host(host_uri, Some("MacBook.local")),
+            Some(expected_host_cwd.clone())
         );
         assert_eq!(
-            parse_osc7_cwd_for_host("file:///Users/alice/code", Some("MacBook.local")),
-            Some(PathBuf::from("/Users/alice/code"))
+            parse_osc7_cwd_for_host(empty_host_uri, Some("MacBook.local")),
+            Some(expected_host_cwd)
         );
         assert!(
             parse_osc7_cwd_for_host("file://prod-db.example.com/var/lib", Some("MacBook.local"))
+                .is_none()
+        );
+        #[cfg(windows)]
+        assert!(
+            parse_osc7_cwd_for_host("file://localhost/Users/alice/code", Some("localhost"))
                 .is_none()
         );
 
