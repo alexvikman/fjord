@@ -224,10 +224,13 @@ jobs:
             > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Sign SHA256SUMS.txt with Ed25519 nightly key
-        if: ${{ secrets.FJORD_NIGHTLY_SIGNING_KEY != '' }}
         env:
           SIGNING_KEY: ${{ secrets.FJORD_NIGHTLY_SIGNING_KEY }}
         run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "FJORD_NIGHTLY_SIGNING_KEY not configured; skipping signature"
+            exit 0
+          fi
           umask 077
           key="$RUNNER_TEMP/nightly-key"
           trap 'rm -f "$key" "$RUNNER_TEMP/allowed_signers"' EXIT
@@ -239,10 +242,9 @@ jobs:
             | grep -o '"ssh-ed25519 [^"]*"' | tr -d '"' \
             | awk '{ print "fjord-nightly namespaces=\"fjord-nightly\" " $1 " " $2 }' \
             > "$RUNNER_TEMP/allowed_signers"
-          if [ -s "$RUNNER_TEMP/allowed_signers" ]; then
-            ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I fjord-nightly \
-              -n fjord-nightly -s artifacts/SHA256SUMS.sig < artifacts/SHA256SUMS.txt
-          fi
+          test -s "$RUNNER_TEMP/allowed_signers"
+          ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I fjord-nightly \
+            -n fjord-nightly -s artifacts/SHA256SUMS.sig < artifacts/SHA256SUMS.txt
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
