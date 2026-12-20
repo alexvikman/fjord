@@ -487,6 +487,29 @@ impl Workspace {
         cx.notify();
     }
 
+    fn apply_theme_preview(
+        &mut self,
+        ui_theme_id: &str,
+        color_scheme_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new_theme = Theme::compose(ui_theme_id, color_scheme_id, &self.schemes);
+        self.theme = new_theme.clone();
+        sync_native_window_appearance(window, self.theme.is_dark());
+        self.sidebar.update(cx, |sb, cx| {
+            sb.set_theme(new_theme.clone(), cx);
+        });
+        for tab in &self.tabs {
+            tab.for_each_view(&mut |view_entity| {
+                view_entity.update(cx, |view, cx| {
+                    view.set_theme(new_theme.clone(), cx);
+                });
+            });
+        }
+        cx.notify();
+    }
+
     fn sync_secure_keyboard_entry(&self, window: &Window, cx: &App) {
         if !window.is_window_active() {
             set_secure_keyboard_entry(false);
@@ -1157,6 +1180,12 @@ impl Workspace {
             &modal,
             window,
             |this, _, event: &SettingsEvent, window, cx| match event {
+                SettingsEvent::PreviewTheme {
+                    ui_theme_id,
+                    color_scheme_id,
+                } => {
+                    this.apply_theme_preview(ui_theme_id, color_scheme_id, window, cx);
+                }
                 SettingsEvent::Save {
                     config,
                     sync_folder_changed,
@@ -1190,7 +1219,13 @@ impl Workspace {
                 SettingsEvent::InstallUpdate => {
                     this.start_update_install(window, cx);
                 }
-                SettingsEvent::Close => this.close_overlay(window, cx),
+                SettingsEvent::Close => {
+                    // Revert any unsaved live theme preview when cancelling or closing Settings.
+                    let saved_ui = this.config.ui_theme.clone();
+                    let saved_scheme = this.config.color_scheme.clone();
+                    this.apply_theme_preview(&saved_ui, &saved_scheme, window, cx);
+                    this.close_overlay(window, cx);
+                }
             },
         );
         self.overlay = Some(ActiveOverlay::Settings {

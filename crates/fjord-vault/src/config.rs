@@ -76,7 +76,7 @@ fn default_true() -> bool {
 }
 
 fn default_ui_theme() -> String {
-    "obsidian".to_string()
+    "minimal".to_string()
 }
 
 fn default_color_scheme() -> String {

@@ -229,7 +229,7 @@ fn default_scrollback_lines() -> usize {
 }
 
 fn default_ui_theme() -> String {
-    "obsidian".to_string()
+    "minimal".to_string()
 }
 
 fn default_color_scheme() -> String {

@@ -12,7 +12,9 @@ use gpui::{
 
 use crate::actions::{KEYBINDING_SPECS, display_keystroke, format_recorded_keystroke};
 use crate::terminal_view::parse_font_weight;
-use crate::theme::{ColorScheme, Theme, UI_THEMES, load_all_color_schemes};
+use crate::theme::{
+    ColorScheme, Theme, UI_THEMES, load_all_color_schemes, resolve_startup_mono_font_family,
+};
 use crate::updater::{
     InstallTarget, UpdateChannel, UpdateState, current_version_label, open_release_url,
 };
@@ -20,6 +22,11 @@ use crate::updater::{
 /// Events emitted by `SettingsModal` up to `Workspace`.
 #[derive(Debug, Clone)]
 pub enum SettingsEvent {
+    /// Live preview whenever the user selects a Window Theme or Terminal Color Scheme.
+    PreviewTheme {
+        ui_theme_id: String,
+        color_scheme_id: String,
+    },
     /// User clicked Save: persist and apply the updated configuration.
     Save {
         config: Box<LocalAppConfig>,
@@ -153,6 +160,21 @@ impl SettingsModal {
     fn mark_dirty(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
         self.status_note = None;
+        cx.notify();
+    }
+
+    fn preview_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme = Theme::compose(
+            &self.draft.ui_theme,
+            &self.draft.color_scheme,
+            &self.schemes,
+        );
+        self.dirty = true;
+        self.status_note = None;
+        cx.emit(SettingsEvent::PreviewTheme {
+            ui_theme_id: self.draft.ui_theme.clone(),
+            color_scheme_id: self.draft.color_scheme.clone(),
+        });
         cx.notify();
     }
 
@@ -453,7 +475,7 @@ impl SettingsModal {
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 this.draft.ui_theme = ui_id.clone();
-                                this.mark_dirty(cx);
+                                this.preview_theme(cx);
                                 cx.stop_propagation();
                             }),
                         )
@@ -550,7 +572,7 @@ impl SettingsModal {
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 this.draft.color_scheme = scheme_id.clone();
-                                this.mark_dirty(cx);
+                                this.preview_theme(cx);
                                 cx.stop_propagation();
                             }),
                         )
@@ -619,11 +641,221 @@ impl SettingsModal {
             scheme_rows.push(div().flex().w_full().gap(px(8.0)).children(cells));
         }
 
+        let p = &theme.terminal_palette;
+        let active_ui_name = UI_THEMES
+            .iter()
+            .find(|u| u.id == self.draft.ui_theme)
+            .map(|u| u.name)
+            .unwrap_or("Minimal");
+        let active_scheme_name = self
+            .schemes
+            .iter()
+            .find(|s| s.id == self.draft.color_scheme)
+            .map(|s| s.name.as_str())
+            .unwrap_or("Pitch Black");
+        let preview_mono: SharedString = self
+            .draft
+            .font_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| self.mono_fonts.first().cloned())
+            .unwrap_or_else(|| resolve_startup_mono_font_family(None))
+            .into();
+
+        let live_preview = div()
+            .w_full()
+            .rounded(px(9.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(theme.modal_border())
+            .flex()
+            .flex_col()
+            // Simulated Window Theme titlebar + tab strip
+            .child(
+                div()
+                    .w_full()
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .bg(theme.chrome_bg)
+                    .border_b_1()
+                    .border_color(theme.chrome_border)
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .relative()
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .bg(theme.tab_active_bg)
+                                    .when(!theme.minimal_tabs, |d| {
+                                        d.rounded_t(px(6.0))
+                                            .border_t_1()
+                                            .border_l_1()
+                                            .border_r_1()
+                                            .border_color(theme.tab_border)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(theme.status_active),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_primary)
+                                            .child("fjord — zsh"),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(0.0))
+                                            .left(px(0.0))
+                                            .right(px(0.0))
+                                            .h(px(2.0))
+                                            .bg(theme.accent),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(theme.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_secondary)
+                                            .child("prod-eu-01"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mb(px(7.0))
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .child(format!("{active_ui_name} · {active_scheme_name}")),
+                    ),
+            )
+            // Simulated Terminal Color Scheme viewport
+            .child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .bg(rgb(p.background.to_hex()))
+                    .font_family(preview_mono)
+                    .text_size(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().text_color(rgb(p.ansi[2].to_hex())).child("➜"))
+                            .child(div().text_color(rgb(p.ansi[6].to_hex())).child("~/fjord"))
+                            .child(
+                                div()
+                                    .text_color(rgb(p.ansi[4].to_hex()))
+                                    .child("git:(main)"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(p.foreground.to_hex()))
+                                    .child("ssh prod-eu-01"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().text_color(rgb(p.ansi[2].to_hex())).child("✓"))
+                            .child(
+                                div()
+                                    .text_color(rgb(p.foreground.to_hex()))
+                                    .child("Authenticated via 1Password SSH Agent"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(p.ansi[3].to_hex()))
+                                    .child("14ms"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_color(rgb(p.ansi[5].to_hex()))
+                                    .child("deploy@prod-eu-01"),
+                            )
+                            .child(div().text_color(rgb(p.ansi[1].to_hex())).child("~"))
+                            .child(div().text_color(rgb(p.foreground.to_hex())).child("$"))
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(14.0))
+                                    .bg(rgb(p.cursor.to_hex())),
+                            ),
+                    ),
+            );
+
         div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
-            .pb(px(12.0))
+            .gap(px(18.0))
+            .pb(px(16.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .child("Live Preview"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Updates immediately as you select themes — Save to keep, Cancel to revert"),
+                            ),
+                    )
+                    .child(live_preview),
+            )
             .child(
                 div()
                     .flex()
@@ -2366,6 +2598,8 @@ impl SettingsModal {
             div()
                 .id(id)
                 .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .p(px(12.0))
                 .rounded(px(8.0))
                 .bg(theme.modal_card_bg())
@@ -2767,6 +3001,8 @@ impl SettingsModal {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_row()
                             .gap(px(10.0))
@@ -2886,22 +3122,29 @@ impl Render for SettingsModal {
             SettingsSection::Updates => self.render_updates(cx),
         };
 
+        let section_title = match self.section {
+            SettingsSection::Appearance => "Appearance",
+            SettingsSection::Terminal => "Terminal",
+            SettingsSection::Keybindings => "Keybindings",
+            SettingsSection::Vault => "Vault & Sync",
+            SettingsSection::Ssh => "SSH & Agent",
+            SettingsSection::Updates => "Updates",
+        };
+
         div()
-            .id("settings-backdrop")
+            .id("settings-full-view")
             .occlude()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .absolute()
-            .top(px(0.0))
+            .top(px(theme.titlebar_height))
             .left(px(0.0))
             .right(px(0.0))
             .bottom(px(0.0))
-            .bg(theme.overlay_backdrop)
-            .flex()
-            .items_start()
-            .justify_center()
-            .pt(px(40.0))
+            .bg(theme.modal_bg())
             .font_family(self.ui_font_family.clone())
+            .flex()
+            .flex_col()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -2909,52 +3152,169 @@ impl Render for SettingsModal {
                     cx.stop_propagation();
                 }),
             )
+            // Distinct full-width Header clearly separated from the content pane
             .child(
                 div()
-                    .id("settings-card")
-                    .occlude()
-                    .w(px(760.0))
-                    .h(px(560.0))
-                    .rounded(px(11.0))
-                    .bg(theme.modal_bg())
-                    .border_1()
+                    .flex_none()
+                    .h(px(52.0))
+                    .px(px(24.0))
+                    .bg(theme.modal_sidebar_bg())
+                    .border_b_1()
                     .border_color(theme.modal_border())
-                    .shadow_lg()
-                    .overflow_hidden()
                     .flex()
-                    .flex_col()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.focus_handle.focus(window, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    // Header
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
-                            .flex_none()
-                            .px(px(16.0))
-                            .py(px(12.0))
-                            .border_b_1()
-                            .border_color(theme.chrome_border)
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(14.5))
+                                    .text_size(px(15.0))
                                     .text_color(theme.text_primary)
                                     .child("Settings"),
                             )
                             .child(
                                 div()
-                                    .id("settings-close-btn")
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .text_size(px(14.0))
+                                    .text_size(px(13.0))
                                     .text_color(theme.text_muted)
+                                    .child("/"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(section_title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-close-btn")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(theme.modal_card_bg())
+                            .border_1()
+                            .border_color(theme.modal_border())
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .hover(|h| {
+                                h.bg(theme.button_hover_bg)
+                                    .text_color(theme.text_primary)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| {
+                                    cx.emit(SettingsEvent::Close);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Close"),
+                    ),
+            )
+            // Full-height two-column body with left nav rail and spacious scrollable content
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(210.0))
+                            .h_full()
+                            .bg(theme.chrome_bg)
+                            .border_r_1()
+                            .border_color(theme.modal_border())
+                            .p(px(14.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(nav_appearance)
+                            .child(nav_terminal)
+                            .child(nav_keybindings)
+                            .child(nav_vault)
+                            .child(nav_ssh)
+                            .child(nav_updates),
+                    )
+                    .child(
+                        div()
+                            .id("settings-scroll-body")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .bg(theme.modal_bg())
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
+                            .px(px(28.0))
+                            .py(px(24.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(860.0))
+                                    .min_w_0()
+                                    .child(body),
+                            ),
+                    ),
+            )
+            // Distinct full-width Footer bar with explicit Cancel / Save buttons
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(24.0))
+                    .py(px(12.0))
+                    .bg(theme.modal_sidebar_bg())
+                    .border_t_1()
+                    .border_color(theme.modal_border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .text_size(px(12.0))
+                            .when(self.dirty, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .rounded_full()
+                                        .bg(theme.accent),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme.text_secondary)
+                                        .child("Unsaved changes"),
+                                )
+                            })
+                            .when(!self.dirty, |el| {
+                                el.text_color(theme.text_muted)
+                                    .child(self.status_note.clone().unwrap_or_default())
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .id("settings-cancel-btn")
+                                    .px(px(14.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.modal_card_bg())
+                                    .border_1()
+                                    .border_color(theme.modal_border())
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
                                     .cursor_pointer()
                                     .hover(|h| {
                                         h.bg(theme.button_hover_bg)
@@ -2967,136 +3327,27 @@ impl Render for SettingsModal {
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child("×"),
-                            ),
-                    )
-                    // Two-column body with scrollable right pane
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .flex_row()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(164.0))
-                                    .h_full()
-                                    .bg(theme.chrome_bg)
-                                    .border_r_1()
-                                    .border_color(theme.chrome_border)
-                                    .p(px(10.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .child(nav_appearance)
-                                    .child(nav_terminal)
-                                    .child(nav_keybindings)
-                                    .child(nav_vault)
-                                    .child(nav_ssh)
-                                    .child(nav_updates),
+                                    .child("Cancel"),
                             )
                             .child(
                                 div()
-                                    .id("settings-scroll-body")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.scroll_handle)
-                                    .p(px(18.0))
-                                    .child(body),
-                            ),
-                    )
-                    // Footer with status + explicit Cancel / Save buttons
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(16.0))
-                            .py(px(10.0))
-                            .bg(theme.chrome_bg)
-                            .border_t_1()
-                            .border_color(theme.chrome_border)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.0))
-                                    .text_size(px(11.5))
-                                    .when(self.dirty, |el| {
-                                        el.child(
-                                            div()
-                                                .w(px(6.0))
-                                                .h(px(6.0))
-                                                .rounded_full()
-                                                .bg(rgb(0xe5c07b)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(theme.text_secondary)
-                                                .child("Unsaved changes"),
-                                        )
-                                    })
-                                    .when(!self.dirty, |el| {
-                                        el.text_color(theme.text_muted).child(
-                                            self.status_note.clone().unwrap_or_default(),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .id("settings-cancel-btn")
-                                            .px(px(14.0))
-                                            .py(px(6.0))
-                                            .rounded(px(6.0))
-                                            .bg(theme.tab_active_bg)
-                                            .border_1()
-                                            .border_color(theme.tab_border)
-                                            .text_size(px(12.0))
-                                            .text_color(theme.text_secondary)
-                                            .cursor_pointer()
-                                            .hover(|h| {
-                                                h.bg(theme.button_hover_bg)
-                                                    .text_color(theme.text_primary)
-                                            })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|_, _, _, cx| {
-                                                    cx.emit(SettingsEvent::Close);
-                                                    cx.stop_propagation();
-                                                }),
-                                            )
-                                            .child("Cancel"),
+                                    .id("settings-save-btn")
+                                    .px(px(18.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.accent)
+                                    .text_size(px(12.0))
+                                    .text_color(theme.accent_fg)
+                                    .cursor_pointer()
+                                    .hover(|h| h.opacity(0.9))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.save_all(cx);
+                                            cx.stop_propagation();
+                                        }),
                                     )
-                                    .child(
-                                        div()
-                                            .id("settings-save-btn")
-                                            .px(px(16.0))
-                                            .py(px(6.0))
-                                            .rounded(px(6.0))
-                                            .bg(theme.accent)
-                                            .text_size(px(12.0))
-                                            .text_color(theme.accent_fg)
-                                            .cursor_pointer()
-                                            .hover(|h| h.opacity(0.9))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.save_all(cx);
-                                                    cx.stop_propagation();
-                                                }),
-                                            )
-                                            .child("Save"),
-                                    ),
+                                    .child("Save"),
                             ),
                     ),
             )

@@ -24,6 +24,14 @@ pub struct UiThemeInfo {
 /// Built-in application layout & chrome themes.
 pub const UI_THEMES: &[UiThemeInfo] = &[
     UiThemeInfo {
+        id: "minimal",
+        name: "Minimal",
+        description: "Borderless monochrome dark chrome with crisp hairline underline",
+        preview_chrome: 0x0a0a0d,
+        preview_surface: 0x111216,
+        preview_accent: 0xe5e7eb,
+    },
+    UiThemeInfo {
         id: "obsidian",
         name: "Obsidian",
         description: "Pure pitch-black chrome with ultra-crisp minimal borders",
@@ -62,14 +70,6 @@ pub const UI_THEMES: &[UiThemeInfo] = &[
         preview_chrome: 0x1c1f26,
         preview_surface: 0x262b34,
         preview_accent: 0x7aa2f7,
-    },
-    UiThemeInfo {
-        id: "minimal",
-        name: "Minimal",
-        description: "Borderless monochrome obsidian chrome with crisp hairline underline",
-        preview_chrome: 0x0a0a0d,
-        preview_surface: 0x111216,
-        preview_accent: 0xe5e7eb,
     },
     UiThemeInfo {
         id: "noctis",
@@ -123,7 +123,7 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::compose("obsidian", "pitch-black", &builtin_color_schemes())
+        Self::compose("minimal", "pitch-black", &builtin_color_schemes())
     }
 }
 
@@ -920,9 +920,9 @@ mod tests {
             assert_eq!(t.color_scheme_id, "tokyo-night");
         }
 
-        let pitch = Theme::compose("obsidian", "pitch-black", &schemes);
+        let pitch = Theme::compose("minimal", "pitch-black", &schemes);
         assert_eq!(pitch.terminal_palette.background, RgbColor::from_hex(0x000000));
-        assert_eq!(pitch.terminal_palette.cursor, RgbColor::from_hex(0xfacc15));
+        assert_eq!(pitch.terminal_palette.cursor, RgbColor::from_hex(0xe5e7eb));
         assert_eq!(pitch.terminal_palette.ansi[2], RgbColor::from_hex(0x98e024));
     }
 

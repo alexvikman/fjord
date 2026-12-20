@@ -4,7 +4,7 @@ use fjord_ssh::agent::{AgentStatus, detect_agent_status};
 use fjord_vault::{LocalAppConfig, VaultStore, expand_user_path};
 use gpui::{
     AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    PathPromptOptions, SharedString, Task, Window, div, prelude::*, px, rgb,
+    PathPromptOptions, ScrollHandle, SharedString, Task, Window, div, prelude::*, px, rgb,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -36,6 +36,7 @@ pub struct SetupScreen {
     ui_font_family: SharedString,
     schemes: Vec<ColorScheme>,
     focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
     needs_initial_focus: bool,
 
     config: LocalAppConfig,
@@ -80,6 +81,7 @@ impl SetupScreen {
             ui_font_family,
             schemes,
             focus_handle,
+            scroll_handle: ScrollHandle::new(),
             needs_initial_focus: true,
             config,
             agent_status,
@@ -336,7 +338,7 @@ impl SetupScreen {
                 let selected = self.config.ui_theme == ui.id;
                 let t = theme.clone();
                 let current_scheme = self.config.color_scheme.clone();
-                let auto_scheme = if ui.id == "obsidian" {
+                let auto_scheme = if ui.id == "minimal" || ui.id == "obsidian" {
                     "pitch-black".to_string()
                 } else if ui.id == "paper"
                     && (current_scheme == "fjord-dark" || current_scheme == "pitch-black")
@@ -591,343 +593,454 @@ impl Render for SetupScreen {
         let ui_rows = self.render_ui_theme_rows(cx);
         let scheme_rows = self.render_color_scheme_rows(cx);
 
+        let p = &theme.terminal_palette;
+        let setup_preview = div()
+            .w_full()
+            .rounded(px(9.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(theme.modal_border())
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .w_full()
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .bg(theme.chrome_bg)
+                    .border_b_1()
+                    .border_color(theme.chrome_border)
+                    .flex()
+                    .items_end()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .relative()
+                            .h(px(24.0))
+                            .px(px(10.0))
+                            .bg(theme.tab_active_bg)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme.status_active),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_primary)
+                                    .child("fjord — local shell"),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(0.0))
+                                    .left(px(0.0))
+                                    .right(px(0.0))
+                                    .h(px(2.0))
+                                    .bg(theme.accent),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(11.0))
+                    .bg(rgb(p.background.to_hex()))
+                    .text_size(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().text_color(rgb(p.ansi[2].to_hex())).child("➜"))
+                            .child(div().text_color(rgb(p.ansi[6].to_hex())).child("~/projects"))
+                            .child(
+                                div()
+                                    .text_color(rgb(p.ansi[4].to_hex()))
+                                    .child("git:(main)"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(p.foreground.to_hex()))
+                                    .child("ssh prod-01"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(14.0))
+                                    .bg(rgb(p.cursor.to_hex())),
+                            ),
+                    ),
+            );
+
         div()
             .id("setup-screen")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
-            .bg(theme.chrome_bg)
+            .bg(theme.modal_bg())
             .font_family(self.ui_font_family.clone())
             .flex()
-            .items_center()
-            .justify_center()
-            .p(px(20.0))
+            .flex_col()
+            // Distinct full-width Header bar clearly separated from content
             .child(
                 div()
-                    .w(px(600.0))
-                    .overflow_hidden()
-                    .rounded(px(12.0))
-                    .bg(theme.tab_active_bg)
-                    .border_1()
-                    .border_color(theme.tab_border)
-                    .p(px(24.0))
+                    .flex_none()
+                    .px(px(28.0))
+                    .py(px(16.0))
+                    .bg(theme.modal_sidebar_bg())
+                    .border_b_1()
+                    .border_color(theme.modal_border())
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .justify_between()
                     .gap(px(16.0))
-                    // Header (strict flex_1 + flex_none so status badge never overflows)
+                    .w_full()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_start()
-                            .justify_between()
-                            .gap(px(12.0))
-                            .w_full()
+                            .flex_col()
+                            .gap(px(2.0))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(19.0))
-                                            .text_color(theme.text_primary)
-                                            .child("Welcome to Fjord"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(theme.text_secondary)
-                                            .child(
-                                                "Native GPU terminal & SSH client with encrypted local-first sync.",
-                                            ),
-                                    ),
+                                    .text_size(px(18.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Welcome to Fjord"),
                             )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(
+                                        "Native GPU terminal & SSH client with encrypted local-first sync.",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(999.0))
+                            .bg(theme.modal_card_bg())
+                            .border_1()
+                            .border_color(theme.modal_border())
+                            .whitespace_nowrap()
                             .child(
                                 div()
                                     .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(999.0))
-                                    .bg(theme.chrome_bg)
-                                    .border_1()
-                                    .border_color(theme.chrome_border)
-                                    .whitespace_nowrap()
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .w(px(7.0))
-                                            .h(px(7.0))
-                                            .rounded_full()
-                                            .bg(agent_dot),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_secondary)
-                                            .child(self.agent_status.label.clone()),
-                                    ),
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(agent_dot),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(self.agent_status.label.clone()),
                             ),
-                    )
-                    // Window Theme section
+                    ),
+            )
+            // Full-height scrollable onboarding body
+            .child(
+                div()
+                    .id("setup-scroll-body")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .px(px(28.0))
+                    .py(px(24.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
                     .child(
                         div()
+                            .w_full()
+                            .max_w(px(880.0))
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_baseline()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(theme.text_primary)
-                                            .child("Window Theme"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(theme.text_muted)
-                                            .child("Chrome, tab bar & layout"),
-                                    ),
-                            )
-                            .children(ui_rows),
-                    )
-                    // Terminal Color Scheme section
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_baseline()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(theme.text_primary)
-                                            .child("Terminal Color Scheme"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(theme.text_muted)
-                                            .child("Terminal background & ANSI colors (more in Settings)"),
-                                    ),
-                            )
-                            .children(scheme_rows),
-                    )
-                    // Encrypted Vault setup
-                    .child(
-                        div()
-                            .pt(px(12.0))
-                            .border_t_1()
-                            .border_color(theme.chrome_border)
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
+                            .gap(px(20.0))
+                            .child(setup_preview)
+                            // Window Theme section
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .gap(px(8.0))
                                     .child(
                                         div()
-                                            .text_size(px(13.0))
-                                            .text_color(theme.text_primary)
-                                            .child(if exists {
-                                                "Unlock Existing Encrypted Vault"
-                                            } else {
-                                                "Set Up Encrypted Sync Vault"
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_muted)
+                                            .flex()
+                                            .items_baseline()
+                                            .justify_between()
                                             .child(
-                                                "Encrypted with Argon2id + XChaCha20-Poly1305 (one file per object for conflict-free Dropbox, iCloud, or OneDrive sync).",
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(theme.text_primary)
+                                                    .child("Window Theme"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child("Chrome, tab bar & layout"),
                                             ),
-                                    ),
+                                    )
+                                    .children(ui_rows),
                             )
+                            // Terminal Color Scheme section
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(4.0))
+                                    .gap(px(8.0))
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
-                                            .text_color(theme.text_secondary)
-                                            .child("Vault Sync Folder"),
+                                            .flex()
+                                            .items_baseline()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(theme.text_primary)
+                                                    .child("Terminal Color Scheme"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child("Terminal background & ANSI colors (more in Settings)"),
+                                            ),
+                                    )
+                                    .children(scheme_rows),
+                            )
+                            // Encrypted Vault setup
+                            .child(
+                                div()
+                                    .p(px(16.0))
+                                    .rounded(px(9.0))
+                                    .bg(theme.modal_card_bg())
+                                    .border_1()
+                                    .border_color(theme.modal_border())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.5))
+                                                    .text_color(theme.text_primary)
+                                                    .child(if exists {
+                                                        "Unlock Existing Encrypted Vault"
+                                                    } else {
+                                                        "Set Up Encrypted Sync Vault"
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(
+                                                        "Encrypted with Argon2id + XChaCha20-Poly1305 (one file per object for conflict-free Dropbox, iCloud, or OneDrive sync).",
+                                                    ),
+                                            ),
                                     )
                                     .child(
                                         div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_secondary)
+                                                    .child("Vault Sync Folder"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .w_full()
+                                                    .child(div().flex_1().min_w_0().child(sync_input))
+                                                    .child(
+                                                        div()
+                                                            .id("setup-browse-folder-btn")
+                                                            .flex_none()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .h(px(34.0))
+                                                            .px(px(12.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(theme.chrome_bg)
+                                                            .border_1()
+                                                            .border_color(theme.modal_border())
+                                                            .text_size(px(12.0))
+                                                            .text_color(theme.text_secondary)
+                                                            .cursor_pointer()
+                                                            .hover(|h| {
+                                                                h.bg(theme.button_hover_bg)
+                                                                    .text_color(theme.text_primary)
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    this.browse_sync_folder(cx);
+                                                                    cx.stop_propagation();
+                                                                }),
+                                                            )
+                                                            .child("Browse…"),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_secondary)
+                                                    .child("Master Passphrase"),
+                                            )
+                                            .child(pass_input),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("setup-remember-toggle")
                                             .flex()
                                             .items_center()
                                             .gap(px(8.0))
-                                            .w_full()
-                                            .child(div().flex_1().min_w_0().child(sync_input))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.config.remember_in_keychain =
+                                                        !this.config.remember_in_keychain;
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
                                             .child(
                                                 div()
-                                                    .id("setup-browse-folder-btn")
-                                                    .flex_none()
+                                                    .w(px(14.0))
+                                                    .h(px(14.0))
+                                                    .rounded(px(3.5))
+                                                    .border_1()
+                                                    .border_color(if remember {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.tab_border
+                                                    })
+                                                    .bg(if remember {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.chrome_bg
+                                                    })
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .h(px(34.0))
-                                                    .px(px(12.0))
-                                                    .rounded(px(7.0))
-                                                    .bg(theme.chrome_bg)
-                                                    .border_1()
-                                                    .border_color(theme.tab_border)
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme.accent_fg)
+                                                    .when(remember, |el| el.child("✓")),
+                                            )
+                                            .child(
+                                                div()
                                                     .text_size(px(12.0))
                                                     .text_color(theme.text_secondary)
-                                                    .cursor_pointer()
-                                                    .hover(|h| {
-                                                        h.bg(theme.button_hover_bg)
-                                                            .text_color(theme.text_primary)
-                                                    })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            this.browse_sync_folder(cx);
-                                                            cx.stop_propagation();
-                                                        }),
-                                                    )
-                                                    .child("Browse…"),
+                                                    .child(keychain_label),
                                             ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(theme.text_secondary)
-                                            .child("Master Passphrase"),
                                     )
-                                    .child(pass_input),
-                            )
-                            .child(
-                                div()
-                                    .id("setup-remember-toggle")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.config.remember_in_keychain =
-                                                !this.config.remember_in_keychain;
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(14.0))
-                                            .h(px(14.0))
-                                            .rounded(px(3.5))
-                                            .border_1()
-                                            .border_color(if remember {
-                                                theme.accent
-                                            } else {
-                                                theme.tab_border
-                                            })
-                                            .bg(if remember {
-                                                theme.accent
-                                            } else {
-                                                theme.chrome_bg
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(10.0))
-                                            .text_color(theme.accent_fg)
-                                            .when(remember, |el| el.child("✓")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(theme.text_secondary)
-                                            .child(keychain_label),
-                                    ),
-                            )
-                            .when_some(self.error.clone(), |el, err| {
-                                el.child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(0xe06c75))
-                                        .child(err),
-                                )
-                            }),
-                    )
-                    // Footer actions
-                    .child(
-                        div()
-                            .pt(px(4.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .id("setup-skip-btn")
-                                    .px(px(10.0))
-                                    .py(px(7.0))
-                                    .rounded(px(6.0))
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_muted)
-                                    .cursor_pointer()
-                                    .hover(|h| {
-                                        h.bg(theme.tab_hover_bg)
-                                            .text_color(theme.text_primary)
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.skip_setup(cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child("Skip for now (local terminal only)"),
-                            )
-                            .child(
-                                div()
-                                    .id("setup-submit-btn")
-                                    .px(px(18.0))
-                                    .py(px(8.0))
-                                    .rounded(px(7.0))
-                                    .bg(theme.accent)
-                                    .text_size(px(12.5))
-                                    .text_color(theme.accent_fg)
-                                    .cursor_pointer()
-                                    .hover(|h| h.opacity(0.9))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.submit_vault(cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child(if exists {
-                                        "Unlock Vault & Launch"
-                                    } else {
-                                        "Create Vault & Launch"
+                                    .when_some(self.error.clone(), |el, err| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(0xe06c75))
+                                                .child(err),
+                                        )
                                     }),
                             ),
+                    ),
+            )
+            // Distinct full-width Footer bar
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(28.0))
+                    .py(px(12.0))
+                    .bg(theme.modal_sidebar_bg())
+                    .border_t_1()
+                    .border_color(theme.modal_border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("setup-skip-btn")
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(6.0))
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .cursor_pointer()
+                            .hover(|h| {
+                                h.bg(theme.button_hover_bg)
+                                    .text_color(theme.text_primary)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.skip_setup(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Skip for now (local terminal only)"),
+                    )
+                    .child(
+                        div()
+                            .id("setup-submit-btn")
+                            .px(px(18.0))
+                            .py(px(8.0))
+                            .rounded(px(7.0))
+                            .bg(theme.accent)
+                            .text_size(px(12.5))
+                            .text_color(theme.accent_fg)
+                            .cursor_pointer()
+                            .hover(|h| h.opacity(0.9))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.submit_vault(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(if exists {
+                                "Unlock Vault & Launch"
+                            } else {
+                                "Create Vault & Launch"
+                            }),
                     ),
             )
     }

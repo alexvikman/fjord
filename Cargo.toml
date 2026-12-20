@@ -51,6 +51,6 @@ opt-level = 2
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
+codegen-units = 4
 panic = "abort"
 strip = "symbols"
