@@ -2,6 +2,8 @@
 
 Fjord is a fast, 100% native GPU-rendered terminal emulator and SSH client for **macOS** and **Windows**, built in Rust with **GPUI** (Metal + CoreText on macOS, Direct3D 11 + DirectWrite on Windows).
 
+[![CI](https://github.com/alexvikman/fjord/actions/workflows/ci.yml/badge.svg)](https://github.com/alexvikman/fjord/actions/workflows/ci.yml)
+
 ## Installation
 
 Download the latest **Stable** or **Nightly** installer from [GitHub Releases](https://github.com/alexvikman/fjord/releases):
