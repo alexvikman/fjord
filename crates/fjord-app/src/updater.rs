@@ -166,6 +166,30 @@ pub fn short_sha(sha: &str) -> Option<String> {
         .then(|| sha[..7].to_ascii_lowercase())
 }
 
+/// Parses an immutable nightly tag (`nightly-YYYYMMDD-HHMMSS-<sha>`) or legacy `nightly` tag
+/// into a deterministic lexicographical sort key and 7-char lowercase commit SHA.
+pub fn parse_nightly_tag(tag: &str, target_commitish: &str) -> Option<(String, String)> {
+    if tag == "nightly" {
+        return short_sha(target_commitish).map(|sha| ("0".to_string(), sha));
+    }
+    let rest = tag.strip_prefix("nightly-")?;
+    let mut parts = rest.split('-');
+    let date = parts.next()?;
+    let time = parts.next()?;
+    let commit_part = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if date.len() != 8 || !date.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if time.len() != 6 || !time.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let commit = short_sha(commit_part)?;
+    Some((format!("1-{date}-{time}"), commit))
+}
+
 /// Release metadata parsed from GitHub Releases API.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReleaseInfo {
@@ -199,19 +223,27 @@ pub struct ReleaseAsset {
 
 impl ReleaseInfo {
     pub fn is_nightly(&self) -> bool {
-        self.tag_name == "nightly"
+        self.tag_name == "nightly" || self.tag_name.starts_with("nightly-")
     }
 
     pub fn nightly_short_sha(&self) -> Option<String> {
-        short_sha(&self.target_commitish)
+        parse_nightly_tag(&self.tag_name, &self.target_commitish).map(|(_, sha)| sha)
     }
 
-    /// Asset version token used in filenames: `"nightly"` or `"0.1.0"`.
-    pub fn asset_version(&self) -> &str {
+    /// Asset version token used in filenames: `"nightly-<sha>"`, legacy `"nightly"`, or `"0.1.0"`.
+    pub fn asset_version(&self) -> String {
         if self.is_nightly() {
-            "nightly"
+            if self.tag_name == "nightly" {
+                "nightly".to_string()
+            } else if let Some(sha) = self.nightly_short_sha() {
+                format!("nightly-{sha}")
+            } else {
+                "nightly".to_string()
+            }
         } else {
-            parse_semver_tag(&self.tag_name).unwrap_or(&self.tag_name)
+            parse_semver_tag(&self.tag_name)
+                .unwrap_or(&self.tag_name)
+                .to_string()
         }
     }
 
@@ -223,7 +255,7 @@ impl ReleaseInfo {
                 None => "nightly".to_string(),
             }
         } else {
-            self.asset_version().to_string()
+            self.asset_version()
         }
     }
 
@@ -247,18 +279,17 @@ impl ReleaseInfo {
                 if running_short.is_some() {
                     return true;
                 }
-                is_newer_semver(self.asset_version(), running_semver)
+                is_newer_semver(&self.asset_version(), running_semver)
             }
             UpdateChannel::Nightly => {
                 if self.is_nightly() {
                     match (self.nightly_short_sha(), running_short) {
                         (Some(avail), Some(running)) => avail != running,
                         (Some(_), None) => true,
-                        (None, None) => true,
-                        (None, Some(_)) => false,
+                        (None, _) => false,
                     }
                 } else {
-                    is_newer_semver(self.asset_version(), running_semver)
+                    is_newer_semver(&self.asset_version(), running_semver)
                 }
             }
         }
@@ -373,9 +404,9 @@ impl InstallTarget {
     }
 
     /// Apply a SHA-256-verified update package to this install target.
-    pub fn install_verified_package(&self, bytes: &[u8]) -> Result<()> {
+    pub fn install_verified_package(&self, release: &ReleaseInfo, bytes: &[u8]) -> Result<()> {
         match self {
-            Self::MacApp(app) => install_mac_app(app, bytes),
+            Self::MacApp(app) => install_mac_app(app, release, bytes),
             Self::WindowsPortableExe(exe) => install_windows_portable_zip(exe, bytes),
             Self::WindowsMsi { staging_msi, .. } => stage_windows_msi(staging_msi, bytes),
         }
@@ -531,23 +562,34 @@ pub fn select_release_for_channel(
     let stable = releases
         .iter()
         .filter(|r| !r.draft && !r.prerelease && parse_semver_tag(&r.tag_name).is_some())
-        .max_by_key(|r| semver_tuple(r.asset_version()))
+        .max_by_key(|r| semver_tuple(&r.asset_version()))
         .cloned();
 
     if channel == UpdateChannel::Stable {
         return stable;
     }
 
-    let nightly = releases
+    let nightly_entries: Vec<&ReleaseInfo> = releases
         .iter()
-        .find(|r| !r.draft && r.is_nightly())
-        .cloned();
+        .filter(|r| !r.draft && r.is_nightly())
+        .collect();
 
-    // Nightly always tracks the rolling `nightly` release (from `main`), regardless of
-    // `published_at`, because GitHub keeps `published_at` frozen across in-place edits and
-    // manually approved stable releases must never downgrade Nightly users. Fall back to
-    // the latest stable release only if no `nightly` release exists yet.
-    nightly.or(stable)
+    // Nightly always tracks the newest published nightly pre-release (ordered deterministically
+    // by embedded tag timestamp, never by `published_at`). If published nightly entries exist
+    // but none parse cleanly, fail closed instead of silently falling back to stable. Fall back
+    // to the latest stable release only when no published nightly release exists at all.
+    if !nightly_entries.is_empty() {
+        return nightly_entries
+            .into_iter()
+            .filter_map(|r| {
+                let (order, _) = parse_nightly_tag(&r.tag_name, &r.target_commitish)?;
+                Some((order, r))
+            })
+            .max_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, r)| r.clone());
+    }
+
+    stable
 }
 
 /// Query GitHub Releases for an update on `channel`.
@@ -664,7 +706,7 @@ pub fn download_and_install(
     }
 
     on_progress(0.96);
-    target.install_verified_package(&pkg_bytes)?;
+    target.install_verified_package(release, &pkg_bytes)?;
     on_progress(1.0);
     Ok(())
 }
@@ -742,7 +784,82 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn install_mac_app(app: &Path, zip_bytes: &[u8]) -> Result<()> {
+const EXPECTED_BUNDLE_ID: &str = "io.github.alexvikman.fjord";
+
+/// Extract the `<string>` value for `key` from an XML plist document.
+fn plist_string_value(xml: &str, key: &str) -> Option<String> {
+    let needle = format!("<key>{key}</key>");
+    let after_key = xml.split_once(&needle)?.1.trim_start();
+    let after_open = after_key.strip_prefix("<string>")?;
+    let value = after_open.split_once("</string>")?.0.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// Verify an unpacked macOS `Info.plist` XML matches the expected bundle ID and release identity.
+fn verify_bundle_plist_xml(xml: &str, release: &ReleaseInfo) -> Result<()> {
+    let bundle_id = plist_string_value(xml, "CFBundleIdentifier")
+        .context("updated Fjord.app Info.plist is missing CFBundleIdentifier")?;
+    if bundle_id != EXPECTED_BUNDLE_ID {
+        bail!(
+            "updated Fjord.app has unexpected CFBundleIdentifier {bundle_id:?} (expected {EXPECTED_BUNDLE_ID:?})"
+        );
+    }
+
+    let plist_commit =
+        plist_string_value(xml, "FjordNightlyCommit").and_then(|raw| short_sha(&raw));
+
+    if release.is_nightly() {
+        let expected_commit = release
+            .nightly_short_sha()
+            .context("nightly release is missing a valid commit SHA")?;
+        if release.tag_name.starts_with("nightly-") {
+            let actual = plist_commit
+                .context("updated nightly Fjord.app Info.plist is missing FjordNightlyCommit")?;
+            if actual != expected_commit {
+                bail!(
+                    "updated nightly Fjord.app commit mismatch (expected {expected_commit}, got {actual})"
+                );
+            }
+        } else if let Some(actual) = plist_commit
+            && actual != expected_commit
+        {
+            bail!(
+                "updated nightly Fjord.app commit mismatch (expected {expected_commit}, got {actual})"
+            );
+        }
+    } else {
+        if plist_commit.is_some() {
+            bail!("expected a stable Fjord.app bundle, but Info.plist carries FjordNightlyCommit");
+        }
+        let expected_ver = release.asset_version();
+        let actual_ver = plist_string_value(xml, "CFBundleShortVersionString")
+            .context("updated Fjord.app Info.plist is missing CFBundleShortVersionString")?;
+        if actual_ver != expected_ver {
+            bail!("updated Fjord.app version mismatch (expected {expected_ver}, got {actual_ver})");
+        }
+    }
+    Ok(())
+}
+
+fn verify_macos_bundle_identity(app: &Path, release: &ReleaseInfo) -> Result<()> {
+    let plist_path = app.join("Contents").join("Info.plist");
+    let output = Command::new("/usr/bin/plutil")
+        .args(["-convert", "xml1", "-o", "-"])
+        .arg(&plist_path)
+        .output()
+        .with_context(|| format!("failed to inspect {}", plist_path.display()))?;
+    if !output.status.success() {
+        bail!(
+            "plutil failed to read {} ({})",
+            plist_path.display(),
+            output.status
+        );
+    }
+    let xml = String::from_utf8(output.stdout).context("Info.plist XML is not valid UTF-8")?;
+    verify_bundle_plist_xml(&xml, release)
+}
+
+fn install_mac_app(app: &Path, release: &ReleaseInfo, zip_bytes: &[u8]) -> Result<()> {
     let staging = sibling_hidden(app, "update")?;
     let old = sibling_hidden(app, "old")?;
     let archive = sibling_hidden(app, "update.zip")?;
@@ -779,6 +896,11 @@ fn install_mac_app(app: &Path, zip_bytes: &[u8]) -> Result<()> {
     if !verify.success() {
         let _ = fs::remove_dir_all(&staging);
         bail!("updated Fjord.app failed codesign verification");
+    }
+
+    if let Err(err) = verify_macos_bundle_identity(&new_app, release) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
     }
 
     fs::rename(app, &old).context("failed to move running Fjord.app aside")?;
@@ -937,19 +1059,32 @@ mod tests {
     #[test]
     fn select_release_keeps_channels_strictly_separated() {
         let stable_010 = fake_release("v0.1.0", "main", false, "2026-12-20T12:08:03Z");
-        let stable_020 = fake_release("v0.2.0", "main", false, "2026-12-21T12:00:00Z");
-        // Rolling nightly keeps its original published_at when updated in-place on GitHub.
-        let nightly_rolling = fake_release(
+        let stable_020 = fake_release("v0.2.0", "main", false, "2026-12-21T18:00:00Z");
+        let nightly_legacy = fake_release(
             "nightly",
-            "8878c1501f0468e8facf14cc53a8eeb0abe00f82",
+            "00000001f0468e8facf14cc53a8eeb0abe00f82",
             true,
-            "2026-12-20T10:29:58Z",
+            "2026-12-21T17:00:00Z",
+        );
+        let nightly_older = fake_release(
+            "nightly-20261219-090000-1111111",
+            "11111111f0468e8facf14cc53a8eeb0abe00f82",
+            true,
+            "2026-12-19T09:00:00Z",
+        );
+        let nightly_newest = fake_release(
+            "nightly-20261220-120000-a1b2c3d",
+            "a1b2c3d4e5f60708090a0b0c0d0e0f1011121314",
+            true,
+            "2026-01-01T00:00:00Z",
         );
 
         let releases = vec![
             stable_010.clone(),
             stable_020.clone(),
-            nightly_rolling.clone(),
+            nightly_legacy.clone(),
+            nightly_older.clone(),
+            nightly_newest.clone(),
         ];
 
         // Stable always picks highest semver tag.
@@ -957,20 +1092,125 @@ mod tests {
             select_release_for_channel(&releases, UpdateChannel::Stable).expect("stable");
         assert_eq!(picked_stable.tag_name, "v0.2.0");
 
-        // Nightly always picks the rolling `nightly` release even when stable has a newer published_at.
+        // Nightly deterministically picks newest `nightly-YYYYMMDD-HHMMSS-<sha>` by embedded
+        // timestamp, ignoring `published_at` across channels and preferring versioned tags over legacy.
         let picked_nightly =
             select_release_for_channel(&releases, UpdateChannel::Nightly).expect("nightly");
-        assert_eq!(picked_nightly.tag_name, "nightly");
+        assert_eq!(picked_nightly.tag_name, "nightly-20261220-120000-a1b2c3d");
         assert_eq!(
             picked_nightly.nightly_short_sha().as_deref(),
-            Some("8878c15")
+            Some("a1b2c3d")
         );
 
-        // Nightly falls back to latest stable only if no `nightly` release exists.
-        let stable_only = vec![stable_010, stable_020];
+        // Versioned nightly binds per-commit archive filenames; legacy nightly keeps legacy names.
+        let mac_target = InstallTarget::MacApp(PathBuf::from("/Applications/Fjord.app"));
+        let win_msi = InstallTarget::WindowsMsi {
+            exe: PathBuf::from("fjord.exe"),
+            staging_msi: PathBuf::from("Fjord-update.msi"),
+        };
+        assert_eq!(
+            mac_target.asset_name(&picked_nightly),
+            "Fjord-nightly-a1b2c3d-macos-arm64.app.zip"
+        );
+        assert_eq!(
+            win_msi.asset_name(&picked_nightly),
+            "Fjord-nightly-a1b2c3d-windows-x86_64.msi"
+        );
+        assert_eq!(
+            mac_target.asset_name(&nightly_legacy),
+            "Fjord-nightly-macos-arm64.app.zip"
+        );
+        assert_eq!(
+            mac_target.asset_name(&picked_stable),
+            "Fjord-0.2.0-macos-arm64.app.zip"
+        );
+
+        // Replaying an older nightly's SHA256SUMS.txt fails closed because archive filenames carry `<sha>`.
+        let older_sums = format!(
+            "{}  Fjord-nightly-1111111-macos-arm64.app.zip\n",
+            "a".repeat(64)
+        );
+        assert!(
+            parse_sha256_for_asset(&older_sums, &mac_target.asset_name(&picked_nightly)).is_err()
+        );
+
+        // Malformed published nightly tag fails closed rather than silently falling back to stable.
+        let bad_nightly = fake_release("nightly-invalid", "main", true, "2026-12-20T12:00:00Z");
+        assert!(
+            select_release_for_channel(&[stable_020.clone(), bad_nightly], UpdateChannel::Nightly)
+                .is_none()
+        );
+
+        // Nightly falls back to latest stable ONLY if no published nightly exists (missing or draft-only).
+        let mut draft_nightly = nightly_newest;
+        draft_nightly.draft = true;
+        let stable_only = vec![stable_010, stable_020, draft_nightly];
         let fallback =
             select_release_for_channel(&stable_only, UpdateChannel::Nightly).expect("fallback");
         assert_eq!(fallback.tag_name, "v0.2.0");
+    }
+
+    #[test]
+    fn parses_nightly_tags_and_verifies_bundle_plist_identity() {
+        assert_eq!(
+            parse_nightly_tag("nightly-20261220-120000-A1B2C3D", "ignored"),
+            Some(("1-20261220-120000".to_string(), "a1b2c3d".to_string()))
+        );
+        assert_eq!(
+            parse_nightly_tag("nightly", "abcdef1234567890"),
+            Some(("0".to_string(), "abcdef1".to_string()))
+        );
+        assert_eq!(parse_nightly_tag("nightly-invalid", "abcdef123456"), None);
+        assert_eq!(
+            parse_nightly_tag("nightly-2026122-120000-abcdef1", "main"),
+            None
+        );
+        assert_eq!(
+            parse_nightly_tag("nightly-20261220-120000-nothex!", "main"),
+            None
+        );
+
+        let stable = fake_release("v0.2.0", "main", false, "2026-12-20T12:00:00Z");
+        let nightly = fake_release(
+            "nightly-20261220-120000-a1b2c3d",
+            "a1b2c3d4e5f60708090a0b0c0d0e0f1011121314",
+            true,
+            "2026-12-20T12:00:00Z",
+        );
+
+        let good_stable_plist = r#"<plist><dict>
+            <key>CFBundleIdentifier</key><string>io.github.alexvikman.fjord</string>
+            <key>CFBundleShortVersionString</key><string>0.2.0</string>
+        </dict></plist>"#;
+        let good_nightly_plist = r#"<plist><dict>
+            <key>CFBundleIdentifier</key><string>io.github.alexvikman.fjord</string>
+            <key>CFBundleShortVersionString</key><string>0.2.0</string>
+            <key>FjordNightlyCommit</key><string>a1b2c3d</string>
+        </dict></plist>"#;
+        let wrong_commit_plist = r#"<plist><dict>
+            <key>CFBundleIdentifier</key><string>io.github.alexvikman.fjord</string>
+            <key>CFBundleShortVersionString</key><string>0.2.0</string>
+            <key>FjordNightlyCommit</key><string>deadbee</string>
+        </dict></plist>"#;
+        let wrong_bundle_plist = r#"<plist><dict>
+            <key>CFBundleIdentifier</key><string>com.evil.spoof</string>
+            <key>CFBundleShortVersionString</key><string>0.2.0</string>
+        </dict></plist>"#;
+        let wrong_ver_plist = r#"<plist><dict>
+            <key>CFBundleIdentifier</key><string>io.github.alexvikman.fjord</string>
+            <key>CFBundleShortVersionString</key><string>0.1.0</string>
+        </dict></plist>"#;
+
+        assert!(verify_bundle_plist_xml(good_stable_plist, &stable).is_ok());
+        assert!(verify_bundle_plist_xml(good_nightly_plist, &nightly).is_ok());
+
+        // Nightly rejects missing or mismatched commit.
+        assert!(verify_bundle_plist_xml(good_stable_plist, &nightly).is_err());
+        assert!(verify_bundle_plist_xml(wrong_commit_plist, &nightly).is_err());
+        // Stable rejects nightly plist, wrong version, and wrong bundle ID.
+        assert!(verify_bundle_plist_xml(good_nightly_plist, &stable).is_err());
+        assert!(verify_bundle_plist_xml(wrong_ver_plist, &stable).is_err());
+        assert!(verify_bundle_plist_xml(wrong_bundle_plist, &stable).is_err());
     }
 
     #[test]

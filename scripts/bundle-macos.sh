@@ -235,6 +235,13 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 </plist>
 PLIST
 
+if [[ -n "${FJORD_NIGHTLY_COMMIT:-}" ]]; then
+    NIGHTLY_SHORT="$(printf '%s' "$FJORD_NIGHTLY_COMMIT" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
+    if [[ "$NIGHTLY_SHORT" =~ ^[0-9a-f]{7}$ ]]; then
+        /usr/libexec/PlistBuddy -c "Add :FjordNightlyCommit string ${NIGHTLY_SHORT}" "$CONTENTS_DIR/Info.plist"
+    fi
+fi
+
 plutil -lint "$CONTENTS_DIR/Info.plist"
 
 ENTITLEMENTS="$ROOT_DIR/assets/entitlements.plist"

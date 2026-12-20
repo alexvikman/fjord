@@ -162,4 +162,4 @@ cargo build --release -p fjord-app
 
 ### Prebuilt Nightly Releases
 
-Automated rolling pre-releases for **macOS (Apple Silicon)** and **Windows (`x86_64`)** — complete with `SHA256SUMS.txt` and SLSA build provenance attestations — are published automatically on every green push to `main` under the [`nightly`](https://github.com/alexvikman/fjord/releases/tag/nightly) release.
+Automated immutable nightly pre-releases (`nightly-YYYYMMDD-HHMMSS-<sha>`) for **macOS (Apple Silicon)** and **Windows (`x86_64`)** — complete with Ed25519-signed `SHA256SUMS.txt` + `SHA256SUMS.sig` and SLSA build provenance attestations — are published automatically on every green push to `main` under [GitHub Releases](https://github.com/alexvikman/fjord/releases) (automatically pruning older nightlies while keeping the latest two).

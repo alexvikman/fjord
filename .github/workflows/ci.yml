@@ -128,9 +128,10 @@ jobs:
         env:
           FJORD_NIGHTLY_COMMIT: ${{ github.sha }}
         run: |
+          short="$(printf '%s' "$FJORD_NIGHTLY_COMMIT" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
           mkdir -p nightly-artifacts
-          ./scripts/bundle-macos.sh --release --dmg nightly-artifacts/Fjord-nightly-macos-arm64.dmg
-          ditto -c -k --keepParent dist/Fjord.app nightly-artifacts/Fjord-nightly-macos-arm64.app.zip
+          ./scripts/bundle-macos.sh --release --dmg "nightly-artifacts/Fjord-nightly-${short}-macos-arm64.dmg"
+          ditto -c -k --keepParent dist/Fjord.app "nightly-artifacts/Fjord-nightly-${short}-macos-arm64.app.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fjord-nightly-macos-arm64
@@ -180,6 +181,7 @@ jobs:
           FJORD_NIGHTLY_COMMIT: ${{ github.sha }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
+          $Short = $env:FJORD_NIGHTLY_COMMIT.Substring(0, 7).ToLowerInvariant()
           $CargoToml = Get-Content Cargo.toml -Raw
           $BaseVer = if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "0.1.0" }
           $MsiVer = "$BaseVer.$env:RUN_NUMBER"
@@ -187,8 +189,8 @@ jobs:
           .\scripts\package-windows.ps1 `
             -BuildMsi `
             -MsiVersion $MsiVer `
-            -MsiOut nightly-artifacts\Fjord-nightly-windows-x86_64.msi
-          Compress-Archive -Path dist\Fjord-Windows\* -DestinationPath nightly-artifacts\Fjord-nightly-windows-x86_64.zip -Force
+            -MsiOut "nightly-artifacts\Fjord-nightly-$Short-windows-x86_64.msi"
+          Compress-Archive -Path dist\Fjord-Windows\* -DestinationPath "nightly-artifacts\Fjord-nightly-$Short-windows-x86_64.zip" -Force
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fjord-nightly-windows-x86_64
@@ -215,12 +217,15 @@ jobs:
           merge-multiple: true
       - name: Generate SHA-256 checksums
         working-directory: artifacts
+        env:
+          SHA: ${{ github.sha }}
         run: |
+          short="$(printf '%s' "$SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
           sha256sum \
-            Fjord-nightly-macos-arm64.dmg \
-            Fjord-nightly-macos-arm64.app.zip \
-            Fjord-nightly-windows-x86_64.msi \
-            Fjord-nightly-windows-x86_64.zip \
+            "Fjord-nightly-${short}-macos-arm64.dmg" \
+            "Fjord-nightly-${short}-macos-arm64.app.zip" \
+            "Fjord-nightly-${short}-windows-x86_64.msi" \
+            "Fjord-nightly-${short}-windows-x86_64.zip" \
             > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Sign SHA256SUMS.txt with Ed25519 nightly key
@@ -249,68 +254,73 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            artifacts/Fjord-nightly-macos-arm64.dmg
-            artifacts/Fjord-nightly-macos-arm64.app.zip
-            artifacts/Fjord-nightly-windows-x86_64.msi
-            artifacts/Fjord-nightly-windows-x86_64.zip
-      - name: Publish rolling nightly pre-release
+            artifacts/Fjord-nightly-*-macos-arm64.dmg
+            artifacts/Fjord-nightly-*-macos-arm64.app.zip
+            artifacts/Fjord-nightly-*-windows-x86_64.msi
+            artifacts/Fjord-nightly-*-windows-x86_64.zip
+      - name: Publish immutable nightly pre-release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
-          short="${SHA::7}"
+          short="$(printf '%s' "$SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
           build_date="$(date -u +%Y-%m-%d)"
+          tag_stamp="$(date -u +%Y%m%d-%H%M%S)"
+          tag="nightly-${tag_stamp}-${short}"
           cat > notes.md <<NOTES
-          Automatic nightly build of \`main\` at \`${short}\` (run ${RUN_NUMBER}). Replaced on every push to \`main\`.
+          Automatic nightly build of \`main\` at \`${short}\` (run ${RUN_NUMBER}). Published as an immutable pre-release on every push to \`main\`.
 
-          - **macOS (Apple Silicon):** open \`Fjord-nightly-macos-arm64.dmg\` and drag \`Fjord.app\` to \`Applications\`.
+          - **macOS (Apple Silicon):** open \`Fjord-nightly-${short}-macos-arm64.dmg\` and drag \`Fjord.app\` to \`Applications\`.
             Because nightly builds are ad-hoc signed, remove the quarantine flag once if macOS prompts:
             \`xattr -dr com.apple.quarantine /Applications/Fjord.app\`
-          - **Windows (x86_64):** run the \`Fjord-nightly-windows-x86_64.msi\` installer (or extract portable \`Fjord-nightly-windows-x86_64.zip\`).
+          - **Windows (x86_64):** run the \`Fjord-nightly-${short}-windows-x86_64.msi\` installer (or extract portable \`Fjord-nightly-${short}-windows-x86_64.zip\`).
           - **In-app updates:** open **Settings → Updates** to switch between **Stable** and **Nightly** at any time.
 
           Verify downloads:
           \`\`\`sh
           shasum -a 256 -c SHA256SUMS.txt
-          gh attestation verify Fjord-nightly-macos-arm64.dmg -R ${GITHUB_REPOSITORY}
+          gh attestation verify Fjord-nightly-${short}-macos-arm64.dmg -R ${GITHUB_REPOSITORY}
           \`\`\`
           NOTES
           assets=(
-            artifacts/Fjord-nightly-macos-arm64.dmg
-            artifacts/Fjord-nightly-macos-arm64.app.zip
-            artifacts/Fjord-nightly-windows-x86_64.msi
-            artifacts/Fjord-nightly-windows-x86_64.zip
+            "artifacts/Fjord-nightly-${short}-macos-arm64.dmg"
+            "artifacts/Fjord-nightly-${short}-macos-arm64.app.zip"
+            "artifacts/Fjord-nightly-${short}-windows-x86_64.msi"
+            "artifacts/Fjord-nightly-${short}-windows-x86_64.zip"
             artifacts/SHA256SUMS.txt
           )
           if [ -f artifacts/SHA256SUMS.sig ]; then
             assets+=(artifacts/SHA256SUMS.sig)
           fi
-          if gh release view nightly --repo "$GH_REPO" >/dev/null 2>&1; then
-            if gh api "repos/${GH_REPO}/git/refs/tags/nightly" >/dev/null 2>&1; then
-              gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/nightly" -f sha="$SHA" -F force=true >/dev/null
-            else
-              gh api -X POST "repos/${GH_REPO}/git/refs" -f ref="refs/tags/nightly" -f sha="$SHA" >/dev/null
-            fi
-            gh release upload nightly \
-              --repo "$GH_REPO" \
-              --clobber \
-              "${assets[@]}"
-            gh release edit nightly \
-              --repo "$GH_REPO" \
-              --tag nightly \
-              --target "$SHA" \
-              --draft=false \
-              --prerelease \
-              --title "Nightly ${build_date} (${short})" \
-              --notes-file notes.md
-          else
-            gh release create nightly \
-              --repo "$GH_REPO" \
-              "${assets[@]}" \
-              --target "$SHA" \
-              --prerelease \
-              --title "Nightly ${build_date} (${short})" \
-              --notes-file notes.md
-          fi
+          gh release create "$tag" \
+            --repo "$GH_REPO" \
+            "${assets[@]}" \
+            --target "$SHA" \
+            --prerelease \
+            --title "Nightly ${build_date} (${short})" \
+            --notes-file notes.md
+
+          # Prune any legacy single `nightly` pre-release once a versioned nightly is published.
+          gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
+            --jq '.[] | select(.prerelease == true and .tag_name == "nightly") | "\(.id)\t\(.tag_name)"' \
+            | while IFS=$'\t' read -r rel_id old_tag; do
+                [ -n "$rel_id" ] || continue
+                echo "Pruning legacy nightly release ${old_tag} (id ${rel_id})..."
+                gh api -X DELETE "repos/${GH_REPO}/releases/${rel_id}" || true
+                gh api -X DELETE "repos/${GH_REPO}/git/refs/tags/${old_tag}" || true
+              done
+
+          # Keep the newly published nightly plus 1 previous nightly so in-flight downloads do not 404.
+          gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
+            --jq '.[] | select(.prerelease == true and (.tag_name | startswith("nightly-"))) | "\(.tag_name)\t\(.id)"' \
+            | LC_ALL=C sort -r \
+            | awk -v current="$tag" '$1 != current' \
+            | tail -n +2 \
+            | while IFS=$'\t' read -r old_tag rel_id; do
+                [ -n "$old_tag" ] && [ -n "$rel_id" ] || continue
+                echo "Pruning old nightly release ${old_tag} (id ${rel_id})..."
+                gh api -X DELETE "repos/${GH_REPO}/releases/${rel_id}" || true
+                gh api -X DELETE "repos/${GH_REPO}/git/refs/tags/${old_tag}" || true
+              done
