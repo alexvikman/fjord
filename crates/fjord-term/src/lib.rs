@@ -321,9 +321,51 @@ impl Dimensions for TermDimensions {
     }
 }
 
+const MAX_PENDING_STARTUP_REPLIES: usize = 16;
+
+#[derive(Default)]
+struct TransportSlot {
+    transport: Option<Arc<dyn SessionTransport>>,
+    pending_replies: Vec<Vec<u8>>,
+}
+
+impl TransportSlot {
+    fn write_or_queue(slot: &Mutex<Self>, bytes: &[u8]) {
+        let transport = {
+            let mut guard = slot.lock();
+            if let Some(t) = guard.transport.as_ref() {
+                Some(Arc::clone(t))
+            } else {
+                if guard.pending_replies.len() < MAX_PENDING_STARTUP_REPLIES {
+                    guard.pending_replies.push(bytes.to_vec());
+                }
+                None
+            }
+        };
+        if let Some(t) = transport
+            && let Err(err) = t.write(bytes)
+        {
+            debug!("failed to reply to PTY query: {err}");
+        }
+    }
+
+    fn attach(slot: &Mutex<Self>, transport: Arc<dyn SessionTransport>) {
+        let pending = {
+            let mut guard = slot.lock();
+            guard.transport = Some(Arc::clone(&transport));
+            std::mem::take(&mut guard.pending_replies)
+        };
+        for reply in pending {
+            if let Err(err) = transport.write(&reply) {
+                debug!("failed to flush queued PTY startup reply: {err}");
+            }
+        }
+    }
+}
+
 struct EventProxy {
     on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync>,
-    transport: Arc<Mutex<Option<Arc<dyn SessionTransport>>>>,
+    transport: Arc<Mutex<TransportSlot>>,
     palette: Arc<TerminalPalette>,
     size: Arc<Mutex<SessionSize>>,
 }
@@ -351,19 +393,15 @@ impl EventListener for EventProxy {
                         len = text.len(),
                         "dropping oversized terminal PTY query response"
                     );
-                } else if let Some(transport) = self.transport.lock().as_ref()
-                    && let Err(err) = transport.write(text.as_bytes())
-                {
-                    debug!("failed to reply to PTY query: {err}");
+                } else {
+                    TransportSlot::write_or_queue(&self.transport, text.as_bytes());
                 }
             }
             Event::ColorRequest(index, formatter) => {
                 let rgb = self.palette.color_for_index(index).to_vte_rgb();
                 let response = formatter(rgb);
-                if response.len() <= MAX_PTY_WRITE_REPLY_BYTES
-                    && let Some(transport) = self.transport.lock().as_ref()
-                {
-                    let _ = transport.write(response.as_bytes());
+                if response.len() <= MAX_PTY_WRITE_REPLY_BYTES {
+                    TransportSlot::write_or_queue(&self.transport, response.as_bytes());
                 }
             }
             Event::TextAreaSizeRequest(formatter) => {
@@ -378,10 +416,8 @@ impl EventListener for EventProxy {
                     cell_width,
                     cell_height,
                 });
-                if response.len() <= MAX_PTY_WRITE_REPLY_BYTES
-                    && let Some(transport) = self.transport.lock().as_ref()
-                {
-                    let _ = transport.write(response.as_bytes());
+                if response.len() <= MAX_PTY_WRITE_REPLY_BYTES {
+                    TransportSlot::write_or_queue(&self.transport, response.as_bytes());
                 }
             }
             Event::MouseCursorDirty
@@ -463,8 +499,7 @@ impl Terminal {
         );
 
         let on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync> = Arc::new(on_event);
-        let transport_slot: Arc<Mutex<Option<Arc<dyn SessionTransport>>>> =
-            Arc::new(Mutex::new(None));
+        let transport_slot = Arc::new(Mutex::new(TransportSlot::default()));
         let palette = Arc::new(TerminalPalette::default());
         let size = Arc::new(Mutex::new(initial_size));
         let current_working_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
@@ -516,12 +551,8 @@ impl Terminal {
 
         let on_output: OutputCallback = Box::new(move |bytes| {
             let scan = interceptor.scan(bytes);
-            if !scan.replies.is_empty()
-                && let Some(t) = reader_transport.lock().as_ref()
-            {
-                for reply in &scan.replies {
-                    let _ = t.write(reply);
-                }
+            for reply in &scan.replies {
+                TransportSlot::write_or_queue(&reader_transport, reply);
             }
             if let Some(cwd) = scan.cwd {
                 *reader_cwd.lock() = Some(cwd);
@@ -591,10 +622,8 @@ impl Terminal {
                         screen_cols,
                     );
                     graphics_dirty |= g_out.dirty;
-                    if let Some(reply) = g_out.reply
-                        && let Some(t) = reader_transport.lock().as_ref()
-                    {
-                        let _ = t.write(&reply);
+                    if let Some(reply) = g_out.reply {
+                        TransportSlot::write_or_queue(&reader_transport, &reply);
                     }
                     if g_out.cursor_advance_rows > 0 {
                         let newlines = "\r\n".repeat(g_out.cursor_advance_rows.min(200));
@@ -660,7 +689,7 @@ impl Terminal {
         });
 
         let (transport, default_label) = spawn_transport(on_output, on_exit)?;
-        *transport_slot.lock() = Some(Arc::clone(&transport));
+        TransportSlot::attach(&transport_slot, Arc::clone(&transport));
 
         Ok(Self {
             term,
@@ -1799,7 +1828,7 @@ mod tests {
         })
         .expect("spawn local PTY");
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(10);
         let mut saw_exit = false;
         while Instant::now() < deadline {
             match rx.recv_timeout(Duration::from_millis(100)) {
@@ -1898,7 +1927,7 @@ mod tests {
         let sink = Arc::clone(&captured);
         let proxy = EventProxy {
             on_event: Arc::new(move |ev| sink.lock().push(ev)),
-            transport: Arc::new(Mutex::new(None)),
+            transport: Arc::new(Mutex::new(TransportSlot::default())),
             palette: Arc::new(TerminalPalette::default()),
             size: Arc::new(Mutex::new(SessionSize::default())),
         };

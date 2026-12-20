@@ -2,9 +2,10 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -31,8 +32,8 @@ pub struct LocalPtyConfig {
 
 /// A running local PTY session.
 pub struct LocalPtySession {
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     closed: Arc<AtomicBool>,
     label: String,
@@ -116,9 +117,12 @@ impl LocalPtySession {
             .take_writer()
             .map_err(|err| SessionError::OpenPty(err.to_string()))?;
 
+        let master = Arc::new(Mutex::new(Some(pair.master)));
+        let writer = Arc::new(Mutex::new(Some(writer)));
         let closed = Arc::new(AtomicBool::new(false));
-        let reader_closed = Arc::clone(&closed);
+        let (exit_tx, exit_rx) = mpsc::channel::<Option<u32>>();
 
+        let reader_closed = Arc::clone(&closed);
         thread::Builder::new()
             .name(format!("fjord-pty-reader-{label}"))
             .spawn(move || {
@@ -137,6 +141,26 @@ impl LocalPtySession {
                 }
 
                 reader_closed.store(true, Ordering::SeqCst);
+                let code = exit_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .ok()
+                    .flatten();
+                on_exit(SessionExit { code });
+            })
+            .map_err(|err| SessionError::OpenPty(err.to_string()))?;
+
+        // Wait for the child process on a dedicated thread so that on Windows ConPTY
+        // we can close the pseudo-console (`ClosePseudoConsole` via dropping `master`)
+        // as soon as the child exits while the reader thread is still actively draining
+        // the output pipe. Without this, ConPTY keeps the output pipe open indefinitely
+        // after the shell exits and `reader.read()` never observes EOF.
+        let waiter_closed = Arc::clone(&closed);
+        let waiter_writer = Arc::clone(&writer);
+        #[cfg(windows)]
+        let waiter_master = Arc::clone(&master);
+        thread::Builder::new()
+            .name(format!("fjord-pty-wait-{label}"))
+            .spawn(move || {
                 let code = match child.wait() {
                     Ok(status) => Some(status.exit_code()),
                     Err(err) => {
@@ -144,13 +168,20 @@ impl LocalPtySession {
                         None
                     }
                 };
-                on_exit(SessionExit { code });
+                let _ = exit_tx.send(code);
+                waiter_closed.store(true, Ordering::SeqCst);
+                let _ = waiter_writer.lock().take();
+                #[cfg(windows)]
+                {
+                    let master_to_drop = waiter_master.lock().take();
+                    drop(master_to_drop);
+                }
             })
             .map_err(|err| SessionError::OpenPty(err.to_string()))?;
 
         Ok(Arc::new(Self {
-            master: Mutex::new(pair.master),
-            writer: Mutex::new(Some(writer)),
+            master,
+            writer,
             killer: Mutex::new(killer),
             closed,
             label,
@@ -182,8 +213,11 @@ impl SessionTransport for LocalPtySession {
             pixel_width: size.pixel_width,
             pixel_height: size.pixel_height,
         };
-        self.master
-            .lock()
+        let guard = self.master.lock();
+        let Some(master) = guard.as_ref() else {
+            return Ok(());
+        };
+        master
             .resize(pty_size)
             .map_err(|err| SessionError::Resize(err.to_string()))
     }
