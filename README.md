@@ -2,41 +2,44 @@
 
 Fjord is a fast, 100% native GPU-rendered terminal emulator and SSH client for **macOS** and **Windows**, built in Rust with **GPUI** (Metal + CoreText on macOS, Direct3D 11 + DirectWrite on Windows).
 
+## Installation
+
+Download the latest **Stable** or **Nightly** installer from [GitHub Releases](https://github.com/alexvikman/fjord/releases):
+
+- **macOS (Apple Silicon):** Open `Fjord-*-macos-arm64.dmg` and drag `Fjord.app` into `/Applications`.
+- **Windows (`x86_64`):** Run `Fjord-*-windows-x86_64.msi` (or extract the portable `.zip`).
+- **In-App Updates:** Open **Settings → Updates** to switch between **Stable** tagged releases and **Nightly** builds from `main`. Every update verifies Ed25519 signatures (`SHA256SUMS.sig`), SHA-256 checksums, and monotonic rollback protection before installing.
+
 ## Architecture
 
-Fjord is organized as a Cargo workspace:
+Fjord is organized as a Cargo workspace (with `#![forbid(unsafe_code)]` across `fjord-ssh`, `fjord-term`, and `fjord-vault`):
 
-- `crates/fjord-term` — Terminal emulation powered by `alacritty_terminal` (VT100/xterm parsing, compact packed cell snapshots, scrollback search, `OSC 7`/`OSC 8`/`OSC 133` shell & hyperlink handling, `DEC 2026` synchronized output, `DEC 2031` color-scheme reporting, styled/colored underlines, extended `CSI u` keyboard & SGR mouse encoding, and bounded `APC G` inline graphics decoding).
-- `crates/fjord-ssh` — Session transports: local PTY sessions via `portable-pty` (`zsh`/`bash` on macOS, PowerShell/WSL on Windows) and native Rust SSH/SFTP/port-forwarding via `russh` with 1Password SSH Agent support, per-host session multiplexing, Happy Eyeballs (RFC 8305) IPv6/IPv4 racing, and pipelined SFTP transfers.
+- `crates/fjord-term` — Terminal emulation powered by `alacritty_terminal` (VT100/xterm parsing, compact packed cell snapshots, scrollback search, `OSC 7`/`OSC 8`/`OSC 9;9`/`OSC 10/11/12`/`OSC 133`, `DEC 2026` synchronized output, `DEC 2031` color-scheme reporting, `DEC 2048` in-band resize, `XTGETTCAP`/`XTVERSION`, styled/colored underlines, extended `CSI u` keyboard & SGR mouse encoding, and bounded `APC G` inline graphics).
+- `crates/fjord-ssh` — Session transports: local PTY sessions via `portable-pty` (`zsh`/`bash` on macOS, PowerShell/WSL on Windows) with live foreground process detection, plus native Rust SSH/SFTP/port-forwarding via `russh` with 1Password SSH Agent support, RFC 1928 SOCKS5 dynamic forwarding (`-D`), RFC 4253 §9 automatic session rekeying, RFC 4256 interactive MFA (`keyboard-interactive`), OpenSSH host certificate verification (`@cert-authority` / `@revoked`), opt-in `ForwardAgent`, per-host session multiplexing, Happy Eyeballs (RFC 8305) IPv6/IPv4 racing, and pipelined SFTP transfers.
 - `crates/fjord-vault` — Encrypted file-per-object vault (`Argon2id` + `XChaCha20-Poly1305` with UUID-bound AEAD associated data) designed for conflict-free folder syncing across macOS and Windows.
-- `crates/fjord-app` — Native GPU-accelerated desktop interface built with GPUI, including local IPC control, CLI subcommands, and `fjord://` URL handling.
+- `crates/fjord-app` — Native GPU-accelerated desktop interface built with GPUI, including local IPC control, CLI subcommands, `fjord://` URL handling, and the signed Stable/Nightly updater.
 
 ## Features
 
-- **100% Native GPU Rendering**: Built with GPUI using Metal and CoreText on macOS (with native `NSWindow` dark/light appearance sync for crisp continuous-corner window bezels) and Direct3D 11 + DirectWrite on Windows — fast startup, low memory footprint, and pixel-snapped crisp typography.
+- **100% Native GPU Rendering**: Built with GPUI using Metal + CoreText on macOS (with native `NSWindow` appearance sync) and Direct3D 11 + DirectWrite on Windows — fast startup, low memory footprint, and pixel-snapped crisp typography.
+- **Rounded Terminal Cards, Live App Headers & Pill Tabs**:
+  - Each terminal pane renders inside a rounded card with a dedicated header displaying an app icon, the **live foreground application** (`zsh`, `nvim`, `cargo test`, `docker compose`, `ssh`, `powershell`, etc.), shortened working directory or SSH target, quick split/close actions, and live busy/ready status indicators.
+  - Clear active vs. inactive pane border contrast when split, draggable split dividers, **Pane Zoom** (`Cmd+Shift+Enter` / `Ctrl+Shift+Enter`), **Broadcast Input** (`Cmd+Shift+I` / `Ctrl+Shift+I`), **Multi-Window** (`Cmd+N` / `Ctrl+Shift+N`), rounded pill tabs with inline renaming (double-click, `✎` button, or `Cmd+Shift+R`), drag-and-drop tab reordering, full hover tooltips, a titlebar **Hosts** toggle, and **Settings** as a native workspace tab.
 - **Modern Terminal Protocol Support**:
-  - **Tabs & Recursive Split Panes**: Mix local shells and SSH sessions in the same tab with draggable split handles, **Pane Zoom** (`Cmd+Shift+Enter` / `Ctrl+Shift+Enter`), **Broadcast Input** to all panes in a tab (`Cmd+Shift+I` / `Ctrl+Shift+I`), **Multi-Window** (`Cmd+N` / `Ctrl+Shift+N`), inline tab renaming (double-click or `Cmd+Shift+R`), drag-and-drop tab reordering, host environment color tags, and immediate pane/tab close on interactive shell exit (`Ctrl+D` / `exit`).
-  - **Progress Bars, Bell Badges & Background Notifications**: Supports `OSC 9;4` tab progress bars (normal, error, indeterminate, paused), inactive-tab bell indicators, and native OS desktop notifications (`OSC 9` / `OSC 777`) when Fjord is in the background.
-  - **Scrollback Export**: Save full terminal scrollback transcripts to `.log`/`.txt` via `Cmd+Shift+E` / `Ctrl+Alt+E` or the right-click context menu.
-  - **Mouse & Keyboard Protocols**: SGR (`DEC 1006`) and legacy X10 mouse reporting (hold `Shift` to bypass for local selection/context menu), plus extended `CSI u` keyboard reporting (`DISAMBIGUATE_ESC_CODES` / `REPORT_ALL_KEYS_AS_ESC`).
-  - **Synchronized Output (`DEC 2026`)**: Eliminates tearing and partial frames in full-screen terminal applications, guarded by a 150 ms watchdog timer.
-  - **Styled & Colored Underlines (`CSI 4:1..5 m`, `CSI 58 m`)**: Single, double, GPU-rendered curly undercurl, dotted, and dashed underlines with custom underline colors.
-  - **Shell Integration (`OSC 7` & `OSC 133`)**: New local tabs and splits inherit the active pane's working directory; jump directly between previous and next shell prompts (`Cmd+Shift+Up/Down` or `Ctrl+Shift+Up/Down`).
-  - **Hyperlinks (`OSC 8`) & URL Detection**: Hover with `Cmd` / `Ctrl` to underline and open `http://` / `https://` links in your default browser.
-  - **Live Theme Notifications & Size Queries**: Responds to `DEC 2031` / `CSI ? 996 n` light/dark theme queries and `CSI 14t`/`16t`/`18t` pixel/cell dimension requests.
-  - **GPU Inline Graphics (`APC G`)**: Bounded inline image protocol (`a=q/t/T/p/d`, chunked Base64, PNG/RGBA/RGB + zlib) rendered directly on the GPU with an LRU cache and automatic VRAM cleanup.
-- **High-Performance SSH & 1Password SSH Agent**:
-  - Speaks directly to 1Password's SSH agent on macOS (`~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock`) and Windows (`\\.\pipe\openssh-ssh-agent`), triggering Touch ID / Windows Hello natively with no external bridge tools.
-  - Per-host SSH connection pooling/multiplexing (with 60 s idle TTL and automatic scrub on vault lock), Happy Eyeballs IPv6/IPv4 connection racing, cached per-host agent key prioritization, pipelined PTY + shell open, multi-hop **Jump Host / Bastion (`ProxyJump`)** tunneling in pure Rust (`direct-tcpip`), configurable **SSH Keepalive**, and one-key **Reconnect** (`R`) on connection failures.
+  - **Background Activity, Progress Bars & Notifications**: Inactive-tab output/command-finished badges (`OSC 133;D`), `OSC 9;4` progress bars (normal, error, indeterminate, paused), bell indicators, and native OS desktop notifications (`OSC 9` / `OSC 777`) when Fjord is in the background.
+  - **Shell Integration & Working Directory Inheritance (`OSC 7`, `OSC 9;9`, `OSC 133`)**: New local tabs and split panes inherit the active pane's current working directory (configurable in Settings); jump directly between previous and next shell prompts (`Cmd+Shift+Up/Down` or `Ctrl+Shift+Up/Down`).
+  - **Synchronized Output (`DEC 2026`) & Flicker-Free Redraws**: Eliminates tearing and cursor flicker in full-screen TUIs and high-output streams (`DECTCEM` coalescing + 150 ms watchdog).
+  - **Mouse, Keyboard & Resize Protocols**: SGR (`DEC 1006`) and legacy X10 mouse reporting (`Shift` bypass for local selection), extended `CSI u` keyboard reporting, `DEC 2048` in-band resize notifications, `XTGETTCAP`, `XTVERSION`, `DEC 2031` light/dark theme reporting, and live `OSC 10/11/12` color palette sync.
+  - **Styled Underlines, Hyperlinks & GPU Inline Graphics**: `CSI 4:1..5 m` / `CSI 58 m` curly undercurls and custom underline colors, `OSC 8` + URL detection with homograph/spoofing warnings, `Cmd`/`Ctrl+Click` to open links, scrollback export (`Cmd+Shift+E` / `Ctrl+Alt+E`), and bounded GPU `APC G` inline images.
+- **High-Performance Native SSH, SFTP & Forwarding**:
+  - Speaks directly to 1Password's SSH agent on macOS (`~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock`) and Windows (`\\.\pipe\openssh-ssh-agent`), triggering Touch ID / Windows Hello natively.
+  - Per-host SSH connection multiplexing, Happy Eyeballs (RFC 8305) IPv6/IPv4 racing, multi-hop **Jump Host / Bastion (`ProxyJump`)** tunneling in pure Rust, interactive **MFA / PAM (`keyboard-interactive`, RFC 4256)** modal prompts, automatic **session rekeying (RFC 4253 §9)**, **local (`-L`) and SOCKS5 dynamic (`-D`, RFC 1928) port forwarding**, opt-in **SSH agent forwarding**, configurable keepalives, and one-key **Reconnect (`R`)**.
+  - Persistent pipelined SFTP browser with downloads, multi-file upload & drag-and-drop, folder creation, rename, and confirmed delete.
 - **Connection Manager, Encrypted Vault & Conflict-Free Sync**:
-  - Dedicated **Connection Manager** (`Cmd+O` / `Ctrl+Shift+O`) for saved hosts, groups, tags, search, Quick Connect with Save to Connection Manager, and one-click Connect / Split / SFTP actions, plus a keyboard-navigable sidebar (`Cmd+B` auto-focuses search with `Up`/`Down`/`Enter` host launching).
-  - End-to-end encrypted file-per-object vault (`Argon2id` + `XChaCha20-Poly1305`) with atomic writes and live file watching so you can sync via Dropbox, iCloud Drive, OneDrive, Syncthing, or Git without conflicts. Optional unlock key storage uses macOS Keychain and Windows Credential Manager.
-- **Command Palette, Pipelined SFTP, Snippets, Port Forwarding & SSH Config Import**:
-  - Press `Cmd+K` / `Ctrl+K` to jump to any host, snippet, or action.
-  - Persistent pipelined SFTP browser (scrollable directory view, downloads, multi-file upload & drag-and-drop, create folder, rename, confirmed delete).
-  - Encrypted snippets, live loopback SSH port-forwarding tunnels, `~/.ssh/config` import, and right-click terminal context menu.
-- **First-Run Setup, Settings & Theme Engine**:
-  - Guided onboarding on first launch, Settings view (`Cmd+,` / `Ctrl+,`) with explicit Save, **editable keyboard shortcuts** (Settings → Keybindings with live shortcut recording and one-click reset), configurable scrollback history and SSH keepalive, optional native OS close/quit confirmation (`Confirm before quitting`), typography controls (font family, size, line height, weight, ligatures, live preview), 7 application themes (`Obsidian` default, `Standard`, `Compact`, `Paper`, `Relaxed`, `Minimal`, `Noctis`), 12 terminal color schemes (`Pitch Black` default, `Fjord Dark`, `Catppuccin Mocha/Latte`, `Gruvbox Dark`, `Nord`, `Tokyo Night`, `Dracula`, `One Dark`, `Solarized Dark`, `Noctis`, `Paper Light`), plus custom JSON color schemes in `<config_dir>/Fjord/themes/`.
+  - Dedicated **Connection Manager** (`Cmd+O` / `Ctrl+Shift+O`) and collapsible **Hosts** sidebar (`Cmd+B` / `Ctrl+B`) with groups, tags, instant search, `~/.ssh/config` import, and encrypted snippets.
+  - End-to-end encrypted file-per-object vault (`Argon2id` + `XChaCha20-Poly1305`) with atomic writes, idle auto-lock, and live file watching for conflict-free syncing via Dropbox, iCloud Drive, OneDrive, Syncthing, or Git. Optional unlock key storage uses macOS Keychain and Windows Credential Manager.
+- **Themes, Typography & Settings**:
+  - Full-pane **Settings** tab (`Cmd+,` / `Ctrl+,`) with instant live preview, editable keyboard shortcuts (Settings → Keybindings), typography controls (`12.5 px`, `1.25×` line height, font family, weight, ligatures), 8 application themes (**Slate** default, `Minimal`, `Obsidian`, `Standard`, `Compact`, `Paper`, `Relaxed`, `Noctis`), 13 built-in terminal color schemes (**Slate Dark** default, `Pitch Black`, `Fjord Dark`, `Catppuccin Mocha/Latte`, `Gruvbox Dark`, `Nord`, `Tokyo Night`, `Dracula`, `One Dark`, `Solarized Dark`, `Noctis`, `Paper Light`), plus custom JSON schemes in `<config_dir>/Fjord/themes/`.
 - **CLI, `fjord://` URL Scheme & Local IPC Control**:
   - Automate tabs, splits, SSH/SFTP sessions, and window focus from shell scripts, launchers, or OS automation tools without spawning duplicate windows.
 
@@ -80,10 +83,11 @@ Supported `fjord://` URL forms:
 
 See [`SECURITY.md`](SECURITY.md) for the security model, threat boundaries, and vulnerability reporting.
 
-- **No arbitrary command execution over URLs or IPC**: Only safe navigation and SSH/SFTP connection intents are accepted; control characters and unknown JSON fields are rejected.
+- **No arbitrary command execution over URLs or IPC**: Only safe navigation and SSH/SFTP intents are accepted; control characters, path traversal, and unknown JSON fields are rejected.
 - **Authenticated Local IPC**: `0o700` directory, `0o600` socket, symlink refusal, and `getpeereid` / `SO_PEERCRED` same-user checks on Unix/macOS; per-session 256-bit random token (constant-time verified) on Windows.
-- **Hardened Terminal & Graphics Engine**: `OSC 52` clipboard reads disabled and writes size-capped; bracketed paste strips escape injection sequences; `OSC 8` restricted to `http://` and `https://`; `APC G` graphics strictly blocks local file/shared-memory media (`t=f/t/s`) and enforces dimension/memory caps.
-- **Hardened SSH, SFTP & Vault**: Strict `known_hosts` verification (TOFU or Strict policy), symlink refusal (`O_NOFOLLOW`) on SFTP uploads/downloads, loopback-only port forwards, memory zeroization for passphrases/passwords, and AEAD-authenticated vault files resistant to tampering or file swapping.
+- **Hardened Terminal & Paste Safety**: Multiline/control-character paste confirmation guard, macOS Secure Keyboard Entry during sensitive prompts (or always-on in Settings), `OSC 52` clipboard reads disabled and writes restricted to focused panes, `OSC 8` restricted to `http://`/`https://` with Punycode/spoofed-host warnings, `OSC 7`/`OSC 9;9` UNC/network path rejection, and bounded `APC G` graphics blocking local/shared-memory media.
+- **Hardened SSH, SFTP & Vault**: Modern cipher/KEX allowlist (no SHA-1 or compression), interactive host-key verification prompt (TOFU or Strict policy), OpenSSH host certificate & revocation checking, symlink refusal (`O_NOFOLLOW`) on SFTP transfers, loopback-only port forwards, memory zeroization for passphrases/passwords, and AEAD-authenticated vault files resistant to tampering or file swapping.
+- **Supply-Chain & Release Verification**: CI enforces `gitleaks`, `cargo-deny`, `cargo-vet`, `shellcheck`, pinned action SHAs, Ed25519-signed release checksums, and SLSA build provenance attestations.
 
 ## Keyboard Shortcuts
 
@@ -119,7 +123,7 @@ See [`SECURITY.md`](SECURITY.md) for the security model, threat boundaries, and 
 
 ### Prerequisites
 
-- Latest stable Rust toolchain (`rustup update stable`)
+- Pinned stable Rust toolchain (see `rust-toolchain.toml`)
 - **macOS:** Xcode (with Metal toolchain) or enable the `runtime-shaders` feature for Command Line Tools only
 - **Windows:** Visual Studio Build Tools (MSVC) with Windows SDK
 
@@ -141,25 +145,25 @@ cargo run -p fjord-app --features runtime-shaders
 # Enable local pre-commit secret scanning (gitleaks)
 git config core.hooksPath .githooks
 
-# Run the full local check suite (clippy, tests, cargo-deny, shellcheck, gitleaks)
+# Run the full local check suite (clippy, tests, cargo-deny, cargo-vet, shellcheck, gitleaks)
 ./ci/check.sh
 
 # Build optimized release binary
 cargo build --release -p fjord-app
 ```
 
-### Native Packaging (macOS `.app` & Windows)
+### Native Packaging (macOS `.app`/`.dmg` & Windows `.msi`)
 
-- **macOS (`dist/Fjord.app` with icon & `fjord://` URL registration):**
+- **macOS (`dist/Fjord.app` & `.dmg` with icon & `fjord://` URL registration):**
   ```bash
   ./scripts/bundle-macos.sh             # Build release dist/Fjord.app
   ./scripts/bundle-macos.sh --install   # Install to /Applications/Fjord.app + ~/.local/bin/fjord
   ```
-- **Windows (`dist/Fjord-Windows/fjord.exe` + per-user `fjord://` registration):**
+- **Windows (`dist/Fjord-Windows/fjord.exe`, `.msi` installer, & `fjord://` registration):**
   ```powershell
   .\scripts\package-windows.ps1 -RegisterUrlScheme
   ```
 
-### Prebuilt Nightly Releases
+## License
 
-Automated immutable nightly pre-releases (`nightly-YYYYMMDD-HHMMSS-<sha>`) for **macOS (Apple Silicon)** and **Windows (`x86_64`)** — complete with Ed25519-signed `SHA256SUMS.txt` + `SHA256SUMS.sig` and SLSA build provenance attestations — are published automatically on every green push to `main` under [GitHub Releases](https://github.com/alexvikman/fjord/releases) (automatically pruning older nightlies while keeping the latest two).
+Fjord is licensed under the [MIT License](LICENSE).
