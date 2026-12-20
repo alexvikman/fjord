@@ -29,8 +29,8 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::actions::{
-    ClearTerminal, Copy, NextPrompt, Paste, PrevPrompt, ScrollPageDown, ScrollPageUp,
-    ScrollToBottom,
+    ClearTerminal, Copy, NextPrompt, Paste, PrevPrompt, ResetTerminal, ScrollPageDown,
+    ScrollPageUp, ScrollToBottom,
 };
 use crate::security::unsafe_paste_summary;
 use crate::theme::{Theme, rgb_to_hsla};
@@ -176,6 +176,7 @@ pub struct TerminalView {
     is_focused: bool,
     broadcast_enabled: bool,
     confirm_multiline_paste: bool,
+    copy_on_select: bool,
     progress: ProgressState,
     cached_foreground_app: Option<String>,
     cached_cwd_display: Option<String>,
@@ -654,6 +655,7 @@ impl TerminalView {
             search_error: None,
             broadcast_enabled: false,
             confirm_multiline_paste: true,
+            copy_on_select: false,
             progress: ProgressState::None,
             cached_foreground_app: None,
             cached_cwd_display: initial_cwd_display,
@@ -807,6 +809,10 @@ impl TerminalView {
         self.confirm_multiline_paste = enabled;
     }
 
+    pub fn set_copy_on_select(&mut self, enabled: bool) {
+        self.copy_on_select = enabled;
+    }
+
     pub fn set_option_as_alt(&mut self, mode: OptionAsAlt) {
         self.option_as_alt = mode;
     }
@@ -899,10 +905,17 @@ impl TerminalView {
         self.terminal.write_bytes(text.as_bytes());
     }
 
-    /// Open and focus the inline scrollback search bar (`Cmd+F` / `Ctrl+Shift+F`).
+    /// Open and focus the inline scrollback search bar (`Cmd+F` / `Ctrl+Shift+F`), pre-filling
+    /// from any single-line terminal selection.
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = true;
         self.context_menu = None;
+        if let Some(selected) = self.terminal.selection_text() {
+            let trimmed = selected.trim();
+            if !trimmed.is_empty() && !trimmed.contains('\n') && trimmed.chars().count() <= 200 {
+                self.search_query = trimmed.to_string();
+            }
+        }
         self.search_focus_handle.focus(window, cx);
         if !self.search_query.is_empty() {
             self.run_search(true);
@@ -1379,7 +1392,9 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_focused = self.is_focused && self.focus_handle.is_focused(window);
         self.focus_handle.focus(window, cx);
+        self.is_focused = true;
         self.terminal.set_focused(true);
         self.context_menu = None;
         cx.emit(TerminalViewEvent::Focused);
@@ -1419,6 +1434,13 @@ impl TerminalView {
         }
 
         if self.terminal.mouse_reporting_active() && !event.modifiers.shift {
+            // Do not pass the very first click into an unfocused mouse-reporting TUI pane
+            // so clicking a split pane to focus it never triggers an accidental TUI action.
+            if !was_focused {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             let mods = Self::gpui_modifiers_to_term(event.modifiers);
             if self.terminal.send_mouse(
                 TermMouseButton::Left,
@@ -1434,14 +1456,17 @@ impl TerminalView {
             }
         }
 
-        let selection_type = match event.click_count {
-            2 => TermSelectionType::Semantic,
-            3 => TermSelectionType::Lines,
-            _ => TermSelectionType::Simple,
-        };
-
         self.is_selecting = true;
-        self.terminal.start_selection(col, row, side, selection_type);
+        if event.modifiers.shift && event.click_count == 1 && self.terminal.has_selection() {
+            self.terminal.update_selection(col, row, side);
+        } else {
+            let selection_type = match event.click_count {
+                2 => TermSelectionType::Semantic,
+                3 => TermSelectionType::Lines,
+                _ => TermSelectionType::Simple,
+            };
+            self.terminal.start_selection(col, row, side, selection_type);
+        }
         cx.notify();
     }
 
@@ -1451,12 +1476,19 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_focused = self.is_focused && self.focus_handle.is_focused(window);
         self.focus_handle.focus(window, cx);
+        self.is_focused = true;
         self.terminal.set_focused(true);
         self.context_menu = None;
         cx.emit(TerminalViewEvent::Focused);
 
         if self.terminal.mouse_reporting_active() && !event.modifiers.shift {
+            if !was_focused {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             let (col, row, _) = self.pixel_to_cell(event.position);
             let mods = Self::gpui_modifiers_to_term(event.modifiers);
             if self.terminal.send_mouse(
@@ -1479,12 +1511,19 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_focused = self.is_focused && self.focus_handle.is_focused(window);
         self.focus_handle.focus(window, cx);
+        self.is_focused = true;
         self.terminal.set_focused(true);
         cx.emit(TerminalViewEvent::Focused);
 
         // Forward right-click to mouse-aware TUIs unless Shift is held to open the context menu.
         if self.terminal.mouse_reporting_active() && !event.modifiers.shift {
+            if !was_focused {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             let (col, row, _) = self.pixel_to_cell(event.position);
             let mods = Self::gpui_modifiers_to_term(event.modifiers);
             if self.terminal.send_mouse(
@@ -1573,11 +1612,18 @@ impl TerminalView {
         &mut self,
         event: &MouseUpEvent,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
+        let was_selecting = self.is_selecting;
         self.is_selecting = false;
         self.drag_select_pos = None;
         self._drag_scroll_task = None;
+        if was_selecting
+            && self.copy_on_select
+            && let Some(selected) = self.terminal.selection_text()
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+        }
         if let Some(btn) = self.mouse_reported_button.take() {
             let (col, row, _) = self.pixel_to_cell(event.position);
             let mods = Self::gpui_modifiers_to_term(event.modifiers);
@@ -1773,10 +1819,28 @@ impl TerminalView {
         self.perform_paste(text, cx);
     }
 
-    fn clear_terminal(&mut self, _: &ClearTerminal, _window: &mut Window, cx: &mut Context<Self>) {
-        // Clear both visible viewport and scrollback history, then redraw the active prompt.
+    pub fn clear_terminal_and_scrollback(&mut self, cx: &mut Context<Self>) {
         self.terminal.clear_scrollback_and_screen();
         cx.notify();
+    }
+
+    fn clear_terminal(&mut self, _: &ClearTerminal, _window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_terminal_and_scrollback(cx);
+    }
+
+    pub fn reset_terminal_state(&mut self, cx: &mut Context<Self>) {
+        self.terminal.reset_terminal();
+        self.gpu_images.clear();
+        self.progress = ProgressState::None;
+        self.ime_marked_text = None;
+        self.mouse_reported_button = None;
+        self.last_mouse_cell = None;
+        self.cached_frame = None;
+        cx.notify();
+    }
+
+    fn reset_terminal(&mut self, _: &ResetTerminal, _window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_terminal_state(cx);
     }
 
     fn scroll_page_up(&mut self, _: &ScrollPageUp, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1844,6 +1908,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::clear_terminal))
+            .on_action(cx.listener(Self::reset_terminal))
             .on_action(cx.listener(Self::scroll_page_up))
             .on_action(cx.listener(Self::scroll_page_down))
             .on_action(cx.listener(Self::scroll_to_bottom))
@@ -2023,6 +2088,28 @@ impl Render for TerminalView {
                                     }),
                                 )
                                 .child("Scroll to Bottom"),
+                        )
+                        .child(
+                            div()
+                                .id("ctx-reset-terminal")
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(4.0))
+                                .text_color(menu_theme.text_secondary)
+                                .cursor_pointer()
+                                .hover(|h| {
+                                    h.bg(menu_theme.button_hover_bg)
+                                        .text_color(menu_theme.text_primary)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.context_menu = None;
+                                        this.reset_terminal_state(cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Reset Terminal"),
                         )
                         .child(
                             div()

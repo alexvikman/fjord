@@ -2049,6 +2049,67 @@ impl SettingsModal {
                     )
                     .child(div().flex().items_center().gap(px(5.0)).children(pills))
             })
+            // Copy on Select
+            .child({
+                let copy_on_select = self.draft.copy_on_select;
+                div()
+                    .id("settings-copy-on-select-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .cursor_pointer()
+                    .hover(|h| h.border_color(theme.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.copy_on_select = !this.draft.copy_on_select;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Copy selection to clipboard automatically"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Copy highlighted terminal text as soon as you release the mouse button"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if copy_on_select {
+                                theme.accent
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if copy_on_select {
+                                theme.accent_fg
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(if copy_on_select { "On" } else { "Off" }),
+                    )
+            })
             // Confirm before pasting multiline text / control chars
             .child({
                 let confirm_paste = self.draft.confirm_multiline_paste;

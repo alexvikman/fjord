@@ -25,12 +25,12 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::actions::{
-    CheckForUpdates, ClosePane, CloseTab, CloseWindow, ExportScrollback, Find, FocusNextPane,
-    FocusPrevPane, ImportSshConfig, MoveTabLeft, MoveTabRight, NewTab, NewWindow, NextTab,
-    OpenCommandPalette, OpenConnectionManager, OpenSettings, OpenSftp, OpenTools, PrevTab,
-    QuickConnect, Quit, RenameTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5,
-    SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight, SplitRightSsh,
-    ToggleBroadcastInput, TogglePaneZoom, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
+    CheckForUpdates, ClosePane, CloseTab, CloseWindow, EqualizeSplits, ExportScrollback, Find,
+    FocusNextPane, FocusPrevPane, ImportSshConfig, MoveTabLeft, MoveTabRight, NewTab, NewWindow,
+    NextTab, OpenCommandPalette, OpenConnectionManager, OpenSettings, OpenSftp, OpenTools, PrevTab,
+    QuickConnect, Quit, RenameTab, ReopenClosedTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
+    SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight,
+    SplitRightSsh, ToggleBroadcastInput, TogglePaneZoom, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
     bind_keys_with_overrides,
 };
 use crate::command_palette::{CommandPalette, PaletteCommand, PaletteEvent};
@@ -227,6 +227,7 @@ pub struct Workspace {
     ui_font_family: SharedString,
     font_size: f32,
     tabs: Vec<Tab>,
+    closed_local_tabs: Vec<SavedTab>,
     active_tab: usize,
     sidebar: Entity<VaultSidebar>,
     _sidebar_subscription: Subscription,
@@ -437,7 +438,15 @@ impl Workspace {
             cx.observe_window_activation(window, |this, window, cx| {
                 this.sync_secure_keyboard_entry(window, cx);
                 let active = window.is_window_active();
-                if let Some(tab) = this.tabs.get(this.active_tab) {
+                if let Some(tab) = this.tabs.get_mut(this.active_tab) {
+                    if active
+                        && (tab.has_bell || tab.has_activity || tab.finished_command.is_some())
+                    {
+                        tab.has_bell = false;
+                        tab.has_activity = false;
+                        tab.finished_command = None;
+                        cx.notify();
+                    }
                     tab.for_each_view(&mut |view| {
                         view.update(cx, |v, cx| v.sync_window_focus(active, window, cx));
                     });
@@ -464,6 +473,7 @@ impl Workspace {
             ui_font_family,
             font_size,
             tabs: Vec::new(),
+            closed_local_tabs: Vec::new(),
             active_tab: 0,
             sidebar,
             _sidebar_subscription: sidebar_subscription,
@@ -759,9 +769,11 @@ impl Workspace {
                     Ok(created) => {
                         let pane_id = created.read(cx).id();
                         let confirm_paste = self.config.confirm_multiline_paste;
+                        let copy_on_select = self.config.copy_on_select;
                         let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
                         created.update(cx, |v, _| {
                             v.set_confirm_multiline_paste(confirm_paste);
+                            v.set_copy_on_select(copy_on_select);
                             v.set_option_as_alt(option_as_alt);
                         });
                         let sub = self.subscribe_pane(tab_id, pane_id, &created, window, cx);
@@ -890,6 +902,7 @@ impl Workspace {
         });
 
         let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
+        let copy_on_select = self.config.copy_on_select;
         for tab in &self.tabs {
             tab.for_each_view(&mut |view_entity| {
                 view_entity.update(cx, |view, cx| {
@@ -898,6 +911,7 @@ impl Workspace {
                     view.set_scrollback_lines(scrollback_lines);
                     view.set_cursor_style(&cursor_style, cx);
                     view.set_confirm_multiline_paste(self.config.confirm_multiline_paste);
+                    view.set_copy_on_select(copy_on_select);
                     view.set_option_as_alt(option_as_alt);
                 });
             });
@@ -1215,9 +1229,11 @@ impl Workspace {
         let tab_id = Uuid::new_v4();
         let pane_id = created.read(cx).id();
         let confirm_paste = self.config.confirm_multiline_paste;
+        let copy_on_select = self.config.copy_on_select;
         let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
         created.update(cx, |v, _| {
             v.set_confirm_multiline_paste(confirm_paste);
+            v.set_copy_on_select(copy_on_select);
             v.set_option_as_alt(option_as_alt);
         });
         let subscription = self.subscribe_pane(tab_id, pane_id, &created, window, cx);
@@ -1350,9 +1366,11 @@ impl Workspace {
         };
         let new_pane_id = created.read(cx).id();
         let confirm_paste = self.config.confirm_multiline_paste;
+        let copy_on_select = self.config.copy_on_select;
         let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
         created.update(cx, |v, _| {
             v.set_confirm_multiline_paste(confirm_paste);
+            v.set_copy_on_select(copy_on_select);
             v.set_option_as_alt(option_as_alt);
         });
         let subscription = self.subscribe_pane(tab_id, new_pane_id, &created, window, cx);
@@ -2192,6 +2210,7 @@ impl Workspace {
     ) {
         match cmd {
             PaletteCommand::NewLocalTab => self.add_local_tab(window, cx),
+            PaletteCommand::ReopenClosedTab => self.reopen_closed_tab(window, cx),
             PaletteCommand::NewWindow => {
                 window.dispatch_action(Box::new(NewWindow), cx);
             }
@@ -2206,6 +2225,7 @@ impl Workspace {
             PaletteCommand::SplitRightSsh => {
                 self.open_quick_connect(Some(SplitAxis::Vertical), window, cx);
             }
+            PaletteCommand::EqualizeSplits => self.equalize_active_splits(window, cx),
             PaletteCommand::TogglePaneZoom => self.toggle_pane_zoom(window, cx),
             PaletteCommand::ToggleBroadcastInput => self.toggle_broadcast_input(cx),
             PaletteCommand::FocusNextPane => self.cycle_pane(true, window, cx),
@@ -2227,7 +2247,15 @@ impl Workspace {
             PaletteCommand::ClearTerminal => {
                 if let Some(view) = self.active_pane_view() {
                     view.update(cx, |v, cx| {
-                        v.send_text("\x0c");
+                        v.clear_terminal_and_scrollback(cx);
+                        v.focus(window, cx);
+                    });
+                }
+            }
+            PaletteCommand::ResetTerminal => {
+                if let Some(view) = self.active_pane_view() {
+                    view.update(cx, |v, cx| {
+                        v.reset_terminal_state(cx);
                         v.focus(window, cx);
                     });
                 }
@@ -2383,6 +2411,36 @@ impl Workspace {
             let saved_ui = self.config.ui_theme.clone();
             let saved_scheme = self.config.color_scheme.clone();
             self.apply_theme_preview(&saved_ui, &saved_scheme, window, cx);
+        } else if self.tabs.len() > 1
+            && let Some(root) = self.tabs[index].root.as_ref()
+        {
+            let mut leaf_counter = 0usize;
+            let mut active_leaf_idx = None;
+            let mut zoomed_leaf_idx = None;
+            if let Some(saved_root) = capture_pane_node(
+                root,
+                self.tabs[index].active_pane,
+                self.tabs[index].zoomed_pane,
+                &mut leaf_counter,
+                &mut active_leaf_idx,
+                &mut zoomed_leaf_idx,
+                cx,
+            ) {
+                if self.closed_local_tabs.len() >= 16 {
+                    self.closed_local_tabs.remove(0);
+                }
+                self.closed_local_tabs.push(SavedTab {
+                    custom_title: self.tabs[index].custom_title.clone(),
+                    color_tag: self.tabs[index].color_tag.clone(),
+                    active_pane_index: active_leaf_idx.unwrap_or(0),
+                    zoomed_pane_index: if saved_root.pane_count() > 1 {
+                        zoomed_leaf_idx
+                    } else {
+                        None
+                    },
+                    root: saved_root,
+                });
+            }
         }
 
         self.tabs.remove(index);
@@ -2673,7 +2731,11 @@ impl Workspace {
         bytes: &[u8],
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id && t.broadcast_input) else {
+        let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id && t.broadcast_input && t.zoomed_pane.is_none())
+        else {
             return;
         };
         if let Some(root) = &tab.root {
@@ -2692,7 +2754,11 @@ impl Workspace {
         text: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id && t.broadcast_input) else {
+        let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id && t.broadcast_input && t.zoomed_pane.is_none())
+        else {
             return;
         };
         if let Some(root) = &tab.root {
@@ -2702,6 +2768,65 @@ impl Workspace {
                 }
             });
         }
+    }
+
+    fn equalize_active_splits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() || self.overlay.is_some() {
+            return;
+        }
+        let changed = self
+            .tabs
+            .get_mut(self.active_tab)
+            .and_then(|t| t.root.as_mut())
+            .is_some_and(PaneNode::equalize_ratios);
+        if changed {
+            self.schedule_persist_window_state(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() || self.overlay.is_some() {
+            return;
+        }
+        let Some(saved_tab) = self.closed_local_tabs.pop() else {
+            return;
+        };
+        let tab_id = Uuid::new_v4();
+        let Some(root) = self.restore_pane_node(tab_id, &saved_tab.root, window, cx) else {
+            return;
+        };
+        let leaves = root.leaf_ids();
+        let active_pane = leaves
+            .get(saved_tab.active_pane_index)
+            .copied()
+            .unwrap_or_else(|| root.first_leaf_id());
+        let zoomed_pane = if leaves.len() > 1 {
+            saved_tab
+                .zoomed_pane_index
+                .and_then(|idx| leaves.get(idx).copied())
+        } else {
+            None
+        };
+        self.tabs.push(Tab {
+            id: tab_id,
+            root: Some(root),
+            settings: None,
+            active_pane,
+            custom_title: saved_tab.custom_title,
+            color_tag: saved_tab.color_tag,
+            zoomed_pane,
+            broadcast_input: false,
+            has_bell: false,
+            has_activity: false,
+            finished_command: None,
+            progress: ProgressState::None,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.focus_active_terminal(window, cx);
+        self.sync_window_title(window, cx);
+        self.schedule_persist_window_state(window, cx);
+        cx.notify();
     }
 
     fn reconnect_pane_by_id(
@@ -3301,6 +3426,24 @@ impl Workspace {
         self.toggle_pane_zoom(window, cx);
     }
 
+    fn on_equalize_splits(
+        &mut self,
+        _: &EqualizeSplits,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.equalize_active_splits(window, cx);
+    }
+
+    fn on_reopen_closed_tab(
+        &mut self,
+        _: &ReopenClosedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reopen_closed_tab(window, cx);
+    }
+
     fn on_toggle_broadcast_input(
         &mut self,
         _: &ToggleBroadcastInput,
@@ -3868,6 +4011,34 @@ impl Workspace {
                         "Ctrl+Alt+E",
                         false,
                         Box::new(|this, w, cx| this.export_active_scrollback(w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-equalize-splits",
+                        "Equalize Split Panes",
+                        "Ctrl+Alt+=",
+                        false,
+                        Box::new(|this, w, cx| this.equalize_active_splits(w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-reopen-tab",
+                        "Reopen Closed Tab",
+                        "Ctrl+Alt+T",
+                        false,
+                        Box::new(|this, w, cx| this.reopen_closed_tab(w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-reset-terminal",
+                        "Reset Terminal State",
+                        "Ctrl+Shift+R",
+                        false,
+                        Box::new(|this, w, cx| {
+                            if let Some(view) = this.active_pane_view() {
+                                view.update(cx, |v, cx| {
+                                    v.reset_terminal_state(cx);
+                                    v.focus(w, cx);
+                                });
+                            }
+                        }),
                     )),
             };
             panel
@@ -4454,7 +4625,11 @@ impl Workspace {
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child("BROADCAST ALL"),
+                                    .child(if active_zoomed {
+                                        "BROADCAST PAUSED"
+                                    } else {
+                                        "BROADCAST ALL"
+                                    }),
                             )
                         }),
                 )
@@ -5611,6 +5786,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_split_right))
             .on_action(cx.listener(Self::on_split_down))
             .on_action(cx.listener(Self::on_split_right_ssh))
+            .on_action(cx.listener(Self::on_equalize_splits))
+            .on_action(cx.listener(Self::on_reopen_closed_tab))
             .on_action(cx.listener(Self::on_toggle_pane_zoom))
             .on_action(cx.listener(Self::on_toggle_broadcast_input))
             .on_action(cx.listener(Self::on_focus_next_pane))

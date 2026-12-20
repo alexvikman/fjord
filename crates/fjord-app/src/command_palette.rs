@@ -12,12 +12,14 @@ use crate::theme::Theme;
 #[derive(Debug, Clone)]
 pub enum PaletteCommand {
     NewLocalTab,
+    ReopenClosedTab,
     NewWindow,
     OpenConnectionManager,
     QuickConnectSsh,
     SplitRight,
     SplitDown,
     SplitRightSsh,
+    EqualizeSplits,
     TogglePaneZoom,
     ToggleBroadcastInput,
     FocusNextPane,
@@ -31,6 +33,7 @@ pub enum PaletteCommand {
     ToggleSidebar,
     FindInTerminal,
     ClearTerminal,
+    ResetTerminal,
     ExportScrollback,
     ZoomIn,
     ZoomOut,
@@ -187,6 +190,18 @@ impl CommandPalette {
         ));
         entries.push(PaletteEntry::new(
             "PANE",
+            "Equalize Split Panes",
+            "Reset all split dividers in this tab back to even 50/50 ratios",
+            PaletteCommand::EqualizeSplits,
+        ));
+        entries.push(PaletteEntry::new(
+            "TAB",
+            "Reopen Closed Tab",
+            "Restore the most recently closed local tab and its split layout",
+            PaletteCommand::ReopenClosedTab,
+        ));
+        entries.push(PaletteEntry::new(
+            "PANE",
             "Zoom / Unzoom Active Pane",
             "Temporarily expand the focused split pane to full tab size",
             PaletteCommand::TogglePaneZoom,
@@ -249,9 +264,15 @@ impl CommandPalette {
         ));
         entries.push(PaletteEntry::new(
             "SHELL",
-            "Clear Terminal",
-            "Redraw the active terminal prompt",
+            "Clear Terminal & Scrollback",
+            "Clear visible output and scrollback history, then redraw prompt",
             PaletteCommand::ClearTerminal,
+        ));
+        entries.push(PaletteEntry::new(
+            "SHELL",
+            "Reset Terminal State (RIS)",
+            "Recover from stuck mouse reporting, alternate screen, or garbled modes",
+            PaletteCommand::ResetTerminal,
         ));
         entries.push(PaletteEntry::new(
             "SHELL",

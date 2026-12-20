@@ -628,11 +628,15 @@ type ExitCallback = Box<dyn FnOnce(SessionExit) + Send + 'static>;
 type SpawnedTransport = (Arc<dyn SessionTransport>, String);
 
 const MAX_PROMPT_MARKS: usize = 512;
+const CHUNKED_PASTE_THRESHOLD: usize = 4096;
+const CHUNKED_PASTE_SIZE: usize = 2048;
+const CHUNKED_PASTE_DELAY_MS: u64 = 2;
 
 /// Active terminal emulator instance paired with a transport (local PTY or SSH).
 pub struct Terminal {
     term: Arc<Mutex<Term<EventProxy>>>,
     transport: Arc<dyn SessionTransport>,
+    paste_write_lock: Arc<Mutex<()>>,
     palette: Arc<Mutex<TerminalPalette>>,
     size: Arc<Mutex<SessionSize>>,
     scrollback_lines: Mutex<usize>,
@@ -761,6 +765,7 @@ impl Terminal {
         );
 
         let mut cmd_started_at: Option<std::time::Instant> = None;
+        let mut has_active_progress = false;
 
         let exit_flag = Arc::clone(&exited);
         let exit_on_event = Arc::clone(&on_event);
@@ -785,7 +790,9 @@ impl Terminal {
                 *reader_cwd.lock() = Some(cwd.clone());
                 (reader_on_event)(TerminalEvent::CwdChanged(cwd));
             }
+            let explicit_progress = scan.progress.is_some();
             if let Some(progress) = scan.progress {
+                has_active_progress = progress != ProgressState::None;
                 (reader_on_event)(TerminalEvent::Progress(progress));
             }
             for note in scan.notifications {
@@ -890,10 +897,14 @@ impl Terminal {
                     }
                 }
                 let mut latest_cmd_finished: Option<(Option<i32>, u64)> = None;
+                let mut saw_prompt_start = false;
+                let mut saw_prompt_or_end = false;
                 for ev in scan.prompt_events {
                     match ev {
                         protocol::PromptMarkEvent::PromptStart => {
                             reader_cmd_running.store(false, Ordering::Release);
+                            saw_prompt_start = true;
+                            saw_prompt_or_end = true;
                             if marks.back().copied() != Some(cursor_line) {
                                 if marks.len() >= MAX_PROMPT_MARKS {
                                     marks.pop_front();
@@ -907,6 +918,7 @@ impl Terminal {
                         }
                         protocol::PromptMarkEvent::CommandEnd(exit_code) => {
                             reader_cmd_running.store(false, Ordering::Release);
+                            saw_prompt_or_end = true;
                             let duration_secs = cmd_started_at
                                 .take()
                                 .map(|t| t.elapsed().as_secs())
@@ -915,6 +927,36 @@ impl Terminal {
                         }
                     }
                 }
+                drop(marks);
+
+                // Returning to a primary-screen shell prompt (`OSC 133;A`) clears stale mouse
+                // tracking left behind by a crashed TUI or dropped SSH session.
+                if saw_prompt_start {
+                    let mut locked = reader_term.lock();
+                    let mode = locked.mode();
+                    if !mode.contains(TermMode::ALT_SCREEN) && mode.intersects(TermMode::MOUSE_MODE)
+                    {
+                        locked.unset_private_mode(ansi::PrivateMode::Named(
+                            ansi::NamedPrivateMode::ReportMouseClicks,
+                        ));
+                        locked.unset_private_mode(ansi::PrivateMode::Named(
+                            ansi::NamedPrivateMode::ReportCellMouseMotion,
+                        ));
+                        locked.unset_private_mode(ansi::PrivateMode::Named(
+                            ansi::NamedPrivateMode::ReportAllMouseMotion,
+                        ));
+                        locked.unset_private_mode(ansi::PrivateMode::Named(
+                            ansi::NamedPrivateMode::SgrMouse,
+                        ));
+                    }
+                }
+
+                // Auto-clear stale `OSC 9;4` progress bars left behind after `Ctrl+C` or crash.
+                if saw_prompt_or_end && has_active_progress && !explicit_progress {
+                    has_active_progress = false;
+                    (reader_on_event)(TerminalEvent::Progress(ProgressState::None));
+                }
+
                 // Coalesce CommandFinished to at most 1 UI event per chunk so `OSC 133;D` floods
                 // cannot saturate the terminal event channel and drop `Exit` or `Title` events.
                 if let Some((exit_code, duration_secs)) = latest_cmd_finished {
@@ -956,6 +998,7 @@ impl Terminal {
         Ok(Self {
             term,
             transport,
+            paste_write_lock: Arc::new(Mutex::new(())),
             palette,
             size,
             scrollback_lines: Mutex::new(10_000),
@@ -1074,12 +1117,50 @@ impl Terminal {
 
     /// Paste UTF-8 text into the terminal, respecting bracketed paste mode
     /// and stripping embedded bracketed-paste terminators to prevent paste-escape injection.
+    ///
+    /// Large pastes (`> 4 KiB`) are streamed asynchronously in paced 2 KiB chunks so kernel PTY
+    /// input buffers and high-latency SSH links neither drop bytes nor stall the UI thread.
     pub fn paste_text(&self, text: &str) {
         if text.is_empty() || self.is_exited() {
             return;
         }
         let payload = encode_paste_payload(text, self.mode().contains(TermMode::BRACKETED_PASTE));
-        self.write_bytes(&payload);
+        if payload.len() <= CHUNKED_PASTE_THRESHOLD {
+            self.write_bytes(&payload);
+            return;
+        }
+
+        // Snap viewport to live bottom immediately before streaming chunks in the background.
+        {
+            let mut term = self.term.lock();
+            if term.grid().display_offset() > 0 {
+                term.scroll_display(Scroll::Bottom);
+                drop(term);
+                self.bump_generation();
+                (self.on_event)(TerminalEvent::Wakeup);
+            }
+        }
+
+        let transport = Arc::clone(&self.transport);
+        let exited = Arc::clone(&self.exited);
+        let write_lock = Arc::clone(&self.paste_write_lock);
+        let _ = std::thread::Builder::new()
+            .name("fjord-chunked-paste".to_string())
+            .spawn(move || {
+                let _guard = write_lock.lock();
+                for (idx, chunk) in payload.chunks(CHUNKED_PASTE_SIZE).enumerate() {
+                    if exited.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if idx > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(CHUNKED_PASTE_DELAY_MS));
+                    }
+                    if let Err(err) = transport.write(chunk) {
+                        debug!("chunked paste aborted: {err}");
+                        break;
+                    }
+                }
+            });
     }
 
     /// Resize the terminal grid and underlying PTY/transport.
@@ -1228,6 +1309,26 @@ impl Terminal {
         self.bump_generation();
         (self.on_event)(TerminalEvent::Wakeup);
         self.write_bytes(&[0x0c]);
+    }
+
+    /// Perform a full VT terminal reset (`RIS`), recovering cleanly from stuck mouse reporting,
+    /// alternate screen, bracketed paste, extended keyboard modes, character sets, or inline images
+    /// left behind by a crashed TUI or dropped SSH session.
+    pub fn reset_terminal(&self) {
+        {
+            let mut term = self.term.lock();
+            term.selection = None;
+            term.reset_state();
+            term.scroll_display(Scroll::Bottom);
+        }
+        *self.graphics.lock() = graphics::GraphicsStore::new();
+        self.prompt_marks.lock().clear();
+        self.command_running.store(false, Ordering::Release);
+        self.in_band_resize_reporting.store(false, Ordering::Release);
+        self.color_scheme_reporting.store(false, Ordering::Release);
+        (self.on_event)(TerminalEvent::Progress(ProgressState::None));
+        self.bump_generation();
+        (self.on_event)(TerminalEvent::Wakeup);
     }
 
     /// Export the entire scrollback history plus visible screen as plain UTF-8 text.

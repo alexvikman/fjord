@@ -65,6 +65,9 @@ pub struct LocalAppConfig {
     /// Prompt before pasting multiline text or control characters into a terminal.
     #[serde(default = "default_true")]
     pub confirm_multiline_paste: bool,
+    /// Automatically copy text to the clipboard when finishing a mouse drag selection.
+    #[serde(default)]
+    pub copy_on_select: bool,
     /// Enable macOS Secure Keyboard Entry (`EnableSecureEventInput`) while Fjord is active.
     #[serde(default)]
     pub secure_keyboard_entry: bool,
@@ -172,6 +175,7 @@ impl Default for LocalAppConfig {
             confirm_quit_always: false,
             option_as_alt: default_option_as_alt(),
             confirm_multiline_paste: true,
+            copy_on_select: false,
             secure_keyboard_entry: false,
             vault_auto_lock_mins: default_vault_auto_lock_mins(),
             cursor_style: default_cursor_style(),

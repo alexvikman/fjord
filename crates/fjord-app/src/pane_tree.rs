@@ -293,6 +293,25 @@ impl<T> PaneNode<T> {
         }
     }
 
+    /// Reset every split ratio in this tree back to an even 50/50 split.
+    pub fn equalize_ratios(&mut self) -> bool {
+        match self {
+            Self::Leaf { .. } => false,
+            Self::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                let mut changed = (*ratio - 0.5).abs() > 1e-4;
+                *ratio = 0.5;
+                changed |= first.equalize_ratios();
+                changed |= second.equalize_ratios();
+                changed
+            }
+        }
+    }
+
     /// Look up the current ratio of a split node.
     #[cfg(test)]
     pub fn split_ratio(&self, target_split_id: Uuid) -> Option<f32> {
@@ -351,6 +370,9 @@ mod tests {
         assert!((tree.split_ratio(root_split_id).unwrap() - MAX_SPLIT_RATIO).abs() < 1e-6);
         assert!(tree.set_ratio(root_split_id, 0.01));
         assert!((tree.split_ratio(root_split_id).unwrap() - MIN_SPLIT_RATIO).abs() < 1e-6);
+        assert!(tree.equalize_ratios());
+        assert!((tree.split_ratio(root_split_id).unwrap() - 0.5).abs() < 1e-6);
+        assert!(!tree.equalize_ratios());
 
         // Remove middle pane p2 -> p3 survives and receives focus.
         let (tree, next_focus) = tree.remove_pane(p2);

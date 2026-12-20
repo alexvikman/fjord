@@ -27,11 +27,12 @@ use gpui::{App, Menu, MenuItem, QuitMode, TitlebarOptions, WindowOptions, point,
 use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
-    CheckForUpdates, ClearTerminal, ClosePane, CloseTab, CloseWindow, Copy, ExportScrollback, Find,
-    FocusNextPane, FocusPrevPane, ImportSshConfig, MoveTabLeft, MoveTabRight, NewTab, NewWindow,
-    NextTab, OpenCommandPalette, OpenConnectionManager, OpenSettings, OpenSftp, OpenTools, Paste,
-    PrevTab, QuickConnect, Quit, RenameTab, SplitDown, SplitRight, SplitRightSsh,
-    ToggleBroadcastInput, TogglePaneZoom, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
+    CheckForUpdates, ClearTerminal, ClosePane, CloseTab, CloseWindow, Copy, EqualizeSplits,
+    ExportScrollback, Find, FocusNextPane, FocusPrevPane, ImportSshConfig, MoveTabLeft,
+    MoveTabRight, NewTab, NewWindow, NextTab, OpenCommandPalette, OpenConnectionManager,
+    OpenSettings, OpenSftp, OpenTools, Paste, PrevTab, QuickConnect, Quit, RenameTab,
+    ReopenClosedTab, ResetTerminal, SplitDown, SplitRight, SplitRightSsh, ToggleBroadcastInput,
+    TogglePaneZoom, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::ipc::{CliAction, DispatchedCommand, IpcServerHandle};
 use crate::workspace::Workspace;
@@ -221,6 +222,7 @@ fn configure_menus(cx: &mut App) {
                 MenuItem::action("Split Vertically (Right)", SplitRight),
                 MenuItem::action("Split Horizontally (Down)", SplitDown),
                 MenuItem::action("Split Right with SSH…", SplitRightSsh),
+                MenuItem::action("Equalize Split Panes", EqualizeSplits),
                 MenuItem::action("Zoom / Unzoom Active Pane", TogglePaneZoom),
                 MenuItem::action("Toggle Broadcast Input", ToggleBroadcastInput),
                 MenuItem::action("Next Pane", FocusNextPane),
@@ -235,6 +237,7 @@ fn configure_menus(cx: &mut App) {
                 MenuItem::action("Rename Active Tab…", RenameTab),
                 MenuItem::action("Move Tab Left", MoveTabLeft),
                 MenuItem::action("Move Tab Right", MoveTabRight),
+                MenuItem::action("Reopen Closed Tab", ReopenClosedTab),
                 MenuItem::action("Close Tab", CloseTab),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PrevTab),
@@ -248,7 +251,8 @@ fn configure_menus(cx: &mut App) {
                 MenuItem::action("Paste", Paste),
                 MenuItem::separator(),
                 MenuItem::action("Find in Terminal…", Find),
-                MenuItem::action("Clear", ClearTerminal),
+                MenuItem::action("Clear Screen & Scrollback", ClearTerminal),
+                MenuItem::action("Reset Terminal State", ResetTerminal),
             ],
             disabled: false,
         },
