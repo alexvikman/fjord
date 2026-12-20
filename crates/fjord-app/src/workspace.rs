@@ -17,8 +17,8 @@ use fjord_vault::{HostGroup, HostProfile, LocalAppConfig, VaultSettings, VaultSt
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
     KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, PromptButton,
-    PromptLevel, SharedString, Subscription, Task, Window, WindowControlArea, canvas, div, point,
-    prelude::*, px, relative, rgb, rgba,
+    PromptLevel, SharedString, Subscription, Task, Window, WindowBounds, WindowControlArea, canvas,
+    div, point, prelude::*, px, relative, rgb, rgba,
 };
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -39,9 +39,13 @@ use crate::ipc::{
     resolve_existing_cwd,
 };
 use crate::mfa_modal::{MfaModal, MfaModalEvent};
-use crate::pane_tree::{PaneNode, SplitAxis};
+use crate::pane_tree::{MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneNode, SplitAxis};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
 use crate::security::{set_secure_keyboard_entry, set_window_secure_keyboard_entry};
+use crate::session_state::{
+    SavedPaneNode, SavedTab, SavedWindowState, mark_app_quitting, record_live_window,
+    record_window_closing, resolve_saved_cwd, unregister_dropped_window,
+};
 use crate::settings_modal::{SettingsEvent, SettingsModal, SettingsSection};
 use crate::setup_screen::{SetupEvent, SetupScreen};
 use crate::sftp_modal::{SftpModal, SftpModalEvent};
@@ -251,13 +255,19 @@ pub struct Workspace {
     _host_key_task: Task<()>,
     _mfa_task: Task<()>,
     _auto_lock_task: Task<()>,
+    window_id: Uuid,
     window_secure_id: u64,
     _activation_subscription: Subscription,
+    _bounds_subscription: Subscription,
+    last_valid_window_bounds: Option<WindowBounds>,
+    last_display_uuid: Option<String>,
+    _save_state_task: Option<Task<()>>,
 }
 
 impl Drop for Workspace {
     fn drop(&mut self) {
         set_window_secure_keyboard_entry(self.window_secure_id, false);
+        unregister_dropped_window(self.window_id);
     }
 }
 
@@ -267,6 +277,7 @@ impl Workspace {
         initial_command: Option<DispatchedCommand>,
         ipc_rx: async_channel::Receiver<DispatchedCommand>,
         ipc_server: Option<IpcServerHandle>,
+        saved_session: Option<SavedWindowState>,
         cx: &mut Context<Self>,
     ) -> Self {
         let config = LocalAppConfig::load();
@@ -426,6 +437,18 @@ impl Workspace {
                 this.sync_secure_keyboard_entry(window, cx);
             });
 
+        let bounds_subscription = cx.observe_window_bounds(window, |this, window, cx| {
+            this.record_window_bounds(window, cx);
+            this.schedule_persist_window_state(window, cx);
+        });
+
+        let initial_wb = window.window_bounds();
+        let last_valid_window_bounds = window_bounds_are_sane(initial_wb).then_some(initial_wb);
+        let last_display_uuid = window
+            .display(cx)
+            .and_then(|d| d.uuid().ok())
+            .map(|u| u.to_string());
+
         let mut workspace = Self {
             config,
             schemes,
@@ -462,8 +485,13 @@ impl Workspace {
             _host_key_task: host_key_task,
             _mfa_task: mfa_task,
             _auto_lock_task: auto_lock_task,
+            window_id: Uuid::new_v4(),
             window_secure_id: Uuid::new_v4().as_u128() as u64,
             _activation_subscription: activation_subscription,
+            _bounds_subscription: bounds_subscription,
+            last_valid_window_bounds,
+            last_display_uuid,
+            _save_state_task: None,
         };
 
         let weak_self = cx.entity().downgrade();
@@ -480,12 +508,18 @@ impl Workspace {
         if needs_setup {
             workspace.show_setup_screen(window, cx);
         } else if let Some(cmd) = initial_command {
+            if workspace.config.restore_session_on_startup
+                && let Some(saved) = saved_session
+                && !saved.tabs.is_empty()
+            {
+                workspace.restore_saved_session(saved, window, cx);
+            }
             let opens_primary_tab = cmd.origin == CommandOrigin::Cli
                 && matches!(
                     cmd.command,
                     IpcCommand::NewTab { .. } | IpcCommand::Ssh { split: None, .. }
                 );
-            if !opens_primary_tab {
+            if workspace.tabs.is_empty() && !opens_primary_tab {
                 workspace.add_local_tab(window, cx);
             }
             workspace.handle_ipc_command(cmd, window, cx);
@@ -493,7 +527,21 @@ impl Workspace {
                 workspace.add_local_tab(window, cx);
             }
         } else {
-            workspace.add_local_tab(window, cx);
+            let restored = if workspace.config.restore_session_on_startup
+                && let Some(saved) = saved_session
+                && !saved.tabs.is_empty()
+            {
+                workspace.restore_saved_session(saved, window, cx)
+            } else {
+                false
+            };
+            if !restored {
+                workspace.add_local_tab(window, cx);
+            }
+        }
+
+        if !needs_setup {
+            workspace.persist_live_window_state(window, cx);
         }
 
         if workspace.config.auto_check_updates {
@@ -502,6 +550,245 @@ impl Workspace {
         }
 
         workspace
+    }
+
+    fn record_window_bounds(&mut self, window: &Window, cx: &App) {
+        let wb = window.window_bounds();
+        if window_bounds_are_sane(wb) {
+            self.last_valid_window_bounds = Some(wb);
+        }
+        if let Some(uuid) = window
+            .display(cx)
+            .and_then(|d| d.uuid().ok())
+            .map(|u| u.to_string())
+        {
+            self.last_display_uuid = Some(uuid);
+        }
+    }
+
+    fn capture_window_state(&self, window: &Window, cx: &App) -> Option<SavedWindowState> {
+        let current = window.window_bounds();
+        let bounds = if window_bounds_are_sane(current) {
+            current
+        } else {
+            self.last_valid_window_bounds?
+        };
+        let display_uuid = window
+            .display(cx)
+            .and_then(|d| d.uuid().ok())
+            .map(|u| u.to_string())
+            .or_else(|| self.last_display_uuid.clone());
+
+        let mut saved_tabs = Vec::new();
+        let mut saved_active_tab = 0usize;
+        let saved_sidebar_open = self.config.restore_session_on_startup && self.sidebar_open;
+
+        if self.config.restore_session_on_startup {
+            for (idx, tab) in self.tabs.iter().enumerate() {
+                if tab.is_settings() {
+                    continue;
+                }
+                let Some(root) = tab.root.as_ref() else {
+                    continue;
+                };
+                let mut leaf_counter = 0usize;
+                let mut active_leaf_idx = None;
+                let mut zoomed_leaf_idx = None;
+                let Some(saved_root) = capture_pane_node(
+                    root,
+                    tab.active_pane,
+                    tab.zoomed_pane,
+                    &mut leaf_counter,
+                    &mut active_leaf_idx,
+                    &mut zoomed_leaf_idx,
+                    cx,
+                ) else {
+                    continue;
+                };
+                if idx == self.active_tab {
+                    saved_active_tab = saved_tabs.len();
+                }
+                saved_tabs.push(SavedTab {
+                    custom_title: tab.custom_title.clone(),
+                    color_tag: tab.color_tag.clone(),
+                    active_pane_index: active_leaf_idx.unwrap_or(0),
+                    zoomed_pane_index: if saved_root.pane_count() > 1 {
+                        zoomed_leaf_idx
+                    } else {
+                        None
+                    },
+                    root: saved_root,
+                });
+            }
+        }
+
+        Some(SavedWindowState::from_window_bounds(
+            display_uuid,
+            bounds,
+            saved_sidebar_open,
+            saved_active_tab,
+            saved_tabs,
+        ))
+    }
+
+    fn persist_live_window_state(&mut self, window: &Window, cx: &App) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        self._save_state_task = None;
+        self.record_window_bounds(window, cx);
+        if let Some(state) = self.capture_window_state(window, cx) {
+            record_live_window(self.window_id, state);
+        }
+    }
+
+    fn persist_closing_window_state(&mut self, window: &Window, cx: &App) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        self._save_state_task = None;
+        self.record_window_bounds(window, cx);
+        let final_state = self.capture_window_state(window, cx);
+        record_window_closing(self.window_id, final_state);
+    }
+
+    fn schedule_persist_window_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        self.record_window_bounds(window, cx);
+        let weak = cx.entity().downgrade();
+        let task = window.spawn(cx, async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1200))
+                .await;
+            let _ = cx.update(|window, cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.persist_live_window_state(window, cx);
+                    });
+                }
+            });
+        });
+        self._save_state_task = Some(task);
+    }
+
+    fn restore_saved_session(
+        &mut self,
+        saved: SavedWindowState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut restored_any = false;
+        for saved_tab in saved.tabs {
+            let tab_id = Uuid::new_v4();
+            let Some(root) = self.restore_pane_node(tab_id, &saved_tab.root, window, cx) else {
+                continue;
+            };
+            let leaves = root.leaf_ids();
+            let active_pane = leaves
+                .get(saved_tab.active_pane_index)
+                .copied()
+                .unwrap_or_else(|| root.first_leaf_id());
+            let zoomed_pane = if leaves.len() > 1 {
+                saved_tab
+                    .zoomed_pane_index
+                    .and_then(|idx| leaves.get(idx).copied())
+            } else {
+                None
+            };
+            self.tabs.push(Tab {
+                id: tab_id,
+                root: Some(root),
+                settings: None,
+                active_pane,
+                custom_title: saved_tab.custom_title,
+                color_tag: saved_tab.color_tag,
+                zoomed_pane,
+                broadcast_input: false,
+                has_bell: false,
+                has_activity: false,
+                finished_command: None,
+                progress: ProgressState::None,
+            });
+            restored_any = true;
+        }
+
+        if !restored_any {
+            return false;
+        }
+
+        self.sidebar_open = saved.sidebar_open;
+        self.active_tab = saved.active_tab.min(self.tabs.len() - 1);
+        self.focus_active_terminal(window, cx);
+        self.sync_window_title(window, cx);
+        self.sync_secure_keyboard_entry(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn restore_pane_node(
+        &mut self,
+        tab_id: Uuid,
+        node: &SavedPaneNode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneNode<PaneEntry>> {
+        match node {
+            SavedPaneNode::Leaf { cwd } => {
+                let working_dir = resolve_saved_cwd(cwd.as_deref());
+                let font_config = self.current_font_config();
+                let theme = self.theme.clone();
+                let cursor_style = self.config.cursor_style.clone();
+                let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
+                match TerminalView::spawn_local_entity(
+                    font_config,
+                    theme,
+                    &cursor_style,
+                    scrollback,
+                    working_dir,
+                    cx,
+                ) {
+                    Ok(created) => {
+                        let pane_id = created.read(cx).id();
+                        let confirm_paste = self.config.confirm_multiline_paste;
+                        created.update(cx, |v, _| v.set_confirm_multiline_paste(confirm_paste));
+                        let sub = self.subscribe_pane(tab_id, pane_id, &created, window, cx);
+                        Some(PaneNode::new_leaf(
+                            pane_id,
+                            PaneEntry {
+                                view: created,
+                                _subscription: sub,
+                            },
+                        ))
+                    }
+                    Err(err) => {
+                        error!("failed to restore local PTY pane: {err}");
+                        None
+                    }
+                }
+            }
+            SavedPaneNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let first_node = self.restore_pane_node(tab_id, first, window, cx);
+                let second_node = self.restore_pane_node(tab_id, second, window, cx);
+                match (first_node, second_node) {
+                    (Some(f), Some(s)) => Some(PaneNode::Split {
+                        split_id: Uuid::new_v4(),
+                        axis: (*axis).into(),
+                        ratio: ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO),
+                        first: Box::new(f),
+                        second: Box::new(s),
+                    }),
+                    (Some(only), None) | (None, Some(only)) => Some(only),
+                    (None, None) => None,
+                }
+            }
+        }
     }
 
     fn show_setup_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -741,6 +1028,7 @@ impl Workspace {
                 }
                 TerminalViewEvent::TitleChanged | TerminalViewEvent::Exited => {
                     this.sync_window_title(window, cx);
+                    this.schedule_persist_window_state(window, cx);
                     cx.notify();
                 }
                 TerminalViewEvent::RequestClose => {
@@ -940,6 +1228,7 @@ impl Workspace {
         self.active_tab = self.tabs.len() - 1;
         created.update(cx, |view, cx| view.focus(window, cx));
         self.sync_window_title(window, cx);
+        self.schedule_persist_window_state(window, cx);
         cx.notify();
     }
 
@@ -1072,6 +1361,7 @@ impl Workspace {
 
         created.update(cx, |view, cx| view.focus(window, cx));
         self.sync_window_title(window, cx);
+        self.schedule_persist_window_state(window, cx);
         cx.notify();
     }
 
@@ -1093,6 +1383,7 @@ impl Workspace {
         self.tabs[tab_idx].active_pane = pane_id;
         if changed {
             self.sync_window_title(window, cx);
+            self.schedule_persist_window_state(window, cx);
             cx.notify();
         }
     }
@@ -1115,6 +1406,7 @@ impl Workspace {
                 entry.view.update(cx, |view, cx| view.focus(window, cx));
             }
             self.sync_window_title(window, cx);
+            self.schedule_persist_window_state(window, cx);
             cx.notify();
         }
     }
@@ -1161,6 +1453,7 @@ impl Workspace {
                     }
                     self.sync_window_title(window, cx);
                 }
+                self.schedule_persist_window_state(window, cx);
                 cx.notify();
             }
         }
@@ -1441,6 +1734,7 @@ impl Workspace {
                         });
                     }
                     this.close_settings_tab(false, window, cx);
+                    this.schedule_persist_window_state(window, cx);
                 }
                 SettingsEvent::SchemesReloaded(new_schemes) => {
                     this.schemes = new_schemes.clone();
@@ -1636,13 +1930,15 @@ impl Workspace {
                     Msg::Done(Ok(())) => {
                         let rel = release.clone();
                         let target_launch = target.clone();
-                        let _ = cx.update(|_, cx| {
+                        let _ = cx.update(|window, cx| {
                             if let Some(entity) = weak.upgrade() {
                                 entity.update(cx, |this, cx| {
                                     this.set_update_state(
                                         UpdateState::ReadyToRestart(Box::new(rel)),
                                         cx,
                                     );
+                                    mark_app_quitting();
+                                    this.persist_closing_window_state(window, cx);
                                     if let Err(err) = target_launch.launch_updated() {
                                         this.set_update_state(
                                             UpdateState::Failed(format!(
@@ -1936,6 +2232,7 @@ impl Workspace {
         self.tabs[index].finished_command = None;
         self.focus_active_terminal(window, cx);
         self.sync_window_title(window, cx);
+        self.schedule_persist_window_state(window, cx);
         cx.notify();
     }
 
@@ -1959,6 +2256,7 @@ impl Workspace {
             || !self.config.confirm_before_quit
             || !self.has_active_sessions(cx)
         {
+            self.persist_closing_window_state(window, cx);
             return true;
         }
         self.prompt_confirm_quit(false, window, cx);
@@ -1989,6 +2287,10 @@ impl Workspace {
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.quit_prompt_open = false;
                 if matches!(answer, Ok(0)) {
+                    if quit_app {
+                        mark_app_quitting();
+                    }
+                    this.persist_closing_window_state(window, cx);
                     this.confirmed_close = true;
                     if quit_app {
                         cx.quit();
@@ -2008,6 +2310,8 @@ impl Workspace {
             || !self.config.confirm_before_quit
             || !self.has_active_sessions(cx)
         {
+            mark_app_quitting();
+            self.persist_closing_window_state(window, cx);
             self.confirmed_close = true;
             cx.quit();
             return;
@@ -2020,6 +2324,7 @@ impl Workspace {
             || !self.config.confirm_before_quit
             || !self.has_active_sessions(cx)
         {
+            self.persist_closing_window_state(window, cx);
             self.confirmed_close = true;
             window.remove_window();
             return;
@@ -2057,6 +2362,7 @@ impl Workspace {
         self.tabs.remove(index);
 
         if self.tabs.is_empty() {
+            self.persist_closing_window_state(window, cx);
             self.confirmed_close = true;
             window.remove_window();
             return;
@@ -2070,6 +2376,7 @@ impl Workspace {
 
         self.focus_active_terminal(window, cx);
         self.sync_window_title(window, cx);
+        self.schedule_persist_window_state(window, cx);
         cx.notify();
     }
 
@@ -2311,6 +2618,7 @@ impl Workspace {
             tab.zoomed_pane = Some(tab.active_pane);
         }
         self.focus_active_terminal(window, cx);
+        self.schedule_persist_window_state(window, cx);
         cx.notify();
     }
 
@@ -2630,6 +2938,7 @@ impl Workspace {
             }
             self.sync_window_title(window, cx);
             self.focus_active_terminal(window, cx);
+            self.schedule_persist_window_state(window, cx);
             cx.notify();
         }
     }
@@ -2885,6 +3194,7 @@ impl Workspace {
             self.focus_active_terminal(window, cx);
         }
         self.sync_secure_keyboard_entry(window, cx);
+        self.schedule_persist_window_state(window, cx);
         cx.notify();
     }
 
@@ -2980,15 +3290,17 @@ impl Workspace {
         }
     }
 
-    fn on_move_tab_left(&mut self, _: &MoveTabLeft, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_move_tab_left(&mut self, _: &MoveTabLeft, window: &mut Window, cx: &mut Context<Self>) {
         if self.setup_screen.is_none() && self.overlay.is_none() {
             self.move_tab_by(-1, cx);
+            self.schedule_persist_window_state(window, cx);
         }
     }
 
-    fn on_move_tab_right(&mut self, _: &MoveTabRight, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_move_tab_right(&mut self, _: &MoveTabRight, window: &mut Window, cx: &mut Context<Self>) {
         if self.setup_screen.is_none() && self.overlay.is_none() {
             self.move_tab_by(1, cx);
+            self.schedule_persist_window_state(window, cx);
         }
     }
 
@@ -3098,7 +3410,7 @@ impl Workspace {
     fn on_split_mouse_up(
         &mut self,
         _event: &MouseUpEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
@@ -3109,6 +3421,7 @@ impl Workspace {
             changed = true;
         }
         if changed {
+            self.schedule_persist_window_state(window, cx);
             cx.notify();
         }
     }
@@ -5356,5 +5669,93 @@ impl Render for Workspace {
                 root.child(modal)
             })
             .into_any_element()
+    }
+}
+
+/// Guard against degenerate bounds reported when a window is minimized (e.g. Windows `-32000`).
+fn window_bounds_are_sane(wb: WindowBounds) -> bool {
+    let b = match wb {
+        WindowBounds::Windowed(b) | WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => b,
+    };
+    let x = f32::from(b.origin.x);
+    let y = f32::from(b.origin.y);
+    let w = f32::from(b.size.width);
+    let h = f32::from(b.size.height);
+    x.is_finite()
+        && y.is_finite()
+        && w.is_finite()
+        && h.is_finite()
+        && x > -16_000.0
+        && y > -16_000.0
+        && w >= 300.0
+        && h >= 200.0
+}
+
+/// Serialize a live split-pane tree into a `SavedPaneNode`, retaining only local terminal panes
+/// (never writing SSH hosts, usernames, or credentials into plaintext window state).
+fn capture_pane_node(
+    node: &PaneNode<PaneEntry>,
+    active_pane: Uuid,
+    zoomed_pane: Option<Uuid>,
+    leaf_counter: &mut usize,
+    active_leaf_idx: &mut Option<usize>,
+    zoomed_leaf_idx: &mut Option<usize>,
+    cx: &App,
+) -> Option<SavedPaneNode> {
+    match node {
+        PaneNode::Leaf { id, value } => {
+            let view = value.view.read(cx);
+            if view.kind() != SessionKind::Local {
+                return None;
+            }
+            let idx = *leaf_counter;
+            *leaf_counter += 1;
+            if *id == active_pane {
+                *active_leaf_idx = Some(idx);
+            }
+            if zoomed_pane == Some(*id) {
+                *zoomed_leaf_idx = Some(idx);
+            }
+            let cwd = view
+                .current_working_dir()
+                .map(|p| p.to_string_lossy().into_owned());
+            Some(SavedPaneNode::Leaf { cwd })
+        }
+        PaneNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+            ..
+        } => {
+            let f = capture_pane_node(
+                first,
+                active_pane,
+                zoomed_pane,
+                leaf_counter,
+                active_leaf_idx,
+                zoomed_leaf_idx,
+                cx,
+            );
+            let s = capture_pane_node(
+                second,
+                active_pane,
+                zoomed_pane,
+                leaf_counter,
+                active_leaf_idx,
+                zoomed_leaf_idx,
+                cx,
+            );
+            match (f, s) {
+                (Some(first_node), Some(second_node)) => Some(SavedPaneNode::Split {
+                    axis: (*axis).into(),
+                    ratio: *ratio,
+                    first: Box::new(first_node),
+                    second: Box::new(second_node),
+                }),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            }
+        }
     }
 }

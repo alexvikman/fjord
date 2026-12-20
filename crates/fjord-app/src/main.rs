@@ -11,6 +11,7 @@ mod mfa_modal;
 mod pane_tree;
 mod quick_connect;
 mod security;
+mod session_state;
 mod settings_modal;
 mod setup_screen;
 mod sftp_modal;
@@ -21,11 +22,8 @@ mod tools_modal;
 mod updater;
 mod workspace;
 
-use fjord_vault::LocalAppConfig;
-use gpui::{
-    App, Bounds, Menu, MenuItem, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, point,
-    prelude::*, px, size,
-};
+use fjord_vault::{LocalAppConfig, VaultStore};
+use gpui::{App, Menu, MenuItem, QuitMode, TitlebarOptions, WindowOptions, point, prelude::*, px, size};
 use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
@@ -99,6 +97,7 @@ fn main() {
         let startup_config = LocalAppConfig::load();
         actions::bind_keys_with_overrides(cx, &startup_config.keybindings);
         cx.on_action(|_: &Quit, cx| {
+            session_state::mark_app_quitting();
             security::set_secure_keyboard_entry(false);
             cx.quit();
         });
@@ -106,33 +105,75 @@ fn main() {
             if let Some(window) = cx.active_window() {
                 let _ = window.update(cx, |_, window, _| window.remove_window());
             } else {
+                session_state::mark_app_quitting();
                 security::set_secure_keyboard_entry(false);
                 cx.quit();
             }
         });
         cx.on_action(|_: &NewWindow, cx| {
             let (_tx, rx) = async_channel::bounded::<DispatchedCommand>(1);
-            open_fjord_window(cx, None, rx, None);
+            let hint = session_state::latest_live_window_state();
+            open_fjord_window(cx, None, rx, None, hint.as_ref(), None, true);
         });
         configure_menus(cx);
 
-        open_fjord_window(cx, initial_command, ipc_rx, ipc_server);
+        let needs_setup = !startup_config.onboarding_completed
+            && !VaultStore::open(&startup_config.vault_dir).exists();
+        let mut saved_windows = session_state::load_app_state()
+            .map(|s| s.windows)
+            .unwrap_or_default();
+
+        if !needs_setup && startup_config.restore_session_on_startup && !saved_windows.is_empty() {
+            let primary_saved = saved_windows.remove(0);
+            open_fjord_window(
+                cx,
+                initial_command,
+                ipc_rx,
+                ipc_server,
+                Some(&primary_saved),
+                Some(primary_saved.clone()),
+                false,
+            );
+            for extra in saved_windows {
+                let (_tx, rx) = async_channel::bounded::<DispatchedCommand>(1);
+                open_fjord_window(cx, None, rx, None, Some(&extra), Some(extra.clone()), false);
+            }
+        } else {
+            let primary_hint = saved_windows.into_iter().next();
+            open_fjord_window(
+                cx,
+                initial_command,
+                ipc_rx,
+                ipc_server,
+                primary_hint.as_ref(),
+                None,
+                false,
+            );
+        }
         cx.activate(true);
     });
 }
 
 /// Open a new Fjord desktop window with its own independent `Workspace`.
+///
+/// Uses `placement_hint` to place the window on its saved monitor (`display_id`) with clamped
+/// bounds inside `visible_bounds()`, and optionally passes `saved_session` into `Workspace` to
+/// restore tabs, split layouts, zoomed panes, sidebar state, and working directories.
 pub fn open_fjord_window(
     cx: &mut App,
     initial_command: Option<DispatchedCommand>,
     ipc_rx: async_channel::Receiver<DispatchedCommand>,
     ipc_server: Option<IpcServerHandle>,
+    placement_hint: Option<&session_state::SavedWindowState>,
+    saved_session: Option<session_state::SavedWindowState>,
+    offset_for_new_window: bool,
 ) {
-    let initial_size = size(px(1120.0), px(720.0));
-    let bounds = Bounds::centered(None, initial_size, cx);
+    let placement =
+        session_state::resolve_startup_window_placement(placement_hint, offset_for_new_window, cx);
 
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(placement.window_bounds),
+        display_id: placement.display_id,
         window_min_size: Some(size(px(480.0), px(300.0))),
         titlebar: Some(TitlebarOptions {
             title: Some("Fjord".into()),
@@ -146,10 +187,12 @@ pub fn open_fjord_window(
 
     let mut initial_cmd = initial_command;
     let mut server_slot = ipc_server;
+    let mut session_slot = saved_session;
     cx.open_window(options, move |window, cx| {
         let cmd = initial_cmd.take();
         let server = server_slot.take();
-        cx.new(|cx| Workspace::new(window, cmd, ipc_rx, server, cx))
+        let session = session_slot.take();
+        cx.new(|cx| Workspace::new(window, cmd, ipc_rx, server, session, cx))
     })
     .detach_and_log_err(cx);
 }

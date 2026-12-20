@@ -47,6 +47,9 @@ pub struct LocalAppConfig {
     /// Inherit the active terminal's working directory when opening a new local tab or split pane.
     #[serde(default = "default_true")]
     pub open_new_tab_in_cwd: bool,
+    /// Restore open local tabs, custom tab names, split layouts, and working directories on startup.
+    #[serde(default = "default_true")]
+    pub restore_session_on_startup: bool,
     /// Highlight inactive tabs when new output, bells, or completed commands arrive.
     #[serde(default = "default_true")]
     pub highlight_tab_activity: bool,
@@ -152,6 +155,7 @@ impl Default for LocalAppConfig {
             font_ligatures: false,
             scrollback_lines: default_scrollback_lines(),
             open_new_tab_in_cwd: true,
+            restore_session_on_startup: true,
             highlight_tab_activity: true,
             confirm_before_quit: true,
             confirm_multiline_paste: true,
@@ -446,6 +450,20 @@ pub fn config_file_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Fjord")
         .join("config.json")
+}
+
+/// Path to the local machine's saved window geometry & session layout file.
+pub fn window_state_file_path() -> PathBuf {
+    dirs::config_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Fjord")
+        .join("window_state.json")
+}
+
+/// Atomically write private local state (`0o600` on Unix, symlink-refusing) to `dest`.
+pub fn write_private_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    atomic_write_private(dest, bytes)
 }
 
 /// Directory where users can drop custom JSON terminal color scheme files (`*.json`).

@@ -16,7 +16,7 @@ use thiserror::Error;
 
 pub use config::{
     LocalAppConfig, custom_themes_dir, default_vault_dir, expand_user_path,
-    read_bounded_regular_file,
+    read_bounded_regular_file, window_state_file_path, write_private_file_atomic,
 };
 pub use crypto::KdfParams;
 pub use model::{

@@ -1715,6 +1715,68 @@ impl SettingsModal {
                     )
                     .child(div().flex().gap(px(8.0)).children(scrollback_pills)),
             )
+            // Restore open tabs, split layouts, and working directories on startup
+            .child({
+                let restore_session = self.draft.restore_session_on_startup;
+                div()
+                    .id("settings-restore-session-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .cursor_pointer()
+                    .hover(|h| h.border_color(theme.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.restore_session_on_startup =
+                                !this.draft.restore_session_on_startup;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Restore windows, tabs, and split layouts on startup"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Reopen local tabs, custom names, split panes, and directories (window size, position, and monitor are always saved)"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if restore_session {
+                                theme.accent
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if restore_session {
+                                theme.accent_fg
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(if restore_session { "On" } else { "Off" }),
+                    )
+            })
             // Open new tabs & split panes in the active terminal's working directory
             .child({
                 let inherit_cwd = self.draft.open_new_tab_in_cwd;
