@@ -11,8 +11,14 @@ permissions:
 
 jobs:
   # Run the complete CI verification suite cache-free before building any release artifacts.
+  # GitHub Actions validates caller permissions against the union of all callee job permissions
+  # at startup; nightly-* jobs in ci.yml are skipped when github.workflow != 'CI'.
   verify:
     uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
 
   build-macos:
     needs: verify
@@ -46,6 +52,14 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup"
+          } catch {
+            Write-Host "Skipping Defender exclusion: $_"
+          }
       - name: Install pinned WiX toolset
         shell: pwsh
         run: |
