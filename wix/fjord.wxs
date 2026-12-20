@@ -15,11 +15,10 @@
     <MajorUpgrade Schedule="afterInstallInitialize"
                   AllowDowngrades="yes" />
 
-    <Icon Id="FjordIcon" SourceFile="$(var.IconPath)" />
-    <Property Id="ARPPRODUCTICON" Value="FjordIcon" />
+    <Icon Id="FjordIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="FjordIcon.ico" />
     <Property Id="ARPHELPLINK" Value="https://github.com/alexvikman/fjord" />
     <Property Id="ARPNOREPAIR" Value="yes" Secure="yes" />
-    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
 
     <!-- Offer "Launch Fjord" checkbox on the installer Finish screen. -->
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Fjord" />
@@ -37,12 +36,12 @@
                Control="Next"
                Event="NewDialog"
                Value="InstallDirDlg"
-               Order="2" />
+               Order="99" />
       <Publish Dialog="InstallDirDlg"
                Control="Back"
                Event="NewDialog"
                Value="WelcomeDlg"
-               Order="2" />
+               Order="99" />
       <Publish Dialog="ExitDialog"
                Control="Finish"
                Event="DoAction"
@@ -96,7 +95,7 @@
                 Description="Native GPU-rendered terminal emulator and SSH client"
                 Target="[#FjordExe]"
                 WorkingDirectory="INSTALLFOLDER"
-                Icon="FjordIcon" />
+                Icon="FjordIcon.ico" />
       <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
       <RegistryValue Root="HKCU"
                      Key="Software\Fjord"
@@ -114,7 +113,7 @@
                 Description="Native GPU-rendered terminal emulator and SSH client"
                 Target="[#FjordExe]"
                 WorkingDirectory="INSTALLFOLDER"
-                Icon="FjordIcon" />
+                Icon="FjordIcon.ico" />
       <RegistryValue Root="HKCU"
                      Key="Software\Fjord"
                      Name="DesktopShortcut"
