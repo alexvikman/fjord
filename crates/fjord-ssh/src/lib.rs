@@ -124,4 +124,10 @@ pub trait SessionTransport: Send + Sync {
 
     /// Display label describing this transport (e.g. shell name or host).
     fn label(&self) -> String;
+
+    /// Best-effort OS-level current working directory of the foreground/shell process,
+    /// used as a fallback when the shell has not emitted `OSC 7` or `OSC 9;9`.
+    fn working_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }

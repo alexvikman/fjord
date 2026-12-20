@@ -522,7 +522,7 @@ impl ProtocolInterceptor {
                     outcome.cwd = Some(path);
                 }
             }
-            // OSC 9: Progress bar (`9;4;<state>[;<pct>]`) or desktop notification (`9;<message>`)
+            // OSC 9: Progress bar (`9;4;...`), Windows CWD (`9;9;<path>`), or desktop notification (`9;<msg>`)
             "9" => {
                 if let Some(rest) = body.strip_prefix("4;") {
                     if let Some(state) = parse_osc9_progress(rest) {
@@ -530,6 +530,10 @@ impl ProtocolInterceptor {
                     }
                 } else if body == "4" {
                     outcome.progress = Some(ProgressState::None);
+                } else if let Some(rest) = body.strip_prefix("9;") {
+                    if let Some(path) = parse_osc9_cwd(rest) {
+                        outcome.cwd = Some(path);
+                    }
                 } else {
                     let clean = sanitize_notification_text(body, 256);
                     if !clean.is_empty() && outcome.notifications.len() < 4 {
@@ -689,6 +693,19 @@ fn is_local_osc7_host(host: &str, local_hostname: Option<&str>) -> bool {
             .unwrap_or(s)
     }
     strip_local(trimmed).eq_ignore_ascii_case(strip_local(local))
+}
+
+/// Parse a Windows ConPTY / PowerShell `OSC 9;9;<path>` current working directory sequence.
+pub(crate) fn parse_osc9_cwd(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.contains('\0')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
 }
 
 /// Parse an `OSC 7` `file://host/path` URI safely into a local `PathBuf` per RFC 8089 §2.
@@ -946,5 +963,10 @@ mod tests {
                 },
             ]
         );
+
+        // OSC 9;9;<path> (Windows CWD reporting) updates cwd without creating a notification.
+        let r6 = interceptor.scan(b"\x1b]9;9;C:\\Users\\Alice\\gpu_worker\x07");
+        assert_eq!(r6.cwd, Some(PathBuf::from(r"C:\Users\Alice\gpu_worker")));
+        assert!(r6.notifications.is_empty());
     }
 }

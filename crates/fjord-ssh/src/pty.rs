@@ -37,6 +37,7 @@ pub struct LocalPtySession {
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     closed: Arc<AtomicBool>,
     label: String,
+    child_pid: Option<u32>,
 }
 
 impl LocalPtySession {
@@ -107,6 +108,7 @@ impl LocalPtySession {
         // Drop slave in parent so EOF is observed when the child exits.
         drop(pair.slave);
 
+        let child_pid = child.process_id();
         let killer = child.clone_killer();
         let mut reader = pair
             .master
@@ -185,6 +187,7 @@ impl LocalPtySession {
             killer: Mutex::new(killer),
             closed,
             label,
+            child_pid,
         }))
     }
 }
@@ -235,6 +238,48 @@ impl SessionTransport for LocalPtySession {
     fn label(&self) -> String {
         self.label.clone()
     }
+
+    fn working_dir(&self) -> Option<PathBuf> {
+        if self.closed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let pid = self.child_pid?;
+        query_process_cwd(pid)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn query_process_cwd(pid: u32) -> Option<PathBuf> {
+    let out = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-a", "-d", "cwd", "-Fn", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    for line in text.lines() {
+        if let Some(path) = line.strip_prefix('n')
+            && !path.is_empty()
+        {
+            let pb = PathBuf::from(path);
+            if pb.is_dir() {
+                return Some(pb);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn query_process_cwd(pid: u32) -> Option<PathBuf> {
+    let pb = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    pb.is_dir().then_some(pb)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn query_process_cwd(_pid: u32) -> Option<PathBuf> {
+    None
 }
 
 impl Drop for LocalPtySession {

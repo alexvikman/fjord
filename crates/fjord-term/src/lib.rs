@@ -448,6 +448,7 @@ pub struct Terminal {
     scrollback_lines: Mutex<usize>,
     cursor_shape: Mutex<CursorShape>,
     current_working_dir: Arc<Mutex<Option<PathBuf>>>,
+    initial_working_dir: Option<PathBuf>,
     prompt_marks: Arc<Mutex<VecDeque<i32>>>,
     command_running: Arc<AtomicBool>,
     color_scheme_reporting: Arc<AtomicBool>,
@@ -469,11 +470,17 @@ impl Terminal {
         F: Fn(TerminalEvent) + Send + Sync + 'static,
     {
         let initial_size = config.size;
-        Self::spawn_with(initial_size, on_event, move |on_output, on_exit| {
-            let session = LocalPtySession::spawn(config, on_output, on_exit)?;
-            let label = session.label();
-            Ok((session as Arc<dyn SessionTransport>, label))
-        })
+        let initial_cwd = config.cwd.clone();
+        Self::spawn_with(
+            initial_size,
+            initial_cwd,
+            on_event,
+            move |on_output, on_exit| {
+                let session = LocalPtySession::spawn(config, on_output, on_exit)?;
+                let label = session.label();
+                Ok((session as Arc<dyn SessionTransport>, label))
+            },
+        )
     }
 
     /// Spawn a new native Rust SSH terminal session (with 1Password / SSH agent support).
@@ -482,7 +489,7 @@ impl Terminal {
         F: Fn(TerminalEvent) + Send + Sync + 'static,
     {
         let initial_size = config.size;
-        Self::spawn_with(initial_size, on_event, move |on_output, on_exit| {
+        Self::spawn_with(initial_size, None, on_event, move |on_output, on_exit| {
             let session = SshSession::spawn(config, on_output, on_exit)?;
             let label = session.label();
             Ok((session as Arc<dyn SessionTransport>, label))
@@ -491,6 +498,7 @@ impl Terminal {
 
     fn spawn_with<F, S>(
         raw_size: SessionSize,
+        initial_working_dir: Option<PathBuf>,
         on_event: F,
         spawn_transport: S,
     ) -> Result<Self, SessionError>
@@ -719,6 +727,7 @@ impl Terminal {
             scrollback_lines: Mutex::new(10_000),
             cursor_shape: Mutex::new(CursorShape::Block),
             current_working_dir,
+            initial_working_dir,
             prompt_marks,
             command_running,
             color_scheme_reporting,
@@ -1001,13 +1010,81 @@ impl Terminal {
         out
     }
 
-    /// Latest local working directory reported by the shell via `OSC 7`, if it exists locally.
+    /// Latest local working directory reported by the shell via `OSC 7` / `OSC 9;9`,
+    /// OS process inspection (macOS/Linux), Windows PowerShell/cmd prompt fallback,
+    /// or the initial directory the session was spawned in.
     pub fn current_working_dir(&self) -> Option<PathBuf> {
-        self.current_working_dir
+        if let Some(osc_cwd) = self
+            .current_working_dir
             .lock()
             .clone()
             .filter(|p| p.is_dir())
+        {
+            return Some(osc_cwd);
+        }
+        if let Some(os_cwd) = self.transport.working_dir().filter(|p| p.is_dir()) {
+            return Some(os_cwd);
+        }
+        if let Some(prompt_cwd) = self.detect_prompt_cwd().filter(|p| p.is_dir()) {
+            return Some(prompt_cwd);
+        }
+        self.initial_working_dir
+            .clone()
+            .filter(|p| p.is_dir())
     }
+
+    /// Best-effort fallback for shells (notably stock Windows PowerShell 5.1 / cmd.exe) that
+    /// neither emit `OSC 7`/`OSC 9;9` nor update the Win32 OS process current directory on `cd`.
+    fn detect_prompt_cwd(&self) -> Option<PathBuf> {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let cols = grid.columns();
+        let cursor_line = grid.cursor.point.line.0;
+        let min_line = -(grid.history_size() as i32);
+        let start_line = cursor_line.max(min_line);
+        let end_line = (start_line - 6).max(min_line);
+
+        let mut line_buf = String::with_capacity(cols);
+        for line_idx in (end_line..=start_line).rev() {
+            line_buf.clear();
+            let row = &grid[Line(line_idx)];
+            for col in 0..cols {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                line_buf.push(cell.c);
+            }
+            if let Some(path) = parse_windows_prompt_cwd(line_buf.trim_end()) {
+                return Some(path);
+            }
+        }
+        None
+    }
+}
+
+/// Extract a Windows drive path from a PowerShell (`PS C:\Users\...>`) or cmd.exe (`C:\Users\...>`) prompt line.
+fn parse_windows_prompt_cwd(line: &str) -> Option<PathBuf> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix("PS ").unwrap_or(trimmed);
+    let (candidate, _) = rest.split_once('>')?;
+    let candidate = candidate.trim_end();
+    let bytes = candidate.as_bytes();
+    if bytes.len() < 3
+        || bytes.len() > 2048
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || (bytes[2] != b'\\' && bytes[2] != b'/')
+    {
+        return None;
+    }
+    if candidate.chars().any(|c| c.is_control() || matches!(c, '<' | '"' | '|' | '?' | '*')) {
+        return None;
+    }
+    Some(PathBuf::from(candidate))
+}
+
+impl Terminal {
 
     /// Returns `true` if shell integration (`OSC 133;C`) reports a foreground command is running.
     pub fn is_command_running(&self) -> bool {
@@ -2272,5 +2349,23 @@ mod tests {
             visible_text: None,
         };
         assert!(suspicious_url_reason(&punycode).is_some());
+    }
+
+    #[test]
+    fn parses_windows_powershell_and_cmd_prompt_cwds() {
+        assert_eq!(
+            parse_windows_prompt_cwd(r"PS C:\Users\Alexander Vikman\gpu_worker> git status"),
+            Some(PathBuf::from(r"C:\Users\Alexander Vikman\gpu_worker"))
+        );
+        assert_eq!(
+            parse_windows_prompt_cwd(r"PS D:\>"),
+            Some(PathBuf::from(r"D:\"))
+        );
+        assert_eq!(
+            parse_windows_prompt_cwd(r"C:\Projects\fjord>dir"),
+            Some(PathBuf::from(r"C:\Projects\fjord"))
+        );
+        assert!(parse_windows_prompt_cwd("user@host:~$ ls").is_none());
+        assert!(parse_windows_prompt_cwd("echo hello > out.txt").is_none());
     }
 }

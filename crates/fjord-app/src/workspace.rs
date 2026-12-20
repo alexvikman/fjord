@@ -719,8 +719,13 @@ impl Workspace {
         let cursor_style = self.config.cursor_style.clone();
         let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
         let working_dir = explicit_cwd.or_else(|| {
-            self.active_pane_view()
-                .and_then(|v| v.read(cx).current_working_dir())
+            self.config
+                .open_new_tab_in_cwd
+                .then(|| {
+                    self.active_pane_view()
+                        .and_then(|v| v.read(cx).current_working_dir())
+                })
+                .flatten()
         });
 
         match TerminalView::spawn_local_entity(
@@ -845,8 +850,13 @@ impl Workspace {
         let cursor_style = self.config.cursor_style.clone();
         let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
         let working_dir = explicit_cwd.or_else(|| {
-            self.active_pane_view()
-                .and_then(|v| v.read(cx).current_working_dir())
+            self.config
+                .open_new_tab_in_cwd
+                .then(|| {
+                    self.active_pane_view()
+                        .and_then(|v| v.read(cx).current_working_dir())
+                })
+                .flatten()
         });
 
         match TerminalView::spawn_local_entity(
