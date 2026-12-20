@@ -18,7 +18,88 @@ use sha2::{Digest, Sha256};
 pub const REPOSITORY: &str = "alexvikman/fjord";
 const MAX_FEED_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SUMS_BYTES: usize = 1024 * 1024;
+const MAX_SIG_BYTES: usize = 64 * 1024;
 const MAX_PACKAGE_BYTES: usize = 256 * 1024 * 1024;
+
+/// OpenSSH `SSHSIG` namespace used to sign stable `vX.Y.Z` release `SHA256SUMS.txt` files.
+pub const RELEASE_SIG_NAMESPACE: &str = "fjord-release";
+/// OpenSSH `SSHSIG` namespace used to sign rolling `nightly` `SHA256SUMS.txt` files.
+pub const NIGHTLY_SIG_NAMESPACE: &str = "fjord-nightly";
+
+/// Trusted Ed25519 public keys (`ssh-ed25519 AAAA...`) authorized to sign stable `vX.Y.Z`
+/// releases.
+pub const RELEASE_KEYS: &[&str] = &[
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIPCGgmUm6XdYL0PzdL4iEevvUwQLh/8dR+cGhxmiroB",
+];
+
+/// Trusted Ed25519 public keys (`ssh-ed25519 AAAA...`) authorized to sign rolling `nightly`
+/// pre-releases. Kept separate from [`RELEASE_KEYS`] so CI nightly credentials can never forge a
+/// stable release.
+pub const NIGHTLY_KEYS: &[&str] = &[
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM+IOgkOit06uI2tApfdhaOkB586JSfnxjAhu4FIQpBh",
+];
+
+/// Returns the `(namespace, trusted_keys)` pair required to verify `release`.
+pub fn signing_policy_for(release: &ReleaseInfo) -> (&'static str, &'static [&'static str]) {
+    if release.is_nightly() {
+        (NIGHTLY_SIG_NAMESPACE, NIGHTLY_KEYS)
+    } else {
+        (RELEASE_SIG_NAMESPACE, RELEASE_KEYS)
+    }
+}
+
+/// Returns `true` only when the running binary is an installed package AND cryptographic signing
+/// keys are compiled in for `release` (or for `channel` when no release is checked yet).
+pub fn can_self_install_for_channel(channel: UpdateChannel) -> bool {
+    let keys = match channel {
+        UpdateChannel::Stable => RELEASE_KEYS,
+        UpdateChannel::Nightly => NIGHTLY_KEYS,
+    };
+    InstallTarget::detect().is_some() && !keys.is_empty()
+}
+
+/// Returns `true` only when the running binary is installed AND `release` can be cryptographically
+/// verified against compiled-in Ed25519 keys.
+pub fn can_self_install_release(release: &ReleaseInfo) -> bool {
+    let (_, keys) = signing_policy_for(release);
+    InstallTarget::detect().is_some() && !keys.is_empty()
+}
+
+/// Verify an OpenSSH `SSHSIG` signature (`SHA256SUMS.sig`) over `sums_bytes` under `namespace`
+/// against one of the trusted `allowed_keys` (Ed25519 only). Fails closed when `allowed_keys` is
+/// empty.
+pub fn verify_checksums_signature(
+    sums_bytes: &[u8],
+    sig_bytes: &[u8],
+    namespace: &str,
+    allowed_keys: &[&str],
+) -> Result<()> {
+    if allowed_keys.is_empty() {
+        bail!(
+            "in-app updates are disabled: no trusted signing keys configured for namespace '{namespace}'"
+        );
+    }
+    let sig = ssh_key::SshSig::from_pem(sig_bytes)
+        .context("failed to parse SHA256SUMS.sig as OpenSSH SSHSIG")?;
+    if sig.namespace() != namespace {
+        bail!(
+            "SHA256SUMS.sig namespace mismatch (expected '{namespace}', got '{}')",
+            sig.namespace()
+        );
+    }
+    for key_str in allowed_keys {
+        let Ok(pk) = key_str.parse::<ssh_key::PublicKey>() else {
+            continue;
+        };
+        if !matches!(pk.algorithm(), ssh_key::Algorithm::Ed25519) {
+            continue;
+        }
+        if pk.verify(namespace, sums_bytes, &sig).is_ok() {
+            return Ok(());
+        }
+    }
+    bail!("SHA256SUMS.sig failed Ed25519 signature verification against trusted keys")
+}
 
 /// Allowed HTTPS hosts for GitHub API and release asset downloads.
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
@@ -529,12 +610,19 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-/// Download, SHA-256-verify, and stage/install `release` for `target`.
+/// Download, verify Ed25519 `SHA256SUMS.sig` + SHA-256 checksum, and stage/install `release`.
 pub fn download_and_install(
     release: &ReleaseInfo,
     target: &InstallTarget,
     mut on_progress: impl FnMut(f32),
 ) -> Result<()> {
+    let (namespace, allowed_keys) = signing_policy_for(release);
+    if allowed_keys.is_empty() {
+        bail!(
+            "in-app installation requires compiled-in signing keys; please download the installer from GitHub Releases"
+        );
+    }
+
     let asset_name = target.asset_name(release);
     let pkg_asset = release
         .find_asset(&asset_name)
@@ -542,11 +630,18 @@ pub fn download_and_install(
     let sums_asset = release
         .find_asset("SHA256SUMS.txt")
         .with_context(|| format!("release {} is missing SHA256SUMS.txt", release.tag_name))?;
+    let sig_asset = release
+        .find_asset("SHA256SUMS.sig")
+        .with_context(|| format!("release {} is missing SHA256SUMS.sig", release.tag_name))?;
 
     let agent = http_agent();
     on_progress(0.02);
     let sums_bytes =
         http_get_bounded(&agent, &sums_asset.browser_download_url, MAX_SUMS_BYTES, |_, _| {})?;
+    let sig_bytes =
+        http_get_bounded(&agent, &sig_asset.browser_download_url, MAX_SIG_BYTES, |_, _| {})?;
+    verify_checksums_signature(&sums_bytes, &sig_bytes, namespace, allowed_keys)?;
+
     let sums_text =
         std::str::from_utf8(&sums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
     let expected_hash = parse_sha256_for_asset(sums_text, &asset_name)?;
@@ -877,5 +972,85 @@ mod tests {
             "b".repeat(64)
         );
         assert!(parse_sha256_for_asset(&sums, "missing.zip").is_err());
+    }
+
+    #[test]
+    fn verifies_ed25519_sshsig_and_fails_closed() {
+        let kp_a = ssh_key::private::Ed25519Keypair::from_seed(&[0x11u8; 32]);
+        let kp_b = ssh_key::private::Ed25519Keypair::from_seed(&[0x22u8; 32]);
+        let priv_a = ssh_key::PrivateKey::from(kp_a);
+        let pub_a = priv_a.public_key().to_openssh().expect("pub_a openssh");
+        let pub_b = ssh_key::PrivateKey::from(kp_b)
+            .public_key()
+            .to_openssh()
+            .expect("pub_b openssh");
+
+        let sums = b"deadbeef  Fjord-0.1.0-macos-arm64.app.zip\n";
+        let sig = priv_a
+            .sign(RELEASE_SIG_NAMESPACE, ssh_key::HashAlg::Sha512, sums)
+            .expect("sign sums");
+        let sig_pem = sig.to_pem(ssh_key::LineEnding::LF).expect("pem");
+
+        // Valid signature in expected namespace succeeds.
+        assert!(
+            verify_checksums_signature(
+                sums,
+                sig_pem.as_bytes(),
+                RELEASE_SIG_NAMESPACE,
+                &[pub_a.as_str()]
+            )
+            .is_ok()
+        );
+
+        // Tampered checksums fail.
+        let tampered = b"00000000  Fjord-0.1.0-macos-arm64.app.zip\n";
+        assert!(
+            verify_checksums_signature(
+                tampered,
+                sig_pem.as_bytes(),
+                RELEASE_SIG_NAMESPACE,
+                &[pub_a.as_str()]
+            )
+            .is_err()
+        );
+
+        // Wrong namespace (nightly vs release) fails.
+        assert!(
+            verify_checksums_signature(
+                sums,
+                sig_pem.as_bytes(),
+                NIGHTLY_SIG_NAMESPACE,
+                &[pub_a.as_str()]
+            )
+            .is_err()
+        );
+
+        // Wrong trusted key fails.
+        assert!(
+            verify_checksums_signature(
+                sums,
+                sig_pem.as_bytes(),
+                RELEASE_SIG_NAMESPACE,
+                &[pub_b.as_str()]
+            )
+            .is_err()
+        );
+
+        // Empty trusted key list fails closed.
+        assert!(
+            verify_checksums_signature(sums, sig_pem.as_bytes(), RELEASE_SIG_NAMESPACE, &[])
+                .is_err()
+        );
+
+        // Built-in release and nightly public keys parse as distinct Ed25519 keys.
+        assert!(!RELEASE_KEYS.is_empty());
+        assert!(!NIGHTLY_KEYS.is_empty());
+        for key_str in RELEASE_KEYS.iter().chain(NIGHTLY_KEYS.iter()) {
+            let pk = key_str
+                .parse::<ssh_key::PublicKey>()
+                .expect("valid compiled-in openssh public key");
+            assert!(matches!(pk.algorithm(), ssh_key::Algorithm::Ed25519));
+        }
+        assert_ne!(RELEASE_KEYS, NIGHTLY_KEYS);
     }
 }

@@ -16,7 +16,8 @@ use crate::theme::{
     ColorScheme, Theme, UI_THEMES, load_all_color_schemes, resolve_startup_mono_font_family,
 };
 use crate::updater::{
-    InstallTarget, UpdateChannel, UpdateState, current_version_label, open_release_url,
+    UpdateChannel, UpdateState, can_self_install_for_channel, can_self_install_release,
+    current_version_label, open_release_url,
 };
 
 /// Events emitted by `SettingsModal` up to `Workspace`.
@@ -83,7 +84,6 @@ pub struct SettingsModal {
     recording_keybinding: Option<&'static str>,
     status_note: Option<String>,
     update_state: UpdateState,
-    can_self_install: bool,
     _browse_task: Option<Task<()>>,
 }
 
@@ -117,7 +117,6 @@ impl SettingsModal {
         let sync_path_buf = config.vault_dir.to_string_lossy().into_owned();
         let default_user_buf = config.default_ssh_user.clone().unwrap_or_default();
         let agent_status = detect_agent_status();
-        let can_self_install = InstallTarget::detect().is_some();
 
         Self {
             theme,
@@ -141,7 +140,6 @@ impl SettingsModal {
             recording_keybinding: None,
             status_note: None,
             update_state,
-            can_self_install,
             _browse_task: None,
         }
     }
@@ -2584,10 +2582,10 @@ impl SettingsModal {
         let theme = self.theme.clone();
         let selected_channel = UpdateChannel::from_name(&self.draft.update_channel);
         let version_label = current_version_label();
-        let install_mode = if self.can_self_install {
-            "Installed app (in-app updates verified with SHA-256)"
+        let install_mode = if can_self_install_for_channel(selected_channel) {
+            "In-app updates enabled (Ed25519 signature + SHA-256 verified)"
         } else {
-            "Development / unpacked binary (opens installer release page)"
+            "Manual installer mode (opens signed release page)"
         };
 
         let channel_card = |id: &'static str,
@@ -2751,7 +2749,7 @@ impl SettingsModal {
             UpdateState::Available(release) => {
                 let rel_ver = release.display_version();
                 let rel_url = release.html_url.clone();
-                let can_install = self.can_self_install;
+                let can_install = can_self_install_release(release);
                 div()
                     .flex()
                     .flex_col()
@@ -2777,7 +2775,7 @@ impl SettingsModal {
                                             .text_size(px(11.0))
                                             .text_color(theme.text_muted)
                                             .child(format!(
-                                                "Tag {} · verified via SHA256SUMS.txt",
+                                                "Tag {} · Ed25519 + SHA-256 verified",
                                                 release.tag_name
                                             )),
                                     ),

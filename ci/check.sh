@@ -24,6 +24,8 @@ run_test() {
 run_deps() {
     echo "==> cargo deny"
     cargo deny --locked check
+    echo "==> cargo vet"
+    cargo vet --locked
 }
 
 run_scripts() {

@@ -72,10 +72,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install cargo-deny
-        run: sudo sh ci/install-cargo-tools.sh cargo-deny
+      - name: Install cargo-deny and cargo-vet
+        run: sudo sh ci/install-cargo-tools.sh cargo-deny cargo-vet
       - name: Audit advisories, licenses, bans, and sources
         run: cargo deny --locked check
+      - name: Verify crate supply-chain audits (cargo-vet)
+        run: cargo vet --locked
 
   scripts:
     runs-on: ubuntu-24.04
@@ -204,6 +206,9 @@ jobs:
       group: nightly-publish
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
@@ -218,6 +223,26 @@ jobs:
             Fjord-nightly-windows-x86_64.zip \
             > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Sign SHA256SUMS.txt with Ed25519 nightly key
+        if: ${{ secrets.FJORD_NIGHTLY_SIGNING_KEY != '' }}
+        env:
+          SIGNING_KEY: ${{ secrets.FJORD_NIGHTLY_SIGNING_KEY }}
+        run: |
+          umask 077
+          key="$RUNNER_TEMP/nightly-key"
+          trap 'rm -f "$key" "$RUNNER_TEMP/allowed_signers"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          rm -f artifacts/SHA256SUMS.sig
+          ssh-keygen -Y sign -f "$key" -n fjord-nightly artifacts/SHA256SUMS.txt
+          mv artifacts/SHA256SUMS.txt.sig artifacts/SHA256SUMS.sig
+          awk '/^pub const NIGHTLY_KEYS/,/^\];/' crates/fjord-app/src/updater.rs \
+            | grep -o '"ssh-ed25519 [^"]*"' | tr -d '"' \
+            | awk '{ print "fjord-nightly namespaces=\"fjord-nightly\" " $1 " " $2 }' \
+            > "$RUNNER_TEMP/allowed_signers"
+          if [ -s "$RUNNER_TEMP/allowed_signers" ]; then
+            ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I fjord-nightly \
+              -n fjord-nightly -s artifacts/SHA256SUMS.sig < artifacts/SHA256SUMS.txt
+          fi
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -250,6 +275,16 @@ jobs:
           gh attestation verify Fjord-nightly-macos-arm64.dmg -R ${GITHUB_REPOSITORY}
           \`\`\`
           NOTES
+          assets=(
+            artifacts/Fjord-nightly-macos-arm64.dmg
+            artifacts/Fjord-nightly-macos-arm64.app.zip
+            artifacts/Fjord-nightly-windows-x86_64.msi
+            artifacts/Fjord-nightly-windows-x86_64.zip
+            artifacts/SHA256SUMS.txt
+          )
+          if [ -f artifacts/SHA256SUMS.sig ]; then
+            assets+=(artifacts/SHA256SUMS.sig)
+          fi
           if gh release view nightly --repo "$GH_REPO" >/dev/null 2>&1; then
             if gh api "repos/${GH_REPO}/git/refs/tags/nightly" >/dev/null 2>&1; then
               gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/nightly" -f sha="$SHA" -F force=true >/dev/null
@@ -259,11 +294,7 @@ jobs:
             gh release upload nightly \
               --repo "$GH_REPO" \
               --clobber \
-              artifacts/Fjord-nightly-macos-arm64.dmg \
-              artifacts/Fjord-nightly-macos-arm64.app.zip \
-              artifacts/Fjord-nightly-windows-x86_64.msi \
-              artifacts/Fjord-nightly-windows-x86_64.zip \
-              artifacts/SHA256SUMS.txt
+              "${assets[@]}"
             gh release edit nightly \
               --repo "$GH_REPO" \
               --tag nightly \
@@ -275,11 +306,7 @@ jobs:
           else
             gh release create nightly \
               --repo "$GH_REPO" \
-              artifacts/Fjord-nightly-macos-arm64.dmg \
-              artifacts/Fjord-nightly-macos-arm64.app.zip \
-              artifacts/Fjord-nightly-windows-x86_64.msi \
-              artifacts/Fjord-nightly-windows-x86_64.zip \
-              artifacts/SHA256SUMS.txt \
+              "${assets[@]}" \
               --target "$SHA" \
               --prerelease \
               --title "Nightly ${build_date} (${short})" \

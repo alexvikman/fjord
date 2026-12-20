@@ -83,6 +83,9 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
@@ -92,6 +95,37 @@ jobs:
         run: |
           sha256sum Fjord-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Sign SHA256SUMS.txt with Ed25519 release key
+        if: ${{ secrets.FJORD_RELEASE_SIGNING_KEY != '' }}
+        env:
+          SIGNING_KEY: ${{ secrets.FJORD_RELEASE_SIGNING_KEY }}
+          SIGNING_PASSPHRASE: ${{ secrets.FJORD_RELEASE_SIGNING_PASSPHRASE }}
+        run: |
+          umask 077
+          key="$RUNNER_TEMP/release-key"
+          trap 'rm -f "$key" "$key.pub" "$RUNNER_TEMP/askpass" "$RUNNER_TEMP/allowed_signers"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          rm -f artifacts/SHA256SUMS.sig
+          if [ -n "$SIGNING_PASSPHRASE" ]; then
+            printf '#!/bin/sh\nprintf "%%s\\n" "$SIGNING_PASSPHRASE"\n' > "$RUNNER_TEMP/askpass"
+            chmod 700 "$RUNNER_TEMP/askpass"
+            eval "$(ssh-agent -s)" >/dev/null
+            SSH_ASKPASS="$RUNNER_TEMP/askpass" SSH_ASKPASS_REQUIRE=force ssh-add "$key" </dev/null
+            ssh-add -L > "$key.pub"
+            ssh-keygen -Y sign -f "$key.pub" -n fjord-release artifacts/SHA256SUMS.txt
+            ssh-agent -k >/dev/null
+          else
+            ssh-keygen -Y sign -f "$key" -n fjord-release artifacts/SHA256SUMS.txt
+          fi
+          mv artifacts/SHA256SUMS.txt.sig artifacts/SHA256SUMS.sig
+          awk '/^pub const RELEASE_KEYS/,/^\];/' crates/fjord-app/src/updater.rs \
+            | grep -o '"ssh-ed25519 [^"]*"' | tr -d '"' \
+            | awk '{ print "fjord-release namespaces=\"fjord-release\" " $1 " " $2 }' \
+            > "$RUNNER_TEMP/allowed_signers"
+          if [ -s "$RUNNER_TEMP/allowed_signers" ]; then
+            ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I fjord-release \
+              -n fjord-release -s artifacts/SHA256SUMS.sig < artifacts/SHA256SUMS.txt
+          fi
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -103,12 +137,18 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          assets=(
+            "artifacts/Fjord-${VERSION}-macos-arm64.dmg"
+            "artifacts/Fjord-${VERSION}-macos-arm64.app.zip"
+            "artifacts/Fjord-${VERSION}-windows-x86_64.msi"
+            "artifacts/Fjord-${VERSION}-windows-x86_64.zip"
+            "artifacts/SHA256SUMS.txt"
+          )
+          if [ -f artifacts/SHA256SUMS.sig ]; then
+            assets+=("artifacts/SHA256SUMS.sig")
+          fi
           gh release create "${GITHUB_REF_NAME}" \
             --repo "$GH_REPO" \
-            "artifacts/Fjord-${VERSION}-macos-arm64.dmg" \
-            "artifacts/Fjord-${VERSION}-macos-arm64.app.zip" \
-            "artifacts/Fjord-${VERSION}-windows-x86_64.msi" \
-            "artifacts/Fjord-${VERSION}-windows-x86_64.zip" \
-            artifacts/SHA256SUMS.txt \
+            "${assets[@]}" \
             --title "Fjord ${GITHUB_REF_NAME}" \
             --generate-notes

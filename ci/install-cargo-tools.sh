@@ -2,14 +2,14 @@
 # Installs pinned, SHA-256-verified Linux binaries for CI security checks into
 # CARGO_TOOLS_DIR (default: /usr/local/bin).
 #
-# Usage: sh ci/install-cargo-tools.sh cargo-deny
+# Usage: sh ci/install-cargo-tools.sh cargo-deny cargo-vet
 set -eu
 
 dest="${CARGO_TOOLS_DIR:-/usr/local/bin}"
 arch=$(uname -m)
 
 if [ "$#" -eq 0 ]; then
-    echo "usage: install-cargo-tools.sh <cargo-deny>..." >&2
+    echo "usage: install-cargo-tools.sh <cargo-deny|cargo-vet>..." >&2
     exit 2
 fi
 
@@ -48,6 +48,21 @@ for tool in "$@"; do
             install_tar cargo-deny \
                 "https://github.com/EmbarkStudios/cargo-deny/releases/download/${version}/${dir}.tar.gz" \
                 "$sum" "${dir}/cargo-deny" z
+            ;;
+        cargo-vet)
+            version=v0.10.5
+            case "$arch" in
+                x86_64 | amd64)
+                    target=x86_64-unknown-linux-gnu
+                    sum=b4f365ae6acf5f4600e3d4f39102e1ea01228e8b91690ca928324a0aadc267ae ;;
+                *)
+                    echo "install-cargo-tools: unsupported architecture $arch for cargo-vet" >&2
+                    exit 1 ;;
+            esac
+            dir="cargo-vet-${target}"
+            install_tar cargo-vet \
+                "https://github.com/mozilla/cargo-vet/releases/download/${version}/${dir}.tar.xz" \
+                "$sum" "${dir}/cargo-vet" J
             ;;
         *)
             echo "install-cargo-tools: unknown tool $tool" >&2

@@ -21,10 +21,10 @@ $Profile = if ($DebugBuild) { "debug" } else { "release" }
 
 Write-Host "==> Building fjord-app ($Profile)..."
 if ($DebugBuild) {
-    cargo build -p fjord-app --manifest-path "$RootDir\Cargo.toml"
+    cargo build --locked -p fjord-app --manifest-path "$RootDir\Cargo.toml"
     $BinPath = Join-Path $RootDir "target\debug\fjord-app.exe"
 } else {
-    cargo build --release -p fjord-app --manifest-path "$RootDir\Cargo.toml"
+    cargo build --locked --release -p fjord-app --manifest-path "$RootDir\Cargo.toml"
     $BinPath = Join-Path $RootDir "target\release\fjord-app.exe"
 }
 if ($LASTEXITCODE -ne 0) {

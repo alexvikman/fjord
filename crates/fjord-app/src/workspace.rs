@@ -49,8 +49,8 @@ use crate::theme::{
 };
 use crate::tools_modal::{ToolsModal, ToolsModalEvent};
 use crate::updater::{
-    InstallTarget, UpdateChannel, UpdateState, check_for_update, download_and_install,
-    open_release_url,
+    InstallTarget, UpdateChannel, UpdateState, can_self_install_release, check_for_update,
+    download_and_install, open_release_url,
 };
 
 const DEFAULT_FONT_SIZE: f32 = 13.0;
@@ -1313,6 +1313,10 @@ impl Workspace {
             UpdateState::Available(r) => (**r).clone(),
             _ => return,
         };
+        if !can_self_install_release(&release) {
+            open_release_url(&release.html_url);
+            return;
+        }
         let Some(target) = InstallTarget::detect() else {
             open_release_url(&release.html_url);
             return;
