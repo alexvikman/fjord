@@ -1,26 +1,29 @@
 //! GPU-accelerated GPUI view and custom `Element` for rendering a `fjord_term::Terminal`.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fjord_ssh::pty::LocalPtyConfig;
 use fjord_ssh::ssh::{SshConfig, sanitize_terminal_text};
 use fjord_ssh::{SessionExit, SessionSize};
+use fjord_term::input::{OptionAsAlt, encode_key_with_options};
 use fjord_term::{
     CellSide, KeyModifiers, MouseButton as TermMouseButton, MouseEventKind, ProgressState,
     RenderCell, RenderSnapshot, SearchMatch, TermCursorShape, TermSelectionType, Terminal,
-    TerminalEvent, TerminalNotification, UnderlineKind, UnderlineSpan, UrlMatch, encode_key,
+    TerminalEvent, TerminalNotification, UnderlineKind, UnderlineSpan, UrlMatch,
     suspicious_url_reason,
 };
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges, Element,
-    ElementId, Entity, EventEmitter, FocusHandle, Focusable, Font, FontFeatures, FontStyle,
-    FontWeight, GlobalElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, PromptButton, PromptLevel,
-    RenderImage, ScrollDelta, ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style,
-    Task, TextAlign, TextRun, Window, div, fill, point, prelude::*, px, quad, relative, rgb, rgba,
-    size, transparent_black,
+    ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, ExternalPaths,
+    FocusHandle, Focusable, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId,
+    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathBuilder, Pixels, Point, PromptButton, PromptLevel, RenderImage, ScrollDelta, ScrollEvent,
+    ShapedLine, SharedString, StrikethroughStyle, Style, Task, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, div, fill, point, prelude::*, px, quad, relative, rgb, rgba, size,
+    transparent_black,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -151,11 +154,17 @@ pub struct TerminalView {
     view_origin: Point<Pixels>,
     context_menu: Option<Point<Pixels>>,
     is_selecting: bool,
+    drag_select_pos: Option<Point<Pixels>>,
+    _drag_scroll_task: Option<Task<()>>,
     mouse_reported_button: Option<TermMouseButton>,
     last_mouse_cell: Option<(usize, usize)>,
     hovered_url: Option<UrlMatch>,
     scroll_pixel_remainder: f32,
+    scroll_pixel_remainder_x: f32,
     display_offset: usize,
+    option_as_alt: OptionAsAlt,
+    ime_marked_text: Option<String>,
+    last_cursor_bounds: Bounds<Pixels>,
     search_open: bool,
     search_focus_handle: FocusHandle,
     search_query: String,
@@ -184,6 +193,111 @@ impl EventEmitter<TerminalViewEvent> for TerminalView {}
 impl Focusable for TerminalView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let marked = self.ime_marked_text.as_deref()?;
+        let utf16_units: Vec<u16> = marked.encode_utf16().collect();
+        let start = range_utf16.start.min(utf16_units.len());
+        let end = range_utf16.end.min(utf16_units.len()).max(start);
+        *adjusted_range = Some(start..end);
+        String::from_utf16(&utf16_units[start..end]).ok()
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self
+            .ime_marked_text
+            .as_deref()
+            .map_or(0, |s| s.encode_utf16().count());
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.ime_marked_text
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| 0..s.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked_text.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_marked_text = None;
+        if self.exited.is_some() || new_text.is_empty() {
+            cx.notify();
+            return;
+        }
+        let bytes = new_text.as_bytes().to_vec();
+        self.terminal.write_bytes(&bytes);
+        if self.broadcast_enabled {
+            cx.emit(TerminalViewEvent::BroadcastBytes(bytes));
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.exited.is_some() {
+            self.ime_marked_text = None;
+            return;
+        }
+        self.ime_marked_text = (!new_text.is_empty()).then(|| new_text.to_string());
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(self.last_cursor_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(0)
     }
 }
 
@@ -515,11 +629,20 @@ impl TerminalView {
             view_origin: point(px(0.0), px(0.0)),
             context_menu: None,
             is_selecting: false,
+            drag_select_pos: None,
+            _drag_scroll_task: None,
             mouse_reported_button: None,
             last_mouse_cell: None,
             hovered_url: None,
             scroll_pixel_remainder: 0.0,
+            scroll_pixel_remainder_x: 0.0,
             display_offset: 0,
+            option_as_alt: OptionAsAlt::Smart,
+            ime_marked_text: None,
+            last_cursor_bounds: Bounds::new(
+                point(px(pad_x), px(pad_y)),
+                size(px(approx_cell_w), px(approx_line_h)),
+            ),
             search_open: false,
             is_focused: false,
             search_focus_handle,
@@ -682,6 +805,26 @@ impl TerminalView {
 
     pub fn set_confirm_multiline_paste(&mut self, enabled: bool) {
         self.confirm_multiline_paste = enabled;
+    }
+
+    pub fn set_option_as_alt(&mut self, mode: OptionAsAlt) {
+        self.option_as_alt = mode;
+    }
+
+    /// Immediately propagate OS window activation changes into `DEC 1004` focus reporting
+    /// (`\x1b[I` / `\x1b[O`) without waiting for the next paint frame.
+    pub fn sync_window_focus(
+        &mut self,
+        window_active: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focused = window_active && self.focus_handle.is_focused(window);
+        self.is_focused = focused;
+        self.terminal.set_focused(focused);
+        if !focused && self.ime_marked_text.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub fn write_broadcast_bytes(&self, bytes: &[u8]) {
@@ -1192,6 +1335,12 @@ impl TerminalView {
             return;
         }
 
+        // While an IME / dead-key composition is active, let the OS input handler process the
+        // keystroke (unless it's a platform shortcut like Cmd+Q/Cmd+W).
+        if self.ime_marked_text.is_some() && !event.keystroke.modifiers.platform {
+            return;
+        }
+
         let modifiers = KeyModifiers {
             shift: event.keystroke.modifiers.shift,
             control: event.keystroke.modifiers.control,
@@ -1200,11 +1349,12 @@ impl TerminalView {
         };
 
         let mode = self.terminal.mode();
-        if let Some(bytes) = encode_key(
+        if let Some(bytes) = encode_key_with_options(
             &event.keystroke.key,
             event.keystroke.key_char.as_deref(),
             modifiers,
             mode,
+            self.option_as_alt,
         ) {
             self.terminal.write_bytes(&bytes);
             if self.broadcast_enabled {
@@ -1370,10 +1520,14 @@ impl TerminalView {
         if self.is_selecting {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.is_selecting = false;
+                self.drag_select_pos = None;
+                self._drag_scroll_task = None;
                 return;
             }
+            self.drag_select_pos = Some(event.position);
             let (col, row, side) = self.pixel_to_cell(event.position);
             self.terminal.update_selection(col, row, side);
+            self.update_drag_autoscroll(cx);
             cx.notify();
             return;
         }
@@ -1422,6 +1576,8 @@ impl TerminalView {
         _cx: &mut Context<Self>,
     ) {
         self.is_selecting = false;
+        self.drag_select_pos = None;
+        self._drag_scroll_task = None;
         if let Some(btn) = self.mouse_reported_button.take() {
             let (col, row, _) = self.pixel_to_cell(event.position);
             let mods = Self::gpui_modifiers_to_term(event.modifiers);
@@ -1431,43 +1587,147 @@ impl TerminalView {
         }
     }
 
+    fn update_drag_autoscroll(&mut self, cx: &mut Context<Self>) {
+        let Some(pos) = self.drag_select_pos else {
+            self._drag_scroll_task = None;
+            return;
+        };
+        let rows = self.terminal.size().rows as f32;
+        let top_y = f32::from(self.grid_origin.y);
+        let bottom_y = top_y + rows * f32::from(self.line_height).max(1.0);
+        let y = f32::from(pos.y);
+
+        if y >= top_y && y <= bottom_y {
+            self._drag_scroll_task = None;
+            return;
+        }
+        if self._drag_scroll_task.is_some() {
+            return;
+        }
+
+        let task = cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(45))
+                    .await;
+                let keep_going = cx
+                    .update(|cx| {
+                        let Some(entity) = weak.upgrade() else {
+                            return false;
+                        };
+                        entity.update(cx, |this, cx| {
+                            if !this.is_selecting {
+                                this._drag_scroll_task = None;
+                                return false;
+                            }
+                            let Some(pos) = this.drag_select_pos else {
+                                this._drag_scroll_task = None;
+                                return false;
+                            };
+                            let line_h = f32::from(this.line_height).max(1.0);
+                            let rows = this.terminal.size().rows as f32;
+                            let top_y = f32::from(this.grid_origin.y);
+                            let bottom_y = top_y + rows * line_h;
+                            let y = f32::from(pos.y);
+                            let delta = if y < top_y {
+                                ((top_y - y) / line_h).ceil().clamp(1.0, 4.0) as i32
+                            } else if y > bottom_y {
+                                -(((y - bottom_y) / line_h).ceil().clamp(1.0, 4.0) as i32)
+                            } else {
+                                this._drag_scroll_task = None;
+                                return false;
+                            };
+                            this.terminal.scroll_lines(delta);
+                            let (col, row, side) = this.pixel_to_cell(pos);
+                            this.terminal.update_selection(col, row, side);
+                            cx.notify();
+                            true
+                        })
+                    });
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        self._drag_scroll_task = Some(task);
+    }
+
     fn on_scroll(
         &mut self,
         event: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let lines = match event.delta {
-            ScrollDelta::Lines(delta) => delta.y.round() as i32,
+        let (lines_x, lines_y) = match event.delta {
+            ScrollDelta::Lines(delta) => (delta.x.round() as i32, delta.y.round() as i32),
             ScrollDelta::Pixels(delta) => {
                 let line_px = f32::from(self.line_height).max(1.0);
+                let col_px = (f32::from(self.cell_width) * 2.0).max(8.0);
                 self.scroll_pixel_remainder += f32::from(delta.y);
-                let step = (self.scroll_pixel_remainder / line_px).trunc() as i32;
-                self.scroll_pixel_remainder -= step as f32 * line_px;
-                step
+                let step_y = (self.scroll_pixel_remainder / line_px).trunc() as i32;
+                self.scroll_pixel_remainder -= step_y as f32 * line_px;
+
+                self.scroll_pixel_remainder_x += f32::from(delta.x);
+                let step_x = (self.scroll_pixel_remainder_x / col_px).trunc() as i32;
+                self.scroll_pixel_remainder_x -= step_x as f32 * col_px;
+                (step_x, step_y)
             }
         };
 
-        if lines != 0 {
+        if lines_y != 0 || lines_x != 0 {
             self.hovered_url = None;
             if self.terminal.mouse_reporting_active() && !event.modifiers.shift {
                 let (col, row, _) = self.pixel_to_cell(event.position);
                 let mods = Self::gpui_modifiers_to_term(event.modifiers);
-                let btn = if lines > 0 {
-                    TermMouseButton::WheelUp
-                } else {
-                    TermMouseButton::WheelDown
-                };
-                for _ in 0..lines.unsigned_abs().min(10) {
-                    self.terminal
-                        .send_mouse(btn, MouseEventKind::Press, col, row, mods);
+                if lines_y != 0 {
+                    let btn = if lines_y > 0 {
+                        TermMouseButton::WheelUp
+                    } else {
+                        TermMouseButton::WheelDown
+                    };
+                    for _ in 0..lines_y.unsigned_abs().min(10) {
+                        self.terminal
+                            .send_mouse(btn, MouseEventKind::Press, col, row, mods);
+                    }
+                }
+                if lines_x != 0 {
+                    let btn = if lines_x > 0 {
+                        TermMouseButton::WheelLeft
+                    } else {
+                        TermMouseButton::WheelRight
+                    };
+                    for _ in 0..lines_x.unsigned_abs().min(10) {
+                        self.terminal
+                            .send_mouse(btn, MouseEventKind::Press, col, row, mods);
+                    }
                 }
                 cx.stop_propagation();
                 return;
             }
-            self.terminal.scroll_lines(lines);
-            cx.notify();
+            if lines_y != 0 {
+                self.terminal.scroll_lines(lines_y);
+                cx.notify();
+            }
         }
+    }
+
+    fn on_drop_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.exited.is_some() {
+            return;
+        }
+        let is_windows_local = cfg!(windows) && self.kind == SessionKind::Local;
+        let Some(formatted) = format_dropped_paths(paths.paths(), is_windows_local) else {
+            return;
+        };
+        self.focus_handle.focus(window, cx);
+        self.terminal.set_focused(true);
+        cx.emit(TerminalViewEvent::Focused);
+        self.perform_paste(formatted, cx);
     }
 
     fn copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1514,8 +1774,8 @@ impl TerminalView {
     }
 
     fn clear_terminal(&mut self, _: &ClearTerminal, _window: &mut Window, cx: &mut Context<Self>) {
-        // Send Form Feed (Ctrl+L) to redraw the shell prompt cleanly.
-        self.terminal.write_bytes(&[0x0c]);
+        // Clear both visible viewport and scrollback history, then redraw the active prompt.
+        self.terminal.clear_scrollback_and_screen();
         cx.notify();
     }
 
@@ -1598,6 +1858,7 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
+            .on_drop(cx.listener(Self::on_drop_paths))
             .child(TerminalElement { view: entity })
             .when_some(context_menu, |this, pos| {
                 let menu_theme = theme.clone();
@@ -2228,11 +2489,28 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (cursor_color, accent_color, hovered_url, search_highlights) = {
+        let (
+            cursor_color,
+            accent_color,
+            fg_color,
+            bg_color,
+            hovered_url,
+            search_highlights,
+            focus_handle,
+            ime_marked_text,
+            ime_font,
+            ime_font_size,
+        ) = {
             let view = self.view.read(cx);
             let cursor_color = rgb_to_hsla(view.theme.terminal_palette.cursor);
             let accent_color = view.theme.accent;
+            let fg_color = rgb_to_hsla(view.theme.terminal_palette.foreground);
+            let bg_color = rgb_to_hsla(view.theme.terminal_palette.background);
             let hovered_url = view.hovered_url.clone();
+            let focus_handle = view.focus_handle.clone();
+            let ime_marked_text = view.ime_marked_text.clone();
+            let ime_font = view.cached_fonts[0].clone();
+            let ime_font_size = px(view.font_config.size);
             let highlights = if view.search_open && !view.search_matches.is_empty() {
                 let offset = prepaint.snapshot.display_offset as i32;
                 let rows = prepaint.snapshot.rows as i32;
@@ -2253,8 +2531,26 @@ impl Element for TerminalElement {
             } else {
                 Vec::new()
             };
-            (cursor_color, accent_color, hovered_url, highlights)
+            (
+                cursor_color,
+                accent_color,
+                fg_color,
+                bg_color,
+                hovered_url,
+                highlights,
+                focus_handle,
+                ime_marked_text,
+                ime_font,
+                ime_font_size,
+            )
         };
+
+        // Register IME / dead-key input handler for the focused terminal.
+        window.handle_input(
+            &focus_handle,
+            ElementInputHandler::new(bounds, self.view.clone()),
+            cx,
+        );
         let origin = prepaint.origin;
         let cell_w = prepaint.cell_width;
         let line_h = prepaint.line_height;
@@ -2371,15 +2667,19 @@ impl Element for TerminalElement {
             ));
         }
 
-        // Paint non-block or unfocused cursor overlay.
+        // Paint non-block or unfocused cursor overlay, update IME anchor bounds, and paint IME preedit.
         if let Some(cursor) = cursor {
             let x = origin.x + cell_w * cursor.col as f32;
             let y = origin.y + line_h * cursor.row as f32;
+            let cursor_bounds = Bounds::new(point(x, y), size(cell_w, line_h));
+            self.view.update(cx, |view, _| {
+                view.last_cursor_bounds = cursor_bounds;
+            });
 
             match cursor.shape {
                 TermCursorShape::Block if !cursor.focused => {
                     window.paint_quad(quad(
-                        Bounds::new(point(x, y), size(cell_w, line_h)),
+                        cursor_bounds,
                         Corners::default(),
                         transparent_black(),
                         Edges::all(px(1.0)),
@@ -2389,7 +2689,7 @@ impl Element for TerminalElement {
                 }
                 TermCursorShape::HollowBlock => {
                     window.paint_quad(quad(
-                        Bounds::new(point(x, y), size(cell_w, line_h)),
+                        cursor_bounds,
                         Corners::default(),
                         transparent_black(),
                         Edges::all(px(1.0)),
@@ -2410,6 +2710,33 @@ impl Element for TerminalElement {
                     ));
                 }
                 TermCursorShape::Block | TermCursorShape::Hidden => {}
+            }
+
+            // Inline underlined IME / dead-key composition preview right over the active cursor.
+            if let Some(ref preedit) = ime_marked_text
+                && !preedit.is_empty()
+            {
+                let run = TextRun {
+                    len: preedit.len(),
+                    font: ime_font,
+                    color: fg_color,
+                    background_color: Some(bg_color),
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.5),
+                        color: Some(accent_color),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                };
+                let shaped = window
+                    .text_system()
+                    .shape_line(SharedString::from(preedit.clone()), ime_font_size, &[run], None);
+                let pill_w = shaped.width.max(cell_w);
+                window.paint_quad(fill(
+                    Bounds::new(point(x, y), size(pill_w, line_h)),
+                    bg_color,
+                ));
+                let _ = shaped.paint(point(x, y), line_h, TextAlign::Left, None, window, cx);
             }
         }
     }
@@ -2776,6 +3103,58 @@ fn app_badge_icon(app: &str, kind: SessionKind) -> &'static str {
     }
 }
 
+/// Safely shell-escape dropped filesystem paths for insertion at a terminal prompt.
+fn format_dropped_paths(paths: &[std::path::PathBuf], is_windows_local: bool) -> Option<String> {
+    let mut parts = Vec::with_capacity(paths.len());
+    for path in paths.iter().take(64) {
+        let raw = path.to_string_lossy();
+        let clean: String = raw
+            .chars()
+            .filter(|c| !c.is_control() && *c != '\0')
+            .take(2048)
+            .collect();
+        if clean.is_empty() {
+            continue;
+        }
+        if is_windows_local {
+            let needs_quote = clean.chars().any(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '\'' | '"'
+                            | '$'
+                            | '`'
+                            | '&'
+                            | '|'
+                            | ';'
+                            | '('
+                            | ')'
+                            | '{'
+                            | '}'
+                            | '#'
+                            | '@'
+                    )
+            });
+            if needs_quote {
+                parts.push(format!("'{}'", clean.replace('\'', "''")));
+            } else {
+                parts.push(clean);
+            }
+        } else {
+            let needs_quote = clean.chars().any(|c| {
+                !(c.is_ascii_alphanumeric()
+                    || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@'))
+            });
+            if needs_quote {
+                parts.push(format!("'{}'", clean.replace('\'', "'\\''")));
+            } else {
+                parts.push(clean);
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 #[cfg(test)]
 mod pane_header_tests {
     use super::*;
@@ -2813,5 +3192,32 @@ mod pane_header_tests {
         assert_eq!(app_badge_icon("cargo test", SessionKind::Local), "rs");
         assert_eq!(app_badge_icon("zsh", SessionKind::Local), ">_");
         assert_eq!(app_badge_icon("ssh", SessionKind::Ssh), "⇄");
+    }
+
+    #[test]
+    fn formats_dropped_paths_safely_for_posix_and_powershell() {
+        let paths = vec![
+            std::path::PathBuf::from("/Users/alice/simple.txt"),
+            std::path::PathBuf::from("/Users/alice/My Project/it's here.rs"),
+        ];
+        assert_eq!(
+            format_dropped_paths(&paths, false).as_deref(),
+            Some("/Users/alice/simple.txt '/Users/alice/My Project/it'\\''s here.rs'")
+        );
+
+        let win_paths = vec![std::path::PathBuf::from(
+            r"C:\Users\Alexander Vikman\it's a file.txt",
+        )];
+        assert_eq!(
+            format_dropped_paths(&win_paths, true).as_deref(),
+            Some(r"'C:\Users\Alexander Vikman\it''s a file.txt'")
+        );
+
+        // Paths containing control characters / newlines are sanitized so drops never execute commands.
+        let evil = vec![std::path::PathBuf::from("/tmp/foo\nrm -rf /")];
+        assert_eq!(
+            format_dropped_paths(&evil, false).as_deref(),
+            Some("'/tmp/foorm -rf /'")
+        );
     }
 }

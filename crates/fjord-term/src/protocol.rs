@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use fjord_ssh::SessionSize;
 use parking_lot::Mutex;
 
@@ -132,6 +133,14 @@ pub(crate) fn format_in_band_resize_report(size: SessionSize) -> Vec<u8> {
     .into_bytes()
 }
 
+/// In-progress multi-chunk `OSC 99` desktop notification assembly.
+#[derive(Debug, Default)]
+struct PendingOsc99 {
+    id: String,
+    title: String,
+    body: String,
+}
+
 /// Stateful byte-stream scanner that handles escape sequences split across arbitrary read chunks.
 pub(crate) struct ProtocolInterceptor {
     state: ScanState,
@@ -150,6 +159,7 @@ pub(crate) struct ProtocolInterceptor {
     size: Arc<Mutex<SessionSize>>,
     notif_tokens: u8,
     notif_last_refill: Instant,
+    pending_osc99: Option<PendingOsc99>,
 }
 
 impl ProtocolInterceptor {
@@ -176,6 +186,7 @@ impl ProtocolInterceptor {
             size,
             notif_tokens: 4,
             notif_last_refill: Instant::now(),
+            pending_osc99: None,
         }
     }
 
@@ -632,6 +643,12 @@ impl ProtocolInterceptor {
                     }
                 }
             }
+            // OSC 99: Structured desktop notification (`99;<meta>;<payload>`) supporting
+            // single-shot and chunked (`d=0` / `d=1`) title/body payloads and base64 (`e=1`).
+            "99" => {
+                let owned = body.to_string();
+                self.handle_osc99_notification(&owned, outcome);
+            }
             // OSC 777: Desktop notification (`777;notify;<title>;<body>`)
             "777" => {
                 if let Some(rest) = body.strip_prefix("notify;") {
@@ -654,6 +671,98 @@ impl ProtocolInterceptor {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn handle_osc99_notification(&mut self, body: &str, outcome: &mut ScanOutcome) {
+        let Some((meta, raw_payload)) = body.split_once(';') else {
+            return;
+        };
+
+        let mut id = String::new();
+        let mut done = true;
+        let mut is_body_part = false;
+        let mut base64_encoded = false;
+
+        for pair in meta.split(':').filter(|s| !s.is_empty()).take(16) {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            match k {
+                "i" => {
+                    id = v
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                        .take(48)
+                        .collect();
+                }
+                "d" => done = v != "0",
+                "p" => {
+                    if v == "body" {
+                        is_body_part = true;
+                    } else if v != "title" {
+                        // Ignore unsupported payload targets (e.g. `alive`, `icon`, `close`).
+                        return;
+                    }
+                }
+                "e" => base64_encoded = v == "1",
+                _ => {}
+            }
+        }
+
+        let decoded: String = if base64_encoded {
+            if raw_payload.len() > 2048 {
+                return;
+            }
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw_payload.trim())
+            else {
+                return;
+            };
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else {
+            raw_payload.to_string()
+        };
+
+        let chunk = sanitize_notification_text(&decoded, if is_body_part { 256 } else { 128 });
+
+        let mut pending = match self.pending_osc99.take() {
+            Some(prev) if prev.id == id && (!id.is_empty() || !done || is_body_part) => prev,
+            _ => PendingOsc99 {
+                id,
+                ..Default::default()
+            },
+        };
+
+        if is_body_part {
+            if !chunk.is_empty() && pending.body.chars().count() < 256 {
+                let remaining = 256usize.saturating_sub(pending.body.chars().count());
+                pending.body.extend(chunk.chars().take(remaining));
+            }
+        } else if !chunk.is_empty() && pending.title.chars().count() < 128 {
+            let remaining = 128usize.saturating_sub(pending.title.chars().count());
+            pending.title.extend(chunk.chars().take(remaining));
+        }
+
+        if !done {
+            self.pending_osc99 = Some(pending);
+            return;
+        }
+
+        let title_str = pending.title.trim().to_string();
+        let body_str = pending.body.trim().to_string();
+        if title_str.is_empty() && body_str.is_empty() {
+            return;
+        }
+
+        if outcome.notifications.len() < 4 && self.take_notification_token(Instant::now()) {
+            let (title, body) = if body_str.is_empty() {
+                (None, title_str)
+            } else {
+                ((!title_str.is_empty()).then_some(title_str), body_str)
+            };
+            outcome
+                .notifications
+                .push(TerminalNotification { title, body });
         }
     }
 }
@@ -1135,5 +1244,32 @@ mod tests {
         assert!(parse_osc9_cwd(r"\\?\UNC\attacker.example\share").is_none());
         assert!(parse_osc9_cwd(r"C:\Users\Alice\..\Admin").is_none());
         assert!(parse_osc9_cwd("relative/dir").is_none());
+    }
+
+    #[test]
+    fn parses_osc99_single_and_chunked_base64_notifications() {
+        let (mut interceptor, _, _) = make_interceptor(true);
+
+        // Simple single-shot OSC 99 notification.
+        let r1 = interceptor.scan(b"\x1b]99;;Deploy finished\x1b\\");
+        assert_eq!(
+            r1.notifications,
+            vec![TerminalNotification {
+                title: None,
+                body: "Deploy finished".to_string(),
+            }]
+        );
+
+        // Multi-chunk OSC 99 with title + base64-encoded body (`RG9uZSE=` = "Done!").
+        let r2 = interceptor.scan(b"\x1b]99;i=job1:d=0:p=title;CI Build\x1b\\");
+        assert!(r2.notifications.is_empty());
+        let r3 = interceptor.scan(b"\x1b]99;i=job1:d=1:p=body:e=1;RG9uZSE=\x1b\\");
+        assert_eq!(
+            r3.notifications,
+            vec![TerminalNotification {
+                title: Some("CI Build".to_string()),
+                body: "Done!".to_string(),
+            }]
+        );
     }
 }

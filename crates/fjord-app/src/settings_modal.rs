@@ -1900,30 +1900,61 @@ impl SettingsModal {
                             .child(if highlight_activity { "On" } else { "Off" }),
                     )
             })
-            // Confirm before closing active sessions
+            // Confirm before closing active sessions (Off / Smart / Always)
             .child({
-                let confirm_quit = self.draft.confirm_before_quit;
+                let quit_modes = [
+                    ("off", "Off", false, false),
+                    ("smart", "Active & SSH", true, false),
+                    ("always", "Always", true, true),
+                ];
+                let mut pills = Vec::new();
+                for (idx, (_id, label, enabled, always)) in quit_modes.into_iter().enumerate() {
+                    let selected = self.draft.confirm_before_quit == enabled
+                        && (!enabled || self.draft.confirm_quit_always == always);
+                    let t = theme.clone();
+                    pills.push(
+                        div()
+                            .id(("set-confirm-quit", idx))
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(if selected {
+                                t.button_hover_bg
+                            } else {
+                                t.chrome_bg
+                            })
+                            .border_1()
+                            .border_color(if selected { t.accent } else { t.tab_border })
+                            .text_size(px(11.0))
+                            .text_color(if selected {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.draft.confirm_before_quit = enabled;
+                                    this.draft.confirm_quit_always = always;
+                                    this.mark_dirty(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(label),
+                    );
+                }
                 div()
-                    .id("settings-confirm-quit-toggle")
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(10.0))
                     .px(px(10.0))
                     .py(px(8.0))
                     .rounded(px(6.0))
                     .bg(theme.chrome_bg)
                     .border_1()
                     .border_color(theme.chrome_border)
-                    .cursor_pointer()
-                    .hover(|h| h.border_color(theme.accent))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.draft.confirm_before_quit = !this.draft.confirm_before_quit;
-                            this.mark_dirty(cx);
-                            cx.stop_propagation();
-                        }),
-                    )
                     .child(
                         div()
                             .flex()
@@ -1939,27 +1970,84 @@ impl SettingsModal {
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(theme.text_muted)
-                                    .child("Prompt before quitting Fjord or closing a window with active sessions"),
+                                    .child("Smart mode skips prompts for idle local shells while protecting running commands and SSH"),
                             ),
                     )
+                    .child(div().flex().items_center().gap(px(5.0)).children(pills))
+            })
+            // Option / Alt key behavior (Smart / Always Meta / OS Characters)
+            .child({
+                let alt_modes = [
+                    ("smart", "Smart"),
+                    ("always", "Always Meta"),
+                    ("never", "OS Chars"),
+                ];
+                let mut pills = Vec::new();
+                for (idx, (id, label)) in alt_modes.into_iter().enumerate() {
+                    let selected = self.draft.option_as_alt == id;
+                    let id_str = id.to_string();
+                    let t = theme.clone();
+                    pills.push(
+                        div()
+                            .id(("set-option-as-alt", idx))
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(if selected {
+                                t.button_hover_bg
+                            } else {
+                                t.chrome_bg
+                            })
+                            .border_1()
+                            .border_color(if selected { t.accent } else { t.tab_border })
+                            .text_size(px(11.0))
+                            .text_color(if selected {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.draft.option_as_alt = id_str.clone();
+                                    this.mark_dirty(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(label),
+                    );
+                }
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
                     .child(
                         div()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .bg(if confirm_quit {
-                                theme.accent
-                            } else {
-                                theme.tab_hover_bg
-                            })
-                            .text_size(px(11.0))
-                            .text_color(if confirm_quit {
-                                theme.accent_fg
-                            } else {
-                                theme.text_secondary
-                            })
-                            .child(if confirm_quit { "On" } else { "Off" }),
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Option / Alt key behavior"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Smart keeps international symbols (@, {, }, |, ~) while sending Meta for other keys"),
+                            ),
                     )
+                    .child(div().flex().items_center().gap(px(5.0)).children(pills))
             })
             // Confirm before pasting multiline text / control chars
             .child({

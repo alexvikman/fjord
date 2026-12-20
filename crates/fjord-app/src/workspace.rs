@@ -12,6 +12,7 @@ use fjord_ssh::ssh::{
     set_host_key_prompt_handler, set_keyboard_interactive_handler,
 };
 use fjord_ssh::ssh_config::{ImportedSshHost, load_default_ssh_config};
+use fjord_term::input::OptionAsAlt;
 use fjord_term::{ProgressState, TerminalNotification};
 use fjord_vault::{HostGroup, HostProfile, LocalAppConfig, VaultSettings, VaultStore};
 use gpui::{
@@ -435,6 +436,12 @@ impl Workspace {
         let activation_subscription =
             cx.observe_window_activation(window, |this, window, cx| {
                 this.sync_secure_keyboard_entry(window, cx);
+                let active = window.is_window_active();
+                if let Some(tab) = this.tabs.get(this.active_tab) {
+                    tab.for_each_view(&mut |view| {
+                        view.update(cx, |v, cx| v.sync_window_focus(active, window, cx));
+                    });
+                }
             });
 
         let bounds_subscription = cx.observe_window_bounds(window, |this, window, cx| {
@@ -752,7 +759,11 @@ impl Workspace {
                     Ok(created) => {
                         let pane_id = created.read(cx).id();
                         let confirm_paste = self.config.confirm_multiline_paste;
-                        created.update(cx, |v, _| v.set_confirm_multiline_paste(confirm_paste));
+                        let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
+                        created.update(cx, |v, _| {
+                            v.set_confirm_multiline_paste(confirm_paste);
+                            v.set_option_as_alt(option_as_alt);
+                        });
                         let sub = self.subscribe_pane(tab_id, pane_id, &created, window, cx);
                         Some(PaneNode::new_leaf(
                             pane_id,
@@ -878,6 +889,7 @@ impl Workspace {
             );
         });
 
+        let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
         for tab in &self.tabs {
             tab.for_each_view(&mut |view_entity| {
                 view_entity.update(cx, |view, cx| {
@@ -886,6 +898,7 @@ impl Workspace {
                     view.set_scrollback_lines(scrollback_lines);
                     view.set_cursor_style(&cursor_style, cx);
                     view.set_confirm_multiline_paste(self.config.confirm_multiline_paste);
+                    view.set_option_as_alt(option_as_alt);
                 });
             });
         }
@@ -1202,7 +1215,11 @@ impl Workspace {
         let tab_id = Uuid::new_v4();
         let pane_id = created.read(cx).id();
         let confirm_paste = self.config.confirm_multiline_paste;
-        created.update(cx, |v, _| v.set_confirm_multiline_paste(confirm_paste));
+        let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
+        created.update(cx, |v, _| {
+            v.set_confirm_multiline_paste(confirm_paste);
+            v.set_option_as_alt(option_as_alt);
+        });
         let subscription = self.subscribe_pane(tab_id, pane_id, &created, window, cx);
 
         self.tabs.push(Tab {
@@ -1333,7 +1350,11 @@ impl Workspace {
         };
         let new_pane_id = created.read(cx).id();
         let confirm_paste = self.config.confirm_multiline_paste;
-        created.update(cx, |v, _| v.set_confirm_multiline_paste(confirm_paste));
+        let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
+        created.update(cx, |v, _| {
+            v.set_confirm_multiline_paste(confirm_paste);
+            v.set_option_as_alt(option_as_alt);
+        });
         let subscription = self.subscribe_pane(tab_id, new_pane_id, &created, window, cx);
 
         if let Some(tab) = self.tabs.get_mut(self.active_tab)
@@ -2237,10 +2258,15 @@ impl Workspace {
     }
 
     fn has_active_sessions(&self, cx: &App) -> bool {
+        let confirm_always = self.config.confirm_quit_always;
         let mut active = false;
         for tab in &self.tabs {
             tab.for_each_view(&mut |view| {
-                if !view.read(cx).is_exited() {
+                let v = view.read(cx);
+                if v.is_exited() {
+                    return;
+                }
+                if confirm_always || v.kind() == SessionKind::Ssh || v.is_busy() {
                     active = true;
                 }
             });

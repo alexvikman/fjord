@@ -19,7 +19,7 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, TermMode, point_to_viewport, viewport_to_point};
-use alacritty_terminal::vte::ansi::{self, Color as AnsiColor, CursorShape, NamedColor};
+use alacritty_terminal::vte::ansi::{self, Color as AnsiColor, CursorShape, Handler, NamedColor};
 use fjord_ssh::pty::{LocalPtyConfig, LocalPtySession};
 use fjord_ssh::ssh::{SshConfig, SshSession};
 use fjord_ssh::{SessionError, SessionExit, SessionSize, SessionTransport};
@@ -1213,6 +1213,23 @@ impl Terminal {
         (self.on_event)(TerminalEvent::Wakeup);
     }
 
+    /// Clear both the visible screen and scrollback history (when in the primary screen buffer),
+    /// then send Form Feed (`Ctrl+L`) so the active shell redraws its prompt cleanly at row 0.
+    pub fn clear_scrollback_and_screen(&self) {
+        {
+            let mut term = self.term.lock();
+            if !term.mode().contains(TermMode::ALT_SCREEN) {
+                term.selection = None;
+                term.clear_screen(ansi::ClearMode::All);
+                term.clear_screen(ansi::ClearMode::Saved);
+                term.scroll_display(Scroll::Bottom);
+            }
+        }
+        self.bump_generation();
+        (self.on_event)(TerminalEvent::Wakeup);
+        self.write_bytes(&[0x0c]);
+    }
+
     /// Export the entire scrollback history plus visible screen as plain UTF-8 text.
     pub fn export_scrollback_text(&self) -> String {
         let term = self.term.lock();
@@ -1538,10 +1555,13 @@ impl Terminal {
         }
     }
 
-    /// Extract the currently selected text, if any.
+    /// Extract the currently selected text, trimming trailing horizontal whitespace per line
+    /// so background-filled rows in TUIs never pollute the clipboard with trailing spaces.
     pub fn selection_text(&self) -> Option<String> {
         let term = self.term.lock();
-        term.selection_to_string().filter(|s| !s.is_empty())
+        let raw = term.selection_to_string()?;
+        let trimmed = trim_selection_trailing_spaces(&raw);
+        (!trimmed.is_empty()).then_some(trimmed)
     }
 
     /// Build a lock-free flat-buffer render snapshot of the visible viewport.
@@ -2229,6 +2249,19 @@ fn clamp_viewport_point<T>(
     Point::new(point.line.clamp(top_line, bottom_line), point.column)
 }
 
+/// Trim trailing spaces and tabs from every line while preserving leading indentation and newlines.
+fn trim_selection_trailing_spaces(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (idx, part) in raw.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let cleaned = part.strip_suffix('\r').unwrap_or(part);
+        out.push_str(cleaned.trim_end_matches([' ', '\t']));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2735,5 +2768,14 @@ mod tests {
         );
         assert!(parse_windows_prompt_cwd("user@host:~$ ls").is_none());
         assert!(parse_windows_prompt_cwd("echo hello > out.txt").is_none());
+    }
+
+    #[test]
+    fn trims_trailing_spaces_per_line_on_copy() {
+        assert_eq!(
+            trim_selection_trailing_spaces("hello   \n   world  \t \n\n  keep_indent  "),
+            "hello\n   world\n\n  keep_indent"
+        );
+        assert_eq!(trim_selection_trailing_spaces("line1   \n"), "line1\n");
     }
 }

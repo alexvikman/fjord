@@ -10,7 +10,32 @@ pub enum MouseButton {
     Right,
     WheelUp,
     WheelDown,
+    WheelLeft,
+    WheelRight,
     None,
+}
+
+/// Controls how the Option / Alt key behaves for printable keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OptionAsAlt {
+    /// Forward OS-composed international symbols (`@`, `|`, `[`, `]`, `{`, `}`, `~`, `\`, non-ASCII)
+    /// while treating remaining Option+key combinations as Meta (`ESC` / `CSI u`).
+    #[default]
+    Smart,
+    /// Always treat Option / Alt as Meta (`ESC` / `CSI u`), ignoring OS-composed characters.
+    Always,
+    /// Always let the OS compose Option characters and dead keys (never synthesize `ESC`).
+    Never,
+}
+
+impl OptionAsAlt {
+    pub fn from_config(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "always" | "true" => Self::Always,
+            "never" | "false" => Self::Never,
+            _ => Self::Smart,
+        }
+    }
 }
 
 /// Kind of terminal mouse event.
@@ -48,7 +73,11 @@ pub fn encode_mouse_event(
         MouseEventKind::Release => {
             if matches!(
                 button,
-                MouseButton::WheelUp | MouseButton::WheelDown | MouseButton::None
+                MouseButton::WheelUp
+                    | MouseButton::WheelDown
+                    | MouseButton::WheelLeft
+                    | MouseButton::WheelRight
+                    | MouseButton::None
             ) {
                 return None;
             }
@@ -72,6 +101,8 @@ pub fn encode_mouse_event(
         MouseButton::None => 3,
         MouseButton::WheelUp => 64,
         MouseButton::WheelDown => 65,
+        MouseButton::WheelLeft => 66,
+        MouseButton::WheelRight => 67,
     };
 
     if matches!(kind, MouseEventKind::Drag | MouseEventKind::Move) {
@@ -150,15 +181,26 @@ impl KeyModifiers {
     }
 }
 
-/// Encode a key press into bytes suitable for writing to a PTY.
-///
-/// `key` is the logical GPUI key name (e.g. `"enter"`, `"up"`, `"a"`, `"f5"`).
-/// `key_char` is the OS-produced text for the key event, if any (e.g. `"A"`, `"@"`, `"ö"`).
+/// Encode a key press into bytes suitable for writing to a PTY using default `OptionAsAlt::Smart`.
 pub fn encode_key(
     key: &str,
     key_char: Option<&str>,
     modifiers: KeyModifiers,
     mode: TermMode,
+) -> Option<Vec<u8>> {
+    encode_key_with_options(key, key_char, modifiers, mode, OptionAsAlt::Smart)
+}
+
+/// Encode a key press into bytes suitable for writing to a PTY.
+///
+/// `key` is the logical GPUI key name (e.g. `"enter"`, `"up"`, `"a"`, `"f5"`).
+/// `key_char` is the OS-produced text for the key event, if any (e.g. `"A"`, `"@"`, `"ö"`).
+pub fn encode_key_with_options(
+    key: &str,
+    key_char: Option<&str>,
+    modifiers: KeyModifiers,
+    mode: TermMode,
+    option_as_alt: OptionAsAlt,
 ) -> Option<Vec<u8>> {
     // Platform (Cmd on macOS, Win on Windows) shortcuts belong to the app, not the PTY.
     if modifiers.platform {
@@ -269,24 +311,42 @@ pub fn encode_key(
         }
     }
 
-    // Handle Alt/Option + key when OS didn't synthesize a composed character (e.g. Option as Meta).
+    // Handle Alt/Option + key according to `option_as_alt`.
     if modifiers.alt {
-        if let Some(text) = key_char {
-            // If the OS produced a non-ASCII composed character (common on macOS international layouts
-            // like Option+2 -> @ or Option+7 -> | on Swedish keyboards), forward it directly!
-            if !text.is_empty() && !text.is_ascii() {
-                return Some(text.as_bytes().to_vec());
+        match option_as_alt {
+            OptionAsAlt::Never => {
+                if let Some(text) = key_char
+                    && !text.is_empty()
+                {
+                    return Some(text.as_bytes().to_vec());
+                }
+                // Let the OS handle dead keys / IME composition when Option is not Meta.
+                return None;
             }
-            if text.len() == 1 {
-                let ch = text.as_bytes()[0];
-                // On macOS, layouts like Swedish/German produce ASCII symbols via Option (e.g. |, @, [, ], {, }, ~, \).
-                if matches!(
-                    ch,
-                    b'@' | b'|' | b'[' | b']' | b'{' | b'}' | b'~' | b'\\' | b'$' | b'#'
-                ) {
-                    return Some(vec![ch]);
+            OptionAsAlt::Smart => {
+                if let Some(text) = key_char {
+                    // Forward non-ASCII composed characters (e.g. macOS international layouts).
+                    if !text.is_empty() && !text.is_ascii() {
+                        return Some(text.as_bytes().to_vec());
+                    }
+                    if text.len() == 1 {
+                        let ch = text.as_bytes()[0];
+                        // On macOS, layouts like Swedish/German produce ASCII symbols via Option
+                        // (e.g. |, @, [, ], {, }, ~, \).
+                        if matches!(
+                            ch,
+                            b'@' | b'|' | b'[' | b']' | b'{' | b'}' | b'~' | b'\\' | b'$' | b'#'
+                        ) {
+                            return Some(vec![ch]);
+                        }
+                    }
+                } else if matches!(key, "¨" | "´" | "`" | "^" | "~" | "dead") {
+                    // Dead key starting a composition (e.g. Option+¨ -> ~ on Swedish macOS);
+                    // let the OS input handler complete it.
+                    return None;
                 }
             }
+            OptionAsAlt::Always => {}
         }
         if csi_u_active
             && let Some(cp) = base_key_codepoint(key)
@@ -319,13 +379,17 @@ pub fn encode_key(
         return Some(encode_csi_u(cp, mod_param));
     }
 
-    // Normal text input.
+    // Normal text input (defer dead keys with `key_char == None` to OS IME input handler).
     if let Some(text) = key_char
-        && !text.is_empty() {
-            return Some(text.as_bytes().to_vec());
-        }
+        && !text.is_empty()
+    {
+        return Some(text.as_bytes().to_vec());
+    }
 
-    if !modifiers.has_term_modifier() && key.len() == 1 {
+    if !modifiers.has_term_modifier()
+        && key.len() == 1
+        && !matches!(key, "`" | "^" | "~")
+    {
         return Some(key.as_bytes().to_vec());
     }
 
@@ -511,6 +575,42 @@ mod tests {
         assert_eq!(
             encode_mouse_event(x10_mode, MouseButton::Left, MouseEventKind::Press, 0, 0, none),
             Some(vec![0x1b, b'[', b'M', 32, 33, 33])
+        );
+        // Horizontal SGR wheel scroll (66 = left, 67 = right).
+        assert_eq!(
+            encode_mouse_event(sgr_mode, MouseButton::WheelLeft, MouseEventKind::Press, 9, 4, none),
+            Some(b"\x1b[<66;10;5M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(sgr_mode, MouseButton::WheelRight, MouseEventKind::Press, 9, 4, none),
+            Some(b"\x1b[<67;10;5M".to_vec())
+        );
+    }
+
+    #[test]
+    fn respects_option_as_alt_modes() {
+        let alt = KeyModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        // Smart mode keeps Swedish Option+2 -> `@`, while Always sends ESC+2.
+        assert_eq!(
+            encode_key_with_options("2", Some("@"), alt, TermMode::default(), OptionAsAlt::Smart),
+            Some(b"@".to_vec())
+        );
+        assert_eq!(
+            encode_key_with_options("2", Some("@"), alt, TermMode::default(), OptionAsAlt::Always),
+            Some(b"\x1b2".to_vec())
+        );
+        // Never mode defers dead keys (`key_char: None`) to OS IME.
+        assert_eq!(
+            encode_key_with_options("b", None, alt, TermMode::default(), OptionAsAlt::Never),
+            None
+        );
+        // Smart mode sends ESC+b for Option+b when OS composed a non-symbol or ASCII letter.
+        assert_eq!(
+            encode_key_with_options("b", None, alt, TermMode::default(), OptionAsAlt::Smart),
+            Some(b"\x1bb".to_vec())
         );
     }
 }

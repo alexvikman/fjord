@@ -55,6 +55,13 @@ pub struct LocalAppConfig {
     pub highlight_tab_activity: bool,
     #[serde(default = "default_true")]
     pub confirm_before_quit: bool,
+    /// When `confirm_before_quit` is enabled, also prompt for idle local shell prompts
+    /// instead of only warning for running commands and active SSH sessions.
+    #[serde(default)]
+    pub confirm_quit_always: bool,
+    /// How the Option / Alt key behaves for printable keys: `"smart"`, `"always"`, or `"never"`.
+    #[serde(default = "default_option_as_alt")]
+    pub option_as_alt: String,
     /// Prompt before pasting multiline text or control characters into a terminal.
     #[serde(default = "default_true")]
     pub confirm_multiline_paste: bool,
@@ -116,6 +123,10 @@ fn default_cursor_style() -> String {
     "block".to_string()
 }
 
+fn default_option_as_alt() -> String {
+    "smart".to_string()
+}
+
 fn default_host_key_policy() -> String {
     "tofu".to_string()
 }
@@ -158,6 +169,8 @@ impl Default for LocalAppConfig {
             restore_session_on_startup: true,
             highlight_tab_activity: true,
             confirm_before_quit: true,
+            confirm_quit_always: false,
+            option_as_alt: default_option_as_alt(),
             confirm_multiline_paste: true,
             secure_keyboard_entry: false,
             vault_auto_lock_mins: default_vault_auto_lock_mins(),
@@ -202,6 +215,12 @@ impl LocalAppConfig {
         self.update_channel = match chan_norm.as_str() {
             "nightly" => "nightly".to_string(),
             _ => "stable".to_string(),
+        };
+
+        let alt_norm = self.option_as_alt.trim().to_ascii_lowercase();
+        self.option_as_alt = match alt_norm.as_str() {
+            "always" | "never" => alt_norm,
+            _ => default_option_as_alt(),
         };
 
         if let Some(ref mut user) = self.default_ssh_user {

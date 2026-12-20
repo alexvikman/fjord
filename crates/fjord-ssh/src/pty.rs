@@ -67,8 +67,19 @@ impl LocalPtySession {
             Some(program) => (program, Vec::new()),
             None => default_shell(),
         };
-        let args = config.args.unwrap_or(default_args);
+        let user_supplied_args = config.args.is_some();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut args = config.args.unwrap_or(default_args);
         let label = shell_display_name(&program);
+
+        #[cfg(unix)]
+        let mut integration_env: Vec<(String, String)> = Vec::new();
+        #[cfg(unix)]
+        if !user_supplied_args && std::env::var_os("FJORD_NO_SHELL_INTEGRATION").is_none() {
+            configure_unix_shell_integration(&program, &mut args, &mut integration_env);
+        }
+        #[cfg(not(unix))]
+        let _ = user_supplied_args;
 
         let mut cmd = CommandBuilder::new(&program);
         for arg in &args {
@@ -83,6 +94,11 @@ impl LocalPtySession {
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "Fjord");
         cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+
+        #[cfg(unix)]
+        for (key, value) in &integration_env {
+            cmd.env(key, value);
+        }
 
         #[cfg(target_os = "macos")]
         {
@@ -463,6 +479,281 @@ fn default_shell() -> (String, Vec<String>) {
     (program, args)
 }
 
+#[cfg(unix)]
+const ZSH_ENV_SHIM: &str = r#"# Fjord zsh shell integration shim (restores ZDOTDIR immediately).
+if [[ -n "${FJORD_ORIG_ZDOTDIR+x}" ]]; then
+  ZDOTDIR="$FJORD_ORIG_ZDOTDIR"
+else
+  unset ZDOTDIR
+fi
+if [[ -r "${ZDOTDIR:-$HOME}/.zshenv" ]]; then
+  builtin source "${ZDOTDIR:-$HOME}/.zshenv"
+fi
+if [[ -o interactive && -n "${FJORD_ZSH_INTEGRATION_DIR:-}" ]]; then
+  FJORD_USER_ZDOTDIR="${ZDOTDIR:-}"
+  ZDOTDIR="$FJORD_ZSH_INTEGRATION_DIR"
+fi
+"#;
+
+#[cfg(unix)]
+const ZSH_PROFILE_SHIM: &str = r#"# Fjord zsh login profile forwarder.
+if [[ -r "${FJORD_USER_ZDOTDIR:-$HOME}/.zprofile" ]]; then
+  builtin source "${FJORD_USER_ZDOTDIR:-$HOME}/.zprofile"
+fi
+"#;
+
+#[cfg(unix)]
+const ZSH_RC_SHIM: &str = r#"# Fjord zsh interactive integration (OSC 7 CWD + OSC 133 prompt/command marks).
+if [[ -n "${FJORD_USER_ZDOTDIR:-}" ]]; then
+  ZDOTDIR="$FJORD_USER_ZDOTDIR"
+else
+  unset ZDOTDIR
+fi
+unset FJORD_ORIG_ZDOTDIR FJORD_USER_ZDOTDIR FJORD_ZSH_INTEGRATION_DIR
+
+if [[ -r "${ZDOTDIR:-$HOME}/.zshrc" ]]; then
+  builtin source "${ZDOTDIR:-$HOME}/.zshrc"
+fi
+
+if [[ -z "${__FJORD_ZSH_INTEGRATION_LOADED:-}" ]]; then
+  typeset -g __FJORD_ZSH_INTEGRATION_LOADED=1
+  typeset -g __fjord_cmd_ran=0
+
+  __fjord_osc7_cwd() {
+    local p="$PWD" out="" i ch hex
+    local LC_ALL=C
+    for (( i = 1; i <= ${#p}; i++ )); do
+      ch="${p[i]}"
+      case "$ch" in
+        [A-Za-z0-9._~/-]) out+="$ch" ;;
+        *) printf -v hex '%%%02X' "'$ch"; out+="$hex" ;;
+      esac
+    done
+    builtin printf '\e]7;file://%s%s\e\\' "${HOST:-localhost}" "$out"
+  }
+
+  __fjord_preexec() {
+    __fjord_cmd_ran=1
+    builtin printf '\e]133;C\e\\'
+  }
+
+  __fjord_precmd() {
+    local ec=$?
+    if (( __fjord_cmd_ran )); then
+      builtin printf '\e]133;D;%d\e\\' "$ec"
+      __fjord_cmd_ran=0
+    fi
+    __fjord_osc7_cwd
+    builtin printf '\e]133;A\e\\'
+  }
+
+  autoload -Uz add-zsh-hook
+  add-zsh-hook preexec __fjord_preexec
+  add-zsh-hook precmd __fjord_precmd
+fi
+"#;
+
+#[cfg(unix)]
+const FISH_INTEGRATION_SCRIPT: &str = r#"# Fjord fish shell integration (OSC 7 CWD + OSC 133 prompt/command marks).
+if status is-interactive; and not set -q __fjord_fish_integration_loaded
+    set -g __fjord_fish_integration_loaded 1
+
+    function __fjord_preexec --on-event fish_preexec
+        printf '\e]133;C\e\\'
+    end
+
+    function __fjord_postexec --on-event fish_postexec
+        printf '\e]133;D;%d\e\\' $status
+    end
+
+    function __fjord_prompt --on-event fish_prompt
+        set -l encoded (string escape --style=url -- "$PWD" | string replace -a '%2F' '/')
+        printf '\e]7;file://%s%s\e\\' (hostname) "$encoded"
+        printf '\e]133;A\e\\'
+    end
+end
+"#;
+
+#[cfg(unix)]
+const BASH_RC_SHIM: &str = r#"# Fjord bash shell integration (compatible with bash 3.2+ on macOS and Linux).
+if [ "${FJORD_BASH_LOGIN:-0}" = "1" ]; then
+  [ -r /etc/profile ] && . /etc/profile
+  if [ -r "$HOME/.bash_profile" ]; then
+    . "$HOME/.bash_profile"
+  elif [ -r "$HOME/.bash_login" ]; then
+    . "$HOME/.bash_login"
+  elif [ -r "$HOME/.profile" ]; then
+    . "$HOME/.profile"
+  fi
+else
+  [ -r /etc/bash.bashrc ] && . /etc/bash.bashrc
+  [ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+fi
+unset FJORD_BASH_LOGIN
+
+if [ -z "${__FJORD_BASH_INTEGRATION_LOADED:-}" ]; then
+  __FJORD_BASH_INTEGRATION_LOADED=1
+  __fjord_cmd_ran=0
+  __fjord_in_prompt=1
+
+  __fjord_osc7_cwd() {
+    local p="$PWD" out="" i=0 len=${#PWD} ch hex
+    local LC_ALL=C
+    while [ "$i" -lt "$len" ]; do
+      ch="${p:$i:1}"
+      case "$ch" in
+        [A-Za-z0-9._~/-]) out="${out}${ch}" ;;
+        *) printf -v hex '%%%02X' "'$ch"; out="${out}${hex}" ;;
+      esac
+      i=$((i + 1))
+    done
+    printf '\033]7;file://%s%s\033\\' "${HOSTNAME:-localhost}" "$out"
+  }
+
+  __fjord_debug_trap() {
+    if [ "$__fjord_in_prompt" -eq 1 ] && [ "${BASH_COMMAND}" != "__fjord_prompt_cmd" ]; then
+      __fjord_in_prompt=0
+      __fjord_cmd_ran=1
+      printf '\033]133;C\033\\'
+    fi
+  }
+
+  __fjord_prompt_cmd() {
+    local ec=$?
+    __fjord_in_prompt=1
+    if [ "$__fjord_cmd_ran" -eq 1 ]; then
+      printf '\033]133;D;%d\033\\' "$ec"
+      __fjord_cmd_ran=0
+    fi
+    __fjord_osc7_cwd
+    printf '\033]133;A\033\\'
+  }
+
+  trap '__fjord_debug_trap' DEBUG
+  if [ -n "${PROMPT_COMMAND:-}" ]; then
+    PROMPT_COMMAND="__fjord_prompt_cmd;${PROMPT_COMMAND}"
+  else
+    PROMPT_COMMAND="__fjord_prompt_cmd"
+  fi
+fi
+"#;
+
+#[cfg(unix)]
+fn unix_shell_integration_root() -> Option<PathBuf> {
+    let home = default_home_dir()?;
+    #[cfg(target_os = "macos")]
+    {
+        Some(
+            home.join("Library")
+                .join("Application Support")
+                .join("Fjord")
+                .join("shell-integration"),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".local").join("state"));
+        Some(base.join("fjord").join("shell-integration"))
+    }
+}
+
+#[cfg(unix)]
+fn write_private_integration_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    if let Some(parent) = path.parent() {
+        let mut dir_builder = std::fs::DirBuilder::new();
+        dir_builder.recursive(true).mode(0o700);
+        dir_builder.create(parent)?;
+        if std::fs::symlink_metadata(parent)?.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlinked shell integration directory",
+            ));
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlinked shell integration file",
+            ));
+        }
+        if std::fs::read_to_string(path).ok().as_deref() == Some(content) {
+            return Ok(());
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(content.as_bytes())?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn configure_unix_shell_integration(
+    program: &str,
+    args: &mut Vec<String>,
+    env_out: &mut Vec<(String, String)>,
+) {
+    let Some(root) = unix_shell_integration_root() else {
+        return;
+    };
+    let name = shell_display_name(program).to_ascii_lowercase();
+    match name.as_str() {
+        "zsh" => {
+            let dir = root.join("zsh");
+            let ok = write_private_integration_file(&dir.join(".zshenv"), ZSH_ENV_SHIM).is_ok()
+                && write_private_integration_file(&dir.join(".zprofile"), ZSH_PROFILE_SHIM).is_ok()
+                && write_private_integration_file(&dir.join(".zshrc"), ZSH_RC_SHIM).is_ok();
+            if ok {
+                if let Ok(orig) = std::env::var("ZDOTDIR") {
+                    env_out.push(("FJORD_ORIG_ZDOTDIR".to_string(), orig));
+                }
+                let dir_str = dir.to_string_lossy().into_owned();
+                env_out.push(("FJORD_ZSH_INTEGRATION_DIR".to_string(), dir_str.clone()));
+                env_out.push(("ZDOTDIR".to_string(), dir_str));
+            }
+        }
+        "fish" => {
+            let xdg_dir = root.join("fish");
+            let script = xdg_dir.join("fish").join("vendor_conf.d").join("fjord.fish");
+            if write_private_integration_file(&script, FISH_INTEGRATION_SCRIPT).is_ok() {
+                let existing = std::env::var("XDG_DATA_DIRS")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+                let xdg_str = xdg_dir.to_string_lossy().into_owned();
+                let combined = if existing.split(':').any(|p| p == xdg_str) {
+                    existing
+                } else {
+                    format!("{xdg_str}:{existing}")
+                };
+                env_out.push(("XDG_DATA_DIRS".to_string(), combined));
+            }
+        }
+        "bash" => {
+            let rcfile = root.join("bash").join("fjord.bashrc");
+            if write_private_integration_file(&rcfile, BASH_RC_SHIM).is_ok() {
+                let is_login = args.iter().any(|a| a == "-l" || a == "--login");
+                args.retain(|a| a != "-l" && a != "--login");
+                args.push("--rcfile".to_string());
+                args.push(rcfile.to_string_lossy().into_owned());
+                if is_login {
+                    env_out.push(("FJORD_BASH_LOGIN".to_string(), "1".to_string()));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Built-in PowerShell shell integration & breathable two-line prompt for Windows sessions.
 ///
 /// Runs after the user's `$PROFILE` via `-NoExit -EncodedCommand`:
@@ -614,5 +905,22 @@ mod tests {
                 .as_deref(),
             Some("powershell")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_shell_integration_scripts_emit_osc7_and_osc133() {
+        assert!(super::ZSH_RC_SHIM.contains("]7;file://"));
+        assert!(super::ZSH_RC_SHIM.contains("]133;A"));
+        assert!(super::ZSH_RC_SHIM.contains("]133;C"));
+        assert!(super::ZSH_RC_SHIM.contains("]133;D;"));
+        assert!(super::FISH_INTEGRATION_SCRIPT.contains("]7;file://"));
+        assert!(super::FISH_INTEGRATION_SCRIPT.contains("]133;A"));
+        assert!(super::FISH_INTEGRATION_SCRIPT.contains("]133;C"));
+        assert!(super::FISH_INTEGRATION_SCRIPT.contains("]133;D;"));
+        assert!(super::BASH_RC_SHIM.contains("]7;file://"));
+        assert!(super::BASH_RC_SHIM.contains("]133;A"));
+        assert!(super::BASH_RC_SHIM.contains("]133;C"));
+        assert!(super::BASH_RC_SHIM.contains("]133;D;"));
     }
 }
