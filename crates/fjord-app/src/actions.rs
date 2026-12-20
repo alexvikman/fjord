@@ -16,6 +16,7 @@ actions!(
         QuickConnect,
         OpenCommandPalette,
         OpenSettings,
+        CheckForUpdates,
         OpenSftp,
         OpenTools,
         ImportSshConfig,
@@ -29,6 +30,7 @@ actions!(
         FocusPrevPane,
         ClosePane,
         CloseTab,
+        CloseWindow,
         RenameTab,
         MoveTabLeft,
         MoveTabRight,
@@ -464,6 +466,7 @@ pub fn bind_keys_with_overrides(cx: &mut App, overrides: &BTreeMap<String, Strin
         KeyBinding::new("shift-pagedown", ScrollPageDown, Some("Terminal")),
         KeyBinding::new("shift-end", ScrollToBottom, Some("Terminal")),
         KeyBinding::new("ctrl-+", ZoomIn, None),
+        KeyBinding::new("alt-f4", CloseWindow, None),
     ]);
 
     cx.bind_keys(bindings);

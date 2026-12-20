@@ -29,7 +29,7 @@ pub const UI_THEMES: &[UiThemeInfo] = &[
         description: "Pure pitch-black chrome with ultra-crisp minimal borders",
         preview_chrome: 0x000000,
         preview_surface: 0x0a0a0a,
-        preview_accent: 0xfc971f,
+        preview_accent: 0xfacc15,
     },
     UiThemeInfo {
         id: "standard",
@@ -219,7 +219,7 @@ impl Theme {
                 tab_active_bg: rgb(0x0b0b0b).into(),
                 tab_border: rgb(0x242424).into(),
                 chrome_border: rgb(0x181818).into(),
-                accent: rgb(0xfc971f).into(),
+                accent: rgb(0xfacc15).into(),
                 accent_fg: rgb(0x000000).into(),
                 text_primary: rgb(0xe6e6e6).into(),
                 text_secondary: rgb(0xa3a3a3).into(),
@@ -922,7 +922,7 @@ mod tests {
 
         let pitch = Theme::compose("obsidian", "pitch-black", &schemes);
         assert_eq!(pitch.terminal_palette.background, RgbColor::from_hex(0x000000));
-        assert_eq!(pitch.terminal_palette.cursor, RgbColor::from_hex(0xfc971f));
+        assert_eq!(pitch.terminal_palette.cursor, RgbColor::from_hex(0xfacc15));
         assert_eq!(pitch.terminal_palette.ansi[2], RgbColor::from_hex(0x98e024));
     }
 

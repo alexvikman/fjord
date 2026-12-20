@@ -1,0 +1,127 @@
+<!-- WiX v5 Windows Installer (.msi) definition for Fjord -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="Fjord"
+           Manufacturer="Fjord"
+           Version="$(var.Version)"
+           UpgradeCode="9F6C42B1-7D8E-4E2A-B319-5C4A8E1F2D70"
+           Scope="perMachine"
+           Compressed="yes">
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Allow clean upgrades in any direction (Stable <-> Nightly and Nightly -> Nightly). -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  AllowDowngrades="yes"
+                  AllowSameVersionUpgrades="yes" />
+
+    <Icon Id="FjordIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="FjordIcon" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/alexvikman/fjord" />
+    <Property Id="ARPNOREPAIR" Value="yes" Secure="yes" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+
+    <!-- Offer "Launch Fjord" checkbox on the installer Finish screen. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Fjord" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="[#FjordExe]" />
+    <CustomAction Id="LaunchApplication"
+                  DllEntry="WixShellExec"
+                  Impersonate="yes"
+                  BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" />
+
+    <UI>
+      <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+      <!-- Skip the license screen for a clean two-step install wizard. -->
+      <Publish Dialog="WelcomeDlg"
+               Control="Next"
+               Event="NewDialog"
+               Value="InstallDirDlg"
+               Order="2" />
+      <Publish Dialog="InstallDirDlg"
+               Control="Back"
+               Event="NewDialog"
+               Value="WelcomeDlg"
+               Order="2" />
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="LaunchApplication"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
+    </UI>
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Fjord" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Fjord" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Feature Id="MainApplication" Title="Fjord" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="StartMenuShortcutComponent" />
+      <ComponentRef Id="DesktopShortcutComponent" />
+    </Feature>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="3B1E4C90-A72F-4F81-9E55-1A2D6C8B0F11">
+        <File Id="FjordExe" Source="$(var.ExePath)" KeyPath="yes" Checksum="yes" />
+      </Component>
+      <Component Id="DocumentationFiles" Guid="4C2F5D01-B830-4A92-8F66-2B3E7D9C1A22">
+        <File Id="LicenseFile" Source="$(var.LicensePath)" KeyPath="yes" />
+        <File Id="ReadmeFile" Source="$(var.ReadmePath)" />
+      </Component>
+      <Component Id="UrlProtocolRegistration" Guid="5D306E12-C941-4BA3-9077-3C4F8EAD2B33">
+        <RegistryKey Root="HKLM" Key="Software\Classes\fjord">
+          <RegistryValue Type="string" Value="URL:Fjord Terminal Protocol" KeyPath="yes" />
+          <RegistryValue Type="string" Name="URL Protocol" Value="" />
+          <RegistryKey Key="DefaultIcon">
+            <RegistryValue Type="string" Value="&quot;[#FjordExe]&quot;,0" />
+          </RegistryKey>
+          <RegistryKey Key="shell\open\command">
+            <RegistryValue Type="string" Value="&quot;[#FjordExe]&quot; &quot;%1&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcutComponent"
+               Directory="ApplicationProgramsFolder"
+               Guid="6E417F23-DA52-4CB4-A188-4D509FBE3C44">
+      <Shortcut Id="ApplicationStartMenuShortcut"
+                Name="Fjord"
+                Description="Native GPU-rendered terminal emulator and SSH client"
+                Target="[#FjordExe]"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="FjordIcon" />
+      <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKCU"
+                     Key="Software\Fjord"
+                     Name="StartMenuShortcut"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+    <Component Id="DesktopShortcutComponent"
+               Directory="DesktopFolder"
+               Guid="7F528034-EB63-4DC5-B299-5E61A0CF4D55">
+      <Shortcut Id="ApplicationDesktopShortcut"
+                Name="Fjord"
+                Description="Native GPU-rendered terminal emulator and SSH client"
+                Target="[#FjordExe]"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="FjordIcon" />
+      <RegistryValue Root="HKCU"
+                     Key="Software\Fjord"
+                     Name="DesktopShortcut"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+  </Package>
+</Wix>

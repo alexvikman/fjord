@@ -17,6 +17,7 @@ mod sidebar;
 mod terminal_view;
 mod theme;
 mod tools_modal;
+mod updater;
 mod workspace;
 
 use fjord_vault::LocalAppConfig;
@@ -27,11 +28,11 @@ use gpui::{
 use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
-    ClearTerminal, ClosePane, CloseTab, Copy, ExportScrollback, Find, FocusNextPane, FocusPrevPane,
-    ImportSshConfig, MoveTabLeft, MoveTabRight, NewTab, NewWindow, NextTab, OpenCommandPalette,
-    OpenConnectionManager, OpenSettings, OpenSftp, OpenTools, Paste, PrevTab, QuickConnect, Quit,
-    RenameTab, SplitDown, SplitRight, SplitRightSsh, ToggleBroadcastInput, TogglePaneZoom,
-    ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
+    CheckForUpdates, ClearTerminal, ClosePane, CloseTab, CloseWindow, Copy, ExportScrollback, Find,
+    FocusNextPane, FocusPrevPane, ImportSshConfig, MoveTabLeft, MoveTabRight, NewTab, NewWindow,
+    NextTab, OpenCommandPalette, OpenConnectionManager, OpenSettings, OpenSftp, OpenTools, Paste,
+    PrevTab, QuickConnect, Quit, RenameTab, SplitDown, SplitRight, SplitRightSsh,
+    ToggleBroadcastInput, TogglePaneZoom, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::ipc::{CliAction, IpcCommand, IpcServerHandle};
 use crate::workspace::Workspace;
@@ -50,7 +51,7 @@ fn main() {
             return;
         }
         Ok(CliAction::ShowVersion) => {
-            println!("fjord {}", env!("CARGO_PKG_VERSION"));
+            println!("fjord {}", updater::current_version_label());
             return;
         }
         Ok(CliAction::Dispatch(cmd)) => match ipc::send_ipc_command(&cmd) {
@@ -66,6 +67,8 @@ fn main() {
             std::process::exit(2);
         }
     };
+
+    updater::cleanup_stale_update_files();
 
     let (ipc_tx, ipc_rx) = async_channel::bounded::<IpcCommand>(64);
     let ipc_server = match ipc::start_ipc_server(ipc_tx.clone()) {
@@ -97,6 +100,14 @@ fn main() {
         cx.on_action(|_: &Quit, cx| {
             security::set_secure_keyboard_entry(false);
             cx.quit();
+        });
+        cx.on_action(|_: &CloseWindow, cx| {
+            if let Some(window) = cx.active_window() {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            } else {
+                security::set_secure_keyboard_entry(false);
+                cx.quit();
+            }
         });
         cx.on_action(|_: &NewWindow, cx| {
             let (_tx, rx) = async_channel::bounded::<IpcCommand>(1);
@@ -148,6 +159,7 @@ fn configure_menus(cx: &mut App) {
             name: "Fjord".into(),
             items: vec![
                 MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action("Check for Updates…", CheckForUpdates),
                 MenuItem::separator(),
                 MenuItem::action("Quit Fjord", Quit),
             ],

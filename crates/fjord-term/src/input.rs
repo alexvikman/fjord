@@ -157,6 +157,15 @@ pub fn encode_key(
     if modifiers.platform {
         return None;
     }
+    // Alt+F4 closes the active window on Windows; never swallow it in the PTY.
+    if cfg!(target_os = "windows")
+        && modifiers.alt
+        && !modifiers.control
+        && !modifiers.shift
+        && key.eq_ignore_ascii_case("f4")
+    {
+        return None;
+    }
 
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
     let mod_param = modifiers.xterm_param();

@@ -23,16 +23,19 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
-      - name: Build Fjord.app bundle
-        run: ./scripts/bundle-macos.sh --release
-      - name: Package macOS archive
+      - name: Build Fjord.app, DMG installer, and updater archive
         run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+            VERSION="$(awk -F'"' '/^version *= *"/ { print $2; exit }' Cargo.toml)"
+          fi
           mkdir -p release-artifacts
-          tar -C dist -czf release-artifacts/Fjord-macos-arm64.tar.gz Fjord.app
+          ./scripts/bundle-macos.sh --release --dmg "release-artifacts/Fjord-${VERSION}-macos-arm64.dmg"
+          ditto -c -k --keepParent dist/Fjord.app "release-artifacts/Fjord-${VERSION}-macos-arm64.app.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fjord-macos-arm64
-          path: release-artifacts/Fjord-macos-arm64.tar.gz
+          path: release-artifacts/*
 
   build-windows:
     needs: verify
@@ -43,17 +46,33 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
-      - name: Package Windows bundle
+      - name: Install pinned WiX toolset
         shell: pwsh
         run: |
-          .\scripts\package-windows.ps1
-          Copy-Item -Force LICENSE dist\Fjord-Windows\LICENSE
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+          wix extension add -g WixToolset.Util.wixext/5.0.2
+      - name: Build Windows MSI installer and portable archive
+        shell: pwsh
+        run: |
+          $CargoToml = Get-Content Cargo.toml -Raw
+          $Version = if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $env:GITHUB_REF_NAME -replace '^v', ''
+          } elseif ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $Matches[1]
+          } else {
+            "0.1.0"
+          }
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
-          Compress-Archive -Path dist\Fjord-Windows\* -DestinationPath release-artifacts\Fjord-windows-x86_64.zip -Force
+          .\scripts\package-windows.ps1 `
+            -BuildMsi `
+            -MsiVersion $Version `
+            -MsiOut "release-artifacts\Fjord-$Version-windows-x86_64.msi"
+          Compress-Archive -Path dist\Fjord-Windows\* -DestinationPath "release-artifacts\Fjord-$Version-windows-x86_64.zip" -Force
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fjord-windows-x86_64
-          path: release-artifacts/Fjord-windows-x86_64.zip
+          path: release-artifacts/*
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -61,24 +80,35 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           merge-multiple: true
       - name: Generate SHA-256 checksums
         working-directory: artifacts
-        run: sha256sum Fjord-* > SHA256SUMS.txt
+        run: |
+          sha256sum Fjord-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/Fjord-*
       - name: Publish GitHub Release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          VERSION="${GITHUB_REF_NAME#v}"
           gh release create "${GITHUB_REF_NAME}" \
-            artifacts/Fjord-macos-arm64.tar.gz \
-            artifacts/Fjord-windows-x86_64.zip \
+            --repo "$GH_REPO" \
+            "artifacts/Fjord-${VERSION}-macos-arm64.dmg" \
+            "artifacts/Fjord-${VERSION}-macos-arm64.app.zip" \
+            "artifacts/Fjord-${VERSION}-windows-x86_64.msi" \
+            "artifacts/Fjord-${VERSION}-windows-x86_64.zip" \
             artifacts/SHA256SUMS.txt \
             --title "Fjord ${GITHUB_REF_NAME}" \
             --generate-notes

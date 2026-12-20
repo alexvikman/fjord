@@ -113,15 +113,17 @@ jobs:
           key: nightly-macos-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             nightly-macos-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-      - name: Build and bundle Fjord.app
+      - name: Build Fjord.app, DMG installer, and updater archive
+        env:
+          FJORD_NIGHTLY_COMMIT: ${{ github.sha }}
         run: |
-          ./scripts/bundle-macos.sh --release
           mkdir -p nightly-artifacts
-          ditto -c -k --keepParent dist/Fjord.app nightly-artifacts/Fjord-nightly-macos-arm64.zip
+          ./scripts/bundle-macos.sh --release --dmg nightly-artifacts/Fjord-nightly-macos-arm64.dmg
+          ditto -c -k --keepParent dist/Fjord.app nightly-artifacts/Fjord-nightly-macos-arm64.app.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fjord-nightly-macos-arm64
-          path: nightly-artifacts/Fjord-nightly-macos-arm64.zip
+          path: nightly-artifacts/*
 
   nightly-windows:
     name: Nightly build (Windows)
@@ -137,6 +139,12 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
+      - name: Install pinned WiX toolset
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+          wix extension add -g WixToolset.Util.wixext/5.0.2
       - name: Cache Cargo registry and release artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -147,17 +155,25 @@ jobs:
           key: nightly-windows-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             nightly-windows-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-      - name: Package Windows nightly bundle
+      - name: Build Windows MSI installer and portable archive
         shell: pwsh
+        env:
+          FJORD_NIGHTLY_COMMIT: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
-          .\scripts\package-windows.ps1
-          Copy-Item -Force LICENSE dist\Fjord-Windows\LICENSE
+          $CargoToml = Get-Content Cargo.toml -Raw
+          $BaseVer = if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "0.1.0" }
+          $MsiVer = "$BaseVer.$env:RUN_NUMBER"
           New-Item -ItemType Directory -Force -Path nightly-artifacts | Out-Null
+          .\scripts\package-windows.ps1 `
+            -BuildMsi `
+            -MsiVersion $MsiVer `
+            -MsiOut nightly-artifacts\Fjord-nightly-windows-x86_64.msi
           Compress-Archive -Path dist\Fjord-Windows\* -DestinationPath nightly-artifacts\Fjord-nightly-windows-x86_64.zip -Force
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fjord-nightly-windows-x86_64
-          path: nightly-artifacts/Fjord-nightly-windows-x86_64.zip
+          path: nightly-artifacts/*
 
   nightly-publish:
     name: Publish nightly release
@@ -178,13 +194,20 @@ jobs:
       - name: Generate SHA-256 checksums
         working-directory: artifacts
         run: |
-          sha256sum Fjord-nightly-macos-arm64.zip Fjord-nightly-windows-x86_64.zip > SHA256SUMS.txt
+          sha256sum \
+            Fjord-nightly-macos-arm64.dmg \
+            Fjord-nightly-macos-arm64.app.zip \
+            Fjord-nightly-windows-x86_64.msi \
+            Fjord-nightly-windows-x86_64.zip \
+            > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            artifacts/Fjord-nightly-macos-arm64.zip
+            artifacts/Fjord-nightly-macos-arm64.dmg
+            artifacts/Fjord-nightly-macos-arm64.app.zip
+            artifacts/Fjord-nightly-windows-x86_64.msi
             artifacts/Fjord-nightly-windows-x86_64.zip
       - name: Publish rolling nightly pre-release
         env:
@@ -198,25 +221,24 @@ jobs:
           cat > notes.md <<NOTES
           Automatic nightly build of \`main\` at \`${short}\` (run ${RUN_NUMBER}). Replaced on every push to \`main\`.
 
-          **macOS (Apple Silicon):** unzip \`Fjord-nightly-macos-arm64.zip\` and move \`Fjord.app\` to \`/Applications\`.
-          Because nightly builds are unsigned, remove the quarantine flag once:
-
-          \`\`\`sh
-          xattr -dr com.apple.quarantine /Applications/Fjord.app
-          \`\`\`
-
-          **Windows (x86_64):** extract \`Fjord-nightly-windows-x86_64.zip\` and run \`fjord.exe\`.
+          - **macOS (Apple Silicon):** open \`Fjord-nightly-macos-arm64.dmg\` and drag \`Fjord.app\` to \`Applications\`.
+            Because nightly builds are ad-hoc signed, remove the quarantine flag once if macOS prompts:
+            \`xattr -dr com.apple.quarantine /Applications/Fjord.app\`
+          - **Windows (x86_64):** run the \`Fjord-nightly-windows-x86_64.msi\` installer (or extract portable \`Fjord-nightly-windows-x86_64.zip\`).
+          - **In-app updates:** open **Settings → Updates** to switch between **Stable** and **Nightly** at any time.
 
           Verify downloads:
           \`\`\`sh
           shasum -a 256 -c SHA256SUMS.txt
-          gh attestation verify Fjord-nightly-macos-arm64.zip -R ${GITHUB_REPOSITORY}
+          gh attestation verify Fjord-nightly-macos-arm64.dmg -R ${GITHUB_REPOSITORY}
           \`\`\`
           NOTES
           gh release delete nightly --repo "$GH_REPO" --yes --cleanup-tag || true
           gh release create nightly \
             --repo "$GH_REPO" \
-            artifacts/Fjord-nightly-macos-arm64.zip \
+            artifacts/Fjord-nightly-macos-arm64.dmg \
+            artifacts/Fjord-nightly-macos-arm64.app.zip \
+            artifacts/Fjord-nightly-windows-x86_64.msi \
             artifacts/Fjord-nightly-windows-x86_64.zip \
             artifacts/SHA256SUMS.txt \
             --target "$SHA" \

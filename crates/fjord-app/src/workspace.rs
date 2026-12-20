@@ -14,20 +14,22 @@ use fjord_ssh::ssh_config::{ImportedSshHost, load_default_ssh_config};
 use fjord_term::{ProgressState, TerminalNotification};
 use fjord_vault::{HostGroup, HostProfile, LocalAppConfig, VaultSettings, VaultStore};
 use gpui::{
-    AnyElement, App, Context, CursorStyle, Entity, FocusHandle, KeyDownEvent, MouseButton,
-    MouseMoveEvent, MouseUpEvent, PromptButton, PromptLevel, SharedString, Subscription, Task,
-    Window, WindowControlArea, div, prelude::*, px, relative, rgb,
+    AnyElement, App, Bounds, Context, CursorStyle, Entity, FocusHandle, KeyDownEvent, MouseButton,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, PromptButton, PromptLevel, SharedString,
+    Subscription, Task, Window, WindowControlArea, canvas, div, point, prelude::*, px, relative,
+    rgb, rgba,
 };
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::actions::{
-    ClosePane, CloseTab, ExportScrollback, Find, FocusNextPane, FocusPrevPane, ImportSshConfig,
-    MoveTabLeft, MoveTabRight, NewTab, NewWindow, NextTab, OpenCommandPalette,
-    OpenConnectionManager, OpenSettings, OpenSftp, OpenTools, PrevTab, QuickConnect, Quit,
-    RenameTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7,
-    SelectTab8, SelectTab9, SplitDown, SplitRight, SplitRightSsh, ToggleBroadcastInput,
-    TogglePaneZoom, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset, bind_keys_with_overrides,
+    CheckForUpdates, ClosePane, CloseTab, CloseWindow, ExportScrollback, Find, FocusNextPane,
+    FocusPrevPane, ImportSshConfig, MoveTabLeft, MoveTabRight, NewTab, NewWindow, NextTab,
+    OpenCommandPalette, OpenConnectionManager, OpenSettings, OpenSftp, OpenTools, PrevTab,
+    QuickConnect, Quit, RenameTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5,
+    SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight, SplitRightSsh,
+    ToggleBroadcastInput, TogglePaneZoom, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
+    bind_keys_with_overrides,
 };
 use crate::command_palette::{CommandPalette, PaletteCommand, PaletteEvent};
 use crate::connection_manager::{ConnectionManagerEvent, ConnectionManagerModal};
@@ -35,7 +37,7 @@ use crate::ipc::{IpcCommand, IpcServerHandle, SplitDirection, resolve_existing_c
 use crate::pane_tree::{PaneNode, SplitAxis};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
 use crate::security::set_secure_keyboard_entry;
-use crate::settings_modal::{SettingsEvent, SettingsModal};
+use crate::settings_modal::{SettingsEvent, SettingsModal, SettingsSection};
 use crate::setup_screen::{SetupEvent, SetupScreen};
 use crate::sftp_modal::{SftpModal, SftpModalEvent};
 use crate::sidebar::{SidebarEvent, VaultSidebar};
@@ -46,6 +48,10 @@ use crate::theme::{
     resolve_ui_font_family, sync_native_window_appearance,
 };
 use crate::tools_modal::{ToolsModal, ToolsModalEvent};
+use crate::updater::{
+    InstallTarget, UpdateChannel, UpdateState, check_for_update, download_and_install,
+    open_release_url,
+};
 
 const DEFAULT_FONT_SIZE: f32 = 13.0;
 const MIN_FONT_SIZE: f32 = 8.0;
@@ -146,6 +152,7 @@ pub struct Workspace {
     forwards: Arc<PortForwardManager>,
     setup_screen: Option<ActiveSetup>,
     overlay: Option<ActiveOverlay>,
+    app_menu_open: bool,
     split_drag: Option<SplitDrag>,
     quick_connect_split: Option<SplitAxis>,
     quit_prompt_open: bool,
@@ -155,6 +162,8 @@ pub struct Workspace {
     dragging_tab: Option<Uuid>,
     last_notification_at: Option<Instant>,
     last_activity: Instant,
+    update_state: UpdateState,
+    _update_task: Option<Task<()>>,
     _export_task: Option<Task<()>>,
     _ipc_server: Option<IpcServerHandle>,
     _ipc_task: Task<()>,
@@ -320,6 +329,7 @@ impl Workspace {
             forwards: Arc::new(PortForwardManager::new()),
             setup_screen: None,
             overlay: None,
+            app_menu_open: false,
             split_drag: None,
             quick_connect_split: None,
             quit_prompt_open: false,
@@ -329,6 +339,8 @@ impl Workspace {
             dragging_tab: None,
             last_notification_at: None,
             last_activity: Instant::now(),
+            update_state: UpdateState::Idle,
+            _update_task: None,
             _export_task: None,
             _ipc_server: ipc_server,
             _ipc_task: ipc_task,
@@ -364,6 +376,11 @@ impl Workspace {
             }
         } else {
             workspace.add_local_tab(window, cx);
+        }
+
+        if workspace.config.auto_check_updates {
+            let channel = UpdateChannel::from_name(&workspace.config.update_channel);
+            workspace.start_update_check(channel, true, window, cx);
         }
 
         workspace
@@ -1095,7 +1112,23 @@ impl Workspace {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_at(SettingsSection::Appearance, window, cx);
+    }
+
+    fn open_settings_at(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.setup_screen.is_some() {
+            return;
+        }
+        if let Some(ActiveOverlay::Settings { view, .. }) = &self.overlay {
+            view.update(cx, |modal, cx| {
+                modal.set_section(section, cx);
+                modal.set_update_state(self.update_state.clone(), cx);
+            });
             return;
         }
         let config = self.config.clone();
@@ -1104,6 +1137,7 @@ impl Workspace {
         let all_fonts = all_installed_fonts(window);
         let vault_unlocked = self.sidebar.read(cx).is_unlocked();
         let ui_font = self.ui_font_family.clone();
+        let update_state = self.update_state.clone();
 
         let modal = cx.new(|cx| {
             SettingsModal::new(
@@ -1113,6 +1147,8 @@ impl Workspace {
                 all_fonts,
                 vault_unlocked,
                 ui_font,
+                section,
+                update_state,
                 window,
                 cx,
             )
@@ -1148,6 +1184,12 @@ impl Workspace {
                 SettingsEvent::OpenSetupScreen => {
                     this.show_setup_screen(window, cx);
                 }
+                SettingsEvent::CheckUpdates(channel) => {
+                    this.start_update_check(*channel, false, window, cx);
+                }
+                SettingsEvent::InstallUpdate => {
+                    this.start_update_install(window, cx);
+                }
                 SettingsEvent::Close => this.close_overlay(window, cx),
             },
         );
@@ -1156,6 +1198,198 @@ impl Workspace {
             _sub: sub,
         });
         cx.notify();
+    }
+
+    fn set_update_state(&mut self, state: UpdateState, cx: &mut Context<Self>) {
+        self.update_state = state.clone();
+        if let Some(ActiveOverlay::Settings { view, .. }) = &self.overlay {
+            view.update(cx, |modal, cx| modal.set_update_state(state, cx));
+        }
+        cx.notify();
+    }
+
+    fn start_update_check(
+        &mut self,
+        channel: UpdateChannel,
+        silent_background: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::ReadyToRestart(_)
+        ) {
+            return;
+        }
+        if !silent_background {
+            self.set_update_state(UpdateState::Checking, cx);
+        }
+
+        let (tx, rx) = async_channel::bounded::<anyhow::Result<Option<crate::updater::ReleaseInfo>>>(1);
+        std::thread::Builder::new()
+            .name("fjord-update-check".into())
+            .spawn(move || {
+                if silent_background {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                let result = check_for_update(channel);
+                let _ = tx.send_blocking(result);
+            })
+            .ok();
+
+        let weak = cx.entity().downgrade();
+        self._update_task = Some(window.spawn(cx, async move |cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = cx.update(|_, cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| match result {
+                            Ok(Some(release)) => {
+                                info!(version = %release.display_version(), "Fjord update available");
+                                this.set_update_state(UpdateState::Available(Box::new(release)), cx);
+                            }
+                            Ok(None) => {
+                                if !silent_background {
+                                    this.set_update_state(
+                                        UpdateState::UpToDate {
+                                            checked_channel: channel,
+                                        },
+                                        cx,
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                warn!("update check failed: {err:#}");
+                                if !silent_background {
+                                    this.set_update_state(
+                                        UpdateState::Failed(format!("Update check failed: {err}")),
+                                        cx,
+                                    );
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+        }));
+    }
+
+    fn start_update_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let release = match &self.update_state {
+            UpdateState::Available(r) => (**r).clone(),
+            _ => return,
+        };
+        let Some(target) = InstallTarget::detect() else {
+            open_release_url(&release.html_url);
+            return;
+        };
+
+        self.set_update_state(
+            UpdateState::Downloading {
+                release: Box::new(release.clone()),
+                progress: 0.01,
+            },
+            cx,
+        );
+
+        enum Msg {
+            Progress(f32),
+            Done(anyhow::Result<()>),
+        }
+
+        let (tx, rx) = async_channel::bounded::<Msg>(32);
+        let rel_for_thread = release.clone();
+        let target_for_thread = target.clone();
+        if std::thread::Builder::new()
+            .name("fjord-update-install".into())
+            .spawn(move || {
+                let res = download_and_install(&rel_for_thread, &target_for_thread, |p| {
+                    let _ = tx.try_send(Msg::Progress(p));
+                });
+                let _ = tx.send_blocking(Msg::Done(res));
+            })
+            .is_err()
+        {
+            self.set_update_state(
+                UpdateState::Failed("Failed to start update thread".to_string()),
+                cx,
+            );
+            return;
+        }
+
+        let weak = cx.entity().downgrade();
+        self._update_task = Some(window.spawn(cx, async move |cx| {
+            while let Ok(msg) = rx.recv().await {
+                match msg {
+                    Msg::Progress(progress) => {
+                        let rel = release.clone();
+                        let _ = cx.update(|_, cx| {
+                            if let Some(entity) = weak.upgrade() {
+                                entity.update(cx, |this, cx| {
+                                    this.set_update_state(
+                                        UpdateState::Downloading {
+                                            release: Box::new(rel),
+                                            progress,
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }
+                        });
+                    }
+                    Msg::Done(Ok(())) => {
+                        let rel = release.clone();
+                        let target_launch = target.clone();
+                        let _ = cx.update(|_, cx| {
+                            if let Some(entity) = weak.upgrade() {
+                                entity.update(cx, |this, cx| {
+                                    this.set_update_state(
+                                        UpdateState::ReadyToRestart(Box::new(rel)),
+                                        cx,
+                                    );
+                                    if let Err(err) = target_launch.launch_updated() {
+                                        this.set_update_state(
+                                            UpdateState::Failed(format!(
+                                                "Installed, but restart failed: {err}"
+                                            )),
+                                            cx,
+                                        );
+                                    } else {
+                                        this.confirmed_close = true;
+                                        set_secure_keyboard_entry(false);
+                                        cx.quit();
+                                    }
+                                });
+                            }
+                        });
+                        break;
+                    }
+                    Msg::Done(Err(err)) => {
+                        let _ = cx.update(|_, cx| {
+                            if let Some(entity) = weak.upgrade() {
+                                entity.update(cx, |this, cx| {
+                                    this.set_update_state(
+                                        UpdateState::Failed(format!("Update failed: {err}")),
+                                        cx,
+                                    );
+                                });
+                            }
+                        });
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+
+    fn on_check_for_updates(
+        &mut self,
+        _: &CheckForUpdates,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let channel = UpdateChannel::from_name(&self.config.update_channel);
+        self.open_settings_at(SettingsSection::Updates, window, cx);
+        self.start_update_check(channel, false, window, cx);
     }
 
     fn open_sftp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1486,6 +1720,18 @@ impl Workspace {
             return;
         }
         self.prompt_confirm_quit(true, window, cx);
+    }
+
+    fn on_close_window(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirmed_close
+            || !self.config.confirm_before_quit
+            || !self.has_active_sessions(cx)
+        {
+            self.confirmed_close = true;
+            window.remove_window();
+            return;
+        }
+        self.prompt_confirm_quit(false, window, cx);
     }
 
     fn close_tab_at(
@@ -2408,36 +2654,115 @@ impl Workspace {
         self.update_font_size(DEFAULT_FONT_SIZE, cx);
     }
 
-    fn render_setup_titlebar(&self) -> impl IntoElement {
+    fn render_setup_titlebar(&self, window: &Window) -> impl IntoElement {
         let theme = self.theme.clone();
+        // Keep `WindowControlArea::Drag` strictly on the non-button drag region so it never
+        // shadows Windows caption button hitboxes (`Min`, `Max`, `Close`) in GPUI's front-to-back
+        // hit-test order.
         let bar = div()
             .id("setup-titlebar")
-            .window_control_area(WindowControlArea::Drag)
             .flex()
             .items_center()
-            .justify_between()
             .w_full()
             .h(px(36.0))
             .bg(theme.chrome_bg)
             .font_family(self.ui_font_family.clone())
-            .child(div().w(px(78.0)))
             .child(
                 div()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_muted)
-                    .child("Fjord Setup"),
-            )
-            .child(div().w(px(78.0)));
+                    .id("setup-titlebar-drag")
+                    .window_control_area(WindowControlArea::Drag)
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("Fjord Setup"),
+                    ),
+            );
 
         #[cfg(target_os = "windows")]
-        let bar = bar.child(self.render_windows_controls());
+        let bar = bar.child(self.render_windows_controls(window));
+        #[cfg(not(target_os = "windows"))]
+        let _ = window;
 
         bar
     }
 
-    #[cfg(target_os = "windows")]
-    fn render_windows_controls(&self) -> impl IntoElement {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn render_windows_controls(&self, window: &Window) -> impl IntoElement {
+        #[derive(Clone, Copy)]
+        enum CaptionGlyph {
+            Minimize,
+            Maximize,
+            Restore,
+            Close,
+        }
+
+        fn caption_glyph_canvas(glyph: CaptionGlyph) -> impl IntoElement {
+            canvas(
+                move |_bounds, _window, _cx| {},
+                move |bounds: Bounds<Pixels>, _, window, _cx| {
+                    let color = window.text_style().color;
+                    let x0 = f32::from(bounds.origin.x);
+                    let y0 = f32::from(bounds.origin.y);
+                    let mut pb = PathBuilder::stroke(px(match glyph {
+                        CaptionGlyph::Close => 1.15,
+                        _ => 1.0,
+                    }));
+                    match glyph {
+                        CaptionGlyph::Minimize => {
+                            pb.move_to(point(px(x0), px(y0 + 5.0)));
+                            pb.line_to(point(px(x0 + 10.0), px(y0 + 5.0)));
+                        }
+                        CaptionGlyph::Maximize => {
+                            pb.move_to(point(px(x0 + 0.5), px(y0 + 0.5)));
+                            pb.line_to(point(px(x0 + 9.5), px(y0 + 0.5)));
+                            pb.line_to(point(px(x0 + 9.5), px(y0 + 9.5)));
+                            pb.line_to(point(px(x0 + 0.5), px(y0 + 9.5)));
+                            pb.line_to(point(px(x0 + 0.5), px(y0 + 0.5)));
+                        }
+                        CaptionGlyph::Restore => {
+                            // Back window top-right outline
+                            pb.move_to(point(px(x0 + 2.5), px(y0 + 2.5)));
+                            pb.line_to(point(px(x0 + 2.5), px(y0 + 0.5)));
+                            pb.line_to(point(px(x0 + 9.5), px(y0 + 0.5)));
+                            pb.line_to(point(px(x0 + 9.5), px(y0 + 7.5)));
+                            pb.line_to(point(px(x0 + 7.5), px(y0 + 7.5)));
+                            // Front window square
+                            pb.move_to(point(px(x0 + 0.5), px(y0 + 2.5)));
+                            pb.line_to(point(px(x0 + 7.5), px(y0 + 2.5)));
+                            pb.line_to(point(px(x0 + 7.5), px(y0 + 9.5)));
+                            pb.line_to(point(px(x0 + 0.5), px(y0 + 9.5)));
+                            pb.line_to(point(px(x0 + 0.5), px(y0 + 2.5)));
+                        }
+                        CaptionGlyph::Close => {
+                            pb.move_to(point(px(x0 + 0.5), px(y0 + 0.5)));
+                            pb.line_to(point(px(x0 + 9.5), px(y0 + 9.5)));
+                            pb.move_to(point(px(x0 + 9.5), px(y0 + 0.5)));
+                            pb.line_to(point(px(x0 + 0.5), px(y0 + 9.5)));
+                        }
+                    }
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, color);
+                    }
+                },
+            )
+            .w(px(10.0))
+            .h(px(10.0))
+        }
+
         let theme = self.theme.clone();
+        let is_maximized = window.is_maximized();
+        let hover_bg: gpui::Hsla = if theme.is_dark() {
+            rgba(0xffffff1a).into()
+        } else {
+            rgba(0x00000014).into()
+        };
+
         div()
             .flex_none()
             .flex()
@@ -2450,12 +2775,11 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(44.0))
+                    .w(px(46.0))
                     .h_full()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_secondary)
-                    .hover(|h| h.bg(theme.button_hover_bg).text_color(theme.text_primary))
-                    .child("—"),
+                    .text_color(theme.text_primary)
+                    .hover(move |h| h.bg(hover_bg))
+                    .child(caption_glyph_canvas(CaptionGlyph::Minimize)),
             )
             .child(
                 div()
@@ -2464,12 +2788,15 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(44.0))
+                    .w(px(46.0))
                     .h_full()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_secondary)
-                    .hover(|h| h.bg(theme.button_hover_bg).text_color(theme.text_primary))
-                    .child("□"),
+                    .text_color(theme.text_primary)
+                    .hover(move |h| h.bg(hover_bg))
+                    .child(caption_glyph_canvas(if is_maximized {
+                        CaptionGlyph::Restore
+                    } else {
+                        CaptionGlyph::Maximize
+                    })),
             )
             .child(
                 div()
@@ -2478,16 +2805,220 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(44.0))
+                    .w(px(46.0))
                     .h_full()
-                    .text_size(px(14.0))
-                    .text_color(theme.text_secondary)
+                    .text_color(theme.text_primary)
                     .hover(|h| h.bg(gpui::rgb(0xc42b1c)).text_color(gpui::white()))
-                    .child("×"),
+                    .child(caption_glyph_canvas(CaptionGlyph::Close)),
             )
     }
 
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    fn render_app_menu_dropdown(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let top_offset = theme.titlebar_height + 4.0;
+        let bg = theme.modal_bg();
+        let border = theme.modal_border();
+        let hover_bg = theme.button_hover_bg;
+        let text_primary = theme.text_primary;
+        let text_muted = theme.text_muted;
+
+        let sep = || {
+            div()
+                .w_full()
+                .h(px(1.0))
+                .my(px(4.0))
+                .bg(border)
+        };
+
+        type MenuActionFn = Box<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
+
+        let menu_item = |id: &'static str,
+                         label: &'static str,
+                         shortcut: &'static str,
+                         on_pick: MenuActionFn| {
+            div()
+                .id(id)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(16.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(5.0))
+                .text_size(px(12.0))
+                .text_color(text_primary)
+                .cursor_pointer()
+                .hover(move |h| h.bg(hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.app_menu_open = false;
+                        on_pick(this, window, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(label)
+                .when(!shortcut.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(text_muted)
+                            .child(shortcut),
+                    )
+                })
+        };
+
+        div()
+            .id("app-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.app_menu_open = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.app_menu_open = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .id("app-menu-popup")
+                    .absolute()
+                    .top(px(top_offset))
+                    .left(px(8.0))
+                    .w(px(268.0))
+                    .p(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .font_family(self.ui_font_family.clone())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(menu_item(
+                        "menu-new-tab",
+                        "New Local Tab",
+                        "Ctrl+Shift+T",
+                        Box::new(|this, w, cx| this.add_local_tab(w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-new-window",
+                        "New Window",
+                        "Ctrl+Shift+N",
+                        Box::new(|_, w, cx| {
+                            w.dispatch_action(Box::new(NewWindow), cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "menu-split-right",
+                        "Split Vertically (Right)",
+                        "Ctrl+Shift+D",
+                        Box::new(|this, w, cx| {
+                            this.split_active_pane_local(SplitAxis::Vertical, w, cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "menu-split-down",
+                        "Split Horizontally (Down)",
+                        "Ctrl+Shift+E",
+                        Box::new(|this, w, cx| {
+                            this.split_active_pane_local(SplitAxis::Horizontal, w, cx);
+                        }),
+                    ))
+                    .child(sep())
+                    .child(menu_item(
+                        "menu-conn-mgr",
+                        "Connection Manager…",
+                        "Ctrl+Shift+O",
+                        Box::new(|this, w, cx| this.open_connection_manager(w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-quick-connect",
+                        "Quick Connect SSH…",
+                        "Ctrl+Shift+S",
+                        Box::new(|this, w, cx| this.open_quick_connect(None, w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-toggle-sidebar",
+                        "Toggle Hosts Sidebar",
+                        "Ctrl+B",
+                        Box::new(|this, w, cx| this.on_toggle_sidebar(&ToggleSidebar, w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-sftp",
+                        "SFTP File Browser…",
+                        "Ctrl+Alt+F",
+                        Box::new(|this, w, cx| this.open_sftp(w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-tools",
+                        "Snippets & Port Forwards…",
+                        "Ctrl+Shift+P",
+                        Box::new(|this, w, cx| this.open_tools(w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-import-ssh",
+                        "Import ~/.ssh/config",
+                        "",
+                        Box::new(|this, w, cx| this.import_ssh_config(w, cx)),
+                    ))
+                    .child(sep())
+                    .child(menu_item(
+                        "menu-palette",
+                        "Command Palette…",
+                        "Ctrl+K",
+                        Box::new(|this, w, cx| this.open_command_palette(w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-find",
+                        "Find in Terminal…",
+                        "Ctrl+Shift+F",
+                        Box::new(|this, w, cx| this.on_find(&Find, w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-export-log",
+                        "Export Scrollback Log…",
+                        "Ctrl+Alt+E",
+                        Box::new(|this, w, cx| this.export_active_scrollback(w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-settings",
+                        "Settings…",
+                        "Ctrl+,",
+                        Box::new(|this, w, cx| this.open_settings(w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-updates",
+                        "Check for Updates…",
+                        "",
+                        Box::new(|this, w, cx| {
+                            this.on_check_for_updates(&CheckForUpdates, w, cx);
+                        }),
+                    ))
+                    .child(sep())
+                    .child(menu_item(
+                        "menu-quit",
+                        "Quit Fjord",
+                        "Alt+F4",
+                        Box::new(|this, w, cx| this.on_quit(&Quit, w, cx)),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_tab_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
         let active_idx = self.active_tab;
         let minimal_tabs = theme.minimal_tabs;
@@ -2717,9 +3248,12 @@ impl Workspace {
             })
             .collect();
 
+        // Note: Do NOT attach `WindowControlArea::Drag` to the outer `#titlebar` container.
+        // GPUI checks `window_control_hitboxes` in paint order (parent before children), so a
+        // parent `Drag` hitbox masks child `Min`/`Max`/`Close` areas on Windows (`HTCAPTION`
+        // swallows `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE`) and intercepts menu clicks.
         let titlebar = div()
             .id("titlebar")
-            .window_control_area(WindowControlArea::Drag)
             .flex()
             .items_end()
             .w_full()
@@ -2732,7 +3266,41 @@ impl Workspace {
                 s.child(div().flex_none().w(px(78.0)).h_full())
             })
             .when(!cfg!(target_os = "macos"), |s| {
-                s.child(div().flex_none().w(px(10.0)).h_full())
+                let menu_open = self.app_menu_open;
+                let dot_color = if menu_open {
+                    theme.accent
+                } else {
+                    theme.text_primary
+                };
+                s.child(
+                    div()
+                        .id("app-menu-button")
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(3.0))
+                        .ml(px(6.0))
+                        .mr(px(4.0))
+                        .mb(px(3.0))
+                        .w(px(28.0))
+                        .h(px(26.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .when(menu_open, |b| b.bg(theme.button_hover_bg))
+                        .hover(|h| h.bg(theme.button_hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.app_menu_open = !this.app_menu_open;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(div().w(px(3.0)).h(px(3.0)).rounded_full().bg(dot_color))
+                        .child(div().w(px(3.0)).h(px(3.0)).rounded_full().bg(dot_color))
+                        .child(div().w(px(3.0)).h(px(3.0)).rounded_full().bg(dot_color)),
+                )
             })
             .child(
                 div()
@@ -2767,7 +3335,44 @@ impl Workspace {
                     }))
                     .child("+"),
             )
-            .child(div().flex_1().h_full())
+            .child(
+                div()
+                    .id("titlebar-drag-spacer")
+                    .window_control_area(WindowControlArea::Drag)
+                    .flex_1()
+                    .h_full(),
+            )
+            .when_some(
+                match &self.update_state {
+                    UpdateState::Available(r) => Some(r.display_version()),
+                    _ => None,
+                },
+                |el, ver| {
+                    el.child(
+                        div()
+                            .id("status-pill-update")
+                            .flex_none()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .mr(px(8.0))
+                            .mb(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(theme.accent)
+                            .text_size(px(10.0))
+                            .text_color(theme.accent_fg)
+                            .cursor_pointer()
+                            .hover(|h| h.opacity(0.9))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_settings_at(SettingsSection::Updates, window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(format!("Update {ver}")),
+                    )
+                },
+            )
             .when(active_zoomed || active_broadcast, |el| {
                 el.child(
                     div()
@@ -2828,7 +3433,9 @@ impl Workspace {
             });
 
         #[cfg(target_os = "windows")]
-        let titlebar = titlebar.child(self.render_windows_controls());
+        let titlebar = titlebar.child(self.render_windows_controls(window));
+        #[cfg(not(target_os = "windows"))]
+        let _ = window;
 
         titlebar
     }
@@ -3076,7 +3683,9 @@ impl Render for Workspace {
                 .when(draw_manual_border, |el| {
                     el.border_1().border_color(window_border).overflow_hidden()
                 })
-                .child(self.render_setup_titlebar())
+                .on_action(cx.listener(Self::on_close_window))
+                .on_action(cx.listener(Self::on_quit))
+                .child(self.render_setup_titlebar(window))
                 .child(div().flex_1().w_full().overflow_hidden().child(setup.view.clone()))
                 .into_any_element();
         }
@@ -3144,8 +3753,13 @@ impl Render for Workspace {
                     this.last_activity = Instant::now();
                 }),
             )
-            .on_key_down(cx.listener(|this, _, _, _| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.last_activity = Instant::now();
+                if this.app_menu_open && event.keystroke.key == "escape" {
+                    this.app_menu_open = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_split_mouse_up))
             .on_action(cx.listener(Self::on_new_tab))
@@ -3166,11 +3780,13 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_find))
             .on_action(cx.listener(Self::on_open_palette))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_check_for_updates))
             .on_action(cx.listener(Self::on_open_sftp))
             .on_action(cx.listener(Self::on_open_tools))
             .on_action(cx.listener(Self::on_import_ssh_config))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_close_tab))
+            .on_action(cx.listener(Self::on_close_window))
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
@@ -3190,7 +3806,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))
-            .child(self.render_tab_bar(cx))
+            .child(self.render_tab_bar(window, cx))
             .child(
                 div()
                     .flex_1()
@@ -3210,6 +3826,16 @@ impl Render for Workspace {
                     ),
             )
             .when_some(overlay, |root, ov| root.child(ov))
+            .when(self.app_menu_open, |root| {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    root.child(self.render_app_menu_dropdown(cx))
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    root
+                }
+            })
             .into_any_element()
     }
 }

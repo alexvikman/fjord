@@ -63,6 +63,12 @@ pub struct LocalAppConfig {
     /// Custom user keybinding overrides (`action_id -> GPUI keystroke string`).
     #[serde(default)]
     pub keybindings: BTreeMap<String, String>,
+    /// Update channel (`"stable"` or `"nightly"`).
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
+    /// Automatically check GitHub Releases for updates in the background on startup.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 fn default_true() -> bool {
@@ -109,6 +115,17 @@ fn default_vault_auto_lock_mins() -> u16 {
     30
 }
 
+fn default_update_channel() -> String {
+    if option_env!("FJORD_NIGHTLY_COMMIT")
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        "nightly".to_string()
+    } else {
+        "stable".to_string()
+    }
+}
+
 impl Default for LocalAppConfig {
     fn default() -> Self {
         Self {
@@ -132,6 +149,8 @@ impl Default for LocalAppConfig {
             default_ssh_user: None,
             ssh_keepalive_secs: default_ssh_keepalive_secs(),
             keybindings: BTreeMap::new(),
+            update_channel: default_update_channel(),
+            auto_check_updates: true,
         }
     }
 }

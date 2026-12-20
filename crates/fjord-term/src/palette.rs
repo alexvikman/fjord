@@ -68,7 +68,7 @@ impl TerminalPalette {
         Self {
             background: RgbColor::from_hex(0x000000),
             foreground: RgbColor::from_hex(0xd9d9d9),
-            cursor: RgbColor::from_hex(0xfc971f),
+            cursor: RgbColor::from_hex(0xfacc15),
             cursor_text: RgbColor::from_hex(0x000000),
             selection_bg: RgbColor::from_hex(0x343434),
             ansi: [

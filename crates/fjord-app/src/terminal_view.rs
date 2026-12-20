@@ -902,6 +902,14 @@ impl TerminalView {
         }
 
         if self.exited.is_some() {
+            if cfg!(target_os = "windows")
+                && event.keystroke.modifiers.alt
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.shift
+                && event.keystroke.key.eq_ignore_ascii_case("f4")
+            {
+                return;
+            }
             if self.kind == SessionKind::Ssh
                 && event.keystroke.key.eq_ignore_ascii_case("r")
                 && !event.keystroke.modifiers.platform
@@ -1997,7 +2005,7 @@ impl Element for TerminalElement {
             let y = origin.y + line_h * row as f32;
             let width = cell_w * end_col.saturating_sub(start_col).max(1) as f32;
             let bg: gpui::Hsla = if is_active {
-                rgba(0xfc971f99).into()
+                rgba(0xfacc1599).into()
             } else {
                 rgba(0xe0d56144).into()
             };
@@ -2008,7 +2016,7 @@ impl Element for TerminalElement {
                     Corners::default(),
                     transparent_black(),
                     Edges::all(px(1.0)),
-                    gpui::Hsla::from(rgb(0xfc971f)),
+                    gpui::Hsla::from(rgb(0xfacc15)),
                     BorderStyle::default(),
                 ));
             }

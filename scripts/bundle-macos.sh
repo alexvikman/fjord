@@ -6,6 +6,7 @@ set -euo pipefail
 # Usage:
 #   ./scripts/bundle-macos.sh                            # Release build -> dist/Fjord.app
 #   ./scripts/bundle-macos.sh --debug                    # Debug build   -> dist/Fjord.app
+#   ./scripts/bundle-macos.sh --dmg dist/Fjord.dmg       # Also create drag-to-Applications DMG
 #   ./scripts/bundle-macos.sh --install                  # Release build + install to /Applications/Fjord.app
 #   ./scripts/bundle-macos.sh --sign "Developer ID ..."  # Sign with macOS Hardened Runtime
 #   ./scripts/bundle-macos.sh --sign "..." --notarize    # Sign + Apple notarytool + staple
@@ -15,12 +16,20 @@ PROFILE="release"
 INSTALL=0
 SIGN_IDENTITY=""
 NOTARIZE=0
+DMG_OUT=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --debug) PROFILE="debug"; shift ;;
         --release) PROFILE="release"; shift ;;
         --install) INSTALL=1; shift ;;
+        --dmg)
+            DMG_OUT="${2:-}"
+            if [[ -z "$DMG_OUT" ]]; then
+                echo "Missing output path after --dmg" >&2
+                exit 2
+            fi
+            shift 2 ;;
         --sign)
             SIGN_IDENTITY="${2:-}"
             if [[ -z "$SIGN_IDENTITY" ]]; then
@@ -140,13 +149,13 @@ for y in range(size):
             bg = bg * (1.0 - chev) + 196.0 * chev
             bb = bb * (1.0 - chev) + 220.0 * chev
 
-        # Warm amber terminal cursor bar `_` (#fc971f)
+        # Crisp yellow terminal cursor bar `_` (#facc15)
         cur_d = dist_seg(x, y, 545.0, 650.0, 720.0, 650.0) - 34.0
         cur = smoothstep(2.0, -2.0, cur_d)
         if cur > 0.0:
-            br = br * (1.0 - cur) + 252.0 * cur
-            bg = bg * (1.0 - cur) + 151.0 * cur
-            bb = bb * (1.0 - cur) + 31.0 * cur
+            br = br * (1.0 - cur) + 250.0 * cur
+            bg = bg * (1.0 - cur) + 204.0 * cur
+            bb = bb * (1.0 - cur) + 21.0 * cur
 
         idx = row_off + x * 4
         buf[idx] = int(clamp(br / 255.0) * 255.0)
@@ -228,9 +237,11 @@ PLIST
 
 plutil -lint "$CONTENTS_DIR/Info.plist"
 
+ENTITLEMENTS="$ROOT_DIR/assets/entitlements.plist"
+plutil -lint "$ENTITLEMENTS"
+xattr -cr "$APP_DIR"
+
 if [[ -n "$SIGN_IDENTITY" ]]; then
-    ENTITLEMENTS="$ROOT_DIR/assets/entitlements.plist"
-    plutil -lint "$ENTITLEMENTS"
     echo "==> Code-signing Fjord.app with Hardened Runtime ($SIGN_IDENTITY)..."
     codesign --force --deep --options runtime --timestamp \
         --entitlements "$ENTITLEMENTS" \
@@ -250,9 +261,45 @@ if [[ -n "$SIGN_IDENTITY" ]]; then
         xcrun stapler staple "$APP_DIR"
         spctl --assess --type exec --verbose=2 "$APP_DIR"
     fi
+else
+    echo "==> Ad-hoc code-signing Fjord.app with Hardened Runtime..."
+    codesign --force --deep --options runtime \
+        --entitlements "$ENTITLEMENTS" \
+        --sign - \
+        "$APP_DIR"
+    codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 fi
 
 echo "==> Built macOS bundle: $APP_DIR"
+
+if [[ -n "$DMG_OUT" ]]; then
+    echo "==> Creating macOS installer DMG: $DMG_OUT..."
+    mkdir -p "$(dirname "$DMG_OUT")"
+    DMG_STAGE="$TMP_ICON_DIR/dmg-stage"
+    rm -rf "$DMG_STAGE"
+    mkdir -p "$DMG_STAGE"
+    ditto "$APP_DIR" "$DMG_STAGE/Fjord.app"
+    ln -s /Applications "$DMG_STAGE/Applications"
+
+    attempt=1
+    while true; do
+        if hdiutil create -volname "Fjord" -srcfolder "$DMG_STAGE" -fs HFS+ -format UDZO -ov "$DMG_OUT"; then
+            break
+        fi
+        if [[ "$attempt" -ge 5 ]]; then
+            echo "bundle-macos: hdiutil create failed after $attempt attempts" >&2
+            exit 1
+        fi
+        echo "bundle-macos: hdiutil create failed (attempt $attempt), retrying..." >&2
+        rm -f "$DMG_OUT"
+        attempt=$((attempt + 1))
+        sleep 5
+    done
+    if [[ -n "$SIGN_IDENTITY" ]]; then
+        codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_OUT"
+    fi
+    echo "==> Built macOS installer DMG: $DMG_OUT"
+fi
 
 if [[ "$INSTALL" -eq 1 ]]; then
     echo "==> Installing to /Applications/Fjord.app..."
