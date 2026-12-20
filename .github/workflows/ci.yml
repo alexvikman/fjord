@@ -189,6 +189,7 @@ jobs:
       - name: Publish rolling nightly pre-release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
@@ -212,8 +213,9 @@ jobs:
           gh attestation verify Fjord-nightly-macos-arm64.zip -R ${GITHUB_REPOSITORY}
           \`\`\`
           NOTES
-          gh release delete nightly --yes --cleanup-tag || true
+          gh release delete nightly --repo "$GH_REPO" --yes --cleanup-tag || true
           gh release create nightly \
+            --repo "$GH_REPO" \
             artifacts/Fjord-nightly-macos-arm64.zip \
             artifacts/Fjord-nightly-windows-x86_64.zip \
             artifacts/SHA256SUMS.txt \
