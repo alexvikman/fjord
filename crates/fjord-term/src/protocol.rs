@@ -1278,11 +1278,15 @@ mod tests {
         assert!(interceptor.redraw_return_row.is_none());
         if RETURN_SETTLE_DELAY.is_zero() {
             assert!(!c3.suppress_wakeup);
+        } else {
+            assert!(c3.suppress_wakeup);
+            assert!(c3.defer_wakeup_for.is_some());
         }
 
         // Normal append-only log streaming (row 5 -> row 6) paints immediately with zero deferral.
-        let mut c4 = interceptor.scan(b"embed-1 | 0 embedded here\r\n");
-        interceptor.finalize_chunk(&mut c4, 5, 6, false, false, 0);
+        let (mut fresh, _, _) = make_interceptor(true);
+        let mut c4 = fresh.scan(b"embed-1 | 0 embedded here\r\n");
+        fresh.finalize_chunk(&mut c4, 5, 6, false, false, 0);
         assert!(!c4.suppress_wakeup);
         assert!(c4.defer_wakeup_for.is_none());
 
@@ -1290,6 +1294,7 @@ mod tests {
         let mut c5 = interceptor.scan(b"\x1b[2J\x1b[H");
         interceptor.finalize_chunk(&mut c5, 6, 0, false, false, 0);
         assert!(interceptor.redraw_return_row.is_none());
+        assert!(!c5.suppress_wakeup);
     }
 
     #[test]
