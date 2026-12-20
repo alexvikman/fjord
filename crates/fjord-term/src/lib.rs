@@ -188,6 +188,7 @@ pub enum TerminalEvent {
     DeferredWakeup(std::time::Duration),
     Title(String),
     ResetTitle,
+    CwdChanged(PathBuf),
     ClipboardStore(String),
     Bell,
     Progress(ProgressState),
@@ -781,7 +782,8 @@ impl Terminal {
                 send_budgeted_reply(reply);
             }
             if let Some(cwd) = scan.cwd {
-                *reader_cwd.lock() = Some(cwd);
+                *reader_cwd.lock() = Some(cwd.clone());
+                (reader_on_event)(TerminalEvent::CwdChanged(cwd));
             }
             if let Some(progress) = scan.progress {
                 (reader_on_event)(TerminalEvent::Progress(progress));

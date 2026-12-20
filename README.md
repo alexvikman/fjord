@@ -24,7 +24,7 @@ Fjord is organized as a Cargo workspace (with `#![forbid(unsafe_code)]` across `
 - **100% Native GPU Rendering**: Built with GPUI using Metal + CoreText on macOS (with native `NSWindow` appearance sync) and Direct3D 11 + DirectWrite on Windows — fast startup, low memory footprint, and pixel-snapped crisp typography.
 - **Rounded Terminal Cards, Live App Headers & Pill Tabs**:
   - Each terminal pane renders inside a rounded card with a dedicated header displaying an app icon, the **live foreground application** (`zsh`, `nvim`, `cargo test`, `docker compose`, `ssh`, `powershell`, etc.), shortened working directory or SSH target, quick split/close actions, and live busy/ready status indicators.
-  - Clear active vs. inactive pane border contrast when split, draggable split dividers, **Pane Zoom** (`Cmd+Shift+Enter` / `Ctrl+Shift+Enter`), **Broadcast Input** (`Cmd+Shift+I` / `Ctrl+Shift+I`), **Multi-Window** (`Cmd+N` / `Ctrl+Shift+N`), rounded pill tabs with inline renaming (double-click, `✎` button, or `Cmd+Shift+R`), drag-and-drop tab reordering, full hover tooltips, a titlebar **Hosts** toggle, and **Settings** as a native workspace tab.
+  - Clear active vs. inactive pane border contrast when split, draggable split dividers, **Pane Zoom** (`Cmd+Shift+Enter` / `Ctrl+Shift+Enter`), **Broadcast Input** (`Cmd+Shift+I` / `Ctrl+Shift+I`), **Multi-Window** (`Cmd+N` / `Ctrl+Shift+N`), rounded pill tabs with a right-click context menu (Rename Tab popup, Duplicate, Split, Close / Close Others / Close to Right), drag-and-drop tab reordering, full hover tooltips, a titlebar **Hosts** toggle, and **Settings** as a native workspace tab.
 - **Modern Terminal Protocol Support**:
   - **Background Activity, Progress Bars & Notifications**: Inactive-tab output/command-finished badges (`OSC 133;D`), `OSC 9;4` progress bars (normal, error, indeterminate, paused), bell indicators, and native OS desktop notifications (`OSC 9` / `OSC 777`) when Fjord is in the background.
   - **Shell Integration & Working Directory Inheritance (`OSC 7`, `OSC 9;9`, `OSC 133`)**: New local tabs and split panes inherit the active pane's current working directory (configurable in Settings); jump directly between previous and next shell prompts (`Cmd+Shift+Up/Down` or `Ctrl+Shift+Up/Down`).
@@ -106,7 +106,7 @@ See [`SECURITY.md`](SECURITY.md) for the security model, threat boundaries, and 
 | Toggle Broadcast Input (All Panes) | `Cmd+Shift+I` | `Ctrl+Shift+I` |
 | Next / Previous Pane | `Cmd+Option+Arrows`, `Cmd+]` / `Cmd+[` | `Ctrl+Alt+Arrows`, `Alt+]` / `Alt+[` |
 | Jump to Prev / Next Prompt (`OSC 133`) | `Cmd+Shift+Up` / `Cmd+Shift+Down` | `Ctrl+Shift+Up` / `Ctrl+Shift+Down` |
-| Rename Active Tab | `Cmd+Shift+R` (or double-click tab) | `Ctrl+Alt+R` (or double-click tab) |
+| Rename Active Tab | `Cmd+Shift+R` (or right-click tab) | `Ctrl+Alt+R` (or right-click tab) |
 | Export Scrollback Log | `Cmd+Shift+E` | `Ctrl+Alt+E` |
 | Find in Terminal | `Cmd+F` | `Ctrl+Shift+F` |
 | Open Link in Browser | `Cmd+Click` | `Ctrl+Click` |

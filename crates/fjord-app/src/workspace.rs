@@ -233,6 +233,7 @@ pub struct Workspace {
     app_menu_open: bool,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     app_menu_submenu: Option<AppMenuSubmenu>,
+    tab_context_menu: Option<(Uuid, gpui::Point<Pixels>)>,
     split_drag: Option<SplitDrag>,
     quick_connect_split: Option<SplitAxis>,
     quit_prompt_open: bool,
@@ -443,6 +444,7 @@ impl Workspace {
             mfa_modal: None,
             app_menu_open: false,
             app_menu_submenu: None,
+            tab_context_menu: None,
             split_drag: None,
             quick_connect_split: None,
             quit_prompt_open: false,
@@ -1080,8 +1082,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.renaming_tab.is_some() {
-            self.commit_rename_tab(window, cx);
+        if self.tab_context_menu.take().is_some() {
+            cx.notify();
         }
         let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
@@ -2547,9 +2549,67 @@ impl Workspace {
             .clone()
             .or_else(|| tab.active_view().map(|v| v.read(cx).default_tab_title().to_string()))
             .unwrap_or_default();
+        self.tab_context_menu = None;
         self.renaming_tab = Some((tab_id, initial));
         self.rename_focus_handle.focus(window, cx);
         cx.notify();
+    }
+
+    fn cancel_rename_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming_tab.take().is_some() {
+            self.focus_active_terminal(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn duplicate_tab_by_id(&mut self, tab_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if tab.is_settings() {
+            return;
+        }
+        let ssh_cfg = tab
+            .active_view()
+            .and_then(|v| v.read(cx).ssh_config().cloned());
+        let local_cwd = tab
+            .active_view()
+            .and_then(|v| v.read(cx).current_working_dir());
+        let custom_title = tab.custom_title.clone();
+        let color_tag = tab.color_tag.clone();
+
+        if let Some(cfg) = ssh_cfg {
+            self.add_ssh_tab_styled(cfg, custom_title, color_tag, window, cx);
+        } else {
+            self.add_local_tab_in(local_cwd, window, cx);
+        }
+    }
+
+    fn close_other_tabs(&mut self, keep_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let ids_to_close: Vec<Uuid> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != keep_id)
+            .map(|t| t.id)
+            .collect();
+        for id in ids_to_close {
+            self.close_tab_by_id(id, window, cx);
+        }
+    }
+
+    fn close_tabs_to_right(&mut self, tab_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let ids_to_close: Vec<Uuid> = self
+            .tabs
+            .iter()
+            .skip(idx + 1)
+            .map(|t| t.id)
+            .collect();
+        for id in ids_to_close {
+            self.close_tab_by_id(id, window, cx);
+        }
     }
 
     fn commit_rename_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2575,15 +2635,34 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
+        let accel = if cfg!(target_os = "macos") {
+            event.keystroke.modifiers.platform
+        } else {
+            event.keystroke.modifiers.control
+        };
+        if accel && key == "v" {
+            if let Some(item) = cx.read_from_clipboard()
+                && let Some(text) = item.text()
+                && let Some((_, ref mut buf)) = self.renaming_tab
+            {
+                let clean: String = text
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64usize.saturating_sub(buf.chars().count()))
+                    .collect();
+                buf.push_str(&clean);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         match key {
             "enter" => {
                 self.commit_rename_tab(window, cx);
                 cx.stop_propagation();
             }
             "escape" => {
-                self.renaming_tab = None;
-                self.focus_active_terminal(window, cx);
-                cx.notify();
+                self.cancel_rename_tab(window, cx);
                 cx.stop_propagation();
             }
             "backspace" => {
@@ -3583,17 +3662,6 @@ impl Workspace {
                     .unwrap_or(auto_title);
                 let tab_id = tab.id;
                 let tab_theme = theme.clone();
-                let is_renaming = !is_settings
-                    && self
-                        .renaming_tab
-                        .as_ref()
-                        .is_some_and(|(rid, _)| *rid == tab_id);
-                let rename_buf = self
-                    .renaming_tab
-                    .as_ref()
-                    .filter(|(rid, _)| *rid == tab_id)
-                    .map(|(_, buf)| buf.clone())
-                    .unwrap_or_default();
                 let show_activity = self.config.highlight_tab_activity;
                 let is_bell = !is_active && tab.has_bell;
                 let cmd_finished = if !is_active && show_activity {
@@ -3656,9 +3724,6 @@ impl Workspace {
                     if pane_count > 1 {
                         parts.push(format!("{pane_count} panes"));
                     }
-                    if !is_settings {
-                        parts.push("Double-click to rename".to_string());
-                    }
                     (!parts.is_empty()).then(|| parts.join(" · "))
                 };
                 let tooltip_theme = tab_theme.clone();
@@ -3669,7 +3734,7 @@ impl Workspace {
                     .clamp(22.0, 28.0);
                 let active_bg = tab_theme.pill_tab_active_bg();
                 let active_border = tab_theme.pill_tab_active_border();
-                let show_inline_controls = is_active && !is_renaming;
+                let show_inline_controls = is_active;
 
                 div()
                     .id(("tab", tab_id.as_u128() as usize))
@@ -3728,22 +3793,21 @@ impl Workspace {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                            if !is_settings && event.click_count >= 2 {
-                                this.dragging_tab = None;
-                                this.select_tab(idx, window, cx);
-                                this.start_rename_tab(tab_id, window, cx);
-                            } else {
-                                if this
-                                    .renaming_tab
-                                    .as_ref()
-                                    .is_some_and(|(rid, _)| *rid != tab_id)
-                                {
-                                    this.commit_rename_tab(window, cx);
-                                }
-                                this.dragging_tab = Some(tab_id);
-                                this.select_tab(idx, window, cx);
-                            }
+                        cx.listener(move |this, _, window, cx| {
+                            this.tab_context_menu = None;
+                            this.dragging_tab = Some(tab_id);
+                            this.select_tab(idx, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                            this.app_menu_open = false;
+                            this.app_menu_submenu = None;
+                            this.dragging_tab = None;
+                            this.tab_context_menu = Some((tab_id, event.position));
+                            cx.notify();
                             cx.stop_propagation();
                         }),
                     )
@@ -3807,30 +3871,7 @@ impl Workspace {
                             .when(!is_active && !has_attention, |d| d.opacity(0.75))
                             .into_any_element()
                     })
-                    .child(if is_renaming {
-                        div()
-                            .id(("tab-rename-input", tab_id.as_u128() as usize))
-                            .track_focus(&self.rename_focus_handle)
-                            .on_key_down(cx.listener(Self::on_rename_key_down))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                            )
-                            .flex_1()
-                            .min_w(px(86.0))
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(tab_theme.modal_input_bg())
-                            .border_1()
-                            .border_color(rgb(0x6b7fa6))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(11.5))
-                            .text_color(tab_theme.text_primary)
-                            .child(format!("{rename_buf}|"))
-                            .into_any_element()
-                    } else {
+                    .child(
                         div()
                             .flex_1()
                             .overflow_hidden()
@@ -3838,9 +3879,8 @@ impl Workspace {
                             .text_ellipsis()
                             .text_size(px(12.0))
                             .when(is_active, |d| d.font_weight(FontWeight::MEDIUM))
-                            .child(title)
-                            .into_any_element()
-                    })
+                            .child(title),
+                    )
                     .when(is_bell || is_cmd_failed || is_cmd_ok, |el| {
                         let (badge_text, badge_color) = if is_bell {
                             ("!", rgb(0xf0a040))
@@ -3863,7 +3903,7 @@ impl Workspace {
                                 .child(badge_text),
                         )
                     })
-                    .when(pane_count > 1 && !is_renaming, |el| {
+                    .when(pane_count > 1, |el| {
                         el.child(
                             div()
                                 .flex_none()
@@ -3876,38 +3916,6 @@ impl Workspace {
                                 .text_size(px(9.5))
                                 .text_color(tab_theme.text_muted)
                                 .child(format!("{pane_count}")),
-                        )
-                    })
-                    .when(!is_settings && !is_renaming, |el| {
-                        el.child(
-                            div()
-                                .id(("tab-rename-btn", tab_id.as_u128() as usize))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .w(px(18.0))
-                                .h(px(18.0))
-                                .rounded(px(4.0))
-                                .text_size(px(11.0))
-                                .text_color(tab_theme.text_muted)
-                                .when(!show_inline_controls, |d| {
-                                    d.opacity(0.0).group_hover("tab-item", |g| g.opacity(1.0))
-                                })
-                                .hover(|h| {
-                                    h.bg(tab_theme.button_hover_bg)
-                                        .text_color(tab_theme.text_primary)
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.dragging_tab = None;
-                                        this.select_tab(idx, window, cx);
-                                        this.start_rename_tab(tab_id, window, cx);
-                                    }),
-                                )
-                                .child("✎"),
                         )
                     })
                     .when(tab_count > 1 || is_settings, |el| {
@@ -4652,6 +4660,489 @@ impl Workspace {
         }
     }
 
+    fn render_tab_context_menu(
+        &self,
+        tab_id: Uuid,
+        pos: gpui::Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let tab_idx = self.tabs.iter().position(|t| t.id == tab_id)?;
+        let is_settings = self.tabs[tab_idx].is_settings();
+        let tab_count = self.tabs.len();
+        let has_others = tab_count > 1;
+        let has_right = tab_idx + 1 < tab_count;
+        let theme = self.theme.clone();
+        let viewport = window.viewport_size();
+        let menu_w = 212.0_f32;
+        let left = f32::from(pos.x).clamp(8.0, (f32::from(viewport.width) - menu_w - 8.0).max(8.0));
+        let top = f32::from(pos.y).max(self.theme.titlebar_height - 2.0);
+        let rename_hint = if cfg!(target_os = "macos") {
+            "⌘⇧R"
+        } else {
+            "Ctrl+Alt+R"
+        };
+        let split_right_hint = if cfg!(target_os = "macos") {
+            "⌘D"
+        } else {
+            "Ctrl+Shift+D"
+        };
+        let split_down_hint = if cfg!(target_os = "macos") {
+            "⌘⇧D"
+        } else {
+            "Ctrl+Shift+E"
+        };
+        let close_hint = if cfg!(target_os = "macos") {
+            "⌘W"
+        } else {
+            "Ctrl+Shift+W"
+        };
+
+        let menu_row = |id_name: &'static str,
+                        label: &'static str,
+                        hint: Option<&'static str>,
+                        danger: bool,
+                        hover_bg: gpui::Hsla,
+                        text_primary: gpui::Hsla,
+                        text_muted: gpui::Hsla| {
+            div()
+                .id(id_name)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .px(px(9.0))
+                .py(px(6.0))
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .text_size(px(12.0))
+                .text_color(text_primary)
+                .hover(move |h| {
+                    if danger {
+                        h.bg(rgba(0xf8717124)).text_color(rgb(0xfca5a5))
+                    } else {
+                        h.bg(hover_bg).text_color(text_primary)
+                    }
+                })
+                .child(label)
+                .when_some(hint, |row, h_text| {
+                    row.child(div().text_size(px(10.5)).text_color(text_muted).child(h_text))
+                })
+        };
+
+        let hover_bg = theme.button_hover_bg;
+        let text_primary = theme.text_primary;
+        let text_muted = theme.text_muted;
+        let sep_color = theme.chrome_border;
+
+        Some(
+            div()
+                .id("tab-context-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.tab_context_menu = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.tab_context_menu = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("tab-context-menu")
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(menu_w))
+                        .p(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(theme.modal_bg())
+                        .border_1()
+                        .border_color(theme.modal_border())
+                        .shadow_lg()
+                        .font_family(self.ui_font_family.clone())
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .when(!is_settings, |menu| {
+                            menu.child(
+                                menu_row(
+                                    "tab-ctx-rename",
+                                    "Rename Tab…",
+                                    Some(rename_hint),
+                                    false,
+                                    hover_bg,
+                                    text_primary,
+                                    text_muted,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.tab_context_menu = None;
+                                        this.select_tab(tab_idx, window, cx);
+                                        this.start_rename_tab(tab_id, window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                menu_row(
+                                    "tab-ctx-duplicate",
+                                    "Duplicate Tab",
+                                    None,
+                                    false,
+                                    hover_bg,
+                                    text_primary,
+                                    text_muted,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.tab_context_menu = None;
+                                        this.duplicate_tab_by_id(tab_id, window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                ),
+                            )
+                            .child(div().h(px(1.0)).mx(px(4.0)).my(px(2.0)).bg(sep_color))
+                            .child(
+                                menu_row(
+                                    "tab-ctx-split-right",
+                                    "Split Vertically (Right)",
+                                    Some(split_right_hint),
+                                    false,
+                                    hover_bg,
+                                    text_primary,
+                                    text_muted,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.tab_context_menu = None;
+                                        this.select_tab(tab_idx, window, cx);
+                                        this.split_active_pane_local(
+                                            SplitAxis::Vertical,
+                                            window,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                menu_row(
+                                    "tab-ctx-split-down",
+                                    "Split Horizontally (Down)",
+                                    Some(split_down_hint),
+                                    false,
+                                    hover_bg,
+                                    text_primary,
+                                    text_muted,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.tab_context_menu = None;
+                                        this.select_tab(tab_idx, window, cx);
+                                        this.split_active_pane_local(
+                                            SplitAxis::Horizontal,
+                                            window,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }),
+                                ),
+                            )
+                            .child(div().h(px(1.0)).mx(px(4.0)).my(px(2.0)).bg(sep_color))
+                        })
+                        .child(
+                            menu_row(
+                                "tab-ctx-close",
+                                "Close Tab",
+                                Some(close_hint),
+                                true,
+                                hover_bg,
+                                text_primary,
+                                text_muted,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.tab_context_menu = None;
+                                    this.close_tab_by_id(tab_id, window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                        )
+                        .when(has_others, |menu| {
+                            menu.child(
+                                menu_row(
+                                    "tab-ctx-close-others",
+                                    "Close Other Tabs",
+                                    None,
+                                    true,
+                                    hover_bg,
+                                    text_primary,
+                                    text_muted,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.tab_context_menu = None;
+                                        this.close_other_tabs(tab_id, window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                ),
+                            )
+                        })
+                        .when(has_right, |menu| {
+                            menu.child(
+                                menu_row(
+                                    "tab-ctx-close-right",
+                                    "Close Tabs to the Right",
+                                    None,
+                                    true,
+                                    hover_bg,
+                                    text_primary,
+                                    text_muted,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.tab_context_menu = None;
+                                        this.close_tabs_to_right(tab_id, window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                ),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_rename_tab_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (_, buf) = self.renaming_tab.as_ref()?;
+        let theme = self.theme.clone();
+        let display_buf = buf.clone();
+
+        Some(
+            div()
+                .id("rename-tab-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(theme.overlay_backdrop)
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(self.ui_font_family.clone())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.cancel_rename_tab(window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("rename-tab-modal")
+                        .w(px(380.0))
+                        .rounded(px(10.0))
+                        .bg(theme.modal_bg())
+                        .border_1()
+                        .border_color(theme.modal_border())
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .child(
+                            div()
+                                .px(px(16.0))
+                                .py(px(12.0))
+                                .border_b_1()
+                                .border_color(theme.chrome_border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_primary)
+                                        .child("Rename Tab"),
+                                )
+                                .child(
+                                    div()
+                                        .id("rename-tab-close")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .text_size(px(14.0))
+                                        .text_color(theme.text_muted)
+                                        .hover(|h| {
+                                            h.bg(theme.button_hover_bg)
+                                                .text_color(theme.text_primary)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.cancel_rename_tab(window, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("×"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(16.0))
+                                .py(px(14.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(7.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_secondary)
+                                        .child("Tab name"),
+                                )
+                                .child(
+                                    div()
+                                        .id("rename-tab-input")
+                                        .track_focus(&self.rename_focus_handle)
+                                        .on_key_down(cx.listener(Self::on_rename_key_down))
+                                        .w_full()
+                                        .h(px(34.0))
+                                        .px(px(10.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.modal_input_bg())
+                                        .border_1()
+                                        .border_color(theme.pane_border(true, true))
+                                        .flex()
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(px(12.5))
+                                        .text_color(theme.text_primary)
+                                        .child(if display_buf.is_empty() {
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .w(px(1.5))
+                                                        .h(px(14.0))
+                                                        .bg(theme.text_primary),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .ml(px(2.0))
+                                                        .text_color(theme.text_muted)
+                                                        .child("Automatic tab name"),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .child(display_buf)
+                                                .child(
+                                                    div()
+                                                        .w(px(1.5))
+                                                        .h(px(14.0))
+                                                        .ml(px(1.0))
+                                                        .bg(theme.text_primary),
+                                                )
+                                                .into_any_element()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child("Leave empty to restore the automatic name."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(16.0))
+                                .py(px(11.0))
+                                .border_t_1()
+                                .border_color(theme.chrome_border)
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("rename-tab-cancel")
+                                        .px(px(12.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.chrome_bg)
+                                        .border_1()
+                                        .border_color(theme.tab_border)
+                                        .cursor_pointer()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_primary)
+                                        .hover(|h| h.bg(theme.button_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.cancel_rename_tab(window, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Cancel"),
+                                )
+                                .child(
+                                    div()
+                                        .id("rename-tab-save")
+                                        .px(px(14.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.accent)
+                                        .cursor_pointer()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent_fg)
+                                        .hover(|h| h.opacity(0.92))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.commit_rename_tab(window, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Save"),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_overlay(&self) -> Option<AnyElement> {
         match &self.overlay {
             Some(ActiveOverlay::ConnectionManager { view, .. }) => {
@@ -4766,20 +5257,25 @@ impl Render for Workspace {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(|this, _, _, cx| {
                     this.last_activity = Instant::now();
-                    if this.renaming_tab.is_some() {
-                        this.commit_rename_tab(window, cx);
+                    if this.tab_context_menu.take().is_some() {
+                        cx.notify();
                     }
                 }),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.last_activity = Instant::now();
-                if this.app_menu_open && event.keystroke.key == "escape" {
-                    this.app_menu_open = false;
-                    this.app_menu_submenu = None;
-                    cx.notify();
-                    cx.stop_propagation();
+                if event.keystroke.key == "escape" {
+                    if this.tab_context_menu.take().is_some() {
+                        cx.notify();
+                        cx.stop_propagation();
+                    } else if this.app_menu_open {
+                        this.app_menu_open = false;
+                        this.app_menu_submenu = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_split_mouse_up))
@@ -4863,6 +5359,14 @@ impl Render for Workspace {
                 {
                     root
                 }
+            })
+            .when_some(
+                self.tab_context_menu
+                    .and_then(|(id, pos)| self.render_tab_context_menu(id, pos, window, cx)),
+                |root, menu| root.child(menu),
+            )
+            .when_some(self.render_rename_tab_modal(cx), |root, modal| {
+                root.child(modal)
             })
             .into_any_element()
     }

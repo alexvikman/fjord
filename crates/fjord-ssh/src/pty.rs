@@ -463,13 +463,85 @@ fn default_shell() -> (String, Vec<String>) {
     (program, args)
 }
 
+/// Built-in PowerShell shell integration & breathable two-line prompt for Windows sessions.
+///
+/// Runs after the user's `$PROFILE` via `-NoExit -EncodedCommand`:
+/// - Emits `OSC 9;9;<cwd>` and `OSC 133;D/A/B` so Fjord's pane headers, tabs, and prompt
+///   navigation stay in sync on every `cd` and command completion.
+/// - Preserves any custom prompt already configured in `$PROFILE` (e.g. Starship / Oh My Posh).
+/// - Replaces only the stock verbose `PS C:\Users\...\...>` prompt with a clean two-line prompt
+///   (`~` home shortening + deep-path truncation on line 1, full-width `> ` input on line 2).
+#[cfg_attr(not(windows), allow(dead_code))]
+const POWERSHELL_INTEGRATION_SCRIPT: &str = concat!(
+    "$global:__fjord_orig=(Get-Command prompt -ErrorAction SilentlyContinue).ScriptBlock;",
+    "$global:__fjord_custom=$global:__fjord_orig -and ($global:__fjord_orig.ToString() -notmatch 'PS \\$\\(\\$executionContext\\.SessionState\\.Path\\.CurrentLocation\\)');",
+    "function global:prompt{",
+    "$ok=$?;",
+    "$code=if($ok){0}elseif($LASTEXITCODE -and $LASTEXITCODE -ne 0){$LASTEXITCODE}else{1};",
+    "$e=[char]27;",
+    "$loc=$executionContext.SessionState.Path.CurrentLocation;",
+    "$p=$loc.ProviderPath;",
+    "$osc=if($loc.Provider.Name -eq 'FileSystem'){\"${e}]9;9;${p}${e}\\\"}else{''};",
+    "$mark=\"${e}]133;D;${code}${e}\\${osc}${e}]133;A${e}\\\";",
+    "$end=\"${e}]133;B${e}\\\";",
+    "if($global:__fjord_custom){return \"${mark}$(& $global:__fjord_orig)${end}\"}",
+    "$short=$p;",
+    "if($HOME){",
+    "$h=$HOME.TrimEnd('\\','/');",
+    "if($p.Equals($h,[System.StringComparison]::OrdinalIgnoreCase)){$short='~'}",
+    "elseif($p.StartsWith($h+'\\',[System.StringComparison]::OrdinalIgnoreCase) -or $p.StartsWith($h+'/',[System.StringComparison]::OrdinalIgnoreCase)){$short='~'+$p.Substring($h.Length)}",
+    "}",
+    "$parts=$short -split '[\\\\/]';",
+    "if($parts.Length -gt 3){$short=$parts[0]+'\\...\\'+$parts[$parts.Length-2]+'\\'+$parts[$parts.Length-1]}",
+    "$ac=if($ok){'32'}else{'31'};",
+    "return \"${mark}${e}[36m${short}${e}[0m`n${e}[${ac}m>${e}[0m ${end}\"",
+    "}"
+);
+
+/// Encode a PowerShell script as UTF-16LE Base64 for `-EncodedCommand` (immune to quoting quirks).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn encode_powershell_encoded_command(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 #[cfg(windows)]
 fn default_shell() -> (String, Vec<String>) {
     // Prefer PowerShell 7 (`pwsh.exe`), falling back to Windows PowerShell, then `cmd.exe`.
+    let encoded = encode_powershell_encoded_command(POWERSHELL_INTEGRATION_SCRIPT);
+    let ps_args = vec![
+        "-NoLogo".to_string(),
+        "-NoExit".to_string(),
+        "-EncodedCommand".to_string(),
+        encoded,
+    ];
     if let Some(pwsh) = find_in_path("pwsh.exe") {
-        (pwsh, vec!["-NoLogo".to_string()])
+        (pwsh, ps_args)
     } else if let Some(ps) = find_in_path("powershell.exe") {
-        (ps, vec!["-NoLogo".to_string()])
+        (ps, ps_args)
     } else {
         (
             std::env::var("COMSPEC")
@@ -498,7 +570,20 @@ fn find_in_path(binary: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::format_process_label;
+    use super::{
+        POWERSHELL_INTEGRATION_SCRIPT, encode_powershell_encoded_command, format_process_label,
+    };
+
+    #[test]
+    fn encodes_powershell_utf16le_base64_and_integration_script() {
+        // "hi" in UTF-16LE is [0x68, 0x00, 0x69, 0x00] -> Base64 "aABpAA=="
+        assert_eq!(encode_powershell_encoded_command("hi"), "aABpAA==");
+        assert!(POWERSHELL_INTEGRATION_SCRIPT.contains("]9;9;"));
+        assert!(POWERSHELL_INTEGRATION_SCRIPT.contains("]133;A"));
+        assert!(POWERSHELL_INTEGRATION_SCRIPT.contains("]133;B"));
+        assert!(POWERSHELL_INTEGRATION_SCRIPT.contains("]133;D;"));
+        assert!(!encode_powershell_encoded_command(POWERSHELL_INTEGRATION_SCRIPT).is_empty());
+    }
 
     #[test]
     fn formats_shells_and_subcommands_safely() {

@@ -340,6 +340,16 @@ impl TerminalView {
                                     cx.emit(TerminalViewEvent::TitleChanged);
                                     needs_redraw = true;
                                 }
+                                TerminalEvent::CwdChanged(path) => {
+                                    if this.kind == SessionKind::Local {
+                                        let next = Some(shorten_home_path(&path.display().to_string()));
+                                        if this.cached_cwd_display != next {
+                                            this.cached_cwd_display = next;
+                                            cx.emit(TerminalViewEvent::TitleChanged);
+                                            needs_redraw = true;
+                                        }
+                                    }
+                                }
                                 TerminalEvent::ClipboardStore(text) => {
                                     // Only allow OSC 52 clipboard writes from the currently focused
                                     // terminal pane so background SSH tabs cannot silently poison
@@ -472,6 +482,14 @@ impl TerminalView {
             }
         });
 
+        let initial_cwd_display = if kind == SessionKind::Local {
+            terminal
+                .current_working_dir()
+                .map(|p| shorten_home_path(&p.display().to_string()))
+        } else {
+            None
+        };
+
         Self {
             id: Uuid::new_v4(),
             kind,
@@ -510,7 +528,7 @@ impl TerminalView {
             confirm_multiline_paste: true,
             progress: ProgressState::None,
             cached_foreground_app: None,
-            cached_cwd_display: None,
+            cached_cwd_display: initial_cwd_display,
             last_output_at: None,
             last_redraw_at: Instant::now() - Duration::from_secs(1),
             last_activity_emit: Instant::now() - Duration::from_secs(1),
@@ -617,7 +635,10 @@ impl TerminalView {
                     });
                 let sub = self.cached_cwd_display.clone().or_else(|| {
                     let trimmed = raw_title.trim();
-                    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(&app) {
+                    if !trimmed.is_empty()
+                        && !trimmed.eq_ignore_ascii_case(&app)
+                        && !is_windows_exe_path(trimmed)
+                    {
                         Some(shorten_home_path(trimmed))
                     } else {
                         None
@@ -2602,6 +2623,12 @@ fn shape_row_chunks(
     }
 }
 
+fn is_windows_exe_path(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    (lower.contains('\\') || lower.contains('/'))
+        && (lower.ends_with(".exe") || lower.ends_with(".com") || lower.ends_with(".bat"))
+}
+
 fn shorten_home_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2760,6 +2787,10 @@ mod pane_header_tests {
         );
         assert_eq!(infer_app_from_title("~/Repositories/fjord"), None);
         assert_eq!(infer_app_from_title("/usr/local/bin"), None);
+        assert!(is_windows_exe_path(
+            r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"
+        ));
+        assert!(!is_windows_exe_path(r"C:\Users\Alice\gpu_worker"));
     }
 
     #[test]
