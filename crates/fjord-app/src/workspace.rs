@@ -15,7 +15,8 @@ use fjord_ssh::ssh_config::{ImportedSshHost, load_default_ssh_config};
 use fjord_term::{ProgressState, TerminalNotification};
 use fjord_vault::{HostGroup, HostProfile, LocalAppConfig, VaultSettings, VaultStore};
 use gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, Entity, FocusHandle, KeyDownEvent, MouseButton,
+    AnyElement, App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton,
     MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, PromptButton, PromptLevel, SharedString,
     Subscription, Task, Window, WindowControlArea, canvas, div, point, prelude::*, px, relative,
     rgb, rgba,
@@ -66,9 +67,23 @@ struct PaneEntry {
     _subscription: Subscription,
 }
 
+struct SettingsTabEntry {
+    view: Entity<SettingsModal>,
+    _sub: Subscription,
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppMenuSubmenu {
+    File,
+    Connections,
+    Terminal,
+}
+
 struct Tab {
     id: Uuid,
     root: Option<PaneNode<PaneEntry>>,
+    settings: Option<SettingsTabEntry>,
     active_pane: Uuid,
     custom_title: Option<String>,
     color_tag: Option<String>,
@@ -130,6 +145,10 @@ impl Render for TabTooltip {
 }
 
 impl Tab {
+    fn is_settings(&self) -> bool {
+        self.settings.is_some()
+    }
+
     fn active_view(&self) -> Option<&Entity<TerminalView>> {
         let root = self.root.as_ref()?;
         root.find(self.active_pane)
@@ -188,10 +207,6 @@ enum ActiveOverlay {
         view: Entity<ToolsModal>,
         _sub: Subscription,
     },
-    Settings {
-        view: Entity<SettingsModal>,
-        _sub: Subscription,
-    },
 }
 
 /// Main window view hosting the first-run setup screen, tab bar, vault sidebar, terminals, and modals.
@@ -212,6 +227,8 @@ pub struct Workspace {
     overlay: Option<ActiveOverlay>,
     mfa_modal: Option<ActiveMfa>,
     app_menu_open: bool,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    app_menu_submenu: Option<AppMenuSubmenu>,
     split_drag: Option<SplitDrag>,
     quick_connect_split: Option<SplitAxis>,
     quit_prompt_open: bool,
@@ -420,6 +437,7 @@ impl Workspace {
             overlay: None,
             mfa_modal: None,
             app_menu_open: false,
+            app_menu_submenu: None,
             split_drag: None,
             quick_connect_split: None,
             quit_prompt_open: false,
@@ -661,7 +679,13 @@ impl Workspace {
     }
 
     fn focus_active_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(view) = self.active_pane_view() {
+        if let Some(settings) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.settings.as_ref())
+        {
+            settings.view.read(cx).focus_handle(cx).focus(window, cx);
+        } else if let Some(view) = self.active_pane_view() {
             view.update(cx, |view, cx| view.focus(window, cx));
         }
     }
@@ -887,6 +911,7 @@ impl Workspace {
                     _subscription: subscription,
                 },
             )),
+            settings: None,
             active_pane: pane_id,
             custom_title,
             color_tag,
@@ -919,7 +944,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tabs.is_empty() {
+        if self.tabs.is_empty()
+            || self.tabs.get(self.active_tab).is_some_and(Tab::is_settings)
+        {
             self.add_local_tab_in(explicit_cwd, window, cx);
             return;
         }
@@ -959,7 +986,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tabs.is_empty() {
+        if self.tabs.is_empty()
+            || self.tabs.get(self.active_tab).is_some_and(Tab::is_settings)
+        {
             self.add_ssh_tab(config, window, cx);
             return;
         }
@@ -1285,6 +1314,38 @@ impl Workspace {
         cx.notify();
     }
 
+    fn find_settings_tab_index(&self) -> Option<usize> {
+        self.tabs.iter().position(Tab::is_settings)
+    }
+
+    fn close_settings_tab(
+        &mut self,
+        revert_preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if revert_preview {
+            let saved_ui = self.config.ui_theme.clone();
+            let saved_scheme = self.config.color_scheme.clone();
+            self.apply_theme_preview(&saved_ui, &saved_scheme, window, cx);
+        }
+        if let Some(idx) = self.find_settings_tab_index() {
+            self.tabs.remove(idx);
+            if self.tabs.is_empty() {
+                self.add_local_tab(window, cx);
+                return;
+            }
+            if self.active_tab >= self.tabs.len() {
+                self.active_tab = self.tabs.len() - 1;
+            } else if idx < self.active_tab {
+                self.active_tab -= 1;
+            }
+            self.focus_active_terminal(window, cx);
+            self.sync_window_title(window, cx);
+            cx.notify();
+        }
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings_at(SettingsSection::Appearance, window, cx);
     }
@@ -1298,11 +1359,16 @@ impl Workspace {
         if self.setup_screen.is_some() {
             return;
         }
-        if let Some(ActiveOverlay::Settings { view, .. }) = &self.overlay {
-            view.update(cx, |modal, cx| {
-                modal.set_section(section, cx);
-                modal.set_update_state(self.update_state.clone(), cx);
-            });
+        self.overlay = None;
+        if let Some(idx) = self.find_settings_tab_index() {
+            if let Some(settings) = self.tabs[idx].settings.as_ref() {
+                let state = self.update_state.clone();
+                settings.view.update(cx, |modal, cx| {
+                    modal.set_section(section, cx);
+                    modal.set_update_state(state, cx);
+                });
+            }
+            self.select_tab(idx, window, cx);
             return;
         }
         let config = self.config.clone();
@@ -1342,7 +1408,6 @@ impl Workspace {
                     sync_folder_changed,
                 } => {
                     this.config = (**config).clone();
-                    this.overlay = None;
                     bind_keys_with_overrides(cx, &this.config.keybindings);
                     this.apply_config_live(window, cx);
                     if *sync_folder_changed {
@@ -1351,8 +1416,7 @@ impl Workspace {
                             sb.reload_from_config(cfg, cx);
                         });
                     }
-                    this.focus_active_terminal(window, cx);
-                    cx.notify();
+                    this.close_settings_tab(false, window, cx);
                 }
                 SettingsEvent::SchemesReloaded(new_schemes) => {
                     this.schemes = new_schemes.clone();
@@ -1362,6 +1426,7 @@ impl Workspace {
                     this.import_ssh_config(window, cx);
                 }
                 SettingsEvent::OpenSetupScreen => {
+                    this.close_settings_tab(true, window, cx);
                     this.show_setup_screen(window, cx);
                 }
                 SettingsEvent::CheckUpdates(channel) => {
@@ -1371,25 +1436,43 @@ impl Workspace {
                     this.start_update_install(window, cx);
                 }
                 SettingsEvent::Close => {
-                    // Revert any unsaved live theme preview when cancelling or closing Settings.
-                    let saved_ui = this.config.ui_theme.clone();
-                    let saved_scheme = this.config.color_scheme.clone();
-                    this.apply_theme_preview(&saved_ui, &saved_scheme, window, cx);
-                    this.close_overlay(window, cx);
+                    this.close_settings_tab(true, window, cx);
                 }
             },
         );
-        self.overlay = Some(ActiveOverlay::Settings {
-            view: modal,
-            _sub: sub,
-        });
+        let tab_id = Uuid::new_v4();
+        let tab = Tab {
+            id: tab_id,
+            root: None,
+            settings: Some(SettingsTabEntry {
+                view: modal,
+                _sub: sub,
+            }),
+            active_pane: Uuid::nil(),
+            custom_title: None,
+            color_tag: None,
+            zoomed_pane: None,
+            broadcast_input: false,
+            has_bell: false,
+            has_activity: false,
+            finished_command: None,
+            progress: ProgressState::None,
+        };
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.focus_active_terminal(window, cx);
+        self.sync_window_title(window, cx);
         cx.notify();
     }
 
     fn set_update_state(&mut self, state: UpdateState, cx: &mut Context<Self>) {
         self.update_state = state.clone();
-        if let Some(ActiveOverlay::Settings { view, .. }) = &self.overlay {
-            view.update(cx, |modal, cx| modal.set_update_state(state, cx));
+        if let Some(idx) = self.find_settings_tab_index()
+            && let Some(settings) = self.tabs[idx].settings.as_ref()
+        {
+            settings
+                .view
+                .update(cx, |modal, cx| modal.set_update_state(state, cx));
         }
         cx.notify();
     }
@@ -1946,6 +2029,13 @@ impl Workspace {
             return;
         }
 
+        if self.tabs[index].is_settings() {
+            // Revert any unsaved live theme preview when closing the Settings tab directly.
+            let saved_ui = self.config.ui_theme.clone();
+            let saved_scheme = self.config.color_scheme.clone();
+            self.apply_theme_preview(&saved_ui, &saved_scheme, window, cx);
+        }
+
         self.tabs.remove(index);
 
         if self.tabs.is_empty() {
@@ -1990,7 +2080,13 @@ impl Workspace {
     }
 
     fn sync_window_title(&self, window: &mut Window, cx: &App) {
-        if let Some(view) = self.active_pane_view() {
+        if self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(Tab::is_settings)
+        {
+            window.set_window_title("Settings — Fjord");
+        } else if let Some(view) = self.active_pane_view() {
             let title = view.read(cx).title();
             window.set_window_title(&format!("{title} — Fjord"));
         } else {
@@ -2724,8 +2820,12 @@ impl Workspace {
     }
 
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.overlay, Some(ActiveOverlay::Settings { .. })) {
-            self.close_overlay(window, cx);
+        if self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(Tab::is_settings)
+        {
+            self.close_settings_tab(true, window, cx);
         } else {
             self.open_settings(window, cx);
         }
@@ -3025,9 +3125,12 @@ impl Workspace {
 
         type MenuActionFn = Box<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
 
+        let active_submenu = self.app_menu_submenu;
+
         let menu_item = |id: &'static str,
                          label: &'static str,
                          shortcut: &'static str,
+                         close_submenu_on_hover: bool,
                          on_pick: MenuActionFn| {
             div()
                 .id(id)
@@ -3043,10 +3146,19 @@ impl Workspace {
                 .text_color(text_primary)
                 .cursor_pointer()
                 .hover(move |h| h.bg(hover_bg))
+                .when(close_submenu_on_hover, |el| {
+                    el.on_hover(cx.listener(|this, hovered, _, cx| {
+                        if *hovered && this.app_menu_submenu.is_some() {
+                            this.app_menu_submenu = None;
+                            cx.notify();
+                        }
+                    }))
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
                         this.app_menu_open = false;
+                        this.app_menu_submenu = None;
                         on_pick(this, window, cx);
                         cx.notify();
                         cx.stop_propagation();
@@ -3063,6 +3175,168 @@ impl Workspace {
                 })
         };
 
+        let submenu_trigger = |id: &'static str, label: &'static str, target: AppMenuSubmenu| {
+            let is_open = active_submenu == Some(target);
+            div()
+                .id(id)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(16.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(5.0))
+                .text_size(px(12.0))
+                .text_color(text_primary)
+                .when(is_open, |row| row.bg(hover_bg))
+                .cursor_pointer()
+                .hover(move |h| h.bg(hover_bg))
+                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                    if *hovered && this.app_menu_submenu != Some(target) {
+                        this.app_menu_submenu = Some(target);
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.app_menu_submenu = if this.app_menu_submenu == Some(target) {
+                            None
+                        } else {
+                            Some(target)
+                        };
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(label)
+                .child(div().text_size(px(11.0)).text_color(text_muted).child("▸"))
+        };
+
+        let submenu_panel = active_submenu.map(|sub| {
+            let sub_top = match sub {
+                AppMenuSubmenu::File => top_offset,
+                AppMenuSubmenu::Connections => top_offset + 28.0,
+                AppMenuSubmenu::Terminal => top_offset + 56.0,
+            };
+            let mut panel = div()
+                .id("app-submenu-popup")
+                .absolute()
+                .top(px(sub_top))
+                .left(px(236.0))
+                .w(px(268.0))
+                .p(px(5.0))
+                .rounded(px(8.0))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .shadow_lg()
+                .font_family(self.ui_font_family.clone())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                });
+
+            panel = match sub {
+                AppMenuSubmenu::File => panel
+                    .child(menu_item(
+                        "menu-new-tab",
+                        "New Local Tab",
+                        "Ctrl+Shift+T",
+                        false,
+                        Box::new(|this, w, cx| this.add_local_tab(w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-new-window",
+                        "New Window",
+                        "Ctrl+Shift+N",
+                        false,
+                        Box::new(|_, w, cx| {
+                            w.dispatch_action(Box::new(NewWindow), cx);
+                        }),
+                    ))
+                    .child(sep())
+                    .child(menu_item(
+                        "menu-split-right",
+                        "Split Vertically (Right)",
+                        "Ctrl+Shift+D",
+                        false,
+                        Box::new(|this, w, cx| {
+                            this.split_active_pane_local(SplitAxis::Vertical, w, cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "menu-split-down",
+                        "Split Horizontally (Down)",
+                        "Ctrl+Shift+E",
+                        false,
+                        Box::new(|this, w, cx| {
+                            this.split_active_pane_local(SplitAxis::Horizontal, w, cx);
+                        }),
+                    )),
+                AppMenuSubmenu::Connections => panel
+                    .child(menu_item(
+                        "menu-conn-mgr",
+                        "Connection Manager…",
+                        "Ctrl+Shift+O",
+                        false,
+                        Box::new(|this, w, cx| this.open_connection_manager(w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-quick-connect",
+                        "Quick Connect SSH…",
+                        "Ctrl+Shift+S",
+                        false,
+                        Box::new(|this, w, cx| this.open_quick_connect(None, w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-toggle-sidebar",
+                        "Toggle Hosts Sidebar",
+                        "Ctrl+B",
+                        false,
+                        Box::new(|this, w, cx| this.on_toggle_sidebar(&ToggleSidebar, w, cx)),
+                    ))
+                    .child(sep())
+                    .child(menu_item(
+                        "menu-sftp",
+                        "SFTP File Browser…",
+                        "Ctrl+Alt+F",
+                        false,
+                        Box::new(|this, w, cx| this.open_sftp(w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-tools",
+                        "Snippets & Port Forwards…",
+                        "Ctrl+Shift+P",
+                        false,
+                        Box::new(|this, w, cx| this.open_tools(w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-import-ssh",
+                        "Import ~/.ssh/config",
+                        "",
+                        false,
+                        Box::new(|this, w, cx| this.import_ssh_config(w, cx)),
+                    )),
+                AppMenuSubmenu::Terminal => panel
+                    .child(menu_item(
+                        "menu-find",
+                        "Find in Terminal…",
+                        "Ctrl+Shift+F",
+                        false,
+                        Box::new(|this, w, cx| this.on_find(&Find, w, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-export-log",
+                        "Export Scrollback Log…",
+                        "Ctrl+Alt+E",
+                        false,
+                        Box::new(|this, w, cx| this.export_active_scrollback(w, cx)),
+                    )),
+            };
+            panel
+        });
+
         div()
             .id("app-menu-backdrop")
             .absolute()
@@ -3071,6 +3345,7 @@ impl Workspace {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.app_menu_open = false;
+                    this.app_menu_submenu = None;
                     cx.notify();
                     cx.stop_propagation();
                 }),
@@ -3079,6 +3354,7 @@ impl Workspace {
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
                     this.app_menu_open = false;
+                    this.app_menu_submenu = None;
                     cx.notify();
                     cx.stop_propagation();
                 }),
@@ -3089,112 +3365,48 @@ impl Workspace {
                     .absolute()
                     .top(px(top_offset))
                     .left(px(8.0))
-                    .w(px(268.0))
+                    .w(px(224.0))
                     .p(px(5.0))
                     .rounded(px(8.0))
                     .bg(bg)
                     .border_1()
                     .border_color(border)
+                    .shadow_lg()
                     .font_family(self.ui_font_family.clone())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
-                    .child(menu_item(
-                        "menu-new-tab",
-                        "New Local Tab",
-                        "Ctrl+Shift+T",
-                        Box::new(|this, w, cx| this.add_local_tab(w, cx)),
+                    .child(submenu_trigger("menu-cat-file", "File", AppMenuSubmenu::File))
+                    .child(submenu_trigger(
+                        "menu-cat-connections",
+                        "Connections",
+                        AppMenuSubmenu::Connections,
                     ))
-                    .child(menu_item(
-                        "menu-new-window",
-                        "New Window",
-                        "Ctrl+Shift+N",
-                        Box::new(|_, w, cx| {
-                            w.dispatch_action(Box::new(NewWindow), cx);
-                        }),
-                    ))
-                    .child(menu_item(
-                        "menu-split-right",
-                        "Split Vertically (Right)",
-                        "Ctrl+Shift+D",
-                        Box::new(|this, w, cx| {
-                            this.split_active_pane_local(SplitAxis::Vertical, w, cx);
-                        }),
-                    ))
-                    .child(menu_item(
-                        "menu-split-down",
-                        "Split Horizontally (Down)",
-                        "Ctrl+Shift+E",
-                        Box::new(|this, w, cx| {
-                            this.split_active_pane_local(SplitAxis::Horizontal, w, cx);
-                        }),
-                    ))
-                    .child(sep())
-                    .child(menu_item(
-                        "menu-conn-mgr",
-                        "Connection Manager…",
-                        "Ctrl+Shift+O",
-                        Box::new(|this, w, cx| this.open_connection_manager(w, cx)),
-                    ))
-                    .child(menu_item(
-                        "menu-quick-connect",
-                        "Quick Connect SSH…",
-                        "Ctrl+Shift+S",
-                        Box::new(|this, w, cx| this.open_quick_connect(None, w, cx)),
-                    ))
-                    .child(menu_item(
-                        "menu-toggle-sidebar",
-                        "Toggle Hosts Sidebar",
-                        "Ctrl+B",
-                        Box::new(|this, w, cx| this.on_toggle_sidebar(&ToggleSidebar, w, cx)),
-                    ))
-                    .child(menu_item(
-                        "menu-sftp",
-                        "SFTP File Browser…",
-                        "Ctrl+Alt+F",
-                        Box::new(|this, w, cx| this.open_sftp(w, cx)),
-                    ))
-                    .child(menu_item(
-                        "menu-tools",
-                        "Snippets & Port Forwards…",
-                        "Ctrl+Shift+P",
-                        Box::new(|this, w, cx| this.open_tools(w, cx)),
-                    ))
-                    .child(menu_item(
-                        "menu-import-ssh",
-                        "Import ~/.ssh/config",
-                        "",
-                        Box::new(|this, w, cx| this.import_ssh_config(w, cx)),
+                    .child(submenu_trigger(
+                        "menu-cat-terminal",
+                        "Terminal",
+                        AppMenuSubmenu::Terminal,
                     ))
                     .child(sep())
                     .child(menu_item(
                         "menu-palette",
                         "Command Palette…",
                         "Ctrl+K",
+                        true,
                         Box::new(|this, w, cx| this.open_command_palette(w, cx)),
-                    ))
-                    .child(menu_item(
-                        "menu-find",
-                        "Find in Terminal…",
-                        "Ctrl+Shift+F",
-                        Box::new(|this, w, cx| this.on_find(&Find, w, cx)),
-                    ))
-                    .child(menu_item(
-                        "menu-export-log",
-                        "Export Scrollback Log…",
-                        "Ctrl+Alt+E",
-                        Box::new(|this, w, cx| this.export_active_scrollback(w, cx)),
                     ))
                     .child(menu_item(
                         "menu-settings",
                         "Settings…",
                         "Ctrl+,",
+                        true,
                         Box::new(|this, w, cx| this.open_settings(w, cx)),
                     ))
                     .child(menu_item(
                         "menu-updates",
                         "Check for Updates…",
                         "",
+                        true,
                         Box::new(|this, w, cx| {
                             this.on_check_for_updates(&CheckForUpdates, w, cx);
                         }),
@@ -3204,9 +3416,11 @@ impl Workspace {
                         "menu-quit",
                         "Quit Fjord",
                         "Alt+F4",
+                        true,
                         Box::new(|this, w, cx| this.on_quit(&Quit, w, cx)),
                     )),
             )
+            .when_some(submenu_panel, |root, sub| root.child(sub))
             .into_any_element()
     }
 
@@ -3229,8 +3443,11 @@ impl Workspace {
             .enumerate()
             .map(|(idx, tab)| {
                 let is_active = idx == active_idx;
+                let is_settings = tab.is_settings();
                 let pane_count = tab.pane_count();
-                let (auto_title, is_exited, kind) = if let Some(view_entity) = tab.active_view() {
+                let (auto_title, is_exited, kind) = if is_settings {
+                    ("Settings".into(), false, SessionKind::Local)
+                } else if let Some(view_entity) = tab.active_view() {
                     let view_ref = view_entity.read(cx);
                     (view_ref.title(), view_ref.is_exited(), view_ref.kind())
                 } else {
@@ -3243,10 +3460,11 @@ impl Workspace {
                     .unwrap_or(auto_title);
                 let tab_id = tab.id;
                 let tab_theme = theme.clone();
-                let is_renaming = self
-                    .renaming_tab
-                    .as_ref()
-                    .is_some_and(|(rid, _)| *rid == tab_id);
+                let is_renaming = !is_settings
+                    && self
+                        .renaming_tab
+                        .as_ref()
+                        .is_some_and(|(rid, _)| *rid == tab_id);
                 let rename_buf = self
                     .renaming_tab
                     .as_ref()
@@ -3265,7 +3483,9 @@ impl Workspace {
                 let is_activity = !is_active && show_activity && tab.has_activity;
                 let has_attention = is_bell || is_cmd_failed || is_cmd_ok || is_activity;
                 let tab_progress = tab.progress;
-                let dot_color = if is_exited {
+                let dot_color = if is_settings {
+                    theme.accent
+                } else if is_exited {
                     theme.status_exited
                 } else if is_bell {
                     rgb(0xf0a040).into()
@@ -3367,7 +3587,7 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                            if event.click_count >= 2 {
+                            if !is_settings && event.click_count >= 2 {
                                 this.dragging_tab = None;
                                 this.select_tab(idx, window, cx);
                                 this.start_rename_tab(tab_id, window, cx);
@@ -3588,6 +3808,7 @@ impl Workspace {
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 this.app_menu_open = !this.app_menu_open;
+                                this.app_menu_submenu = None;
                                 cx.notify();
                                 cx.stop_propagation();
                             }),
@@ -3955,7 +4176,6 @@ impl Workspace {
             }
             Some(ActiveOverlay::Sftp { view, .. }) => Some(view.clone().into_any_element()),
             Some(ActiveOverlay::Tools { view, .. }) => Some(view.clone().into_any_element()),
-            Some(ActiveOverlay::Settings { view, .. }) => Some(view.clone().into_any_element()),
             None => None,
         }
     }
@@ -3998,6 +4218,9 @@ impl Render for Workspace {
 
         self.sync_secure_keyboard_entry(window, cx);
         let active_pane_tree = self.tabs.get(self.active_tab).and_then(|tab| {
+            if let Some(settings) = &tab.settings {
+                return Some(settings.view.clone().into_any_element());
+            }
             tab.root.as_ref().map(|root| {
                 if let Some(zoomed_id) = tab.zoomed_pane
                     && let Some(entry) = root.find(zoomed_id)
@@ -4052,6 +4275,7 @@ impl Render for Workspace {
                 this.last_activity = Instant::now();
                 if this.app_menu_open && event.keystroke.key == "escape" {
                     this.app_menu_open = false;
+                    this.app_menu_submenu = None;
                     cx.notify();
                     cx.stop_propagation();
                 }
