@@ -296,6 +296,18 @@ impl GraphicsStore {
             }
             (pending.params, pending.payload_b64)
         } else if chunk_params.more_chunks {
+            if chunk_params.medium != 'd' {
+                return GraphicsCommandOutcome {
+                    reply: format_reply(
+                        chunk_params.image_id,
+                        chunk_params.placement_id,
+                        chunk_params.quiet,
+                        Err("ENOTSUP:only direct transmission is supported"),
+                    ),
+                    cursor_advance_rows: 0,
+                    dirty: false,
+                };
+            }
             if payload_bytes.len() > MAX_PENDING_BASE64_BYTES {
                 return GraphicsCommandOutcome {
                     reply: format_reply(
@@ -476,25 +488,39 @@ impl GraphicsStore {
     }
 
     fn insert_image(&mut self, img: Arc<TerminalImage>) {
+        const MAX_IMAGES: usize = 512;
+        const PER_IMAGE_OVERHEAD_BYTES: usize = 256;
+
         let id = img.id;
-        let bytes = img.bgra.len();
+        let bytes = img.bgra.len().saturating_add(PER_IMAGE_OVERHEAD_BYTES);
 
         if let Some(old) = self.images.remove(&id) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.bgra.len());
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old.bgra.len().saturating_add(PER_IMAGE_OVERHEAD_BYTES));
             self.lru_order.retain(|&x| x != id);
         }
 
-        while self.total_bytes + bytes > MAX_TOTAL_GRAPHICS_BYTES {
+        let mut evicted_any = false;
+        while self.images.len() >= MAX_IMAGES
+            || self.total_bytes.saturating_add(bytes) > MAX_TOTAL_GRAPHICS_BYTES
+        {
             let Some(evict_id) = self.lru_order.pop_front() else {
                 break;
             };
             if let Some(evicted) = self.images.remove(&evict_id) {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.bgra.len());
-                self.placements.retain(|pl| pl.image_id != evict_id);
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(evicted.bgra.len().saturating_add(PER_IMAGE_OVERHEAD_BYTES));
+                evicted_any = true;
             }
         }
+        if evicted_any {
+            self.placements
+                .retain(|pl| self.images.contains_key(&pl.image_id));
+        }
 
-        self.total_bytes += bytes;
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.images.insert(id, img);
         self.lru_order.push_back(id);
     }
@@ -535,7 +561,9 @@ impl GraphicsStore {
                 }
                 if free_data && !self.placements.iter().any(|pl| pl.image_id == id) {
                     if let Some(removed) = self.images.remove(&id) {
-                        self.total_bytes = self.total_bytes.saturating_sub(removed.bgra.len());
+                        self.total_bytes = self
+                            .total_bytes
+                            .saturating_sub(removed.bgra.len().saturating_add(256));
                     }
                     self.lru_order.retain(|&x| x != id);
                 }
@@ -725,7 +753,14 @@ fn decode_raw_rgb_to_bgra(
 }
 
 fn decode_png_to_bgra(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut decoder = png::Decoder::new_with_limits(
+        std::io::Cursor::new(bytes),
+        png::Limits {
+            bytes: MAX_SINGLE_IMAGE_BYTES,
+        },
+    );
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()

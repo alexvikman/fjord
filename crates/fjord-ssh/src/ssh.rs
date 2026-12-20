@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use russh::client::{self, AuthResult, ChannelOpenHandle, Handle, Handler};
 use russh::keys::agent::AgentIdentity;
-use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKeyOrCertificate, known_hosts};
+use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKeyOrCertificate};
 use russh::{
     Channel, ChannelMsg, ChannelOpenFailure, Disconnect, Limits, MethodKind, MethodSet, Preferred,
     Pty, Sig, cipher, compression, kex, mac,
@@ -25,7 +25,8 @@ use zeroize::Zeroizing;
 
 use crate::agent::{connect_agent, connect_raw_agent_stream, discover_agent_endpoints};
 use crate::known_hosts::{
-    CertCheckOutcome, check_revoked, has_cert_authority_for_host, verify_server_certificate,
+    CertCheckOutcome, KnownHostCheck, check_known_host_key, has_cert_authority_for_host,
+    known_algorithms_for_host, learn_known_hosts_safe, verify_server_certificate,
 };
 use crate::{SessionError, SessionExit, SessionSize, SessionTransport};
 
@@ -54,6 +55,14 @@ const SSH_REKEY_BYTE_LIMIT: usize = 1 << 30;
 const SSH_REKEY_TIME_LIMIT: Duration = Duration::from_secs(60 * 60);
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(150);
 const MAX_HAPPY_EYEBALLS_ADDRS: usize = 8;
+const MAX_AUTH_BANNERS: u8 = 16;
+const MAX_KBD_INT_NAME_BYTES: usize = 256;
+const MAX_KBD_INT_PROMPT_BYTES: usize = 512;
+const SSH_AUTH_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const AGENT_FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const AGENT_FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const AGENT_FORWARD_MAX_LIFETIME: Duration = Duration::from_secs(600);
+const MAX_AGENT_PACKET_BYTES: usize = 256 * 1024;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 const MAX_POOLED_HOSTS: usize = 32;
 const MAX_CACHED_KEY_HINTS: usize = 256;
@@ -65,8 +74,7 @@ pub(crate) struct PoolKey {
     port: u16,
     username: String,
     host_key_policy: HostKeyPolicy,
-    forward_agent: bool,
-    jump_chain: Option<String>,
+    jump_chain: Vec<(String, String, u16, HostKeyPolicy)>,
 }
 
 struct PooledEntry {
@@ -79,6 +87,7 @@ type KeyHintKey = (String, u16, String);
 type KeyHintMap = HashMap<KeyHintKey, String>;
 
 static SSH_POOL: OnceLock<Mutex<HashMap<PoolKey, PooledEntry>>> = OnceLock::new();
+static POOL_REAPER_STARTED: OnceLock<()> = OnceLock::new();
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 static LAST_KEY_CACHE: OnceLock<Mutex<KeyHintMap>> = OnceLock::new();
 
@@ -249,8 +258,10 @@ async fn confirm_new_host_key(
         .get()
         .and_then(|slot| slot.lock().clone());
     let Some(handler) = handler else {
-        // Headless/CLI tests without a UI handler fall back to automatic TOFU.
-        return Ok(true);
+        // Fail closed when no UI confirmation handler is registered — never silently TOFU.
+        return Err(
+            "Host key verification requires user confirmation, but no prompt handler is active.",
+        );
     };
     let (tx, rx) = oneshot::channel();
     handler(HostKeyPrompt {
@@ -275,20 +286,77 @@ fn last_key_cache() -> &'static Mutex<KeyHintMap> {
     LAST_KEY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn ensure_pool_reaper_started() {
+    POOL_REAPER_STARTED.get_or_init(|| {
+        runtime().spawn(async {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let expired: Vec<Arc<Handle<FjordClientHandler>>> = {
+                    let mut pool = ssh_pool().lock();
+                    let now = Instant::now();
+                    let mut to_close = Vec::new();
+                    pool.retain(|_, entry| {
+                        if entry.handle.is_closed() {
+                            return false;
+                        }
+                        let is_idle_unreferenced = Arc::strong_count(&entry.handle) == 1
+                            && now.saturating_duration_since(entry.last_used) >= POOL_IDLE_TTL;
+                        if is_idle_unreferenced {
+                            to_close.push(Arc::clone(&entry.handle));
+                            return false;
+                        }
+                        true
+                    });
+                    to_close
+                };
+                for handle in expired {
+                    if Arc::strong_count(&handle) == 1 && !handle.is_closed() {
+                        let _ = handle
+                            .disconnect(Disconnect::ByApplication, "", "en")
+                            .await;
+                    }
+                }
+            }
+        });
+    });
+}
+
 fn pool_key_for(config: &SshConfig) -> Option<PoolKey> {
-    // Only pool agent-authenticated sessions. Explicit password auth always authenticates fresh
-    // so mismatched credentials can never reuse an existing connection.
-    match config.auth {
-        SshAuth::Agent | SshAuth::AgentOrPassword(_) => Some(PoolKey {
-            host: config.host.to_ascii_lowercase(),
-            port: config.port,
-            username: config.username.clone(),
-            host_key_policy: config.host_key_policy,
-            forward_agent: config.forward_agent,
-            jump_chain: config.jump_chain_key(),
-        }),
-        SshAuth::Password(_) => None,
+    // Never pool ForwardAgent sessions so closing the terminal immediately terminates remote
+    // access to the local SSH agent. Also exclude any session where the final hop or any jump
+    // hop carries password material so mismatched credentials can never reuse a pooled transport.
+    if config.forward_agent {
+        return None;
     }
+    let uses_password_auth = |auth: &SshAuth| match auth {
+        SshAuth::Agent => false,
+        SshAuth::Password(_) => true,
+        SshAuth::AgentOrPassword(p) => !p.is_empty(),
+    };
+    if uses_password_auth(&config.auth) {
+        return None;
+    }
+    let mut jump = config.jump_host.as_deref();
+    let mut hops = 0usize;
+    while let Some(j) = jump {
+        if uses_password_auth(&j.auth) || j.forward_agent {
+            return None;
+        }
+        hops += 1;
+        if hops >= MAX_JUMP_HOPS {
+            break;
+        }
+        jump = j.jump_host.as_deref();
+    }
+    Some(PoolKey {
+        host: config.host.to_ascii_lowercase(),
+        port: config.port,
+        username: config.username.clone(),
+        host_key_policy: config.host_key_policy,
+        jump_chain: config.jump_chain_key(),
+    })
 }
 
 fn lookup_pooled_handle(key: &PoolKey) -> Option<(u64, Arc<Handle<FjordClientHandler>>)> {
@@ -310,6 +378,7 @@ fn lookup_pooled_handle(key: &PoolKey) -> Option<(u64, Arc<Handle<FjordClientHan
 }
 
 fn insert_pooled_handle(key: PoolKey, handle: Arc<Handle<FjordClientHandler>>) -> u64 {
+    ensure_pool_reaper_started();
     let mut pool = ssh_pool().lock();
     let now = Instant::now();
     pool.retain(|_, entry| !entry.handle.is_closed());
@@ -541,27 +610,24 @@ impl SshConfig {
         Ok(())
     }
 
-    fn jump_chain_key(&self) -> Option<String> {
-        let mut jump = self.jump_host.as_deref()?;
+    fn jump_chain_key(&self) -> Vec<(String, String, u16, HostKeyPolicy)> {
         let mut parts = Vec::new();
+        let mut cursor = self.jump_host.as_deref();
         let mut hops = 0usize;
-        loop {
-            parts.push(format!(
-                "{}@{}:{}",
-                jump.username,
+        while let Some(jump) = cursor {
+            parts.push((
+                jump.username.clone(),
                 jump.host.to_ascii_lowercase(),
-                jump.port
+                jump.port,
+                jump.host_key_policy,
             ));
             hops += 1;
             if hops >= MAX_JUMP_HOPS {
                 break;
             }
-            match jump.jump_host.as_deref() {
-                Some(next) => jump = next,
-                None => break,
-            }
+            cursor = jump.jump_host.as_deref();
         }
-        Some(parts.join(","))
+        parts
     }
 
     /// Return a copy of this configuration with any plaintext password stripped (retaining agent auth).
@@ -752,7 +818,8 @@ pub(crate) struct FjordClientHandler {
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) policy: HostKeyPolicy,
-    pub(crate) status_tx: mpsc::UnboundedSender<String>,
+    pub(crate) status_tx: mpsc::Sender<String>,
+    pub(crate) banner_count: u8,
     /// Opt-in flag permitting `auth-agent@openssh.com` channels on this session; `false` rejects fail-closed.
     pub(crate) allow_agent_forwarding: bool,
     pub(crate) agent_forward_permits: Arc<Semaphore>,
@@ -790,13 +857,13 @@ impl FjordClientHandler {
         match confirm_new_host_key(safe_host, self.port, alg, fingerprint).await {
             Ok(true) => {}
             Ok(false) => {
-                let _ = self.status_tx.send(format!(
+                let _ = self.status_tx.try_send(format!(
                     "\x1b[31mHost key rejected by user for {safe_host} ({alg} {fingerprint}).\x1b[0m\r\n"
                 ));
                 return Ok(false);
             }
             Err(timeout_msg) => {
-                let _ = self.status_tx.send(format!("\x1b[31m{timeout_msg}\x1b[0m\r\n"));
+                let _ = self.status_tx.try_send(format!("\x1b[31m{timeout_msg}\x1b[0m\r\n"));
                 return Ok(false);
             }
         }
@@ -805,12 +872,12 @@ impl FjordClientHandler {
         let learn_port = self.port;
         let learn_key = pubkey.clone();
         let learn_res = tokio::task::spawn_blocking(move || {
-            known_hosts::learn_known_hosts(&learn_host, learn_port, &learn_key)
+            learn_known_hosts_safe(&learn_host, learn_port, &learn_key)
         })
         .await;
         match learn_res {
             Ok(Ok(())) => {
-                let _ = self.status_tx.send(format!(
+                let _ = self.status_tx.try_send(format!(
                     "\x1b[2mTrusted new host key ({alg} {fingerprint}) and added to ~/.ssh/known_hosts.\x1b[0m\r\n"
                 ));
             }
@@ -833,9 +900,13 @@ impl Handler for FjordClientHandler {
         banner: &str,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
+        if self.banner_count >= MAX_AUTH_BANNERS {
+            return Ok(());
+        }
         let formatted = sanitize_auth_banner(banner);
         if !formatted.is_empty() {
-            let _ = self.status_tx.send(format!("\x1b[2m{formatted}\x1b[0m"));
+            self.banner_count += 1;
+            let _ = self.status_tx.try_send(format!("\x1b[2m{formatted}\x1b[0m"));
         }
         Ok(())
     }
@@ -935,20 +1006,34 @@ impl Handler for FjordClientHandler {
             reply.reject(ChannelOpenFailure::ResourceShortage).await;
             return Ok(());
         };
-        let mut local_agent = match connect_raw_agent_stream().await {
-            Ok(stream) => stream,
-            Err(err) => {
-                debug!(host = %self.host, "local SSH agent unavailable for forwarding: {err}");
-                reply.reject(ChannelOpenFailure::ConnectFailed).await;
-                return Ok(());
-            }
-        };
-
         reply.accept().await;
+        let host = self.host.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let mut ssh_stream = channel.into_stream();
-            let _ = tokio::io::copy_bidirectional(&mut local_agent, &mut ssh_stream).await;
+            let local_agent = match tokio::time::timeout(
+                AGENT_FORWARD_CONNECT_TIMEOUT,
+                connect_raw_agent_stream(),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(err)) => {
+                    debug!(%host, "local SSH agent unavailable for forwarding: {err}");
+                    let _ = channel.close().await;
+                    return;
+                }
+                Err(_) => {
+                    debug!(%host, "local SSH agent connect timed out for forwarding");
+                    let _ = channel.close().await;
+                    return;
+                }
+            };
+            let ssh_stream = channel.into_stream();
+            let _ = tokio::time::timeout(
+                AGENT_FORWARD_MAX_LIFETIME,
+                relay_filtered_agent_channel(ssh_stream, local_agent),
+            )
+            .await;
         });
         Ok(())
     }
@@ -980,13 +1065,13 @@ impl Handler for FjordClientHandler {
                         ca = %safe_ca,
                         "host certificate verified via @cert-authority"
                     );
-                    let _ = self.status_tx.send(format!(
+                    let _ = self.status_tx.try_send(format!(
                         "\x1b[2mVerified host certificate via CA {safe_ca}.\x1b[0m\r\n"
                     ));
                     return Ok(true);
                 }
                 CertCheckOutcome::Revoked { line } => {
-                    let _ = self.status_tx.send(format!(
+                    let _ = self.status_tx.try_send(format!(
                         "\r\n\x1b[1;31mWARNING: REMOTE HOST CERTIFICATE OR CA IS REVOKED!\x1b[0m\r\n\
                          \x1b[31mRevoked entry in ~/.ssh/known_hosts:{line}\r\n\
                          Connection aborted.\x1b[0m\r\n"
@@ -995,7 +1080,7 @@ impl Handler for FjordClientHandler {
                 }
                 CertCheckOutcome::Invalid(reason) => {
                     let safe_reason = sanitize_terminal_text(&reason);
-                    let _ = self.status_tx.send(format!(
+                    let _ = self.status_tx.try_send(format!(
                         "\x1b[31mHost certificate verification failed for {safe_host}: {safe_reason}\x1b[0m\r\n"
                     ));
                     return Ok(false);
@@ -1017,50 +1102,45 @@ impl Handler for FjordClientHandler {
             sanitize_terminal_text(&pubkey.fingerprint(HashAlg::Sha256).to_string());
         let alg = sanitize_terminal_text(pubkey.algorithm().as_ref());
 
-        // Enforce `@revoked` entries before consulting plain known_hosts matches.
-        let rev_host = self.host.clone();
-        let rev_port = self.port;
-        let rev_key = pubkey.clone();
-        if let Ok(Some(line)) =
-            tokio::task::spawn_blocking(move || check_revoked(&rev_host, rev_port, &rev_key)).await
-        {
-            let _ = self.status_tx.send(format!(
-                "\r\n\x1b[1;31mWARNING: REMOTE HOST KEY IS REVOKED!\x1b[0m\r\n\
-                 \x1b[31mRevoked key in ~/.ssh/known_hosts:{line}\r\n\
-                 Presented fingerprint: {alg} {fingerprint}\r\n\
-                 Connection aborted.\x1b[0m\r\n"
-            ));
-            return Ok(false);
-        }
-
+        // Single Fjord-owned verification pass enforcing `@revoked`, case-insensitive & hashed
+        // `|1|...` hostnames, `[host]:22`, algorithm-switching detection, and fail-closed I/O errors.
         let check_host = self.host.clone();
         let check_port = self.port;
         let check_key = pubkey.clone();
         let check_res = tokio::task::spawn_blocking(move || {
-            known_hosts::check_known_hosts(&check_host, check_port, &check_key)
+            check_known_host_key(&check_host, check_port, &check_key)
         })
         .await
         .map_err(|err| SshClientError(format!("known_hosts task failed: {err}")))?;
 
         match check_res {
-            Ok(true) => {
+            Ok(KnownHostCheck::Matched) => {
                 debug!(host = %self.host, port = self.port, "host key verified in known_hosts");
                 Ok(true)
             }
-            Ok(false) => match self.policy {
+            Ok(KnownHostCheck::Revoked { line }) => {
+                let _ = self.status_tx.try_send(format!(
+                    "\r\n\x1b[1;31mWARNING: REMOTE HOST KEY IS REVOKED!\x1b[0m\r\n\
+                     \x1b[31mRevoked key in ~/.ssh/known_hosts:{line}\r\n\
+                     Presented fingerprint: {alg} {fingerprint}\r\n\
+                     Connection aborted.\x1b[0m\r\n"
+                ));
+                Ok(false)
+            }
+            Ok(KnownHostCheck::Unknown) => match self.policy {
                 HostKeyPolicy::TrustOnFirstUse => {
                     self.confirm_and_learn_host_key(&pubkey, &safe_host, &alg, &fingerprint)
                         .await
                 }
                 HostKeyPolicy::Strict => {
-                    let _ = self.status_tx.send(format!(
+                    let _ = self.status_tx.try_send(format!(
                         "\x1b[31mHost key verification failed: {safe_host} is not in ~/.ssh/known_hosts ({alg} {fingerprint}).\x1b[0m\r\n"
                     ));
                     Ok(false)
                 }
             },
-            Err(russh::keys::Error::KeyChanged { line }) => {
-                let _ = self.status_tx.send(format!(
+            Ok(KnownHostCheck::KeyChanged { line }) => {
+                let _ = self.status_tx.try_send(format!(
                     "\r\n\x1b[1;31mWARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\x1b[0m\r\n\
                      \x1b[31mOffending key in ~/.ssh/known_hosts:{line}\r\n\
                      Presented fingerprint: {alg} {fingerprint}\r\n\
@@ -1068,23 +1148,99 @@ impl Handler for FjordClientHandler {
                 ));
                 Ok(false)
             }
-            Err(russh::keys::Error::IO(io_err))
-                if io_err.kind() == std::io::ErrorKind::NotFound
-                    && self.policy == HostKeyPolicy::TrustOnFirstUse =>
-            {
-                self.confirm_and_learn_host_key(&pubkey, &safe_host, &alg, &fingerprint)
-                    .await
-            }
             Err(err) => {
-                // Fail closed on unexpected known_hosts parse/permission errors.
+                // Fail closed on unexpected known_hosts parse/symlink/permission errors.
                 warn!("known_hosts check error (failing closed): {err}");
                 let safe_err = sanitize_terminal_text(&err.to_string());
-                let _ = self.status_tx.send(format!(
+                let _ = self.status_tx.try_send(format!(
                     "\x1b[31mHost key verification failed due to known_hosts error: {safe_err}\x1b[0m\r\n"
                 ));
                 Ok(false)
             }
         }
+    }
+}
+
+/// Allowlisted SSH agent forwarding relay (`draft-miller-ssh-agent`):
+/// Only permits read/sign operations (`SSH_AGENTC_REQUEST_IDENTITIES = 11` and
+/// `SSH_AGENTC_SIGN_REQUEST = 13`) from the remote host, rejecting mutating or locking
+/// requests (`ADD_IDENTITY`, `REMOVE_*`, `LOCK`, `UNLOCK`, `EXTENSION`) with `SSH_AGENT_FAILURE (5)`.
+async fn relay_filtered_agent_channel<S, A>(mut remote: S, mut local_agent: A) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const SSH_AGENT_FAILURE: [u8; 5] = [0, 0, 0, 1, 5];
+    const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
+    const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
+
+    let mut len_buf = [0u8; 4];
+    loop {
+        match tokio::time::timeout(AGENT_FORWARD_IDLE_TIMEOUT, remote.read_exact(&mut len_buf))
+            .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Ok(Err(err)) => return Err(err),
+            Err(_) => return Ok(()),
+        }
+        let msg_len = u32::from_be_bytes(len_buf) as usize;
+        if msg_len == 0 || msg_len > MAX_AGENT_PACKET_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "SSH agent message length out of bounds",
+            ));
+        }
+        let mut payload = vec![0u8; msg_len];
+        tokio::time::timeout(AGENT_FORWARD_IDLE_TIMEOUT, remote.read_exact(&mut payload))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "agent read timed out"))??;
+
+        let msg_type = payload[0];
+        if !matches!(
+            msg_type,
+            SSH_AGENTC_REQUEST_IDENTITIES | SSH_AGENTC_SIGN_REQUEST
+        ) {
+            warn!(
+                msg_type,
+                "blocked disallowed forwarded SSH agent opcode (returning SSH_AGENT_FAILURE)"
+            );
+            remote.write_all(&SSH_AGENT_FAILURE).await?;
+            remote.flush().await?;
+            continue;
+        }
+
+        local_agent.write_all(&len_buf).await?;
+        local_agent.write_all(&payload).await?;
+        local_agent.flush().await?;
+
+        let mut resp_len_buf = [0u8; 4];
+        tokio::time::timeout(
+            AGENT_FORWARD_IDLE_TIMEOUT,
+            local_agent.read_exact(&mut resp_len_buf),
+        )
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "agent reply timed out"))??;
+        let resp_len = u32::from_be_bytes(resp_len_buf) as usize;
+        if resp_len == 0 || resp_len > MAX_AGENT_PACKET_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "local SSH agent reply length out of bounds",
+            ));
+        }
+        let mut resp_payload = vec![0u8; resp_len];
+        tokio::time::timeout(
+            AGENT_FORWARD_IDLE_TIMEOUT,
+            local_agent.read_exact(&mut resp_payload),
+        )
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "agent reply timed out"))??;
+
+        remote.write_all(&resp_len_buf).await?;
+        remote.write_all(&resp_payload).await?;
+        remote.flush().await?;
     }
 }
 
@@ -1094,7 +1250,7 @@ impl Handler for FjordClientHandler {
 /// - AEAD (`chacha20-poly1305`, `aes256-gcm`) and AES-CTR ciphers (no CBC/3DES).
 /// - Encrypt-then-MAC SHA-2 MACs only (no non-EtM, no SHA-1).
 /// - Compression disabled (`none`).
-pub(crate) fn hardened_preferred(advertise_host_certs: bool) -> Preferred {
+pub(crate) fn hardened_preferred(advertise_host_certs: bool, preferred_host_keys: &[Algorithm]) -> Preferred {
     const HARDENED_KEX: &[kex::Name] = &[
         kex::MLKEM768X25519_SHA256,
         kex::CURVE25519,
@@ -1131,9 +1287,41 @@ pub(crate) fn hardened_preferred(advertise_host_certs: bool) -> Preferred {
     const HARDENED_MACS: &[mac::Name] = &[mac::HMAC_SHA512_ETM, mac::HMAC_SHA256_ETM];
     const NO_COMPRESSION: &[compression::Name] = &[compression::NONE];
 
+    // Prioritize any already-pinned hardened host-key algorithms for this host so multi-key
+    // servers present the pinned algorithm first rather than triggering false mismatches.
+    let keys: Cow<'static, [Algorithm]> = if preferred_host_keys.is_empty() {
+        Cow::Borrowed(HARDENED_KEYS)
+    } else {
+        let mut ordered = Vec::with_capacity(HARDENED_KEYS.len());
+        for alg in preferred_host_keys {
+            if matches!(alg, Algorithm::Rsa { .. }) {
+                for rsa_sha2 in [
+                    Algorithm::Rsa {
+                        hash: Some(HashAlg::Sha512),
+                    },
+                    Algorithm::Rsa {
+                        hash: Some(HashAlg::Sha256),
+                    },
+                ] {
+                    if !ordered.contains(&rsa_sha2) {
+                        ordered.push(rsa_sha2);
+                    }
+                }
+            } else if HARDENED_KEYS.contains(alg) && !ordered.contains(alg) {
+                ordered.push(alg.clone());
+            }
+        }
+        for alg in HARDENED_KEYS {
+            if !ordered.contains(alg) {
+                ordered.push(alg.clone());
+            }
+        }
+        Cow::Owned(ordered)
+    };
+
     Preferred {
         kex: Cow::Borrowed(HARDENED_KEX),
-        key: Cow::Borrowed(HARDENED_KEYS),
+        key: keys,
         host_key_certificates: if advertise_host_certs {
             Cow::Borrowed(HARDENED_KEYS)
         } else {
@@ -1172,6 +1360,7 @@ fn sanitize_auth_banner(banner: &str) -> String {
 fn build_client_config(
     keepalive_interval_secs: u16,
     advertise_host_certs: bool,
+    preferred_host_keys: &[Algorithm],
 ) -> Arc<client::Config> {
     let keepalive_interval = if keepalive_interval_secs > 0 {
         Some(Duration::from_secs(keepalive_interval_secs as u64))
@@ -1184,7 +1373,7 @@ fn build_client_config(
         keepalive_max: 3,
         nodelay: true,
         channel_buffer_size: 256,
-        preferred: hardened_preferred(advertise_host_certs),
+        preferred: hardened_preferred(advertise_host_certs, preferred_host_keys),
         limits: Limits::new(
             SSH_REKEY_BYTE_LIMIT,
             SSH_REKEY_BYTE_LIMIT,
@@ -1345,15 +1534,19 @@ where
             );
         }
 
-        let (status_tx, mut status_rx) = mpsc::unbounded_channel::<String>();
+        let (status_tx, mut status_rx) = mpsc::channel::<String>(64);
         let hop_host = hop.host.clone();
         let hop_port = hop.port;
-        let advertise_certs = tokio::task::spawn_blocking(move || {
-            has_cert_authority_for_host(&hop_host, hop_port)
+        let (advertise_certs, known_algs) = tokio::task::spawn_blocking(move || {
+            (
+                has_cert_authority_for_host(&hop_host, hop_port),
+                known_algorithms_for_host(&hop_host, hop_port),
+            )
         })
         .await
-        .unwrap_or(false);
-        let client_cfg = build_client_config(hop.keepalive_interval_secs, advertise_certs);
+        .unwrap_or((false, Vec::new()));
+        let client_cfg =
+            build_client_config(hop.keepalive_interval_secs, advertise_certs, &known_algs);
         let hop_remote_forward = if is_final {
             remote_forward.clone()
         } else {
@@ -1367,6 +1560,7 @@ where
                     port: hop.port,
                     policy: hop.host_key_policy,
                     status_tx,
+                    banner_count: 0,
                     allow_agent_forwarding: is_final && hop.forward_agent,
                     agent_forward_permits: Arc::new(Semaphore::new(MAX_AGENT_FORWARD_CONNS)),
                     remote_forward: hop_remote_forward,
@@ -1412,6 +1606,7 @@ where
                             port: hop.port,
                             policy: hop.host_key_policy,
                             status_tx,
+                            banner_count: 0,
                             allow_agent_forwarding: is_final && hop.forward_agent,
                             agent_forward_permits: Arc::new(Semaphore::new(
                                 MAX_AGENT_FORWARD_CONNS,
@@ -1611,8 +1806,8 @@ where
     );
 
     let open_res = open_pooled_session_channel(&config, on_output).await;
-    // Immediately drop & zeroize any password material once authentication finishes.
-    config.auth = SshAuth::Agent;
+    // Immediately drop & zeroize any password material (including jump-host passwords).
+    config = config.without_password();
 
     let (acquired, mut channel) = match open_res {
         Ok(pair) => pair,
@@ -1893,7 +2088,7 @@ fn prioritize_by_fingerprint<T>(items: &mut [T], preferred_fp: Option<&str>, fp_
 async fn authenticate<F>(
     session: &mut Handle<FjordClientHandler>,
     config: &SshConfig,
-    status_rx: &mut mpsc::UnboundedReceiver<String>,
+    status_rx: &mut mpsc::Receiver<String>,
     on_output: &mut F,
 ) -> Result<bool, String>
 where
@@ -1914,12 +2109,15 @@ where
         if endpoints.is_empty() {
             agent_notes.push("No local SSH agent socket/pipe found".to_string());
         } else {
-            let best_rsa_hash = session
-                .best_supported_rsa_hash()
-                .await
-                .ok()
-                .flatten()
-                .flatten();
+            let best_rsa_hash = tokio::time::timeout(
+                SSH_AUTH_RPC_TIMEOUT,
+                session.best_supported_rsa_hash(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .flatten();
 
             'agent_loop: for endpoint in &endpoints {
                 emit_line(
@@ -1927,19 +2125,37 @@ where
                     &format!("\x1b[2mAuthenticating via {}...\x1b[0m\r\n", endpoint),
                 );
 
-                let mut agent = match connect_agent(endpoint).await {
-                    Ok(client) => client,
-                    Err(err) => {
+                let mut agent = match tokio::time::timeout(
+                    AGENT_FORWARD_CONNECT_TIMEOUT,
+                    connect_agent(endpoint),
+                )
+                .await
+                {
+                    Ok(Ok(client)) => client,
+                    Ok(Err(err)) => {
                         debug!(%endpoint, "could not connect to agent: {err}");
                         agent_notes.push(format!("{endpoint}: {err}"));
                         continue;
                     }
+                    Err(_) => {
+                        agent_notes.push(format!("{endpoint}: agent connect timed out"));
+                        continue;
+                    }
                 };
 
-                let mut identities = match agent.request_identities().await {
-                    Ok(ids) => ids,
-                    Err(err) => {
+                let mut identities = match tokio::time::timeout(
+                    SSH_AUTH_RPC_TIMEOUT,
+                    agent.request_identities(),
+                )
+                .await
+                {
+                    Ok(Ok(ids)) => ids,
+                    Ok(Err(err)) => {
                         agent_notes.push(format!("{endpoint}: failed to list keys ({err})"));
+                        continue;
+                    }
+                    Err(_) => {
+                        agent_notes.push(format!("{endpoint}: listing keys timed out"));
                         continue;
                     }
                 };
@@ -1958,7 +2174,11 @@ where
                         AgentIdentity::PublicKey { key, comment } => {
                             debug!(%endpoint, %comment, alg = %key.algorithm(), "trying agent public key");
                             let hash_alg = if key.algorithm().is_rsa() {
-                                best_rsa_hash
+                                let Some(sha2_hash) = best_rsa_hash else {
+                                    debug!(%endpoint, "skipping RSA key because server does not advertise SHA-2 RSA signatures");
+                                    continue;
+                                };
+                                Some(sha2_hash)
                             } else {
                                 None
                             };
@@ -1976,11 +2196,20 @@ where
                             comment,
                         } => {
                             debug!(%endpoint, %comment, "trying agent OpenSSH certificate");
+                            let hash_alg = if certificate.algorithm().is_rsa() {
+                                let Some(sha2_hash) = best_rsa_hash else {
+                                    debug!(%endpoint, "skipping RSA certificate because server does not advertise SHA-2 RSA signatures");
+                                    continue;
+                                };
+                                Some(sha2_hash)
+                            } else {
+                                None
+                            };
                             session
                                 .authenticate_certificate_with(
                                     &config.username,
                                     certificate,
-                                    None,
+                                    hash_alg,
                                     &mut agent,
                                 )
                                 .await
@@ -2039,12 +2268,17 @@ where
             on_output,
             "\x1b[2mAuthenticating with password...\x1b[0m\r\n",
         );
-        match session.authenticate_password(&config.username, pwd).await {
-            Ok(AuthResult::Success) => return Ok(false),
-            Ok(AuthResult::Failure {
+        match tokio::time::timeout(
+            SSH_AUTH_RPC_TIMEOUT,
+            session.authenticate_password(&config.username, pwd),
+        )
+        .await
+        {
+            Ok(Ok(AuthResult::Success)) => return Ok(false),
+            Ok(Ok(AuthResult::Failure {
                 remaining_methods,
                 partial_success: true,
-            }) => {
+            })) => {
                 emit_line(
                     on_output,
                     "\x1b[2mPassword accepted; server requires additional authentication...\x1b[0m\r\n",
@@ -2064,10 +2298,10 @@ where
                 }
                 return Err("Server rejected second-factor authentication".to_string());
             }
-            Ok(AuthResult::Failure {
+            Ok(Ok(AuthResult::Failure {
                 partial_success: false,
                 ..
-            }) => {
+            })) => {
                 // Some servers (e.g. PAM-backed OpenSSH) require keyboard-interactive instead of password.
                 if allow_kbd_int
                     && try_keyboard_interactive(
@@ -2084,7 +2318,8 @@ where
                 }
                 return Err("Server rejected password authentication".to_string());
             }
-            Err(err) => return Err(err.to_string()),
+            Ok(Err(err)) => return Err(err.to_string()),
+            Err(_) => return Err("Password authentication timed out".to_string()),
         }
     }
 
@@ -2135,6 +2370,25 @@ fn looks_like_otp_prompt(prompt: &str) -> bool {
         || lower.contains("yubikey")
         || lower.contains("mfa")
         || lower.contains("2fa")
+        || lower.contains("pin")
+}
+
+/// Allowlist check: only auto-answer a saved password for prompts that explicitly ask for a
+/// password/passphrase (and never look like an OTP/PIN/MFA challenge).
+fn looks_like_password_prompt(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    (lower.contains("password") || lower.contains("passphrase")) && !looks_like_otp_prompt(&lower)
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
 }
 
 async fn try_keyboard_interactive<F>(
@@ -2142,18 +2396,20 @@ async fn try_keyboard_interactive<F>(
     config: &SshConfig,
     saved_password: Option<&str>,
     is_mfa_second_factor: bool,
-    status_rx: &mut mpsc::UnboundedReceiver<String>,
+    status_rx: &mut mpsc::Receiver<String>,
     on_output: &mut F,
 ) -> bool
 where
     F: FnMut(&[u8]),
 {
-    let mut response = match session
-        .authenticate_keyboard_interactive_start(&config.username, None)
-        .await
+    let mut response = match tokio::time::timeout(
+        SSH_AUTH_RPC_TIMEOUT,
+        session.authenticate_keyboard_interactive_start(&config.username, None),
+    )
+    .await
     {
-        Ok(res) => res,
-        Err(_) => return false,
+        Ok(Ok(res)) => res,
+        _ => return false,
     };
 
     let mut used_saved_password = false;
@@ -2173,7 +2429,8 @@ where
                 if prompts.len() > 8 {
                     return false;
                 }
-                let safe_name = sanitize_terminal_text(&name);
+                let safe_name =
+                    truncate_utf8_bytes(&sanitize_terminal_text(&name), MAX_KBD_INT_NAME_BYTES);
                 let safe_instructions = sanitize_auth_banner(&instructions);
 
                 // RFC 4256 §3.3: servers may send an informational round with 0 prompts.
@@ -2184,26 +2441,28 @@ where
                     if !safe_instructions.is_empty() {
                         emit_line(on_output, &format!("\x1b[2m{safe_instructions}\x1b[0m"));
                     }
-                    match session
-                        .authenticate_keyboard_interactive_respond(Vec::new())
-                        .await
+                    match tokio::time::timeout(
+                        SSH_AUTH_RPC_TIMEOUT,
+                        session.authenticate_keyboard_interactive_respond(Vec::new()),
+                    )
+                    .await
                     {
-                        Ok(next) => {
+                        Ok(Ok(next)) => {
                             response = next;
                             continue;
                         }
-                        Err(_) => return false,
+                        _ => return false,
                     }
                 }
 
-                // Auto-answer a single non-echo password prompt once when we have a saved password
-                // and the prompt does not ask for an OTP/2FA code.
+                // Auto-answer a single non-echo prompt once only when it explicitly asks for a
+                // password (allowlist) and never looks like an OTP/PIN/MFA challenge.
                 let can_auto_answer = !is_mfa_second_factor
                     && !used_saved_password
                     && saved_password.is_some()
                     && prompts.len() == 1
                     && !prompts[0].echo
-                    && !looks_like_otp_prompt(&prompts[0].prompt);
+                    && looks_like_password_prompt(&prompts[0].prompt);
 
                 let answers: Vec<String> = if can_auto_answer {
                     used_saved_password = true;
@@ -2212,7 +2471,10 @@ where
                     let fields: Vec<AuthPromptField> = prompts
                         .iter()
                         .map(|p| AuthPromptField {
-                            prompt: sanitize_terminal_text(&p.prompt),
+                            prompt: truncate_utf8_bytes(
+                                &sanitize_terminal_text(&p.prompt),
+                                MAX_KBD_INT_PROMPT_BYTES,
+                            ),
                             echo: p.echo,
                         })
                         .collect();
@@ -2383,7 +2645,7 @@ mod tests {
 
     #[test]
     fn hardened_crypto_policy_excludes_legacy_sha1_and_compression() {
-        let plain = hardened_preferred(false);
+        let plain = hardened_preferred(false, &[]);
         assert!(plain.host_key_certificates.is_empty());
         assert!(!plain.key.contains(&Algorithm::Rsa { hash: None }));
         assert!(plain.key.contains(&Algorithm::Ed25519));
@@ -2395,21 +2657,23 @@ mod tests {
         assert!(!plain.mac.contains(&mac::HMAC_SHA256));
         assert!(plain.kex.contains(&kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT));
 
-        let with_certs = hardened_preferred(true);
+        let with_certs = hardened_preferred(true, &[]);
         assert!(!with_certs.host_key_certificates.is_empty());
         assert!(with_certs.host_key_certificates.contains(&Algorithm::Ed25519));
 
         // RFC 4253 §9 explicit rekey limits (1 GiB / 1 hour).
-        let cfg = build_client_config(30, false);
+        let cfg = build_client_config(30, false, &[]);
         assert_eq!(cfg.limits.rekey_write_limit, 1 << 30);
         assert_eq!(cfg.limits.rekey_read_limit, 1 << 30);
         assert_eq!(cfg.limits.rekey_time_limit, Duration::from_secs(3600));
 
-        // ForwardAgent sessions never share a pooled transport with non-forwarding sessions.
+        // ForwardAgent sessions are excluded from connection pooling so closing the terminal
+        // immediately terminates remote access to the local SSH agent.
         let plain_ssh = SshConfig::parse_target("alice@prod.example.com").unwrap();
         let mut fwd_ssh = plain_ssh.clone();
         fwd_ssh.forward_agent = true;
-        assert_ne!(pool_key_for(&plain_ssh), pool_key_for(&fwd_ssh));
+        assert!(pool_key_for(&plain_ssh).is_some());
+        assert!(pool_key_for(&fwd_ssh).is_none());
     }
 
     #[test]

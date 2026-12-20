@@ -1,9 +1,11 @@
 //! Encrypted vault data models for hosts, groups, snippets, port forwards, and settings.
 
+use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 /// Current UTC Unix timestamp in milliseconds.
 pub fn now_millis() -> u64 {
@@ -14,7 +16,7 @@ pub fn now_millis() -> u64 {
 }
 
 /// Saved SSH host profile stored as its own encrypted file (`hosts/<id>.fjord`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostProfile {
     pub id: Uuid,
     pub name: String,
@@ -82,6 +84,50 @@ impl HostProfile {
     }
 }
 
+impl fmt::Debug for HostProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostProfile")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("hostname", &"[REDACTED]")
+            .field("port", &self.port)
+            .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
+            .field("forward_agent", &self.forward_agent)
+            .field("deleted", &self.deleted)
+            .finish()
+    }
+}
+
+impl Zeroize for HostProfile {
+    fn zeroize(&mut self) {
+        self.name.zeroize();
+        self.hostname.zeroize();
+        self.port.zeroize();
+        if let Some(ref mut u) = self.username {
+            u.zeroize();
+        }
+        self.username = None;
+        for tag in &mut self.tags {
+            tag.zeroize();
+        }
+        self.tags.clear();
+        if let Some(ref mut c) = self.color {
+            c.zeroize();
+        }
+        self.color = None;
+        self.group_id = None;
+        self.jump_host_id = None;
+        self.forward_agent = false;
+        self.notes.zeroize();
+    }
+}
+
+impl Drop for HostProfile {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 /// Logical folder/group for organizing hosts (`groups/<id>.fjord`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostGroup {
@@ -106,8 +152,21 @@ impl HostGroup {
     }
 }
 
+impl Zeroize for HostGroup {
+    fn zeroize(&mut self) {
+        self.name.zeroize();
+        self.parent_id = None;
+    }
+}
+
+impl Drop for HostGroup {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 /// Reusable terminal command snippet (`snippets/<id>.fjord`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snippet {
     pub id: Uuid,
     pub name: String,
@@ -134,6 +193,32 @@ impl Snippet {
             updated_at: now_millis(),
             deleted: false,
         }
+    }
+}
+
+impl fmt::Debug for Snippet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Snippet")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("command", &"[REDACTED]")
+            .field("description", &"[REDACTED]")
+            .field("deleted", &self.deleted)
+            .finish()
+    }
+}
+
+impl Zeroize for Snippet {
+    fn zeroize(&mut self) {
+        self.name.zeroize();
+        self.command.zeroize();
+        self.description.zeroize();
+    }
+}
+
+impl Drop for Snippet {
+    fn drop(&mut self) {
+        self.zeroize();
     }
 }
 
@@ -244,6 +329,24 @@ impl PortForwardRule {
     }
 }
 
+impl Zeroize for PortForwardRule {
+    fn zeroize(&mut self) {
+        self.name.zeroize();
+        self.host_id = None;
+        self.direction = ForwardDirection::Local;
+        self.bind_host.zeroize();
+        self.bind_port.zeroize();
+        self.target_host.zeroize();
+        self.target_port.zeroize();
+    }
+}
+
+impl Drop for PortForwardRule {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 /// Synced encrypted application preferences (`settings.fjord`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VaultSettings {
@@ -308,12 +411,99 @@ impl Default for VaultSettings {
     }
 }
 
+impl VaultSettings {
+    /// Clamp numeric values and strip control characters from synced settings.
+    pub fn sanitize(&mut self) {
+        if !self.font_size.is_finite() {
+            self.font_size = 13.0;
+        } else {
+            self.font_size = self.font_size.clamp(8.0, 48.0);
+        }
+        if !self.line_height.is_finite() {
+            self.line_height = default_line_height();
+        } else {
+            self.line_height = self.line_height.clamp(0.8, 2.5);
+        }
+        self.scrollback_lines = self.scrollback_lines.clamp(100, 100_000);
+        if let Some(ref mut user) = self.default_username {
+            let clean: String = user
+                .chars()
+                .filter(|c| !c.is_control() && !c.is_whitespace())
+                .take(128)
+                .collect();
+            if clean.is_empty() {
+                self.default_username = None;
+            } else {
+                *user = clean;
+            }
+        }
+    }
+}
+
+impl Zeroize for VaultSettings {
+    fn zeroize(&mut self) {
+        if let Some(ref mut u) = self.default_username {
+            u.zeroize();
+        }
+        self.default_username = None;
+        self.ui_theme.zeroize();
+        self.color_scheme.zeroize();
+        self.cursor_style.zeroize();
+        self.font_weight.zeroize();
+    }
+}
+
+impl Drop for VaultSettings {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 /// Read-only in-memory snapshot of all active (non-deleted) objects in the unlocked vault.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct VaultSnapshot {
     pub hosts: Vec<HostProfile>,
     pub groups: Vec<HostGroup>,
     pub snippets: Vec<Snippet>,
     pub forwards: Vec<PortForwardRule>,
     pub settings: VaultSettings,
+}
+
+impl fmt::Debug for VaultSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultSnapshot")
+            .field("hosts_count", &self.hosts.len())
+            .field("groups_count", &self.groups.len())
+            .field("snippets_count", &self.snippets.len())
+            .field("forwards_count", &self.forwards.len())
+            .finish()
+    }
+}
+
+impl Zeroize for VaultSnapshot {
+    fn zeroize(&mut self) {
+        for h in &mut self.hosts {
+            h.zeroize();
+        }
+        self.hosts.clear();
+        for g in &mut self.groups {
+            g.zeroize();
+        }
+        self.groups.clear();
+        for s in &mut self.snippets {
+            s.zeroize();
+        }
+        self.snippets.clear();
+        for f in &mut self.forwards {
+            f.zeroize();
+        }
+        self.forwards.clear();
+        self.settings.zeroize();
+    }
+}
+
+impl Drop for VaultSnapshot {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }

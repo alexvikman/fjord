@@ -20,7 +20,7 @@ file="gitleaks_${version}_linux_${arch}.tar.gz"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-curl -fsSL -o "$tmp/$file" "https://github.com/gitleaks/gitleaks/releases/download/v${version}/$file"
+curl --proto '=https' --tlsv1.2 -fsSL -o "$tmp/$file" "https://github.com/gitleaks/gitleaks/releases/download/v${version}/$file"
 printf '%s  %s\n' "$sum" "$tmp/$file" | sha256sum -c -
 tar -xzf "$tmp/$file" -C "$tmp" gitleaks
 install -m 755 "$tmp/gitleaks" "${1:-/usr/local/bin}/gitleaks"

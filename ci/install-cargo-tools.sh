@@ -23,7 +23,7 @@ install_tar() {
     entry=$4
     tar_flag=$5
     archive="$tmp/$tool.tar"
-    curl -fsSL -o "$archive" "$url"
+    curl --proto '=https' --tlsv1.2 -fsSL -o "$archive" "$url"
     printf '%s  %s\n' "$sum" "$archive" | sha256sum -c - >/dev/null
     tar "-x${tar_flag}f" "$archive" -C "$tmp" "$entry"
     install -m 755 "$tmp/$entry" "$dest/$tool"

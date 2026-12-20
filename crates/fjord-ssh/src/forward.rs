@@ -8,7 +8,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::ssh::{
@@ -20,6 +20,17 @@ const MAX_CONCURRENT_FORWARD_CONNS: usize = 256;
 const FORWARD_START_TIMEOUT: Duration = Duration::from_secs(20);
 const FORWARD_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const FORWARD_COPY_BUF_BYTES: usize = 64 * 1024;
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
 
 /// Returns `true` if `host` refers strictly to the local loopback interface.
 pub fn is_loopback_bind_host(host: &str) -> bool {
@@ -78,14 +89,14 @@ pub struct DynamicForwardSpec {
 }
 
 struct RunningTunnel {
-    cancel_tx: Option<oneshot::Sender<()>>,
+    cancel_tx: watch::Sender<bool>,
     summary: String,
 }
 
 /// Manages active SSH port-forwarding tunnels in the background Tokio runtime.
 #[derive(Default)]
 pub struct PortForwardManager {
-    tunnels: Mutex<HashMap<String, RunningTunnel>>,
+    tunnels: Arc<Mutex<HashMap<String, RunningTunnel>>>,
 }
 
 impl PortForwardManager {
@@ -142,13 +153,14 @@ impl PortForwardManager {
             spec.ssh.display_target()
         );
 
-        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
 
         let target_host = spec.target_host.trim().to_string();
         let target_port = spec.target_port;
         let ssh_cfg = spec.ssh.clone();
         let tunnel_id = spec.id.clone();
+        let tunnels_map = Arc::clone(&self.tunnels);
 
         runtime().spawn(async move {
             let listener = match TcpListener::bind(&bind_addr).await {
@@ -158,15 +170,34 @@ impl PortForwardManager {
                     return;
                 }
             };
+            if listener
+                .local_addr()
+                .ok()
+                .is_none_or(|addr| !addr.ip().is_loopback())
+            {
+                let _ = ready_tx.send(Err(format!(
+                    "Refusing non-loopback bound address for {bind_addr}"
+                )));
+                return;
+            }
 
             let mut sink = |_bytes: &[u8]| {};
-            let acquired = match acquire_pooled_session(&ssh_cfg, &mut sink).await {
-                Ok(s) => s,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(err));
+            let acquired = tokio::select! {
+                _ = wait_cancelled(&mut cancel_rx) => {
+                    drop(ssh_cfg);
                     return;
                 }
+                res = acquire_pooled_session(&ssh_cfg, &mut sink) => match res {
+                    Ok(s) => s,
+                    Err(err) => {
+                        drop(ssh_cfg);
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                }
             };
+            // Drop SSH credentials immediately once the transport session is acquired.
+            drop(ssh_cfg);
             let session = Arc::clone(&acquired.handle);
 
             info!(
@@ -177,13 +208,17 @@ impl PortForwardManager {
                 multiplexed = acquired.reused,
                 "SSH local port forward started"
             );
-            let _ = ready_tx.send(Ok(()));
+            if ready_tx.send(Ok(())).is_err() {
+                acquired.release().await;
+                return;
+            }
 
             let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_FORWARD_CONNS));
+            let stream_cancel_proto = cancel_rx.clone();
 
             loop {
                 tokio::select! {
-                    _ = &mut cancel_rx => {
+                    _ = wait_cancelled(&mut cancel_rx) => {
                         debug!(%tunnel_id, "stopping local port forward");
                         break;
                     }
@@ -198,6 +233,7 @@ impl PortForwardManager {
                                 };
                                 let session = Arc::clone(&session);
                                 let target_host = target_host.clone();
+                                let mut stream_cancel = stream_cancel_proto.clone();
                                 tokio::spawn(async move {
                                     let _permit = permit;
                                     match tokio::time::timeout(
@@ -213,13 +249,15 @@ impl PortForwardManager {
                                     {
                                         Ok(Ok(channel)) => {
                                             let mut stream = channel.into_stream();
-                                            let _ = tokio::io::copy_bidirectional_with_sizes(
-                                                &mut inbound,
-                                                &mut stream,
-                                                FORWARD_COPY_BUF_BYTES,
-                                                FORWARD_COPY_BUF_BYTES,
-                                            )
-                                            .await;
+                                            tokio::select! {
+                                                _ = wait_cancelled(&mut stream_cancel) => {}
+                                                _ = tokio::io::copy_bidirectional_with_sizes(
+                                                    &mut inbound,
+                                                    &mut stream,
+                                                    FORWARD_COPY_BUF_BYTES,
+                                                    FORWARD_COPY_BUF_BYTES,
+                                                ) => {}
+                                            }
                                         }
                                         Ok(Err(err)) => {
                                             warn!("direct-tcpip channel failed: {err}");
@@ -239,6 +277,7 @@ impl PortForwardManager {
                 }
             }
 
+            tunnels_map.lock().remove(&tunnel_id);
             if acquired.handle.is_closed() {
                 acquired.mark_broken();
             }
@@ -250,17 +289,14 @@ impl PortForwardManager {
             Ok(Ok(Ok(()))) => {
                 self.tunnels.lock().insert(
                     spec.id,
-                    RunningTunnel {
-                        cancel_tx: Some(cancel_tx),
-                        summary,
-                    },
+                    RunningTunnel { cancel_tx, summary },
                 );
                 Ok(())
             }
             Ok(Ok(Err(err))) => Err(err),
             Ok(Err(_)) => Err("Port forward task exited unexpectedly".to_string()),
             Err(_) => {
-                let _ = cancel_tx.send(());
+                let _ = cancel_tx.send(true);
                 Err("Timed out starting SSH port forward".to_string())
             }
         }
@@ -294,59 +330,98 @@ impl PortForwardManager {
         let ssh_cfg = spec.ssh.clone();
         let tunnel_id = spec.id.clone();
 
-        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<u16, String>>();
 
         let remote_bind_for_task = remote_bind_host.clone();
         let local_host_for_task = local_target_host.clone();
+        let tunnels_map = Arc::clone(&self.tunnels);
         runtime().spawn(async move {
-            let registry = Arc::new(RemoteForwardRegistry::new());
-            let handle =
-                match connect_dedicated_for_remote_forward(&ssh_cfg, Arc::clone(&registry)).await {
-                    Ok(h) => h,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err));
-                        return;
-                    }
-                };
-
-            let bound_port = match tokio::time::timeout(
-                FORWARD_CHANNEL_OPEN_TIMEOUT,
-                handle.tcpip_forward(&remote_bind_for_task, requested_port as u32),
-            )
+            // Pin local destination IP once at startup to eliminate per-connection DNS rebinding.
+            let pinned_local_host = match tokio::net::lookup_host((
+                local_host_for_task.as_str(),
+                local_target_port,
+            ))
             .await
+            .ok()
+            .and_then(|mut addrs| addrs.next())
             {
-                Ok(Ok(port)) => {
-                    if port == 0 {
-                        requested_port as u32
-                    } else {
-                        port
-                    }
-                }
-                Ok(Err(err)) => {
-                    let _ = handle
-                        .disconnect(russh::Disconnect::ByApplication, "", "en")
-                        .await;
+                Some(addr) => addr.ip().to_string(),
+                None => {
+                    drop(ssh_cfg);
                     let _ = ready_tx.send(Err(format!(
-                        "Remote tcpip-forward {remote_bind_for_task}:{requested_port} failed: {err}"
+                        "Could not resolve local target host `{local_host_for_task}`"
                     )));
                     return;
                 }
-                Err(_) => {
-                    let _ = handle
-                        .disconnect(russh::Disconnect::ByApplication, "", "en")
-                        .await;
-                    let _ = ready_tx.send(Err(
-                        "Timed out requesting remote tcpip-forward from SSH server".to_string(),
-                    ));
+            };
+
+            let registry = Arc::new(RemoteForwardRegistry::new());
+            let handle = tokio::select! {
+                _ = wait_cancelled(&mut cancel_rx) => {
+                    drop(ssh_cfg);
                     return;
+                }
+                res = connect_dedicated_for_remote_forward(&ssh_cfg, Arc::clone(&registry)) => match res {
+                    Ok(h) => h,
+                    Err(err) => {
+                        drop(ssh_cfg);
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                }
+            };
+            drop(ssh_cfg);
+
+            let bound_port = tokio::select! {
+                _ = wait_cancelled(&mut cancel_rx) => {
+                    let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+                    return;
+                }
+                res = tokio::time::timeout(
+                    FORWARD_CHANNEL_OPEN_TIMEOUT,
+                    handle.tcpip_forward(&remote_bind_for_task, requested_port as u32),
+                ) => match res {
+                    Ok(Ok(port)) => {
+                        let resolved = if port == 0 {
+                            requested_port as u32
+                        } else {
+                            port
+                        };
+                        if resolved == 0 || resolved > u16::MAX as u32 {
+                            let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+                            let _ = ready_tx.send(Err(format!(
+                                "SSH server returned invalid remote forward port {resolved}"
+                            )));
+                            return;
+                        }
+                        resolved
+                    }
+                    Ok(Err(err)) => {
+                        let _ = handle
+                            .disconnect(russh::Disconnect::ByApplication, "", "en")
+                            .await;
+                        let _ = ready_tx.send(Err(format!(
+                            "Remote tcpip-forward {remote_bind_for_task}:{requested_port} failed: {err}"
+                        )));
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = handle
+                            .disconnect(russh::Disconnect::ByApplication, "", "en")
+                            .await;
+                        let _ = ready_tx.send(Err(
+                            "Timed out requesting remote tcpip-forward from SSH server".to_string(),
+                        ));
+                        return;
+                    }
                 }
             };
 
             registry.set_target(RemoteForwardTarget {
                 bind_address: remote_bind_for_task.clone(),
                 bound_port,
-                local_host: local_host_for_task.clone(),
+                local_host: pinned_local_host,
                 local_port: local_target_port,
             });
 
@@ -358,13 +433,21 @@ impl PortForwardManager {
                 local_target_port,
                 "SSH remote port forward started"
             );
-            let _ = ready_tx.send(Ok(bound_port.min(u16::MAX as u32) as u16));
+            if ready_tx.send(Ok(bound_port as u16)).is_err() {
+                registry.clear();
+                let _ = handle
+                    .cancel_tcpip_forward(&remote_bind_for_task, bound_port)
+                    .await;
+                let _ = handle
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await;
+                return;
+            }
 
             // Keep the dedicated SSH session alive until stopped or the server disconnects.
-            let mut cancel_rx = cancel_rx;
             loop {
                 tokio::select! {
-                    _ = &mut cancel_rx => {
+                    _ = wait_cancelled(&mut cancel_rx) => {
                         debug!(%tunnel_id, "stopping remote port forward");
                         break;
                     }
@@ -377,6 +460,7 @@ impl PortForwardManager {
                 }
             }
 
+            tunnels_map.lock().remove(&tunnel_id);
             registry.clear();
             let _ = handle
                 .cancel_tcpip_forward(&remote_bind_for_task, bound_port)
@@ -398,17 +482,14 @@ impl PortForwardManager {
                 );
                 self.tunnels.lock().insert(
                     spec.id,
-                    RunningTunnel {
-                        cancel_tx: Some(cancel_tx),
-                        summary,
-                    },
+                    RunningTunnel { cancel_tx, summary },
                 );
                 Ok(bound_port)
             }
             Ok(Ok(Err(err))) => Err(err),
             Ok(Err(_)) => Err("Remote port forward task exited unexpectedly".to_string()),
             Err(_) => {
-                let _ = cancel_tx.send(());
+                let _ = cancel_tx.send(true);
                 Err("Timed out starting SSH remote port forward".to_string())
             }
         }
@@ -446,28 +527,49 @@ impl PortForwardManager {
             spec.ssh.display_target()
         );
 
-        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
         let ssh_cfg = spec.ssh.clone();
         let tunnel_id = spec.id.clone();
+        let tunnels_map = Arc::clone(&self.tunnels);
 
         runtime().spawn(async move {
             let listener = match TcpListener::bind(&bind_addr).await {
                 Ok(l) => l,
                 Err(err) => {
+                    drop(ssh_cfg);
                     let _ = ready_tx.send(Err(format!("Failed to bind {bind_addr}: {err}")));
                     return;
                 }
             };
+            if listener
+                .local_addr()
+                .ok()
+                .is_none_or(|addr| !addr.ip().is_loopback())
+            {
+                drop(ssh_cfg);
+                let _ = ready_tx.send(Err(format!(
+                    "Refusing non-loopback bound address for {bind_addr}"
+                )));
+                return;
+            }
 
             let mut sink = |_bytes: &[u8]| {};
-            let acquired = match acquire_pooled_session(&ssh_cfg, &mut sink).await {
-                Ok(s) => s,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(err));
+            let acquired = tokio::select! {
+                _ = wait_cancelled(&mut cancel_rx) => {
+                    drop(ssh_cfg);
                     return;
                 }
+                res = acquire_pooled_session(&ssh_cfg, &mut sink) => match res {
+                    Ok(s) => s,
+                    Err(err) => {
+                        drop(ssh_cfg);
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                }
             };
+            drop(ssh_cfg);
             let session = Arc::clone(&acquired.handle);
 
             info!(
@@ -476,13 +578,17 @@ impl PortForwardManager {
                 multiplexed = acquired.reused,
                 "SSH dynamic SOCKS5 proxy started"
             );
-            let _ = ready_tx.send(Ok(()));
+            if ready_tx.send(Ok(())).is_err() {
+                acquired.release().await;
+                return;
+            }
 
             let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_FORWARD_CONNS));
+            let stream_cancel_proto = cancel_rx.clone();
 
             loop {
                 tokio::select! {
-                    _ = &mut cancel_rx => {
+                    _ = wait_cancelled(&mut cancel_rx) => {
                         debug!(%tunnel_id, "stopping dynamic SOCKS5 proxy");
                         break;
                     }
@@ -496,9 +602,11 @@ impl PortForwardManager {
                                     continue;
                                 };
                                 let session = Arc::clone(&session);
+                                let stream_cancel = stream_cancel_proto.clone();
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    handle_socks5_connection(inbound, peer, session).await;
+                                    handle_socks5_connection(inbound, peer, session, stream_cancel)
+                                        .await;
                                 });
                             }
                             Err(err) => {
@@ -510,6 +618,7 @@ impl PortForwardManager {
                 }
             }
 
+            tunnels_map.lock().remove(&tunnel_id);
             if acquired.handle.is_closed() {
                 acquired.mark_broken();
             }
@@ -520,37 +629,31 @@ impl PortForwardManager {
             Ok(Ok(Ok(()))) => {
                 self.tunnels.lock().insert(
                     spec.id,
-                    RunningTunnel {
-                        cancel_tx: Some(cancel_tx),
-                        summary,
-                    },
+                    RunningTunnel { cancel_tx, summary },
                 );
                 Ok(())
             }
             Ok(Ok(Err(err))) => Err(err),
             Ok(Err(_)) => Err("Dynamic SOCKS5 task exited unexpectedly".to_string()),
             Err(_) => {
-                let _ = cancel_tx.send(());
+                let _ = cancel_tx.send(true);
                 Err("Timed out starting SSH dynamic SOCKS5 proxy".to_string())
             }
         }
     }
 
-    /// Stop an active tunnel by ID.
+    /// Stop an active tunnel by ID (also cancelling all in-flight forwarded streams).
     pub fn stop(&self, id: &str) {
-        if let Some(mut running) = self.tunnels.lock().remove(id)
-            && let Some(tx) = running.cancel_tx.take() {
-                let _ = tx.send(());
-            }
+        if let Some(running) = self.tunnels.lock().remove(id) {
+            let _ = running.cancel_tx.send(true);
+        }
     }
 
     /// Stop all active tunnels cleanly.
     pub fn stop_all(&self) {
         let mut guard = self.tunnels.lock();
-        for (_, mut tunnel) in guard.drain() {
-            if let Some(tx) = tunnel.cancel_tx.take() {
-                let _ = tx.send(());
-            }
+        for (_, tunnel) in guard.drain() {
+            let _ = tunnel.cancel_tx.send(true);
         }
     }
 }
@@ -666,6 +769,7 @@ async fn handle_socks5_connection(
     mut inbound: TcpStream,
     peer: std::net::SocketAddr,
     session: Arc<russh::client::Handle<crate::ssh::FjordClientHandler>>,
+    mut cancel_rx: watch::Receiver<bool>,
 ) {
     let target =
         match tokio::time::timeout(SOCKS5_HANDSHAKE_TIMEOUT, socks5_handshake(&mut inbound)).await {
@@ -685,26 +789,39 @@ async fn handle_socks5_connection(
     .await
     {
         Ok(Ok(channel)) => {
-            if send_socks5_reply(&mut inbound, 0x00).await.is_err() {
+            if tokio::time::timeout(SOCKS5_HANDSHAKE_TIMEOUT, send_socks5_reply(&mut inbound, 0x00))
+                .await
+                .is_err_and(|_| true)
+            {
                 let _ = channel.close().await;
                 return;
             }
             let mut ssh_stream = channel.into_stream();
-            let _ = tokio::io::copy_bidirectional_with_sizes(
-                &mut inbound,
-                &mut ssh_stream,
-                FORWARD_COPY_BUF_BYTES,
-                FORWARD_COPY_BUF_BYTES,
-            )
-            .await;
+            tokio::select! {
+                _ = wait_cancelled(&mut cancel_rx) => {}
+                _ = tokio::io::copy_bidirectional_with_sizes(
+                    &mut inbound,
+                    &mut ssh_stream,
+                    FORWARD_COPY_BUF_BYTES,
+                    FORWARD_COPY_BUF_BYTES,
+                ) => {}
+            }
         }
         Ok(Err(err)) => {
             debug!("SOCKS5 direct-tcpip channel failed: {err}");
-            let _ = send_socks5_reply(&mut inbound, 0x05).await;
+            let _ = tokio::time::timeout(
+                SOCKS5_HANDSHAKE_TIMEOUT,
+                send_socks5_reply(&mut inbound, 0x05),
+            )
+            .await;
         }
         Err(_) => {
             debug!("SOCKS5 direct-tcpip channel open timed out");
-            let _ = send_socks5_reply(&mut inbound, 0x04).await;
+            let _ = tokio::time::timeout(
+                SOCKS5_HANDSHAKE_TIMEOUT,
+                send_socks5_reply(&mut inbound, 0x04),
+            )
+            .await;
         }
     }
 }

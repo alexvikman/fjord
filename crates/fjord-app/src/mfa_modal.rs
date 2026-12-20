@@ -168,26 +168,18 @@ impl Render for MfaModal {
         }
 
         let theme = self.theme.clone();
-        let (target, title, instructions, fields) = match &self.prompt {
+        let (target, server_name, instructions, fields) = match &self.prompt {
             Some(p) => {
                 let host_str = if p.port == 22 {
                     format!("{}@{}", p.username, p.host)
                 } else {
                     format!("{}@{}:{}", p.username, p.host, p.port)
                 };
-                let title = if p.name.trim().is_empty() {
-                    "SSH Authentication Challenge".to_string()
-                } else {
-                    p.name.clone()
-                };
-                (host_str, title, p.instructions.clone(), p.fields.clone())
+                let server_name: String = p.name.trim().chars().take(128).collect();
+                let instructions: String = p.instructions.trim().chars().take(1024).collect();
+                (host_str, server_name, instructions, p.fields.clone())
             }
-            None => (
-                String::new(),
-                "SSH Authentication".to_string(),
-                String::new(),
-                Vec::new(),
-            ),
+            None => (String::new(), String::new(), String::new(), Vec::new()),
         };
 
         let mut field_els = Vec::with_capacity(fields.len());
@@ -206,7 +198,7 @@ impl Render for MfaModal {
             let label = if field.prompt.trim().is_empty() {
                 "Verification code".to_string()
             } else {
-                field.prompt.trim().to_string()
+                field.prompt.trim().chars().take(160).collect()
             };
 
             field_els.push(
@@ -322,7 +314,7 @@ impl Render for MfaModal {
                                         div()
                                             .text_size(px(13.5))
                                             .text_color(theme.text_primary)
-                                            .child(title),
+                                            .child("SSH Server Challenge"),
                                     )
                                     .child(
                                         div()
@@ -356,10 +348,21 @@ impl Render for MfaModal {
                     )
                     .child(
                         div()
+                            .id("mfa-body")
                             .flex()
                             .flex_col()
                             .gap(px(12.0))
                             .p(px(16.0))
+                            .max_h(px(440.0))
+                            .overflow_y_scroll()
+                            .when(!server_name.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_muted)
+                                        .child(format!("Server prompt: {server_name}")),
+                                )
+                            })
                             .when(!instructions.trim().is_empty(), |el| {
                                 el.child(
                                     div()

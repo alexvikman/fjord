@@ -148,6 +148,15 @@ pub fn current_nightly_commit() -> Option<&'static str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Monotonic CI run sequence baked into nightly builds via `FJORD_NIGHTLY_BUILD_SEQ`
+/// (prevents rollback/replay to older signed nightly builds even if release tags are forged).
+pub fn current_nightly_build_seq() -> Option<u64> {
+    option_env!("FJORD_NIGHTLY_BUILD_SEQ")
+        .map(str::trim)
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&seq| seq > 0)
+}
+
 /// Current Cargo package semantic version.
 pub fn current_semver() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -277,9 +286,10 @@ impl ReleaseInfo {
                 {
                     return false;
                 }
-                // Switching from Nightly back to Stable offers the latest Stable release.
+                // Switching from Nightly back to Stable offers a Stable release at or above our
+                // compiled-in base semver (prevents arbitrary downgrade to ancient vulnerable releases).
                 if running_short.is_some() {
-                    return true;
+                    return semver_tuple(&self.asset_version()) >= semver_tuple(running_semver);
                 }
                 is_newer_semver(&self.asset_version(), running_semver)
             }
@@ -354,13 +364,12 @@ impl InstallTarget {
             if can_write_dir(dir) {
                 Some(Self::WindowsPortableExe(exe))
             } else {
-                let cache_base = dirs::cache_dir()
-                    .or_else(dirs::data_local_dir)
-                    .unwrap_or_else(std::env::temp_dir);
+                // Never fall back to a shared/world-writable `%TEMP%` directory for elevated MSI staging.
+                let cache_base = dirs::cache_dir().or_else(dirs::data_local_dir)?;
                 let staging_msi = cache_base
                     .join("Fjord")
                     .join("updates")
-                    .join("Fjord-update.msi");
+                    .join(format!("Fjord-update-{}.msi", std::process::id()));
                 Some(Self::WindowsMsi { exe, staging_msi })
             }
         }
@@ -480,20 +489,34 @@ pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
     semver_tuple(candidate) > semver_tuple(current)
 }
 
-/// Validate that a download URL uses HTTPS and points to an allowlisted GitHub host.
+/// Validate that a download URL uses HTTPS on port 443 (default) and points to an allowlisted
+/// GitHub host, with no userinfo, control characters, or shell-unsafe characters.
 pub fn validate_download_url(url: &str) -> Result<()> {
-    let rest = url
-        .strip_prefix("https://")
-        .context("refusing non-HTTPS update URL")?;
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.contains('@') {
+    if url.is_empty() || url.len() > 4096 {
+        bail!("refusing empty or oversized update URL");
+    }
+    if url
+        .bytes()
+        .any(|b| !(0x21..=0x7E).contains(&b) || matches!(b, b'\\' | b'"' | b'\'' | b'<' | b'>' | b'`' | b'^' | b'|'))
+    {
+        bail!("refusing update URL containing unsafe characters");
+    }
+    let uri: ureq::http::Uri = url.parse().context("malformed update URL")?;
+    if uri.scheme_str() != Some("https") {
+        bail!("refusing non-HTTPS update URL");
+    }
+    let authority = uri
+        .authority()
+        .context("refusing update URL without authority")?;
+    if authority.as_str().contains('@') {
         bail!("refusing update URL with userinfo");
     }
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    if let Some(port) = authority.port_u16()
+        && port != 443
+    {
+        bail!("refusing update URL with non-standard port {port}");
+    }
+    let host = authority.host().to_ascii_lowercase();
     if ALLOWED_DOWNLOAD_HOSTS.contains(&host.as_str()) {
         Ok(())
     } else {
@@ -501,13 +524,103 @@ pub fn validate_download_url(url: &str) -> Result<()> {
     }
 }
 
+/// Strictly validate a browser-openable release page URL (must point to this repo's GitHub
+/// Releases pages with safe path characters and no query string).
+pub fn validate_release_page_url(url: &str) -> Result<()> {
+    validate_download_url(url)?;
+    let uri: ureq::http::Uri = url.parse().context("malformed release URL")?;
+    let host = uri
+        .authority()
+        .map(|a| a.host().to_ascii_lowercase())
+        .unwrap_or_default();
+    if host != "github.com" {
+        bail!("refusing release page URL outside github.com");
+    }
+    if uri.query().is_some() {
+        bail!("refusing release page URL with query parameters");
+    }
+    let expected_prefix = format!("/{REPOSITORY}/releases/");
+    let path = uri.path();
+    if !path.starts_with(&expected_prefix)
+        || path.contains("..")
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+    {
+        bail!("refusing unexpected release page path '{path}'");
+    }
+    Ok(())
+}
+
+const MAX_REDIRECTS: usize = 5;
+
 fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(300)))
         .user_agent(concat!("Fjord/", env!("CARGO_PKG_VERSION")))
         .build()
         .into()
+}
+
+fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String> {
+    let loc = location.trim();
+    if loc.starts_with("https://") {
+        return Ok(loc.to_string());
+    }
+    if loc.starts_with('/') && !loc.starts_with("//") {
+        let base: ureq::http::Uri = current_url.parse().context("invalid base URL")?;
+        let authority = base
+            .authority()
+            .context("base URL missing authority")?
+            .as_str();
+        return Ok(format!("https://{authority}{loc}"));
+    }
+    bail!("refusing non-HTTPS or scheme-relative redirect target")
+}
+
+fn http_get_following_allowlisted_redirects(
+    agent: &ureq::Agent,
+    initial_url: &str,
+    if_none_match: Option<&str>,
+    send_github_api_headers: bool,
+) -> Result<ureq::http::Response<ureq::Body>> {
+    let mut current_url = initial_url.to_string();
+    for hop in 0..=MAX_REDIRECTS {
+        validate_download_url(&current_url)?;
+        let mut req = agent.get(&current_url);
+        if hop == 0 {
+            if send_github_api_headers {
+                req = req
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28");
+            }
+            if let Some(etag) = if_none_match {
+                req = req.header("If-None-Match", etag);
+            }
+        }
+        let response = req
+            .call()
+            .with_context(|| format!("HTTP request failed for {current_url}"))?;
+
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_REDIRECTS {
+                bail!("too many redirects while downloading update");
+            }
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .context("redirect response missing Location header")?;
+            current_url = resolve_redirect_url(&current_url, location)?;
+            continue;
+        }
+        return Ok(response);
+    }
+    bail!("too many redirects while downloading update")
 }
 
 fn read_bounded_response(
@@ -554,12 +667,7 @@ fn http_get_bounded(
     max_bytes: usize,
     on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<Vec<u8>> {
-    validate_download_url(url)?;
-    let response = agent
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .with_context(|| format!("HTTP request failed for {url}"))?;
+    let response = http_get_following_allowlisted_redirects(agent, url, None, false)?;
     read_bounded_response(response, max_bytes, on_progress)
 }
 
@@ -624,17 +732,7 @@ fn http_get_conditional(
     if_none_match: Option<&str>,
     max_bytes: usize,
 ) -> Result<ConditionalResponse> {
-    validate_download_url(url)?;
-    let mut req = agent
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-    if let Some(etag) = if_none_match {
-        req = req.header("If-None-Match", etag);
-    }
-    let response = req
-        .call()
-        .with_context(|| format!("HTTP request failed for {url}"))?;
+    let response = http_get_following_allowlisted_redirects(agent, url, if_none_match, true)?;
 
     if response.status().as_u16() == 304 {
         return Ok(ConditionalResponse::NotModified);
@@ -747,6 +845,63 @@ pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Result<Strin
     bail!("SHA256SUMS.txt does not contain an entry for {asset_name}")
 }
 
+/// Parse the signed `# fjord-meta: channel=nightly seq=<u64>` header from `SHA256SUMS.txt`.
+pub fn parse_signed_nightly_seq(sums_text: &str) -> Option<u64> {
+    for raw_line in sums_text.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix("# fjord-meta:") else {
+            continue;
+        };
+        let mut is_nightly = false;
+        let mut seq: Option<u64> = None;
+        for token in rest.split_whitespace() {
+            if token == "channel=nightly" {
+                is_nightly = true;
+            } else if let Some(val) = token.strip_prefix("seq=") {
+                seq = val.parse::<u64>().ok().filter(|&n| n > 0);
+            }
+        }
+        if is_nightly {
+            return seq;
+        }
+    }
+    None
+}
+
+/// Enforce monotonic anti-rollback policy using the Ed25519-signed `SHA256SUMS.txt` metadata
+/// and compiled-in version/sequence numbers before installing an update.
+fn verify_anti_rollback(
+    release: &ReleaseInfo,
+    sums_text: &str,
+    running_semver: &str,
+    running_nightly_commit: Option<&str>,
+    running_nightly_seq: Option<u64>,
+) -> Result<()> {
+    if release.is_nightly() {
+        if let (Some(running_seq), Some(signed_seq)) =
+            (running_nightly_seq, parse_signed_nightly_seq(sums_text))
+            && signed_seq <= running_seq
+        {
+            bail!(
+                "refusing nightly rollback/replay (signed build seq {signed_seq} <= running seq {running_seq})"
+            );
+        }
+    } else {
+        let candidate_ver = release.asset_version();
+        let allow = if running_nightly_commit.is_some() {
+            semver_tuple(&candidate_ver) >= semver_tuple(running_semver)
+        } else {
+            is_newer_semver(&candidate_ver, running_semver)
+        };
+        if !allow {
+            bail!(
+                "refusing stable downgrade to {candidate_ver} (running {running_semver})"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Compute lowercase hex SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -800,6 +955,13 @@ pub fn download_and_install(
 
     let sums_text =
         std::str::from_utf8(&sums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
+    verify_anti_rollback(
+        release,
+        sums_text,
+        current_semver(),
+        current_nightly_commit(),
+        current_nightly_build_seq(),
+    )?;
     let expected_hash = parse_sha256_for_asset(sums_text, &asset_name)?;
 
     let pkg_bytes = http_get_bounded(
@@ -827,38 +989,12 @@ pub fn download_and_install(
     Ok(())
 }
 
-/// Open a release URL in the user's default web browser (used for dev/uninstalled builds).
-pub fn open_release_url(url: &str) {
-    if validate_download_url(url).is_err() {
+/// Open a release URL in the user's default web browser via native OS APIs (never via a shell).
+pub fn open_release_url(url: &str, cx: &mut gpui::App) {
+    if validate_release_page_url(url).is_err() {
         return;
     }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("/usr/bin/open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = Command::new("xdg-open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
+    cx.open_url(url);
 }
 
 fn sibling_hidden(path: &Path, suffix: &str) -> Result<PathBuf> {
@@ -976,13 +1112,27 @@ fn verify_macos_bundle_identity(app: &Path, release: &ReleaseInfo) -> Result<()>
 }
 
 fn install_mac_app(app: &Path, release: &ReleaseInfo, zip_bytes: &[u8]) -> Result<()> {
-    let staging = sibling_hidden(app, "update")?;
+    let nonce = format!("update-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
+    let staging = sibling_hidden(app, &nonce)?;
     let old = sibling_hidden(app, "old")?;
     let archive = sibling_hidden(app, "update.zip")?;
 
     let _ = fs::remove_dir_all(&staging);
     let _ = fs::remove_dir_all(&old);
     let _ = fs::remove_file(&archive);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&staging)
+            .context("failed to create private macOS update staging directory")?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(&staging)?;
+    }
 
     write_private_file(&archive, zip_bytes)?;
 
@@ -999,9 +1149,12 @@ fn install_mac_app(app: &Path, release: &ReleaseInfo, zip_bytes: &[u8]) -> Resul
     }
 
     let new_app = staging.join("Fjord.app");
-    if !new_app.is_dir() {
+    let new_app_ok = fs::symlink_metadata(&new_app)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        .unwrap_or(false);
+    if !new_app_ok {
         let _ = fs::remove_dir_all(&staging);
-        bail!("update archive did not contain Fjord.app");
+        bail!("update archive did not contain a real Fjord.app bundle");
     }
 
     let verify = Command::new("/usr/bin/codesign")
@@ -1038,12 +1191,17 @@ fn install_windows_portable_zip(exe: &Path, zip_bytes: &[u8]) -> Result<()> {
         .context("failed to open Windows update archive")?;
 
     let mut extracted: Vec<(&'static str, Vec<u8>)> = Vec::new();
+    let mut seen_names: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
+    let mut cumulative_bytes: usize = 0;
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
             .context("failed to read entry in Windows update archive")?;
         if entry.is_dir() {
             continue;
+        }
+        if entry.is_symlink() {
+            bail!("refusing symlink entry in Windows update archive");
         }
         let raw_name = entry
             .name()
@@ -1056,14 +1214,19 @@ fn install_windows_portable_zip(exe: &Path, zip_bytes: &[u8]) -> Result<()> {
         else {
             continue;
         };
-        let cap = (entry.size() as usize).min(MAX_PACKAGE_BYTES);
+        if !seen_names.insert(allowed) {
+            bail!("duplicate allowlisted entry {allowed} in Windows update archive");
+        }
+        let remaining_budget = MAX_PACKAGE_BYTES.saturating_sub(cumulative_bytes);
+        let cap = (entry.size() as usize).min(remaining_budget);
         let mut buf = Vec::with_capacity(cap);
         entry
-            .take((MAX_PACKAGE_BYTES + 1) as u64)
+            .take((remaining_budget + 1) as u64)
             .read_to_end(&mut buf)?;
-        if buf.len() > MAX_PACKAGE_BYTES {
-            bail!("archive entry {allowed} exceeds size limit");
+        if buf.len() > remaining_budget {
+            bail!("Windows update archive exceeds cumulative size limit");
         }
+        cumulative_bytes = cumulative_bytes.saturating_add(buf.len());
         extracted.push((allowed, buf));
     }
 
@@ -1093,32 +1256,64 @@ fn install_windows_portable_zip(exe: &Path, zip_bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+static STAGED_MSI_SHA256: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
 fn stage_windows_msi(staging_msi: &Path, msi_bytes: &[u8]) -> Result<()> {
-    write_private_file(staging_msi, msi_bytes)
+    write_private_file(staging_msi, msi_bytes)?;
+    let digest = sha256_hex(msi_bytes);
+    if let Ok(mut guard) = STAGED_MSI_SHA256.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some(digest);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
 fn launch_windows_msi_upgrade(exe: &Path, staging_msi: &Path) -> Result<()> {
-    // Spawn a detached PowerShell helper that waits for our PID to exit, runs the MSI upgrade
-    // with passive progress UI, and relaunches Fjord once Windows Installer finishes.
-    let pid = std::process::id();
-    let msi_str = staging_msi.to_string_lossy().replace('\'', "''");
-    let exe_str = exe.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "$ErrorActionPreference='SilentlyContinue'; \
-         Wait-Process -Id {pid} -Timeout 30; \
-         $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i','\"{msi_str}\"','/passive','/norestart' -Wait -PassThru; \
-         if ($p -and $p.ExitCode -eq 0 -and (Test-Path '{exe_str}')) {{ Start-Process -FilePath '{exe_str}' }}"
-    );
-    Command::new("powershell.exe")
+    // Pass all dynamic values via environment variables (zero string interpolation into PowerShell
+    // so ASCII/Unicode quotes or special directory characters can never break out of quoting),
+    // resolve binaries strictly under `%SystemRoot%\System32`, and re-verify the staged MSI's
+    // SHA-256 digest immediately prior to launching `msiexec.exe`.
+    let expected_sha256 = STAGED_MSI_SHA256
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .context("staged MSI SHA-256 digest missing; refusing unverified MSI launch")?;
+
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let powershell_exe = system_root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+
+    const UPGRADE_SCRIPT: &str = "\
+        $ErrorActionPreference='Stop'; \
+        try { Wait-Process -Id ([int]$env:FJORD_UPDATE_PID) -Timeout 30 } catch {}; \
+        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $env:FJORD_UPDATE_MSI).Hash.ToLowerInvariant(); \
+        if ($actual -ne $env:FJORD_UPDATE_SHA256) { exit 2 }; \
+        $msiexec = Join-Path $env:SystemRoot 'System32\\msiexec.exe'; \
+        $p = Start-Process -FilePath $msiexec -ArgumentList @('/i', $env:FJORD_UPDATE_MSI, '/passive', '/norestart') -Wait -PassThru; \
+        if ($p -and $p.ExitCode -eq 0 -and (Test-Path -LiteralPath $env:FJORD_UPDATE_EXE)) { \
+            Start-Process -FilePath $env:FJORD_UPDATE_EXE \
+        }";
+
+    Command::new(&powershell_exe)
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-WindowStyle",
             "Hidden",
             "-Command",
-            &script,
+            UPGRADE_SCRIPT,
         ])
+        .env("FJORD_UPDATE_PID", std::process::id().to_string())
+        .env("FJORD_UPDATE_MSI", staging_msi)
+        .env("FJORD_UPDATE_EXE", exe)
+        .env("FJORD_UPDATE_SHA256", expected_sha256)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1341,6 +1536,35 @@ mod tests {
         assert!(validate_download_url("http://github.com/alexvikman/fjord").is_err());
         assert!(validate_download_url("https://evil.example.com/fjord.zip").is_err());
         assert!(validate_download_url("https://user@github.com/alexvikman/fjord").is_err());
+        assert!(validate_download_url("https://github.com:8443/alexvikman/fjord").is_err());
+        assert!(validate_download_url("https://github.com/alexvikman/fjord|calc").is_err());
+        assert!(validate_download_url("https://github.com/alexvikman/fjord\\evil").is_err());
+
+        // Release page URL validation restricts strictly to this repository's Releases pages.
+        assert!(
+            validate_release_page_url("https://github.com/alexvikman/fjord/releases/tag/v0.1.0")
+                .is_ok()
+        );
+        assert!(
+            validate_release_page_url(
+                "https://github.com/alexvikman/fjord/releases/tag/v0.1.0&calc.exe"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_release_page_url("https://github.com/other/repo/releases/tag/v0.1.0").is_err()
+        );
+        assert!(
+            validate_release_page_url("https://objects.githubusercontent.com/some/asset").is_err()
+        );
+
+        // Redirect resolution rejects HTTP downgrades and scheme-relative URLs.
+        assert_eq!(
+            resolve_redirect_url("https://github.com/a/b", "/c/d").unwrap(),
+            "https://github.com/c/d"
+        );
+        assert!(resolve_redirect_url("https://github.com/a/b", "http://github.com/c").is_err());
+        assert!(resolve_redirect_url("https://github.com/a/b", "//evil.example/c").is_err());
 
         let sums = format!(
             "{}  Fjord-nightly-macos-arm64.app.zip\n{} *Fjord-nightly-windows-x86_64.msi\n",
@@ -1471,5 +1695,29 @@ mod tests {
         assert_eq!(cache.cached_etag(), None);
         let updated = cache.apply_not_modified().expect("updated feed present");
         assert_eq!(updated[0].tag_name, "v0.3.0");
+    }
+
+    #[test]
+    fn signed_nightly_sequence_prevents_rollback_and_replay() {
+        let sums = "# fjord-meta: channel=nightly seq=42\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Fjord-nightly-abcdef1-macos-arm64.app.zip\n";
+        assert_eq!(parse_signed_nightly_seq(sums), Some(42));
+
+        let nightly_rel = fake_release(
+            "nightly-20261220-120000-abcdef1",
+            "abcdef1234567890",
+            true,
+            "2026-12-20T12:00:00Z",
+        );
+        // Newer signed build seq succeeds.
+        assert!(verify_anti_rollback(&nightly_rel, sums, "0.1.0", Some("1111111"), Some(41)).is_ok());
+        // Equal or older signed build seq is rejected even if tag timestamp looked newer.
+        assert!(verify_anti_rollback(&nightly_rel, sums, "0.1.0", Some("1111111"), Some(42)).is_err());
+        assert!(verify_anti_rollback(&nightly_rel, sums, "0.1.0", Some("1111111"), Some(50)).is_err());
+
+        // Switching Nightly -> Stable refuses ancient stable below running base semver.
+        let old_stable = fake_release("v0.0.9", "main", false, "2026-01-01T00:00:00Z");
+        assert!(verify_anti_rollback(&old_stable, "", "0.1.0", Some("1111111"), Some(42)).is_err());
+        let same_stable = fake_release("v0.1.0", "main", false, "2026-04-01T00:00:00Z");
+        assert!(verify_anti_rollback(&same_stable, "", "0.1.0", Some("1111111"), Some(42)).is_ok());
     }
 }

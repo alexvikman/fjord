@@ -35,11 +35,14 @@ use crate::actions::{
 };
 use crate::command_palette::{CommandPalette, PaletteCommand, PaletteEvent};
 use crate::connection_manager::{ConnectionManagerEvent, ConnectionManagerModal};
-use crate::ipc::{IpcCommand, IpcServerHandle, SplitDirection, resolve_existing_cwd};
+use crate::ipc::{
+    CommandOrigin, DispatchedCommand, IpcCommand, IpcServerHandle, SplitDirection,
+    resolve_existing_cwd,
+};
 use crate::mfa_modal::{MfaModal, MfaModalEvent};
 use crate::pane_tree::{PaneNode, SplitAxis};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
-use crate::security::set_secure_keyboard_entry;
+use crate::security::{set_secure_keyboard_entry, set_window_secure_keyboard_entry};
 use crate::settings_modal::{SettingsEvent, SettingsModal, SettingsSection};
 use crate::setup_screen::{SetupEvent, SetupScreen};
 use crate::sftp_modal::{SftpModal, SftpModalEvent};
@@ -246,20 +249,21 @@ pub struct Workspace {
     _host_key_task: Task<()>,
     _mfa_task: Task<()>,
     _auto_lock_task: Task<()>,
+    window_secure_id: u64,
     _activation_subscription: Subscription,
 }
 
 impl Drop for Workspace {
     fn drop(&mut self) {
-        set_secure_keyboard_entry(false);
+        set_window_secure_keyboard_entry(self.window_secure_id, false);
     }
 }
 
 impl Workspace {
     pub fn new(
         window: &mut Window,
-        initial_command: Option<IpcCommand>,
-        ipc_rx: async_channel::Receiver<IpcCommand>,
+        initial_command: Option<DispatchedCommand>,
+        ipc_rx: async_channel::Receiver<DispatchedCommand>,
         ipc_server: Option<IpcServerHandle>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -455,6 +459,7 @@ impl Workspace {
             _host_key_task: host_key_task,
             _mfa_task: mfa_task,
             _auto_lock_task: auto_lock_task,
+            window_secure_id: Uuid::new_v4().as_u128() as u64,
             _activation_subscription: activation_subscription,
         };
 
@@ -472,10 +477,11 @@ impl Workspace {
         if needs_setup {
             workspace.show_setup_screen(window, cx);
         } else if let Some(cmd) = initial_command {
-            let opens_primary_tab = matches!(
-                cmd,
-                IpcCommand::NewTab { .. } | IpcCommand::Ssh { split: None, .. }
-            );
+            let opens_primary_tab = cmd.origin == CommandOrigin::Cli
+                && matches!(
+                    cmd.command,
+                    IpcCommand::NewTab { .. } | IpcCommand::Ssh { split: None, .. }
+                );
             if !opens_primary_tab {
                 workspace.add_local_tab(window, cx);
             }
@@ -532,6 +538,7 @@ impl Workspace {
         );
         self.setup_screen = Some(ActiveSetup { view, _sub: sub });
         window.set_window_title("Welcome — Fjord");
+        self.sync_secure_keyboard_entry(window, cx);
         cx.notify();
     }
 
@@ -621,18 +628,23 @@ impl Workspace {
 
     fn sync_secure_keyboard_entry(&self, window: &Window, cx: &App) {
         if !window.is_window_active() {
-            set_secure_keyboard_entry(false);
+            set_window_secure_keyboard_entry(self.window_secure_id, false);
             return;
         }
+        let vault_unlocked = self.sidebar.read(cx).is_unlocked();
         let sensitive_overlay = self.setup_screen.is_some()
             || self.mfa_modal.is_some()
+            || (self.sidebar_open && !vault_unlocked)
             || matches!(
                 self.overlay,
                 Some(ActiveOverlay::QuickConnect { .. })
             )
             || (matches!(self.overlay, Some(ActiveOverlay::ConnectionManager { .. }))
-                && !self.sidebar.read(cx).is_unlocked());
-        set_secure_keyboard_entry(self.config.secure_keyboard_entry || sensitive_overlay);
+                && !vault_unlocked);
+        set_window_secure_keyboard_entry(
+            self.window_secure_id,
+            self.config.secure_keyboard_entry || sensitive_overlay,
+        );
     }
 
     fn show_mfa_prompt(
@@ -1548,11 +1560,11 @@ impl Workspace {
             _ => return,
         };
         if !can_self_install_release(&release) {
-            open_release_url(&release.html_url);
+            open_release_url(&release.html_url, cx);
             return;
         }
         let Some(target) = InstallTarget::detect() else {
-            open_release_url(&release.html_url);
+            open_release_url(&release.html_url, cx);
             return;
         };
 
@@ -1876,13 +1888,7 @@ impl Workspace {
             PaletteCommand::OpenSnippetsAndForwards => self.open_tools(window, cx),
             PaletteCommand::ImportSshConfig => self.import_ssh_config(window, cx),
             PaletteCommand::ToggleSidebar => {
-                self.sidebar_open = !self.sidebar_open;
-                if self.sidebar_open {
-                    self.sidebar.update(cx, |sb, cx| sb.focus_search(window, cx));
-                } else {
-                    self.focus_active_terminal(window, cx);
-                }
-                cx.notify();
+                self.on_toggle_sidebar(&ToggleSidebar, window, cx);
             }
             PaletteCommand::FindInTerminal => {
                 if let Some(view) = self.active_pane_view() {
@@ -2369,6 +2375,11 @@ impl Workspace {
             return;
         };
         ssh_cfg.keepalive_interval_secs = self.config.ssh_keepalive_secs;
+        ssh_cfg.host_key_policy = if self.config.host_key_policy == "strict" {
+            HostKeyPolicy::Strict
+        } else {
+            HostKeyPolicy::TrustOnFirstUse
+        };
         let font_config = self.current_font_config();
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
@@ -2439,7 +2450,32 @@ impl Workspace {
                 warn!("Refusing to export scrollback over a symlink");
                 return;
             }
-            if let Err(err) = std::fs::write(&dest_path, transcript.as_bytes()) {
+            let write_res: std::io::Result<()> = (|| {
+                use std::io::Write as _;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+                }
+                let mut file = opts.open(&dest_path)?;
+                if !file.metadata()?.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing non-regular export target",
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
+                file.write_all(transcript.as_bytes())?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
                 warn!(path = %dest_path.display(), "Failed to write exported scrollback: {err}");
             } else {
                 info!(path = %dest_path.display(), "Exported terminal scrollback log");
@@ -2469,7 +2505,7 @@ impl Workspace {
         std::thread::spawn(move || {
             #[cfg(target_os = "macos")]
             {
-                let _ = std::process::Command::new("osascript")
+                let _ = std::process::Command::new("/usr/bin/osascript")
                     .args([
                         "-e",
                         "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run",
@@ -2601,7 +2637,7 @@ impl Workspace {
 
     fn handle_ipc_command(
         &mut self,
-        cmd: IpcCommand,
+        dispatched: DispatchedCommand,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2613,6 +2649,69 @@ impl Workspace {
             return;
         }
 
+        // Untrusted external `fjord://` URLs must be explicitly confirmed before initiating SSH/SFTP
+        // connections or opening shells in arbitrary directories.
+        if dispatched.origin == CommandOrigin::ExternalUrl {
+            let confirmation_detail = match &dispatched.command {
+                IpcCommand::Ssh { target, .. } => {
+                    let safe = fjord_ssh::sanitize_terminal_text(target);
+                    let agent_note = self
+                        .resolve_ipc_ssh_config(target, cx)
+                        .ok()
+                        .filter(|cfg| cfg.forward_agent)
+                        .map(|_| "\n\nWarning: SSH Agent Forwarding (ForwardAgent) is enabled for this host.")
+                        .unwrap_or("");
+                    Some(format!(
+                        "An external link requested an SSH connection to:\n\n{safe}{agent_note}"
+                    ))
+                }
+                IpcCommand::Sftp { target } => {
+                    let safe = fjord_ssh::sanitize_terminal_text(target);
+                    Some(format!(
+                        "An external link requested an SFTP connection to:\n\n{safe}"
+                    ))
+                }
+                IpcCommand::NewTab { cwd: Some(dir) } | IpcCommand::Split { cwd: Some(dir), .. } => {
+                    let safe = fjord_ssh::sanitize_terminal_text(dir);
+                    Some(format!(
+                        "An external link requested opening a local shell in:\n\n{safe}"
+                    ))
+                }
+                IpcCommand::Focus | IpcCommand::NewTab { cwd: None } | IpcCommand::Split { cwd: None, .. } => {
+                    None
+                }
+            };
+
+            if let Some(detail) = confirmation_detail {
+                let cmd = dispatched.command;
+                let prompt = window.prompt(
+                    PromptLevel::Warning,
+                    "Allow external fjord:// request?",
+                    Some(&detail),
+                    &[PromptButton::ok("Allow"), PromptButton::cancel("Cancel")],
+                    cx,
+                );
+                cx.spawn_in(window, async move |weak, cx| {
+                    if matches!(prompt.await, Ok(0)) {
+                        let _ = weak.update_in(cx, |this, window, cx| {
+                            this.execute_ipc_command(cmd, window, cx);
+                        });
+                    }
+                })
+                .detach();
+                return;
+            }
+        }
+
+        self.execute_ipc_command(dispatched.command, window, cx);
+    }
+
+    fn execute_ipc_command(
+        &mut self,
+        cmd: IpcCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match cmd {
             IpcCommand::Focus => {}
             IpcCommand::NewTab { cwd } => {
@@ -2688,8 +2787,10 @@ impl Workspace {
         if self.sidebar_open {
             self.sidebar.update(cx, |sb, cx| sb.focus_search(window, cx));
         } else {
+            self.sidebar.update(cx, |sb, _| sb.clear_sensitive_inputs());
             self.focus_active_terminal(window, cx);
         }
+        self.sync_secure_keyboard_entry(window, cx);
         cx.notify();
     }
 
@@ -3572,7 +3673,7 @@ impl Workspace {
                         let cwd = tooltip_view
                             .as_ref()
                             .and_then(|v| v.read(cx).current_working_dir())
-                            .map(|p| p.display().to_string())
+                            .map(|p| fjord_ssh::sanitize_terminal_text(&p.display().to_string()))
                             .filter(|cwd| cwd != &title);
                         let status = tooltip_status.clone();
                         let theme = tooltip_theme.clone();
@@ -4190,6 +4291,8 @@ impl Render for Workspace {
         // via `sync_native_window_appearance`; draw a clean 1px fallback border on other OSes.
         let draw_manual_border = !cfg!(target_os = "macos") && !is_fullscreen;
         let window_border = self.theme.window_border();
+
+        self.sync_secure_keyboard_entry(window, cx);
 
         if let Some(setup) = &self.setup_screen {
             return div()

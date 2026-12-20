@@ -435,7 +435,8 @@ pub fn validate_remote_entry_name(raw: &str) -> Result<String, String> {
 }
 
 /// Sanitize a remote filename so downloading cannot escape `dest_dir` via `..`,
-/// path separators, NUL bytes, or Windows reserved device names.
+/// path separators, Windows drive-relative prefixes (`D:evil.exe`), NTFS Alternate Data
+/// Streams (`:`), NUL bytes, or Windows reserved device names (including space-padded forms).
 pub fn sanitize_download_name(remote_path: &str) -> Result<String, String> {
     let candidate = remote_path
         .rsplit(['/', '\\'])
@@ -443,11 +444,16 @@ pub fn sanitize_download_name(remote_path: &str) -> Result<String, String> {
         .unwrap_or("")
         .trim();
     if candidate.is_empty()
+        || candidate.len() > 255
         || candidate == "."
         || candidate == ".."
         || candidate.contains('\0')
         || candidate.ends_with('.')
-        || candidate.chars().any(|c| c.is_control() || is_bidi_override(c))
+        || candidate.chars().any(|c| {
+            c.is_control()
+                || is_bidi_override(c)
+                || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        })
     {
         return Err("Refusing unsafe remote filename".to_string());
     }
@@ -456,6 +462,7 @@ pub fn sanitize_download_name(remote_path: &str) -> Result<String, String> {
         .split('.')
         .next()
         .unwrap_or("")
+        .trim_end()
         .to_ascii_uppercase();
     let is_windows_reserved = matches!(
         upper_stem.as_str(),
@@ -532,16 +539,28 @@ async fn list_directory_with_client(
 
     let mut entries = Vec::new();
     const MAX_DIR_ENTRIES: usize = 50_000;
+    const MAX_READDIR_ROUNDS: usize = 10_000;
+    const MAX_LISTING_BYTES: usize = 32 * 1024 * 1024;
+    let mut total_name_bytes: usize = 0;
+    let mut rounds: usize = 0;
     while let Some(batch) = client.readdir(&handle).await? {
+        rounds += 1;
+        if batch.is_empty() || rounds > MAX_READDIR_ROUNDS {
+            break;
+        }
         for entry in batch {
             if entry.name != "." && entry.name != ".." {
+                total_name_bytes = total_name_bytes.saturating_add(entry.name.len());
+                if total_name_bytes > MAX_LISTING_BYTES {
+                    break;
+                }
                 entries.push(entry);
                 if entries.len() >= MAX_DIR_ENTRIES {
                     break;
                 }
             }
         }
-        if entries.len() >= MAX_DIR_ENTRIES {
+        if entries.len() >= MAX_DIR_ENTRIES || total_name_bytes > MAX_LISTING_BYTES {
             break;
         }
     }
@@ -575,6 +594,14 @@ async fn create_unique_private_file(
             format!("{stem} ({attempt})")
         };
         let dest_path = dest_dir.join(&candidate_name);
+        if dest_path.parent() != Some(dest_dir)
+            || dest_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                != Some(candidate_name.as_str())
+        {
+            return Err("Refusing unsafe destination path outside download directory".to_string());
+        }
 
         let mut opts = tokio::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -621,6 +648,7 @@ async fn download_file_with_client(
     let mut writer = BufWriter::with_capacity(LOCAL_IO_BUF_BYTES, file);
 
     // Pipelined SFTP download: keep up to 32 reads (1 MiB window) in flight and batch flushes.
+    const MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
     let copy_res: Result<(), String> = async {
         let mut next_request_offset = 0u64;
         let mut written_offset = 0u64;
@@ -646,16 +674,29 @@ async fn download_file_with_client(
 
             match client.recv_read_response(expected_id).await? {
                 Some(bytes) if !bytes.is_empty() => {
+                    if bytes.len() > CHUNK_SIZE {
+                        return Err(format!(
+                            "SFTP transport error: server returned oversized read chunk ({} > {})",
+                            bytes.len(),
+                            CHUNK_SIZE
+                        ));
+                    }
                     if expected_offset == written_offset {
+                        let new_total = written_offset.saturating_add(bytes.len() as u64);
+                        if new_total > MAX_DOWNLOAD_BYTES {
+                            return Err(
+                                "SFTP transport error: remote file exceeds 4 GiB safety limit"
+                                    .to_string(),
+                            );
+                        }
                         writer
                             .write_all(&bytes)
                             .await
-                            .map_err(|e| format!("Write failed: {e}"))?;
-                        written_offset += bytes.len() as u64;
+                            .map_err(|e| format!("SFTP transport error: local write failed: {e}"))?;
+                        written_offset = new_total;
 
                         // If a server returned a short chunk mid-file, drain remaining in-flight
                         // replies and resume cleanly from `written_offset` so no gap can occur.
-                        // Propagate any transport/ordering error so a persistent SftpSession is never desynced.
                         if bytes.len() < CHUNK_SIZE && !in_flight.is_empty() {
                             while let Some((drain_id, _)) = in_flight.pop_front() {
                                 client.recv_read_response(drain_id).await?;
@@ -702,6 +743,11 @@ async fn open_regular_file_nofollow(local_path: &Path) -> Result<tokio::fs::File
     #[cfg(unix)]
     {
         opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): prevents following a symlink/junction race.
+        opts.custom_flags(0x0020_0000);
     }
 
     let file = opts
@@ -960,12 +1006,16 @@ impl SftpClient {
         }
         match ptype {
             SSH_FXP_NAME => {
+                const MAX_ENTRY_NAME_BYTES: usize = 4096;
                 let count = rd.u32()?;
                 let mut out = Vec::with_capacity(count.min(4096) as usize);
                 for _ in 0..count {
                     let name = rd.string()?;
                     let longname = rd.string()?;
                     let (size, permissions) = rd.attrs()?;
+                    if name.len() > MAX_ENTRY_NAME_BYTES {
+                        return Err("SFTP server returned excessively long filename".to_string());
+                    }
                     let is_dir = (permissions & 0o170000) == 0o040000
                         || longname.starts_with('d');
                     out.push(SftpEntry {
@@ -991,6 +1041,9 @@ impl SftpClient {
     }
 
     async fn open_file(&mut self, path: &str, pflags: u32) -> Result<Vec<u8>, String> {
+        if path.contains('\0') {
+            return Err("Refusing SFTP path containing NUL byte".to_string());
+        }
         let id = self.take_id();
         let mut pkt = Vec::new();
         pkt.push(SSH_FXP_OPEN);
@@ -1256,6 +1309,10 @@ mod tests {
         assert!(sanitize_download_name("/tmp/NUL").is_err());
         assert!(sanitize_download_name("/tmp/evil\u{202e}txt.exe").is_err());
         assert!(sanitize_download_name("/tmp/bad\x1bname.txt").is_err());
+        assert!(sanitize_download_name("D:evil.exe").is_err());
+        assert!(sanitize_download_name("report.txt:hidden_ads").is_err());
+        assert!(sanitize_download_name("CON .txt").is_err());
+        assert!(sanitize_download_name(&"a".repeat(256)).is_err());
     }
 
     #[test]

@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::VaultError;
 
@@ -28,6 +28,15 @@ impl VaultKey {
         Self(Zeroizing::new(bytes))
     }
 
+    pub fn from_slice(slice: &[u8]) -> Result<Self, VaultError> {
+        if slice.len() != 32 {
+            return Err(VaultError::Corrupted("unexpected key length".to_string()));
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(slice);
+        Ok(Self(key))
+    }
+
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -37,17 +46,12 @@ impl VaultKey {
     }
 
     pub fn from_base64(encoded: &str) -> Result<Self, VaultError> {
-        let mut decoded = BASE64
-            .decode(encoded.trim())
-            .map_err(|_| VaultError::Corrupted("invalid base64 key material".to_string()))?;
-        if decoded.len() != 32 {
-            decoded.zeroize();
-            return Err(VaultError::Corrupted("unexpected key length".to_string()));
-        }
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(&decoded);
-        decoded.zeroize();
-        Ok(Self::from_bytes(bytes))
+        let decoded = Zeroizing::new(
+            BASE64
+                .decode(encoded.trim())
+                .map_err(|_| VaultError::Corrupted("invalid base64 key material".to_string()))?,
+        );
+        Self::from_slice(&decoded)
     }
 }
 
@@ -86,14 +90,16 @@ impl KdfParams {
         #[cfg(not(test))]
         let (min_mem, min_iter) = (32_768, 2); // >= 32 MiB and >= 2 iterations in production
 
-        const MAX_MEM_KIB: u32 = 524_288; // <= 512 MiB to prevent DoS from tampered sync metadata
+        const MAX_MEM_KIB: u32 = 262_144; // <= 256 MiB
+        const MAX_ITERATIONS: u32 = 10;
+        const MAX_WORK_FACTOR_KIB_ITERS: u64 = 1_048_576; // <= 1 GiB-pass combined work ceiling
         if !(min_mem..=MAX_MEM_KIB).contains(&self.memory_kib) {
             return Err(VaultError::Crypto(format!(
                 "unsafe Argon2id memory parameter: {} KiB",
                 self.memory_kib
             )));
         }
-        if !(min_iter..=20).contains(&self.iterations) {
+        if !(min_iter..=MAX_ITERATIONS).contains(&self.iterations) {
             return Err(VaultError::Crypto(format!(
                 "unsafe Argon2id iteration count: {}",
                 self.iterations
@@ -103,6 +109,12 @@ impl KdfParams {
             return Err(VaultError::Crypto(format!(
                 "unsafe Argon2id parallelism: {}",
                 self.parallelism
+            )));
+        }
+        let combined = (self.memory_kib as u64).saturating_mul(self.iterations as u64);
+        if combined > MAX_WORK_FACTOR_KIB_ITERS {
+            return Err(VaultError::Crypto(format!(
+                "unsafe Argon2id combined work factor: {combined} KiB-iterations"
             )));
         }
         Ok(())
@@ -150,12 +162,12 @@ pub fn derive_key(
     .map_err(|err| VaultError::Crypto(err.to_string()))?;
 
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
-    let mut key_bytes = [0u8; 32];
+    let mut key_bytes = Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key_bytes)
+        .hash_password_into(passphrase.as_bytes(), salt, key_bytes.as_mut())
         .map_err(|err| VaultError::Crypto(err.to_string()))?;
 
-    Ok(VaultKey::from_bytes(key_bytes))
+    Ok(VaultKey(key_bytes))
 }
 
 /// Encrypt `plaintext` with `XChaCha20-Poly1305` and authenticated associated data (`aad`).

@@ -84,9 +84,10 @@ impl VaultStore {
         &self.root
     }
 
-    /// Returns `true` if `vault.meta.json` already exists in `root`.
+    /// Returns `true` if a regular (non-symlink) `vault.meta.json` already exists in `root`.
     pub fn exists(&self) -> bool {
-        self.root.join(META_FILENAME).is_file()
+        fs::symlink_metadata(self.root.join(META_FILENAME))
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -113,8 +114,14 @@ impl VaultStore {
         kdf: KdfParams,
         remember_in_keychain: bool,
     ) -> Result<(), VaultError> {
-        if passphrase.chars().count() < 8 || passphrase.trim().is_empty() {
+        if passphrase.trim().chars().count() < 8 {
             return Err(VaultError::WeakPassphrase);
+        }
+        if self.exists() {
+            return Err(VaultError::Corrupted(
+                "vault already exists in target directory; refusing to overwrite vault.meta.json"
+                    .to_string(),
+            ));
         }
 
         ensure_vault_dirs(&self.root)?;
@@ -138,10 +145,13 @@ impl VaultStore {
             .map_err(|err| VaultError::Serialization(err.to_string()))?;
         atomic_write_private(&self.root.join(META_FILENAME), &meta_json)?;
 
-        if remember_in_keychain
-            && let Err(err) = keychain::store_unlock_key(&meta.vault_id.to_string(), &key) {
+        if remember_in_keychain {
+            if let Err(err) = keychain::store_unlock_key(&meta.vault_id.to_string(), &key) {
                 warn!("could not save vault unlock key to OS keychain: {err}");
             }
+        } else {
+            let _ = keychain::delete_unlock_key(&meta.vault_id.to_string());
+        }
 
         self.meta = Some(meta);
         self.key = Some(key);
@@ -160,6 +170,8 @@ impl VaultStore {
             return Ok(false);
         };
         if verify_canary(&key, &meta).is_err() {
+            // Purge stale/invalid key material from OS keychain on verification mismatch.
+            let _ = keychain::delete_unlock_key(&meta.vault_id.to_string());
             return Ok(false);
         }
         self.meta = Some(meta);
@@ -179,10 +191,13 @@ impl VaultStore {
         let key = derive_key(passphrase, &salt, meta.kdf)?;
         verify_canary(&key, &meta)?;
 
-        if remember_in_keychain
-            && let Err(err) = keychain::store_unlock_key(&meta.vault_id.to_string(), &key) {
+        if remember_in_keychain {
+            if let Err(err) = keychain::store_unlock_key(&meta.vault_id.to_string(), &key) {
                 warn!("could not save vault unlock key to OS keychain: {err}");
             }
+        } else {
+            let _ = keychain::delete_unlock_key(&meta.vault_id.to_string());
+        }
 
         self.meta = Some(meta);
         self.key = Some(key);
@@ -229,12 +244,13 @@ impl VaultStore {
         forwards.retain(|f| !f.deleted);
         forwards.sort_by_cached_key(|a| a.name.to_lowercase());
 
-        let settings = load_single::<VaultSettings>(
+        let mut settings = load_single::<VaultSettings>(
             &self.root.join(SETTINGS_FILENAME),
             b"fjord:v1:settings",
             key,
         )?
         .unwrap_or_default();
+        settings.sanitize();
 
         self.snapshot = VaultSnapshot {
             hosts,
@@ -258,16 +274,27 @@ impl VaultStore {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         if let Some(pos) = self.snapshot.hosts.iter().position(|h| h.id == id) {
             let mut existing = self.snapshot.hosts.remove(pos);
-            // Scrub sensitive metadata before writing the sync tombstone.
-            existing.name.clear();
-            existing.hostname.clear();
+            // Scrub and zeroize sensitive metadata before writing the sync tombstone.
+            use zeroize::Zeroize as _;
+            existing.name.zeroize();
+            existing.hostname.zeroize();
             existing.port = 0;
+            if let Some(ref mut u) = existing.username {
+                u.zeroize();
+            }
             existing.username = None;
             existing.group_id = None;
+            for tag in &mut existing.tags {
+                tag.zeroize();
+            }
             existing.tags.clear();
+            if let Some(ref mut c) = existing.color {
+                c.zeroize();
+            }
             existing.color = None;
             existing.jump_host_id = None;
-            existing.notes.clear();
+            existing.forward_agent = false;
+            existing.notes.zeroize();
             existing.deleted = true;
             existing.updated_at = now_millis();
             write_object(
@@ -293,7 +320,8 @@ impl VaultStore {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         if let Some(pos) = self.snapshot.groups.iter().position(|g| g.id == id) {
             let mut existing = self.snapshot.groups.remove(pos);
-            existing.name.clear();
+            use zeroize::Zeroize as _;
+            existing.name.zeroize();
             existing.parent_id = None;
             existing.deleted = true;
             existing.updated_at = now_millis();
@@ -334,9 +362,10 @@ impl VaultStore {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         if let Some(pos) = self.snapshot.snippets.iter().position(|s| s.id == id) {
             let mut existing = self.snapshot.snippets.remove(pos);
-            existing.name.clear();
-            existing.command.clear();
-            existing.description.clear();
+            use zeroize::Zeroize as _;
+            existing.name.zeroize();
+            existing.command.zeroize();
+            existing.description.zeroize();
             existing.deleted = true;
             existing.updated_at = now_millis();
             write_object(
@@ -368,11 +397,13 @@ impl VaultStore {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         if let Some(pos) = self.snapshot.forwards.iter().position(|f| f.id == id) {
             let mut existing = self.snapshot.forwards.remove(pos);
-            existing.name.clear();
+            use zeroize::Zeroize as _;
+            existing.name.zeroize();
             existing.host_id = None;
-            existing.bind_host.clear();
+            existing.direction = crate::model::ForwardDirection::Local;
+            existing.bind_host.zeroize();
             existing.bind_port = 0;
-            existing.target_host.clear();
+            existing.target_host.zeroize();
             existing.target_port = 0;
             existing.deleted = true;
             existing.updated_at = now_millis();
@@ -407,12 +438,29 @@ impl VaultStore {
     {
         ensure_vault_dirs(&self.root)?;
         let callback = Arc::new(on_change);
+        let root_for_watch = self.root.clone();
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             if let Ok(event) = res {
                 let is_relevant = event.paths.iter().any(|p| {
-                    p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|ext| ext == "fjord" || ext == "json")
+                    let Ok(rel) = p.strip_prefix(&root_for_watch) else {
+                        return false;
+                    };
+                    let mut comps = rel.components();
+                    let Some(first) = comps.next().and_then(|c| c.as_os_str().to_str()) else {
+                        return false;
+                    };
+                    match (first, comps.next(), comps.next()) {
+                        (META_FILENAME | SETTINGS_FILENAME, None, None) => true,
+                        (
+                            DIR_HOSTS | DIR_GROUPS | DIR_SNIPPETS | DIR_FORWARDS,
+                            Some(file_comp),
+                            None,
+                        ) => Path::new(file_comp.as_os_str())
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            == Some("fjord"),
+                        _ => false,
+                    }
                 });
                 if is_relevant {
                     debug!(kind = ?event.kind, "vault file change detected");
@@ -479,13 +527,29 @@ fn verify_canary(key: &VaultKey, meta: &VaultMeta) -> Result<(), VaultError> {
     Ok(())
 }
 
+fn ensure_real_dir(dir: &Path) -> Result<(), VaultError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(VaultError::Corrupted(format!(
+                    "refusing symlinked or non-directory vault path: {}",
+                    dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+        }
+        Err(err) => return Err(VaultError::Io(err)),
+    }
+    set_dir_permissions(dir);
+    Ok(())
+}
+
 fn ensure_vault_dirs(root: &Path) -> Result<(), VaultError> {
-    fs::create_dir_all(root)?;
-    set_dir_permissions(root);
+    ensure_real_dir(root)?;
     for sub in [DIR_HOSTS, DIR_GROUPS, DIR_SNIPPETS, DIR_FORWARDS] {
-        let dir = root.join(sub);
-        fs::create_dir_all(&dir)?;
-        set_dir_permissions(&dir);
+        ensure_real_dir(&root.join(sub))?;
     }
     Ok(())
 }
@@ -552,11 +616,31 @@ fn load_collection<T: DeserializeOwned>(
     key: &VaultKey,
     id_fn: impl Fn(&T) -> Uuid,
 ) -> Result<Vec<T>, VaultError> {
+    const MAX_DIR_ENTRIES: usize = 10_000;
+    const MAX_COLLECTION_OBJECTS: usize = 4_096;
+    const MAX_COLLECTION_BYTES: u64 = 32 * 1024 * 1024;
+
     let mut items = Vec::new();
-    if !dir.is_dir() {
-        return Ok(items);
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(VaultError::Corrupted(format!(
+                "refusing symlinked vault collection directory: {}",
+                dir.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(items),
+        Err(err) => return Err(VaultError::Io(err)),
     }
+
+    let mut scanned = 0usize;
+    let mut total_bytes = 0u64;
     for entry in fs::read_dir(dir)? {
+        scanned += 1;
+        if scanned > MAX_DIR_ENTRIES || items.len() >= MAX_COLLECTION_OBJECTS {
+            warn!(?dir, "vault collection directory exceeded scan/object limit; stopping");
+            break;
+        }
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("fjord") {
@@ -569,6 +653,13 @@ fn load_collection<T: DeserializeOwned>(
             warn!(?path, "ignoring non-UUID .fjord file");
             continue;
         };
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            total_bytes = total_bytes.saturating_add(meta.len());
+            if total_bytes > MAX_COLLECTION_BYTES {
+                warn!(?dir, "vault collection exceeded aggregate 32 MiB byte budget; stopping");
+                break;
+            }
+        }
         let aad = object_aad(collection, id);
         match load_single::<T>(&path, &aad, key) {
             Ok(Some(item)) => {
@@ -580,7 +671,7 @@ fn load_collection<T: DeserializeOwned>(
             }
             Ok(None) => {}
             Err(err) => {
-                warn!(?path, "skipping unreadable vault object: {err}");
+                warn!(?path, "skipping unreadable or tampered vault object: {err}");
             }
         }
     }

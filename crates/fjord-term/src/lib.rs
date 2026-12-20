@@ -53,11 +53,25 @@ pub struct UrlMatch {
 
 /// Inspect a `UrlMatch` for phishing/homograph risks before opening it in a browser.
 ///
-/// Returns `Some(reason)` when:
+/// Fails closed if the host cannot be cleanly extracted, and returns `Some(reason)` when:
+/// - The target URL contains userinfo (`@`), backslashes, or Bidi/invisible format characters,
 /// - The target host contains Punycode (`xn--`) or non-ASCII characters (IDN homograph risk), or
 /// - An `OSC 8` link displays a visible URL/domain that differs from the actual destination host.
 pub fn suspicious_url_reason(link: &UrlMatch) -> Option<String> {
-    let actual_host = extract_url_host(&link.url)?.to_ascii_lowercase();
+    if !is_safe_http_url(&link.url) {
+        return Some("URL contains disallowed characters or an unsupported scheme.".to_string());
+    }
+
+    let Some((authority, raw_host)) = extract_url_authority_and_host(&link.url) else {
+        return Some("URL host could not be parsed cleanly.".to_string());
+    };
+    if authority.contains('@') {
+        return Some(
+            "URL contains embedded credentials or userinfo (`@`), which is commonly used for domain spoofing."
+                .to_string(),
+        );
+    }
+    let actual_host = raw_host.to_ascii_lowercase();
 
     if actual_host.contains("xn--") || !actual_host.is_ascii() {
         return Some(format!(
@@ -71,10 +85,7 @@ pub fn suspicious_url_reason(link: &UrlMatch) -> Option<String> {
         let trimmed = visible.trim();
         if let Some(displayed_host) = extract_displayed_host(trimmed) {
             let disp = displayed_host.to_ascii_lowercase();
-            if disp != actual_host
-                && !actual_host.ends_with(&format!(".{disp}"))
-                && !disp.ends_with(&format!(".{actual_host}"))
-            {
+            if disp != actual_host && !actual_host.ends_with(&format!(".{disp}")) {
                 return Some(format!(
                     "Link text appears to point to `{disp}`, but actually opens `{actual_host}`."
                 ));
@@ -85,37 +96,61 @@ pub fn suspicious_url_reason(link: &UrlMatch) -> Option<String> {
     None
 }
 
-fn extract_url_host(url: &str) -> Option<&str> {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    if host_port.starts_with('[') {
-        let end = host_port.find(']')?;
-        Some(&host_port[1..end])
+fn strip_http_scheme_ci(url: &str) -> Option<&str> {
+    let bytes = url.as_bytes();
+    if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        Some(&url[8..])
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        Some(&url[7..])
     } else {
-        let host = host_port.split(':').next()?;
-        (!host.is_empty()).then_some(host)
+        None
+    }
+}
+
+fn extract_url_authority_and_host(url: &str) -> Option<(&str, &str)> {
+    let rest = strip_http_scheme_ci(url)?;
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if host_port.starts_with('[') {
+        let end = host_port.find(']')?;
+        &host_port[1..end]
+    } else {
+        host_port.split(':').next()?
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some((authority, host))
     }
 }
 
 fn extract_displayed_host(visible: &str) -> Option<&str> {
-    if visible.starts_with("http://") || visible.starts_with("https://") {
-        return extract_url_host(visible);
-    }
-    // Also detect bare domain-like labels such as `github.com/org/repo`.
-    let candidate = visible.split(['/', '?', '#']).next()?.trim();
-    if candidate.contains('.')
-        && !candidate.contains(char::is_whitespace)
-        && candidate
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
-    {
-        let host = candidate.split(':').next()?;
-        let tld = host.rsplit('.').next()?;
-        if tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()) {
+    for raw_token in visible.split_whitespace() {
+        let token = raw_token.trim_matches(|c: char| {
+            matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';' | '!' | '?')
+        });
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((_, host)) = extract_url_authority_and_host(token) {
             return Some(host);
+        }
+        // Also detect bare domain-like labels such as `github.com/org/repo`.
+        let candidate = token.split(['/', '\\', '?', '#']).next()?.trim();
+        let candidate = candidate.trim_end_matches('.');
+        if candidate.contains('.')
+            && candidate
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+        {
+            let host = candidate.split(':').next()?;
+            let tld = host.rsplit('.').next()?;
+            if tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()) {
+                return Some(host);
+            }
         }
     }
     None
@@ -299,7 +334,7 @@ impl RenderSnapshot {
         let Some(&(start, end)) = self.row_ranges.get(row) else {
             return &[];
         };
-        &self.cells[start..end]
+        self.cells.get(start..end).unwrap_or(&[])
     }
 
     /// 64-bit content hash for `row` (used for dirty-row GPU text shaping).
@@ -330,19 +365,22 @@ impl Dimensions for TermDimensions {
 }
 
 const MAX_PENDING_STARTUP_REPLIES: usize = 16;
+const MAX_REPLIES_PER_CHUNK: usize = 16;
+const MAX_REPLY_BYTES_PER_CHUNK: usize = 4096;
+const MAX_VTE_OSC_BYTES: usize = 128 * 1024;
 
 #[derive(Default)]
 struct TransportSlot {
-    transport: Option<Arc<dyn SessionTransport>>,
+    reply_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     pending_replies: Vec<Vec<u8>>,
 }
 
 impl TransportSlot {
     fn write_or_queue(slot: &Mutex<Self>, bytes: &[u8]) {
-        let transport = {
+        let tx = {
             let mut guard = slot.lock();
-            if let Some(t) = guard.transport.as_ref() {
-                Some(Arc::clone(t))
+            if let Some(tx) = guard.reply_tx.as_ref() {
+                Some(tx.clone())
             } else {
                 if guard.pending_replies.len() < MAX_PENDING_STARTUP_REPLIES {
                     guard.pending_replies.push(bytes.to_vec());
@@ -350,32 +388,173 @@ impl TransportSlot {
                 None
             }
         };
-        if let Some(t) = transport
-            && let Err(err) = t.write(bytes)
-        {
-            debug!("failed to reply to PTY query: {err}");
+        if let Some(tx) = tx {
+            // Non-blocking try_send prevents PTY reader/UI deadlocks when a child stops reading stdin.
+            let _ = tx.try_send(bytes.to_vec());
         }
     }
 
     fn attach(slot: &Mutex<Self>, transport: Arc<dyn SessionTransport>) {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
         let pending = {
             let mut guard = slot.lock();
-            guard.transport = Some(Arc::clone(&transport));
+            guard.reply_tx = Some(tx.clone());
             std::mem::take(&mut guard.pending_replies)
         };
         for reply in pending {
-            if let Err(err) = transport.write(&reply) {
-                debug!("failed to flush queued PTY startup reply: {err}");
+            let _ = tx.try_send(reply);
+        }
+        let _ = std::thread::Builder::new()
+            .name("fjord-pty-reply".to_string())
+            .spawn(move || {
+                while let Ok(reply) = rx.recv() {
+                    if let Err(err) = transport.write(&reply) {
+                        debug!("failed to reply to PTY query: {err}");
+                        break;
+                    }
+                }
+            });
+    }
+}
+
+/// Streaming OSC byte-length guard run before `alacritty_terminal`'s `vte::Parser::advance`.
+///
+/// `vte` in `std` mode grows its internal `osc_raw: Vec<u8>` without bound; this guard tracks
+/// active OSC sequences (`ESC ]` or C1 `0x9D`) and aborts any sequence exceeding
+/// `MAX_VTE_OSC_BYTES` by injecting `CAN` (`0x18`) and dropping the oversized tail.
+#[derive(Default)]
+struct OscLengthGuard {
+    in_esc: bool,
+    in_osc: bool,
+    osc_esc: bool,
+    osc_bytes: usize,
+    dropping_osc: bool,
+}
+
+impl OscLengthGuard {
+    fn filter<'a>(&mut self, input: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
+        // Fast path: if not currently inside/after an OSC and input has no ESC/0x9D, zero work.
+        if !self.in_esc
+            && !self.in_osc
+            && !self.dropping_osc
+            && !input.iter().any(|&b| b == 0x1b || b == 0x9d)
+        {
+            return input;
+        }
+        scratch.clear();
+        let mut modified = false;
+        let mut clean_len = 0usize;
+
+        for (idx, &b) in input.iter().enumerate() {
+            if self.dropping_osc {
+                if !modified {
+                    scratch.extend_from_slice(&input[..clean_len]);
+                    modified = true;
+                }
+                if self.osc_esc {
+                    self.osc_esc = false;
+                    if b == b'\\' {
+                        self.dropping_osc = false;
+                        self.in_osc = false;
+                        self.osc_bytes = 0;
+                    } else if b == 0x1b {
+                        self.osc_esc = true;
+                    }
+                } else if b == 0x07 || b == 0x18 || b == 0x1a || b == 0x9c {
+                    self.dropping_osc = false;
+                    self.in_osc = false;
+                    self.osc_bytes = 0;
+                } else if b == 0x1b {
+                    self.osc_esc = true;
+                }
+                continue;
             }
+
+            if self.in_osc {
+                if self.osc_esc {
+                    self.osc_esc = false;
+                    if b == b'\\' {
+                        self.in_osc = false;
+                        self.osc_bytes = 0;
+                    } else if b == 0x1b {
+                        self.osc_esc = true;
+                    } else {
+                        self.osc_bytes = self.osc_bytes.saturating_add(2);
+                    }
+                } else if b == 0x07 || b == 0x18 || b == 0x1a || b == 0x9c {
+                    self.in_osc = false;
+                    self.osc_bytes = 0;
+                } else if b == 0x1b {
+                    self.osc_esc = true;
+                } else {
+                    self.osc_bytes = self.osc_bytes.saturating_add(1);
+                    if self.osc_bytes > MAX_VTE_OSC_BYTES {
+                        if !modified {
+                            scratch.extend_from_slice(&input[..idx]);
+                            modified = true;
+                        }
+                        // Inject CAN (0x18) so vte::Parser immediately exits OSC state and clears osc_raw.
+                        scratch.push(0x18);
+                        self.dropping_osc = true;
+                        self.osc_esc = false;
+                        continue;
+                    }
+                }
+            } else if self.in_esc {
+                self.in_esc = false;
+                if b == b']' {
+                    self.in_osc = true;
+                    self.osc_esc = false;
+                    self.osc_bytes = 0;
+                } else if b == 0x1b {
+                    self.in_esc = true;
+                }
+            } else if b == 0x1b {
+                self.in_esc = true;
+            } else if b == 0x9d {
+                self.in_osc = true;
+                self.osc_esc = false;
+                self.osc_bytes = 0;
+            }
+
+            if modified {
+                scratch.push(b);
+            } else {
+                clean_len = idx + 1;
+            }
+        }
+
+        if modified {
+            scratch.as_slice()
+        } else {
+            input
         }
     }
 }
 
+fn is_intercepted_decrqm_reply(text: &str) -> bool {
+    text.starts_with("\x1b[?2026;")
+        || text.starts_with("\x1b[?2031;")
+        || text.starts_with("\x1b[?2048;")
+}
+
 struct EventProxy {
     on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync>,
-    transport: Arc<Mutex<TransportSlot>>,
+    pending_replies: Arc<Mutex<Vec<Vec<u8>>>>,
     palette: Arc<Mutex<TerminalPalette>>,
     size: Arc<Mutex<SessionSize>>,
+}
+
+impl EventProxy {
+    fn queue_reply(&self, bytes: &[u8]) {
+        if bytes.len() > MAX_PTY_WRITE_REPLY_BYTES {
+            return;
+        }
+        let mut guard = self.pending_replies.lock();
+        if guard.len() < MAX_REPLIES_PER_CHUNK {
+            guard.push(bytes.to_vec());
+        }
+    }
 }
 
 impl EventListener for EventProxy {
@@ -386,10 +565,14 @@ impl EventListener for EventProxy {
             Event::Wakeup => {}
             Event::Title(title) => (self.on_event)(TerminalEvent::Title(title)),
             Event::ResetTitle => (self.on_event)(TerminalEvent::ResetTitle),
-            Event::ClipboardStore(_, text) => {
-                if text.len() <= MAX_OSC52_CLIPBOARD_BYTES {
-                    (self.on_event)(TerminalEvent::ClipboardStore(text));
-                } else {
+            Event::ClipboardStore(clip_type, text) => {
+                // Only honor primary clipboard (`OSC 52;c;`), strip NULs, and enforce size cap.
+                if clip_type == alacritty_terminal::term::ClipboardType::Clipboard
+                    && text.len() <= MAX_OSC52_CLIPBOARD_BYTES
+                {
+                    let clean = text.replace('\0', "");
+                    (self.on_event)(TerminalEvent::ClipboardStore(clean));
+                } else if text.len() > MAX_OSC52_CLIPBOARD_BYTES {
                     warn!(
                         len = text.len(),
                         "dropping oversized OSC 52 clipboard write (limit {MAX_OSC52_CLIPBOARD_BYTES} bytes)"
@@ -398,21 +581,23 @@ impl EventListener for EventProxy {
             }
             Event::Bell => (self.on_event)(TerminalEvent::Bell),
             Event::PtyWrite(text) => {
+                // Suppress alacritty_terminal's stale DECRQM responses for modes Fjord handles.
+                if is_intercepted_decrqm_reply(&text) {
+                    return;
+                }
                 if text.len() > MAX_PTY_WRITE_REPLY_BYTES {
                     warn!(
                         len = text.len(),
                         "dropping oversized terminal PTY query response"
                     );
                 } else {
-                    TransportSlot::write_or_queue(&self.transport, text.as_bytes());
+                    self.queue_reply(text.as_bytes());
                 }
             }
             Event::ColorRequest(index, formatter) => {
                 let rgb = self.palette.lock().color_for_index(index).to_vte_rgb();
                 let response = formatter(rgb);
-                if response.len() <= MAX_PTY_WRITE_REPLY_BYTES {
-                    TransportSlot::write_or_queue(&self.transport, response.as_bytes());
-                }
+                self.queue_reply(response.as_bytes());
             }
             Event::TextAreaSizeRequest(formatter) => {
                 let sz = *self.size.lock();
@@ -426,9 +611,7 @@ impl EventListener for EventProxy {
                     cell_width,
                     cell_height,
                 });
-                if response.len() <= MAX_PTY_WRITE_REPLY_BYTES {
-                    TransportSlot::write_or_queue(&self.transport, response.as_bytes());
-                }
+                self.queue_reply(response.as_bytes());
             }
             Event::MouseCursorDirty
             | Event::CursorBlinkingChange
@@ -531,9 +714,10 @@ impl Terminal {
         let in_band_resize_reporting = Arc::new(AtomicBool::new(false));
         let graphics = Arc::new(Mutex::new(graphics::GraphicsStore::new()));
 
+        let pending_chunk_replies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
         let proxy = EventProxy {
             on_event: Arc::clone(&on_event),
-            transport: Arc::clone(&transport_slot),
+            pending_replies: Arc::clone(&pending_chunk_replies),
             palette: Arc::clone(&palette),
             size: Arc::clone(&size),
         };
@@ -564,7 +748,10 @@ impl Terminal {
         let reader_cmd_running = Arc::clone(&command_running);
         let reader_graphics = Arc::clone(&graphics);
         let reader_size = Arc::clone(&size);
+        let reader_proxy_replies = Arc::clone(&pending_chunk_replies);
         let mut parser: ansi::Processor = ansi::Processor::new();
+        let mut osc_guard = OscLengthGuard::default();
+        let mut osc_scratch = Vec::new();
         let mut interceptor = protocol::ProtocolInterceptor::new(
             Arc::clone(&color_scheme_reporting),
             Arc::clone(&is_dark_theme),
@@ -579,8 +766,19 @@ impl Terminal {
 
         let on_output: OutputCallback = Box::new(move |bytes| {
             let scan = interceptor.scan(bytes);
+            let mut reply_count = 0usize;
+            let mut reply_bytes = 0usize;
+            let mut send_budgeted_reply = |reply: &[u8]| {
+                if reply_count < MAX_REPLIES_PER_CHUNK
+                    && reply_bytes.saturating_add(reply.len()) <= MAX_REPLY_BYTES_PER_CHUNK
+                {
+                    reply_count += 1;
+                    reply_bytes += reply.len();
+                    TransportSlot::write_or_queue(&reader_transport, reply);
+                }
+            };
             for reply in &scan.replies {
-                TransportSlot::write_or_queue(&reader_transport, reply);
+                send_budgeted_reply(reply);
             }
             if let Some(cwd) = scan.cwd {
                 *reader_cwd.lock() = Some(cwd);
@@ -592,6 +790,8 @@ impl Terminal {
                 (reader_on_event)(TerminalEvent::Notification(note));
             }
 
+            let safe_vte_bytes = osc_guard.filter(bytes, &mut osc_scratch);
+
             let (scrolled_lines, cursor_line, cursor_col, min_history_line, screen_cols) = {
                 let mut locked = reader_term.lock();
                 let was_alt = locked.mode().contains(TermMode::ALT_SCREEN);
@@ -599,7 +799,7 @@ impl Terminal {
                 let prev_cursor_line = locked.grid().cursor.point.line.0;
                 let screen_lines = locked.screen_lines() as i32;
 
-                parser.advance(&mut *locked, bytes);
+                parser.advance(&mut *locked, safe_vte_bytes);
 
                 let is_alt = locked.mode().contains(TermMode::ALT_SCREEN);
                 let new_history = locked.history_size();
@@ -611,7 +811,7 @@ impl Terminal {
                     if new_history > prev_history {
                         (new_history - prev_history) as i32
                     } else if new_history > 0 && new_history == prev_history {
-                        let newlines = bytes.iter().filter(|&&b| b == b'\n').count() as i32;
+                        let newlines = safe_vte_bytes.iter().filter(|&&b| b == b'\n').count() as i32;
                         (prev_cursor_line + newlines - (screen_lines - 1)).max(0)
                     } else {
                         0
@@ -627,6 +827,12 @@ impl Terminal {
                     cols,
                 )
             };
+
+            // Flush PTY replies collected during `parser.advance` AFTER releasing `reader_term.lock()`.
+            let deferred_replies = std::mem::take(&mut *reader_proxy_replies.lock());
+            for reply in &deferred_replies {
+                send_budgeted_reply(reply);
+            }
 
             if scrolled_lines > 0 {
                 reader_graphics
@@ -651,7 +857,7 @@ impl Terminal {
                     );
                     graphics_dirty |= g_out.dirty;
                     if let Some(reply) = g_out.reply {
-                        TransportSlot::write_or_queue(&reader_transport, &reply);
+                        send_budgeted_reply(&reply);
                     }
                     if g_out.cursor_advance_rows > 0 {
                         let newlines = "\r\n".repeat(g_out.cursor_advance_rows.min(200));
@@ -681,6 +887,7 @@ impl Terminal {
                         marks.pop_front();
                     }
                 }
+                let mut latest_cmd_finished: Option<(Option<i32>, u64)> = None;
                 for ev in scan.prompt_events {
                     match ev {
                         protocol::PromptMarkEvent::PromptStart => {
@@ -702,12 +909,17 @@ impl Terminal {
                                 .take()
                                 .map(|t| t.elapsed().as_secs())
                                 .unwrap_or(0);
-                            (reader_on_event)(TerminalEvent::CommandFinished {
-                                exit_code,
-                                duration_secs,
-                            });
+                            latest_cmd_finished = Some((exit_code, duration_secs));
                         }
                     }
+                }
+                // Coalesce CommandFinished to at most 1 UI event per chunk so `OSC 133;D` floods
+                // cannot saturate the terminal event channel and drop `Exit` or `Title` events.
+                if let Some((exit_code, duration_secs)) = latest_cmd_finished {
+                    (reader_on_event)(TerminalEvent::CommandFinished {
+                        exit_code,
+                        duration_secs,
+                    });
                 }
             }
 
@@ -1032,27 +1244,38 @@ impl Terminal {
     /// OS process inspection (macOS/Linux), Windows PowerShell/cmd prompt fallback,
     /// or the initial directory the session was spawned in.
     pub fn current_working_dir(&self) -> Option<PathBuf> {
+        let is_valid_local_dir = |p: &PathBuf| {
+            #[cfg(not(windows))]
+            if !p.is_absolute() {
+                return false;
+            }
+            p.to_str()
+                .is_some_and(|s| protocol::validate_safe_cwd_path(s).is_some())
+                && p.is_dir()
+        };
         if let Some(osc_cwd) = self
             .current_working_dir
             .lock()
             .clone()
-            .filter(|p| p.is_dir())
+            .filter(is_valid_local_dir)
         {
             return Some(osc_cwd);
         }
-        if let Some(os_cwd) = self.transport.working_dir().filter(|p| p.is_dir()) {
+        if let Some(os_cwd) = self.transport.working_dir().filter(is_valid_local_dir) {
             return Some(os_cwd);
         }
-        if let Some(prompt_cwd) = self.detect_prompt_cwd().filter(|p| p.is_dir()) {
+        #[cfg(windows)]
+        if let Some(prompt_cwd) = self.detect_prompt_cwd().filter(is_valid_local_dir) {
             return Some(prompt_cwd);
         }
         self.initial_working_dir
             .clone()
-            .filter(|p| p.is_dir())
+            .filter(is_valid_local_dir)
     }
 
     /// Best-effort fallback for shells (notably stock Windows PowerShell 5.1 / cmd.exe) that
     /// neither emit `OSC 7`/`OSC 9;9` nor update the Win32 OS process current directory on `cd`.
+    #[cfg(windows)]
     fn detect_prompt_cwd(&self) -> Option<PathBuf> {
         let term = self.term.lock();
         let grid = term.grid();
@@ -1082,6 +1305,7 @@ impl Terminal {
 }
 
 /// Extract a Windows drive path from a PowerShell (`PS C:\Users\...>`) or cmd.exe (`C:\Users\...>`) prompt line.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_windows_prompt_cwd(line: &str) -> Option<PathBuf> {
     let trimmed = line.trim_start();
     let rest = trimmed.strip_prefix("PS ").unwrap_or(trimmed);
@@ -1094,6 +1318,9 @@ fn parse_windows_prompt_cwd(line: &str) -> Option<PathBuf> {
         || bytes[1] != b':'
         || (bytes[2] != b'\\' && bytes[2] != b'/')
     {
+        return None;
+    }
+    if candidate.split(['/', '\\']).any(|seg| seg == "..") {
         return None;
     }
     if candidate.chars().any(|c| c.is_control() || matches!(c, '<' | '"' | '|' | '?' | '*')) {
@@ -1571,16 +1798,29 @@ fn url_regex() -> &'static Regex {
     })
 }
 
-/// Strictly validate that a detected URL is an `http://` or `https://` link with no control chars.
+fn is_disallowed_url_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}'
+            | '\u{061c}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// Strictly validate that a detected URL is an `http://` or `https://` link with no control,
+/// whitespace, backslash, or Bidi/invisible format characters.
 pub fn is_safe_http_url(url: &str) -> bool {
     if url.len() > MAX_URL_LEN || url.len() < 10 {
         return false;
     }
-    let lower = url.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+    if strip_http_scheme_ci(url).is_none() {
         return false;
     }
-    !url.chars().any(|c| c.is_control() || c.is_whitespace())
+    !url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\' || is_disallowed_url_format_char(c))
 }
 
 fn trim_url_trailing_punctuation(raw: &str) -> &str {
@@ -1890,13 +2130,13 @@ fn encode_paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
         .replace("\r\n", "\r")
         .replace('\n', "\r");
     if bracketed {
-        // Strip embedded CSI 200~/201~ (both 7-bit ESC[ and 8-bit C1 0x9B) so untrusted
-        // clipboard contents cannot break out of bracketed paste and execute shell commands.
-        let sanitized = normalized
-            .replace("\x1b[200~", "")
-            .replace("\x1b[201~", "")
-            .replace("\u{9b}200~", "")
-            .replace("\u{9b}201~", "");
+        // Strip all ESC (0x1B) and C1 control characters (U+0080..=U+009F) so neither
+        // nested/split CSI 200~/201~ nor alternate CSI encodings (e.g. CSI 0201~) can
+        // break out of bracketed paste and execute shell commands.
+        let sanitized: String = normalized
+            .chars()
+            .filter(|&c| c != '\x1b' && !('\u{0080}'..='\u{009f}').contains(&c))
+            .collect();
         let mut payload = Vec::with_capacity(sanitized.len() + 12);
         payload.extend_from_slice(b"\x1b[200~");
         payload.extend_from_slice(sanitized.as_bytes());
@@ -2053,9 +2293,10 @@ mod tests {
     fn osc52_clipboard_drops_oversized_writes_and_blocks_reads() {
         let captured = Arc::new(Mutex::new(Vec::<TerminalEvent>::new()));
         let sink = Arc::clone(&captured);
+        let pending_replies = Arc::new(Mutex::new(Vec::new()));
         let proxy = EventProxy {
             on_event: Arc::new(move |ev| sink.lock().push(ev)),
-            transport: Arc::new(Mutex::new(TransportSlot::default())),
+            pending_replies: Arc::clone(&pending_replies),
             palette: Arc::new(Mutex::new(TerminalPalette::default())),
             size: Arc::new(Mutex::new(SessionSize::default())),
         };
@@ -2372,6 +2613,45 @@ mod tests {
             visible_text: None,
         };
         assert!(suspicious_url_reason(&punycode).is_some());
+
+        // Uppercase scheme must NOT fail open on Punycode or OSC 8 spoofing.
+        let upper_puny = UrlMatch {
+            row: 0,
+            start_col: 0,
+            end_col: 20,
+            url: "HTTPS://xn--pple-43d.com/auth".to_string(),
+            is_osc8: false,
+            visible_text: None,
+        };
+        assert!(suspicious_url_reason(&upper_puny).is_some());
+
+        // Backslash authority confusion and HTTP userinfo `@` must be flagged.
+        let backslash_spoof = UrlMatch {
+            row: 0,
+            start_col: 0,
+            end_col: 20,
+            url: r"https://evil.example\@github.com/login".to_string(),
+            is_osc8: true,
+            visible_text: Some("https://github.com/login".to_string()),
+        };
+        assert!(suspicious_url_reason(&backslash_spoof).is_some());
+
+        let userinfo = UrlMatch {
+            row: 0,
+            start_col: 0,
+            end_col: 20,
+            url: "https://github.com@evil.example/login".to_string(),
+            is_osc8: false,
+            visible_text: None,
+        };
+        assert!(suspicious_url_reason(&userinfo).is_some());
+
+        // Nested/split bracketed paste escape injection cannot reconstruct CSI 201~.
+        let nested = "ok\x1b[\x1b[201~201~\x1b[0201~rm -rf /\n";
+        let encoded = encode_paste_payload(nested, true);
+        let inner = &encoded[6..encoded.len() - 6];
+        assert!(!inner.contains(&0x1b));
+        assert!(!String::from_utf8_lossy(inner).contains("\u{9b}"));
     }
 
     #[test]

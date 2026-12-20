@@ -506,7 +506,7 @@ impl SftpModal {
                 let value_display: SharedString = if empty {
                     placeholder.into()
                 } else {
-                    input.clone().into()
+                    fjord_ssh::sanitize_terminal_text(input).into()
                 };
 
                 Some(
@@ -1147,7 +1147,8 @@ impl Render for SftpModal {
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .when_some(self.error.clone(), |el, err| {
-                                        el.text_color(rgb(0xe06c75)).child(err)
+                                        el.text_color(rgb(0xe06c75))
+                                            .child(fjord_ssh::sanitize_terminal_text(&err))
                                     })
                                     .when(self.error.is_none(), |el| {
                                         el.text_color(theme.text_muted).child(

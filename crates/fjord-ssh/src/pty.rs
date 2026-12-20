@@ -92,6 +92,13 @@ impl LocalPtySession {
         }
 
         for (key, value) in &config.env {
+            if key.is_empty()
+                || key.contains('\0')
+                || key.contains('=')
+                || value.contains('\0')
+            {
+                continue;
+            }
             cmd.env(key, value);
         }
 
@@ -314,7 +321,10 @@ fn default_home_dir() -> Option<PathBuf> {
 fn default_shell() -> (String, Vec<String>) {
     let program = std::env::var("SHELL")
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| {
+            let t = s.trim();
+            !t.is_empty() && !t.contains('\0') && std::path::Path::new(t).is_absolute()
+        })
         .unwrap_or_else(|| {
             if std::path::Path::new("/bin/zsh").exists() {
                 "/bin/zsh".to_string()
@@ -340,22 +350,32 @@ fn default_shell() -> (String, Vec<String>) {
 #[cfg(windows)]
 fn default_shell() -> (String, Vec<String>) {
     // Prefer PowerShell 7 (`pwsh.exe`), falling back to Windows PowerShell, then `cmd.exe`.
-    if find_in_path("pwsh.exe") {
-        ("pwsh.exe".to_string(), vec!["-NoLogo".to_string()])
-    } else if find_in_path("powershell.exe") {
-        ("powershell.exe".to_string(), vec!["-NoLogo".to_string()])
+    if let Some(pwsh) = find_in_path("pwsh.exe") {
+        (pwsh, vec!["-NoLogo".to_string()])
+    } else if let Some(ps) = find_in_path("powershell.exe") {
+        (ps, vec!["-NoLogo".to_string()])
     } else {
         (
-            std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()),
+            std::env::var("COMSPEC")
+                .ok()
+                .filter(|p| std::path::Path::new(p).is_absolute())
+                .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".to_string()),
             Vec::new(),
         )
     }
 }
 
 #[cfg(windows)]
-fn find_in_path(binary: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| dir.join(binary).is_file())
+fn find_in_path(binary: &str) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
 }

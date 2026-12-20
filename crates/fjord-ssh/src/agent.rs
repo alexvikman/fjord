@@ -85,7 +85,7 @@ pub fn discover_agent_endpoints() -> Vec<AgentEndpoint> {
             && !endpoints.iter().any(|ep| ep.address == sock)
         {
             match verify_unix_agent_socket(Path::new(&sock)) {
-                Ok(()) => {
+                Ok(_) => {
                     let kind = if sock.contains("1password") {
                         AgentKind::OnePassword
                     } else {
@@ -128,7 +128,7 @@ pub fn discover_agent_endpoints() -> Vec<AgentEndpoint> {
             && !endpoints.iter().any(|ep| ep.address == sock)
         {
             match verify_unix_agent_socket(Path::new(&sock)) {
-                Ok(()) => {
+                Ok(_) => {
                     let kind = if sock.contains("1password") {
                         AgentKind::OnePassword
                     } else {
@@ -200,19 +200,24 @@ pub async fn connect_agent(endpoint: &AgentEndpoint) -> Result<BoxedAgentClient,
 
     #[cfg(unix)]
     {
-        if let Err(reason) = verify_unix_agent_socket(Path::new(&endpoint.address)) {
-            return Err(russh::keys::Error::IO(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                reason,
-            )));
-        }
-        let client = AgentClient::connect_uds(&endpoint.address).await?;
+        let stream = connect_verified_unix_stream(Path::new(&endpoint.address))
+            .await
+            .map_err(|reason| {
+                russh::keys::Error::IO(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    reason,
+                ))
+            })?;
+        let client = AgentClient::connect(stream);
         Ok(client.dynamic())
     }
 
     #[cfg(windows)]
     {
-        let client = AgentClient::connect_named_pipe(&endpoint.address).await?;
+        let pipe = connect_verified_named_pipe(&endpoint.address)
+            .await
+            .map_err(russh::keys::Error::IO)?;
+        let client = AgentClient::connect(pipe);
         Ok(client.dynamic())
     }
 }
@@ -228,18 +233,14 @@ pub async fn connect_raw_agent_stream() -> Result<Box<dyn RawAgentStream>, Strin
     for endpoint in endpoints {
         #[cfg(unix)]
         {
-            if let Err(reason) = verify_unix_agent_socket(Path::new(&endpoint.address)) {
-                last_err = reason;
-                continue;
-            }
-            match tokio::net::UnixStream::connect(&endpoint.address).await {
+            match connect_verified_unix_stream(Path::new(&endpoint.address)).await {
                 Ok(stream) => return Ok(Box::new(stream)),
-                Err(err) => last_err = err.to_string(),
+                Err(err) => last_err = err,
             }
         }
         #[cfg(windows)]
         {
-            match tokio::net::windows::named_pipe::ClientOptions::new().open(&endpoint.address) {
+            match connect_verified_named_pipe(&endpoint.address).await {
                 Ok(pipe) => return Ok(Box::new(pipe)),
                 Err(err) => last_err = err.to_string(),
             }
@@ -248,28 +249,109 @@ pub async fn connect_raw_agent_stream() -> Result<Box<dyn RawAgentStream>, Strin
     Err(last_err)
 }
 
-/// Verify that a Unix SSH agent path is a real Unix domain socket (not a symlink or file)
-/// owned by the current user.
 #[cfg(unix)]
-pub(crate) fn verify_unix_agent_socket(path: &Path) -> Result<(), String> {
+fn current_user_uid() -> Result<u32, String> {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "linux")]
+    if let Ok(meta) = std::fs::metadata("/proc/self") {
+        return Ok(meta.uid());
+    }
+    let home = home_dir().ok_or_else(|| "unable to determine current user UID (HOME unset)".to_string())?;
+    let home_meta = std::fs::metadata(&home)
+        .map_err(|err| format!("unable to stat HOME for UID verification: {err}"))?;
+    Ok(home_meta.uid())
+}
+
+#[cfg(unix)]
+async fn connect_verified_unix_stream(path: &Path) -> Result<tokio::net::UnixStream, String> {
+    let expected_uid = verify_unix_agent_socket(path)?;
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::UnixStream::connect(path),
+    )
+    .await
+    .map_err(|_| "SSH agent socket connect timed out".to_string())?
+    .map_err(|err| format!("failed to connect to SSH agent socket: {err}"))?;
+
+    let cred = stream
+        .peer_cred()
+        .map_err(|err| format!("failed to verify SSH agent peer credentials: {err}"))?;
+    if cred.uid() != expected_uid {
+        return Err(format!(
+            "refusing SSH agent peer uid {} (expected {})",
+            cred.uid(),
+            expected_uid
+        ));
+    }
+    Ok(stream)
+}
+
+#[cfg(windows)]
+async fn connect_verified_named_pipe(
+    address: &str,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    // Win32 SECURITY_SQOS_PRESENT (0x00100000) | SECURITY_IDENTIFICATION (0x00010000):
+    // prevents a rogue local pipe squatter from impersonating Fjord's security token.
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+    const ERROR_PIPE_BUSY: i32 = 231;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let mut opts = tokio::net::windows::named_pipe::ClientOptions::new();
+        opts.security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
+        match opts.open(address) {
+            Ok(client) => return Ok(client),
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "SSH agent named pipe remained busy",
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Verify that a Unix SSH agent path is a real Unix domain socket (not a symlink or file)
+/// owned by the current user, and either the socket itself or its parent directory restricts
+/// group/other access (`0o077 == 0`, accommodating macOS launchd `0666` sockets in `0700` dirs).
+#[cfg(unix)]
+pub(crate) fn verify_unix_agent_socket(path: &Path) -> Result<u32, String> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
+    let expected_uid = current_user_uid()?;
     let meta = std::fs::symlink_metadata(path)
         .map_err(|err| format!("unable to inspect socket path: {err}"))?;
     if !meta.file_type().is_socket() {
         return Err("path is not a Unix domain socket (or is a symlink)".to_string());
     }
-    if let Some(home) = home_dir()
-        && let Ok(home_meta) = std::fs::metadata(&home)
-        && meta.uid() != home_meta.uid()
-    {
+    if meta.uid() != expected_uid {
         return Err(format!(
             "socket owner uid {} does not match current user uid {}",
             meta.uid(),
-            home_meta.uid()
+            expected_uid
         ));
     }
-    Ok(())
+    let socket_private = (meta.mode() & 0o077) == 0;
+    if !socket_private {
+        let parent_private = path
+            .parent()
+            .and_then(|p| std::fs::symlink_metadata(p).ok())
+            .is_some_and(|pm| {
+                pm.file_type().is_dir() && pm.uid() == expected_uid && (pm.mode() & 0o077) == 0
+            });
+        if !parent_private {
+            return Err(
+                "refusing world/group-accessible SSH agent socket in non-private directory"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(expected_uid)
 }
 
 #[cfg(unix)]

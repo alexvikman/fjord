@@ -1,7 +1,7 @@
 //! Parser for OpenSSH client configuration files (`~/.ssh/config`).
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -57,7 +57,15 @@ pub fn load_ssh_config_file(path: &Path) -> Result<Vec<ImportedSshHost>, String>
         ));
     }
 
-    let file = File::open(path)
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
         .map_err(|err| format!("Could not open {}: {err}", path.display()))?;
     let fmeta = file
         .metadata()
@@ -70,6 +78,12 @@ pub fn load_ssh_config_file(path: &Path) -> Result<Vec<ImportedSshHost>, String>
         use std::os::unix::fs::MetadataExt;
         if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
             return Err("SSH config changed while opening".to_string());
+        }
+        if (fmeta.mode() & 0o022) != 0 {
+            return Err(format!(
+                "Refusing group/world-writable SSH config: {}",
+                path.display()
+            ));
         }
     }
 
@@ -202,8 +216,19 @@ pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
                     && block.proxy_jump.is_none()
                 {
                     let trimmed = value.trim_matches('"').trim();
-                    if !trimmed.is_empty() && !trimmed.chars().any(|c| c.is_control()) {
-                        block.proxy_jump = Some(trimmed.to_string());
+                    if !trimmed.is_empty()
+                        && trimmed.len() <= 512
+                        && !trimmed.eq_ignore_ascii_case("none")
+                    {
+                        let hops: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+                        if !hops.is_empty()
+                            && hops.len() <= 4
+                            && hops
+                                .iter()
+                                .all(|h| crate::ssh::SshConfig::parse_target(h).is_ok())
+                        {
+                            block.proxy_jump = Some(hops.join(","));
+                        }
                     }
                 }
             }

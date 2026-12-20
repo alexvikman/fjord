@@ -127,6 +127,7 @@ jobs:
       - name: Build Fjord.app, DMG installer, and updater archive
         env:
           FJORD_NIGHTLY_COMMIT: ${{ github.sha }}
+          FJORD_NIGHTLY_BUILD_SEQ: ${{ github.run_number }}
         run: |
           short="$(printf '%s' "$FJORD_NIGHTLY_COMMIT" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
           mkdir -p nightly-artifacts
@@ -179,6 +180,7 @@ jobs:
         shell: pwsh
         env:
           FJORD_NIGHTLY_COMMIT: ${{ github.sha }}
+          FJORD_NIGHTLY_BUILD_SEQ: ${{ github.run_number }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           $Short = $env:FJORD_NIGHTLY_COMMIT.Substring(0, 7).ToLowerInvariant()
@@ -219,22 +221,25 @@ jobs:
         working-directory: artifacts
         env:
           SHA: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           short="$(printf '%s' "$SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
-          sha256sum \
-            "Fjord-nightly-${short}-macos-arm64.dmg" \
-            "Fjord-nightly-${short}-macos-arm64.app.zip" \
-            "Fjord-nightly-${short}-windows-x86_64.msi" \
-            "Fjord-nightly-${short}-windows-x86_64.zip" \
-            > SHA256SUMS.txt
+          {
+            printf '# fjord-meta: channel=nightly seq=%s\n' "$RUN_NUMBER"
+            sha256sum \
+              "Fjord-nightly-${short}-macos-arm64.dmg" \
+              "Fjord-nightly-${short}-macos-arm64.app.zip" \
+              "Fjord-nightly-${short}-windows-x86_64.msi" \
+              "Fjord-nightly-${short}-windows-x86_64.zip"
+          } > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Sign SHA256SUMS.txt with Ed25519 nightly key
         env:
           SIGNING_KEY: ${{ secrets.FJORD_NIGHTLY_SIGNING_KEY }}
         run: |
           if [ -z "$SIGNING_KEY" ]; then
-            echo "FJORD_NIGHTLY_SIGNING_KEY not configured; skipping signature"
-            exit 0
+            echo "::error::FJORD_NIGHTLY_SIGNING_KEY secret is required to publish a signed nightly release"
+            exit 1
           fi
           umask 077
           key="$RUNNER_TEMP/nightly-key"
@@ -243,11 +248,15 @@ jobs:
           rm -f artifacts/SHA256SUMS.sig
           ssh-keygen -Y sign -f "$key" -n fjord-nightly artifacts/SHA256SUMS.txt
           mv artifacts/SHA256SUMS.txt.sig artifacts/SHA256SUMS.sig
-          awk '/^pub const NIGHTLY_KEYS/,/^\];/' crates/fjord-app/src/updater.rs \
+          awk '/^pub const NIGHTLY_KEYS/,/\];/' crates/fjord-app/src/updater.rs \
             | grep -o '"ssh-ed25519 [^"]*"' | tr -d '"' \
             | awk '{ print "fjord-nightly namespaces=\"fjord-nightly\" " $1 " " $2 }' \
             > "$RUNNER_TEMP/allowed_signers"
           test -s "$RUNNER_TEMP/allowed_signers"
+          if [ "$(wc -l < "$RUNNER_TEMP/allowed_signers")" -ne 1 ]; then
+            echo "::error::Expected exactly 1 trusted NIGHTLY_KEYS entry in allowed_signers"
+            exit 1
+          fi
           ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I fjord-nightly \
             -n fjord-nightly -s artifacts/SHA256SUMS.sig < artifacts/SHA256SUMS.txt
       - name: Attest build provenance

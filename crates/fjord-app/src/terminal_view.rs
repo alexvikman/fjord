@@ -154,6 +154,7 @@ pub struct TerminalView {
     search_matches: Vec<SearchMatch>,
     search_active_idx: usize,
     search_error: Option<String>,
+    is_focused: bool,
     broadcast_enabled: bool,
     confirm_multiline_paste: bool,
     progress: ProgressState,
@@ -326,7 +327,12 @@ impl TerminalView {
                                     needs_redraw = true;
                                 }
                                 TerminalEvent::ClipboardStore(text) => {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    // Only allow OSC 52 clipboard writes from the currently focused
+                                    // terminal pane so background SSH tabs cannot silently poison
+                                    // the system clipboard.
+                                    if this.is_focused {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    }
                                 }
                                 TerminalEvent::Bell => {
                                     cx.emit(TerminalViewEvent::Bell);
@@ -428,6 +434,7 @@ impl TerminalView {
             scroll_pixel_remainder: 0.0,
             display_offset: 0,
             search_open: false,
+            is_focused: false,
             search_focus_handle,
             search_query: String::new(),
             search_case_sensitive: false,
@@ -1059,7 +1066,8 @@ impl TerminalView {
             self.hovered_url = None;
             if let Some(reason) = suspicious_url_reason(&url_match) {
                 let target_url = url_match.url.clone();
-                let detail = format!("{reason}\n\nDestination:\n{target_url}");
+                let safe_display_url = fjord_ssh::sanitize_terminal_text(&target_url);
+                let detail = format!("{reason}\n\nDestination:\n{safe_display_url}");
                 let prompt = window.prompt(
                     PromptLevel::Warning,
                     "Open suspicious link?",
@@ -1369,7 +1377,8 @@ impl TerminalView {
 }
 
 impl Render for TerminalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.is_focused = window.is_window_active() && self.focus_handle.is_focused(window);
         let theme = self.theme.clone();
         let display_offset = self.display_offset;
         let exited = self.exited.clone();
@@ -1621,7 +1630,10 @@ impl Render for TerminalView {
                         .text_ellipsis()
                         .text_size(px(11.0))
                         .text_color(t.text_secondary)
-                        .child(format!("{hint}: {}", link.url)),
+                        .child(format!(
+                            "{hint}: {}",
+                            fjord_ssh::sanitize_terminal_text(&link.url)
+                        )),
                 )
             })
             .when(display_offset > 0 && !self.search_open, |this| {

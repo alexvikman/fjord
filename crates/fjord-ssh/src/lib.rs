@@ -13,6 +13,8 @@ pub mod sftp;
 pub mod ssh;
 pub mod ssh_config;
 
+pub use ssh::sanitize_terminal_text;
+
 use std::fmt;
 use thiserror::Error;
 

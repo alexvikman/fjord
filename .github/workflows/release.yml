@@ -121,7 +121,7 @@ jobs:
           fi
           umask 077
           key="$RUNNER_TEMP/release-key"
-          trap 'rm -f "$key" "$key.pub" "$RUNNER_TEMP/askpass" "$RUNNER_TEMP/allowed_signers"' EXIT
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -f "$key" "$key.pub" "$RUNNER_TEMP/askpass" "$RUNNER_TEMP/allowed_signers"' EXIT
           printf '%s\n' "$SIGNING_KEY" > "$key"
           rm -f artifacts/SHA256SUMS.sig
           if [ -n "$SIGNING_PASSPHRASE" ]; then
@@ -136,11 +136,15 @@ jobs:
             ssh-keygen -Y sign -f "$key" -n fjord-release artifacts/SHA256SUMS.txt
           fi
           mv artifacts/SHA256SUMS.txt.sig artifacts/SHA256SUMS.sig
-          awk '/^pub const RELEASE_KEYS/,/^\];/' crates/fjord-app/src/updater.rs \
+          awk '/^pub const RELEASE_KEYS/,/\];/' crates/fjord-app/src/updater.rs \
             | grep -o '"ssh-ed25519 [^"]*"' | tr -d '"' \
             | awk '{ print "fjord-release namespaces=\"fjord-release\" " $1 " " $2 }' \
             > "$RUNNER_TEMP/allowed_signers"
           test -s "$RUNNER_TEMP/allowed_signers"
+          if [ "$(wc -l < "$RUNNER_TEMP/allowed_signers")" -ne 1 ]; then
+            echo "::error::Expected exactly 1 trusted RELEASE_KEYS entry in allowed_signers"
+            exit 1
+          fi
           ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I fjord-release \
             -n fjord-release -s artifacts/SHA256SUMS.sig < artifacts/SHA256SUMS.txt
       - name: Attest build provenance

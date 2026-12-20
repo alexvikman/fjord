@@ -35,7 +35,7 @@ use crate::actions::{
     PrevTab, QuickConnect, Quit, RenameTab, SplitDown, SplitRight, SplitRightSsh,
     ToggleBroadcastInput, TogglePaneZoom, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
-use crate::ipc::{CliAction, IpcCommand, IpcServerHandle};
+use crate::ipc::{CliAction, DispatchedCommand, IpcServerHandle};
 use crate::workspace::Workspace;
 
 fn main() {
@@ -71,7 +71,7 @@ fn main() {
 
     updater::cleanup_stale_update_files();
 
-    let (ipc_tx, ipc_rx) = async_channel::bounded::<IpcCommand>(64);
+    let (ipc_tx, ipc_rx) = async_channel::bounded::<DispatchedCommand>(64);
     let ipc_server = match ipc::start_ipc_server(ipc_tx.clone()) {
         Ok(handle) => Some(handle),
         Err(err) => {
@@ -86,7 +86,7 @@ fn main() {
         for raw in urls {
             match ipc::parse_fjord_url(&raw) {
                 Ok(cmd) => {
-                    let _ = url_tx.try_send(cmd);
+                    let _ = url_tx.try_send(DispatchedCommand::from_external_url(cmd));
                 }
                 Err(err) => {
                     tracing::warn!(url = %raw, "Ignoring invalid fjord:// URL: {err}");
@@ -111,7 +111,7 @@ fn main() {
             }
         });
         cx.on_action(|_: &NewWindow, cx| {
-            let (_tx, rx) = async_channel::bounded::<IpcCommand>(1);
+            let (_tx, rx) = async_channel::bounded::<DispatchedCommand>(1);
             open_fjord_window(cx, None, rx, None);
         });
         configure_menus(cx);
@@ -124,8 +124,8 @@ fn main() {
 /// Open a new Fjord desktop window with its own independent `Workspace`.
 pub fn open_fjord_window(
     cx: &mut App,
-    initial_command: Option<IpcCommand>,
-    ipc_rx: async_channel::Receiver<IpcCommand>,
+    initial_command: Option<DispatchedCommand>,
+    ipc_rx: async_channel::Receiver<DispatchedCommand>,
     ipc_server: Option<IpcServerHandle>,
 ) {
     let initial_size = size(px(1120.0), px(720.0));

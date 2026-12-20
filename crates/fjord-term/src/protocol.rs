@@ -142,6 +142,8 @@ pub(crate) struct ProtocolInterceptor {
     is_dark_theme: Arc<AtomicBool>,
     in_band_resize_reporting: Arc<AtomicBool>,
     size: Arc<Mutex<SessionSize>>,
+    notif_tokens: u8,
+    notif_last_refill: Instant,
 }
 
 impl ProtocolInterceptor {
@@ -165,6 +167,23 @@ impl ProtocolInterceptor {
             is_dark_theme,
             in_band_resize_reporting,
             size,
+            notif_tokens: 4,
+            notif_last_refill: Instant::now(),
+        }
+    }
+
+    fn take_notification_token(&mut self, now: Instant) -> bool {
+        let elapsed_ms = now.saturating_duration_since(self.notif_last_refill).as_millis();
+        let refill = (elapsed_ms / 500) as u8;
+        if refill > 0 {
+            self.notif_tokens = self.notif_tokens.saturating_add(refill).min(4);
+            self.notif_last_refill = now;
+        }
+        if self.notif_tokens > 0 {
+            self.notif_tokens -= 1;
+            true
+        } else {
+            false
         }
     }
 
@@ -339,7 +358,7 @@ impl ProtocolInterceptor {
                     } else if self.apc_buf.len() < MAX_APC_BUF {
                         self.apc_buf.push(b);
                     } else {
-                        self.apc_buf.clear();
+                        self.apc_buf = Vec::new();
                         self.state = ScanState::Ground;
                     }
                 }
@@ -348,18 +367,18 @@ impl ProtocolInterceptor {
                         outcome.graphics_commands.push(std::mem::take(&mut self.apc_buf));
                         self.state = ScanState::Ground;
                     } else if b == b'[' {
-                        self.apc_buf.clear();
+                        self.apc_buf = Vec::new();
                         self.csi_buf.clear();
                         self.state = ScanState::Csi;
                     } else if b == b']' {
-                        self.apc_buf.clear();
+                        self.apc_buf = Vec::new();
                         self.osc_buf.clear();
                         self.state = ScanState::Osc;
                     } else if b == b'_' {
-                        self.apc_buf.clear();
+                        self.apc_buf = Vec::new();
                         self.state = ScanState::ApcStart;
                     } else {
-                        self.apc_buf.clear();
+                        self.apc_buf = Vec::new();
                         self.state = ScanState::Ground;
                     }
                 }
@@ -381,6 +400,7 @@ impl ProtocolInterceptor {
             && let Some(params) = self.csi_buf.strip_prefix(b"?")
         {
             let enable = final_byte == b'h';
+            let mut emitted_2048_in_csi = false;
             for param in params.split(|&b| b == b';') {
                 match (param, enable) {
                     // DECTCEM (DEC mode 25): cursor visibility.
@@ -399,10 +419,12 @@ impl ProtocolInterceptor {
                             outcome.sync_ended = true;
                         }
                     }
-                    // DEC mode 2026: synchronized update
+                    // DEC mode 2026: synchronized update (never reset watchdog while active).
                     (b"2026", true) => {
-                        self.sync_active = true;
-                        self.sync_started_at = Some(now);
+                        if !self.sync_active {
+                            self.sync_active = true;
+                            self.sync_started_at = Some(now);
+                        }
                     }
                     (b"2026", false) => {
                         if self.sync_active {
@@ -418,11 +440,14 @@ impl ProtocolInterceptor {
                     (b"2031", false) => {
                         self.color_scheme_reporting.store(false, Ordering::Release);
                     }
-                    // DEC mode 2048: in-band window resize reporting (emit current size on enable)
+                    // DEC mode 2048: in-band window resize reporting (emit once per CSI enable)
                     (b"2048", true) => {
                         self.in_band_resize_reporting.store(true, Ordering::Release);
-                        let sz = *self.size.lock();
-                        outcome.replies.push(format_in_band_resize_report(sz));
+                        if !emitted_2048_in_csi {
+                            emitted_2048_in_csi = true;
+                            let sz = *self.size.lock();
+                            outcome.replies.push(format_in_band_resize_report(sz));
+                        }
                     }
                     (b"2048", false) => {
                         self.in_band_resize_reporting
@@ -542,7 +567,10 @@ impl ProtocolInterceptor {
                     }
                 } else {
                     let clean = sanitize_notification_text(body, 256);
-                    if !clean.is_empty() && outcome.notifications.len() < 4 {
+                    if !clean.is_empty()
+                        && outcome.notifications.len() < 4
+                        && self.take_notification_token(Instant::now())
+                    {
                         outcome.notifications.push(TerminalNotification {
                             title: None,
                             body: clean,
@@ -550,22 +578,24 @@ impl ProtocolInterceptor {
                     }
                 }
             }
-            // OSC 133: Semantic prompt / command marks
+            // OSC 133: Semantic prompt / command marks (bounded per chunk)
             "133" => {
-                let mut parts = body.split(';');
-                let kind = parts.next().unwrap_or("");
-                match kind {
-                    "A" => outcome.prompt_events.push(PromptMarkEvent::PromptStart),
-                    "C" => outcome.prompt_events.push(PromptMarkEvent::CommandStart),
-                    "D" => {
-                        let exit_code = parts
-                            .next()
-                            .and_then(|s| s.trim().parse::<i32>().ok());
-                        outcome
-                            .prompt_events
-                            .push(PromptMarkEvent::CommandEnd(exit_code));
+                if outcome.prompt_events.len() < 64 {
+                    let mut parts = body.split(';');
+                    let kind = parts.next().unwrap_or("");
+                    match kind {
+                        "A" => outcome.prompt_events.push(PromptMarkEvent::PromptStart),
+                        "C" => outcome.prompt_events.push(PromptMarkEvent::CommandStart),
+                        "D" => {
+                            let exit_code = parts
+                                .next()
+                                .and_then(|s| s.trim().parse::<i32>().ok());
+                            outcome
+                                .prompt_events
+                                .push(PromptMarkEvent::CommandEnd(exit_code));
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             // OSC 777: Desktop notification (`777;notify;<title>;<body>`)
@@ -574,7 +604,10 @@ impl ProtocolInterceptor {
                     let (raw_title, raw_body) = rest.split_once(';').unwrap_or(("", rest));
                     let title = sanitize_notification_text(raw_title, 128);
                     let msg = sanitize_notification_text(raw_body, 256);
-                    if (!msg.is_empty() || !title.is_empty()) && outcome.notifications.len() < 4 {
+                    if (!msg.is_empty() || !title.is_empty())
+                        && outcome.notifications.len() < 4
+                        && self.take_notification_token(Instant::now())
+                    {
                         outcome.notifications.push(TerminalNotification {
                             title: (!title.is_empty()).then_some(title),
                             body: if msg.is_empty() {
@@ -610,13 +643,7 @@ fn parse_osc9_progress(spec: &str) -> Option<ProgressState> {
 
 fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
     raw.chars()
-        .filter(|&c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
-                )
-        })
+        .filter(|&c| !c.is_control() && !is_bidi_format_char(c))
         .take(max_chars)
         .collect::<String>()
         .trim()
@@ -672,7 +699,11 @@ fn local_machine_hostname() -> Option<&'static str> {
             {
                 return Some(h.trim().to_string());
             }
-            let out = std::process::Command::new("hostname").output().ok()?;
+            #[cfg(unix)]
+            let hostname_cmd = "/bin/hostname";
+            #[cfg(not(unix))]
+            let hostname_cmd = "hostname";
+            let out = std::process::Command::new(hostname_cmd).output().ok()?;
             if !out.status.success() {
                 return None;
             }
@@ -709,17 +740,59 @@ fn is_local_osc7_host(host: &str, local_hostname: Option<&str>) -> bool {
     strip_local(trimmed).eq_ignore_ascii_case(strip_local(local))
 }
 
-/// Parse a Windows ConPTY / PowerShell `OSC 9;9;<path>` current working directory sequence.
-pub(crate) fn parse_osc9_cwd(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim().trim_matches('"');
-    if trimmed.is_empty()
-        || trimmed.len() > 2048
-        || trimmed.contains('\0')
-        || trimmed.chars().any(|c| c.is_control())
+fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Validate that a terminal-reported working directory is a safe local absolute path.
+///
+/// Rejects UNC/network paths (`\\host\share`, `//host/share`, `\\?\UNC\...`, `\\.\...`),
+/// relative paths, `..` traversal segments, control characters, and Unicode Bidi overrides.
+pub(crate) fn validate_safe_cwd_path(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty()
+        || raw.len() > 2048
+        || raw.contains('\0')
+        || raw.chars().any(|c| c.is_control() || is_bidi_format_char(c))
     {
         return None;
     }
-    Some(PathBuf::from(trimmed))
+    if raw.starts_with("\\\\") || raw.starts_with("//") || raw.starts_with("/\\") || raw.starts_with("\\/") {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let is_unix_abs = bytes[0] == b'/';
+    let is_windows_drive_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if !is_unix_abs && !is_windows_drive_abs {
+        return None;
+    }
+    if raw.split(['/', '\\']).any(|seg| seg == "..") {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)) => {}
+            _ => return None,
+        }
+        if !path.is_absolute() {
+            return None;
+        }
+    }
+    Some(path)
+}
+
+/// Parse a Windows ConPTY / PowerShell `OSC 9;9;<path>` current working directory sequence.
+pub(crate) fn parse_osc9_cwd(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches('"');
+    validate_safe_cwd_path(trimmed)
 }
 
 /// Parse an `OSC 7` `file://host/path` URI safely into a local `PathBuf` per RFC 8089 §2.
@@ -757,7 +830,7 @@ pub(crate) fn parse_osc7_cwd_for_host(uri: &str, local_hostname: Option<&str>) -
     #[cfg(not(windows))]
     let normalized = decoded.as_str();
 
-    Some(PathBuf::from(normalized))
+    validate_safe_cwd_path(normalized)
 }
 
 fn percent_decode_utf8(input: &str) -> Option<String> {
@@ -947,9 +1020,15 @@ mod tests {
                 .is_none()
         );
 
-        // Reject NUL-injected or non-file OSC 7 paths.
+        // Reject NUL-injected, UNC/network, traversal, or non-file OSC 7 paths.
         assert!(parse_osc7_cwd_for_host("http://example.com/tmp", Some("localhost")).is_none());
         assert!(parse_osc7_cwd_for_host("file://localhost/tmp%00evil", Some("localhost")).is_none());
+        assert!(parse_osc7_cwd_for_host("file:////attacker.example/share", Some("localhost")).is_none());
+        assert!(
+            parse_osc7_cwd_for_host("file://localhost//attacker.example/share", Some("localhost"))
+                .is_none()
+        );
+        assert!(parse_osc7_cwd_for_host("file://localhost/tmp/../etc", Some("localhost")).is_none());
     }
 
     #[test]
@@ -987,5 +1066,12 @@ mod tests {
         let r6 = interceptor.scan(b"\x1b]9;9;C:\\Users\\Alice\\gpu_worker\x07");
         assert_eq!(r6.cwd, Some(PathBuf::from(r"C:\Users\Alice\gpu_worker")));
         assert!(r6.notifications.is_empty());
+
+        // UNC, device, and traversal paths in OSC 9;9 must be rejected.
+        assert!(parse_osc9_cwd(r"\\attacker.example\share").is_none());
+        assert!(parse_osc9_cwd("//attacker.example/share").is_none());
+        assert!(parse_osc9_cwd(r"\\?\UNC\attacker.example\share").is_none());
+        assert!(parse_osc9_cwd(r"C:\Users\Alice\..\Admin").is_none());
+        assert!(parse_osc9_cwd("relative/dir").is_none());
     }
 }

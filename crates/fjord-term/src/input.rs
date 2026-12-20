@@ -93,7 +93,14 @@ pub fn encode_mouse_event(
         } else {
             'M'
         };
-        Some(format!("\x1b[<{cb};{};{}{suffix}", col + 1, row + 1).into_bytes())
+        Some(
+            format!(
+                "\x1b[<{cb};{};{}{suffix}",
+                col.saturating_add(1),
+                row.saturating_add(1)
+            )
+            .into_bytes(),
+        )
     } else {
         // Legacy X10 / normal reporting only encodes 1-based coordinates up to 223 (223 + 32 = 255).
         if col >= 223 || row >= 223 {

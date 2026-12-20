@@ -5,7 +5,7 @@
 //! encrypted vault folder seamlessly.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -164,13 +164,104 @@ impl Default for LocalAppConfig {
 }
 
 impl LocalAppConfig {
+    /// Validate and clamp loaded configuration values so malformed or tampered `config.json`
+    /// files cannot silently downgrade security policies or point `vault_dir` at `/` or `$HOME`.
+    pub fn sanitize(&mut self) {
+        if !self.font_size.is_finite() {
+            self.font_size = default_font_size();
+        } else {
+            self.font_size = self.font_size.clamp(8.0, 48.0);
+        }
+        if !self.line_height.is_finite() {
+            self.line_height = default_line_height();
+        } else {
+            self.line_height = self.line_height.clamp(0.8, 2.5);
+        }
+        self.scrollback_lines = self.scrollback_lines.clamp(100, 100_000);
+
+        let policy_norm = self.host_key_policy.trim().to_ascii_lowercase();
+        self.host_key_policy = match policy_norm.as_str() {
+            "strict" => "strict".to_string(),
+            "tofu" | "" => "tofu".to_string(),
+            other => {
+                tracing::warn!(policy = %other, "unrecognized host_key_policy in config.json; enforcing strict");
+                "strict".to_string()
+            }
+        };
+
+        let chan_norm = self.update_channel.trim().to_ascii_lowercase();
+        self.update_channel = match chan_norm.as_str() {
+            "nightly" => "nightly".to_string(),
+            _ => "stable".to_string(),
+        };
+
+        if let Some(ref mut user) = self.default_ssh_user {
+            let clean: String = user
+                .chars()
+                .filter(|c| !c.is_control() && !c.is_whitespace())
+                .take(128)
+                .collect();
+            if clean.is_empty() {
+                self.default_ssh_user = None;
+            } else {
+                *user = clean;
+            }
+        }
+
+        {
+            let raw = self.vault_dir.to_string_lossy();
+            let trimmed = raw.trim();
+            let expanded = expand_user_path(trimmed);
+            let is_home = dirs::home_dir().is_some_and(|h| h == expanded);
+            let is_root = expanded.parent().is_none();
+            let has_parent_ref = expanded
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
+            if trimmed.is_empty()
+                || trimmed.contains('\0')
+                || trimmed.chars().any(|c| c.is_control())
+                || !expanded.is_absolute()
+                || is_home
+                || is_root
+                || has_parent_ref
+            {
+                tracing::warn!(vault_dir = %trimmed, "ignoring unsafe vault_dir in config.json");
+                self.vault_dir = default_vault_dir();
+            }
+        }
+
+        if self.keybindings.len() > 64 {
+            let keep: std::collections::BTreeMap<String, String> = self
+                .keybindings
+                .iter()
+                .take(64)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            self.keybindings = keep;
+        }
+    }
+
     /// Load local config from disk, returning defaults if none exists yet.
     pub fn load() -> Self {
         let path = config_file_path();
-        let Ok(bytes) = read_bounded_regular_file(&path, MAX_CONFIG_BYTES) else {
-            return Self::default();
+        let bytes = match read_bounded_regular_file(&path, MAX_CONFIG_BYTES) {
+            Ok(b) => b,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Self::default(),
+            Err(err) => {
+                tracing::warn!(?path, "failed to read config.json ({err}); falling back to defaults");
+                return Self::default();
+            }
         };
-        serde_json::from_slice(&bytes).unwrap_or_default()
+        match serde_json::from_slice::<Self>(&bytes) {
+            Ok(mut cfg) => {
+                cfg.sanitize();
+                cfg
+            }
+            Err(err) => {
+                tracing::warn!(?path, "failed to parse config.json ({err}); falling back to defaults");
+                Self::default()
+            }
+        }
     }
 
     /// Persist local config atomically with private (`0o600`) permissions to the OS config directory.
@@ -184,7 +275,8 @@ impl LocalAppConfig {
 
 /// Safely read a regular file with an upper byte limit while refusing symlinks and special files.
 ///
-/// Checks `symlink_metadata`, opens the file, verifies the opened descriptor's metadata (including
+/// Checks `symlink_metadata`, opens the file with `O_NOFOLLOW | O_NONBLOCK` (Unix) or
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (Windows), verifies the opened descriptor's metadata (including
 /// device+inode equality on Unix to defend against symlink TOCTOU swaps), and reads at most
 /// `max_bytes` bytes so oversized or infinite files (e.g., `/dev/zero`) can never cause OOM.
 pub fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, io::Error> {
@@ -202,7 +294,30 @@ pub fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>,
         ));
     }
 
-    let file = File::open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW (0x0100) | O_NONBLOCK (0x0004) on Darwin/BSD.
+        opts.custom_flags(0x0100 | 0x0004);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW (0x20000) | O_NONBLOCK (0x0800) on Linux x86_64/aarch64.
+        #[cfg(target_arch = "aarch64")]
+        opts.custom_flags(0x10000 | 0x0800);
+        #[cfg(not(target_arch = "aarch64"))]
+        opts.custom_flags(0x20000 | 0x0800);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000).
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path)?;
     let fmeta = file.metadata()?;
     if !fmeta.file_type().is_file() {
         return Err(io::Error::new(
@@ -244,7 +359,20 @@ pub(crate) fn atomic_write_private(dest: &Path, bytes: &[u8]) -> Result<(), Vaul
     let parent = dest
         .parent()
         .ok_or_else(|| VaultError::Io(io::Error::other("missing parent directory")))?;
-    fs::create_dir_all(parent)?;
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(VaultError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing symlinked parent directory",
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(parent)?;
+        }
+        Err(err) => return Err(VaultError::Io(err)),
+    }
     set_dir_permissions(parent);
 
     // Refuse to replace a pre-planted symlink at the destination path.
@@ -275,6 +403,11 @@ pub(crate) fn atomic_write_private(dest: &Path, bytes: &[u8]) -> Result<(), Vaul
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
@@ -289,7 +422,6 @@ pub(crate) fn atomic_write_private(dest: &Path, bytes: &[u8]) -> Result<(), Vaul
         let _ = fs::remove_file(&tmp_path);
         return Err(VaultError::Io(err));
     }
-    set_file_permissions(dest);
     Ok(())
 }
 
@@ -337,17 +469,11 @@ pub fn expand_user_path(raw: &str) -> PathBuf {
 #[cfg(unix)]
 pub(crate) fn set_dir_permissions(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    if fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+    {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
 }
 
 #[cfg(not(unix))]
 pub(crate) fn set_dir_permissions(_path: &Path) {}
-
-#[cfg(unix)]
-pub(crate) fn set_file_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-pub(crate) fn set_file_permissions(_path: &Path) {}

@@ -278,7 +278,13 @@ impl VaultSidebar {
         cx.notify();
     }
 
+    /// Scrub any partially typed master passphrase from heap memory when hiding or reloading the sidebar.
+    pub fn clear_sensitive_inputs(&mut self) {
+        self.passphrase_buf.zeroize();
+    }
+
     pub fn reload_from_config(&mut self, config: LocalAppConfig, cx: &mut Context<Self>) {
+        self.clear_sensitive_inputs();
         self._watcher = None;
         self._watch_task = None;
         self.sync_path_buf = config.vault_dir.to_string_lossy().into_owned();

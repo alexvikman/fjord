@@ -1,16 +1,23 @@
-//! OpenSSH `known_hosts` `@cert-authority` and `@revoked` verification.
-//!
-//! Supplements `russh::keys::known_hosts` (which checks plain host keys and hashed
-//! `|1|...` hostnames) with OpenSSH certificate authority validation and revocation
-//! enforcement.
+//! Hardened OpenSSH `known_hosts` verification, `@cert-authority`, `@revoked`,
+//! hashed `|1|...` host matching, and safe `known_hosts` persistence.
 
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use parking_lot::Mutex;
 use russh::keys::ssh_key::certificate::CertType;
-use russh::keys::{Certificate, HashAlg, PublicKey, parse_public_key_base64};
+use russh::keys::{Algorithm, Certificate, HashAlg, PublicKey, parse_public_key_base64};
+
+const MAX_KNOWN_HOSTS_BYTES: u64 = 4 * 1024 * 1024;
+
+static KNOWN_HOSTS_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn write_lock() -> &'static Mutex<()> {
+    KNOWN_HOSTS_WRITE_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 /// Result of checking a server-presented OpenSSH host certificate against `known_hosts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,16 +32,31 @@ pub enum CertCheckOutcome {
     NoMatchingCa,
 }
 
+/// Result of checking a plain server host key against `known_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KnownHostCheck {
+    /// Exact key match found for `(host, port)`.
+    Matched,
+    /// No entry exists for `(host, port)`.
+    Unknown,
+    /// Key is explicitly listed under `@revoked` for `(host, port)`.
+    Revoked { line: usize },
+    /// At least one key is already pinned for `(host, port)` and none match the presented key
+    /// (covers both same-algorithm changes and cross-algorithm MITM downgrades).
+    KeyChanged { line: usize },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Marker {
+enum EntryKind {
+    Plain,
     CertAuthority,
     Revoked,
 }
 
 #[derive(Debug, Clone)]
-struct MarkedEntry {
+struct KnownHostEntry {
     line: usize,
-    marker: Marker,
+    kind: EntryKind,
     patterns: String,
     key: PublicKey,
 }
@@ -58,17 +80,44 @@ pub fn has_cert_authority_for_host(host: &str, port: u16) -> bool {
 }
 
 pub fn has_cert_authority_for_host_in_path(host: &str, port: u16, path: &Path) -> bool {
-    let Ok(entries) = load_marked_entries(path) else {
+    let Ok(entries) = load_known_hosts_entries(path) else {
         return false;
     };
     entries
         .iter()
-        .any(|e| e.marker == Marker::CertAuthority && match_host_patterns(host, port, &e.patterns))
+        .any(|e| e.kind == EntryKind::CertAuthority && match_host_patterns(host, port, &e.patterns))
 }
 
-/// Returns the 1-based line number if `key` is explicitly `@revoked` for `(host, port)` in `~/.ssh/known_hosts`.
-pub fn check_revoked(host: &str, port: u16, key: &PublicKey) -> Option<usize> {
-    let path = default_known_hosts_path()?;
+/// Return known host key algorithms already recorded for `(host, port)` in `~/.ssh/known_hosts`
+/// so KEX can prioritize matching key algorithms and avoid spurious algorithm mismatches.
+pub fn known_algorithms_for_host(host: &str, port: u16) -> Vec<Algorithm> {
+    let Some(path) = default_known_hosts_path() else {
+        return Vec::new();
+    };
+    let Ok(entries) = load_known_hosts_entries(&path) else {
+        return Vec::new();
+    };
+    let mut algs = Vec::new();
+    for e in entries {
+        if e.kind == EntryKind::Plain && match_host_patterns(host, port, &e.patterns) {
+            let alg = e.key.algorithm();
+            if !algs.contains(&alg) {
+                algs.push(alg);
+            }
+        }
+    }
+    algs
+}
+
+/// Returns `Ok(Some(line))` if `key` is explicitly `@revoked` for `(host, port)` in `~/.ssh/known_hosts`,
+/// `Ok(None)` if not revoked or `known_hosts` does not exist, or `Err` on I/O/symlink errors (fail closed).
+pub fn check_revoked(host: &str, port: u16, key: &PublicKey) -> io::Result<Option<usize>> {
+    let Some(path) = default_known_hosts_path() else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "could not determine home directory for known_hosts",
+        ));
+    };
     check_revoked_in_path(host, port, key, &path)
 }
 
@@ -77,17 +126,172 @@ pub fn check_revoked_in_path(
     port: u16,
     key: &PublicKey,
     path: &Path,
-) -> Option<usize> {
-    let entries = load_marked_entries(path).ok()?;
+) -> io::Result<Option<usize>> {
+    let entries = match load_known_hosts_entries(path) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
     for entry in entries {
-        if entry.marker == Marker::Revoked
+        if entry.kind == EntryKind::Revoked
             && match_host_patterns(host, port, &entry.patterns)
             && entry.key.key_data() == key.key_data()
         {
-            return Some(entry.line);
+            return Ok(Some(entry.line));
         }
     }
-    None
+    Ok(None)
+}
+
+/// Verify a plain server host key against `~/.ssh/known_hosts`.
+///
+/// Enforces `@revoked`, case-insensitive host matching, hashed `|1|...` hostnames,
+/// `[host]:22` syntax, and algorithm-switching detection (`KeyChanged` whenever any key is
+/// already recorded for `(host, port)` and none match the presented key).
+pub fn check_known_host_key(
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+) -> io::Result<KnownHostCheck> {
+    let Some(path) = default_known_hosts_path() else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "could not determine home directory for known_hosts",
+        ));
+    };
+    check_known_host_key_in_path(host, port, key, &path)
+}
+
+pub fn check_known_host_key_in_path(
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    path: &Path,
+) -> io::Result<KnownHostCheck> {
+    let entries = match load_known_hosts_entries(path) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(KnownHostCheck::Unknown),
+        Err(err) => return Err(err),
+    };
+
+    for entry in &entries {
+        if entry.kind == EntryKind::Revoked
+            && match_host_patterns(host, port, &entry.patterns)
+            && entry.key.key_data() == key.key_data()
+        {
+            return Ok(KnownHostCheck::Revoked { line: entry.line });
+        }
+    }
+
+    let mut first_mismatch_line: Option<usize> = None;
+    for entry in &entries {
+        if entry.kind == EntryKind::Plain && match_host_patterns(host, port, &entry.patterns) {
+            if entry.key.key_data() == key.key_data() {
+                return Ok(KnownHostCheck::Matched);
+            }
+            if first_mismatch_line.is_none() {
+                first_mismatch_line = Some(entry.line);
+            }
+        }
+    }
+
+    match first_mismatch_line {
+        Some(line) => Ok(KnownHostCheck::KeyChanged { line }),
+        None => Ok(KnownHostCheck::Unknown),
+    }
+}
+
+/// Persist a newly trusted host key to `~/.ssh/known_hosts` with restrictive permissions (`0o700`/`0o600`),
+/// symlink refusal (`O_NOFOLLOW`), lowercased hostname formatting, and serialized locking.
+pub fn learn_known_hosts_safe(host: &str, port: u16, key: &PublicKey) -> io::Result<()> {
+    let Some(path) = default_known_hosts_path() else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "could not determine home directory for known_hosts",
+        ));
+    };
+    learn_known_hosts_in_path(host, port, key, &path)
+}
+
+pub fn learn_known_hosts_in_path(
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    path: &Path,
+) -> io::Result<()> {
+    let _guard = write_lock().lock();
+
+    if let Some(parent) = path.parent() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            if !parent.exists() {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            } else {
+                let meta = std::fs::symlink_metadata(parent)?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "refusing symlinked ~/.ssh directory",
+                    ));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing symlinked or non-regular known_hosts file",
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing non-regular known_hosts target",
+        ));
+    }
+
+    let host_entry = if port == 22 {
+        host.to_ascii_lowercase()
+    } else {
+        format!("[{}]:{port}", host.to_ascii_lowercase())
+    };
+    let pubkey_str = key
+        .to_openssh()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    writeln!(file, "{host_entry} {pubkey_str}")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn is_allowed_ca_signature_algorithm(alg: &Algorithm) -> bool {
+    matches!(
+        alg,
+        Algorithm::Ed25519
+            | Algorithm::Ecdsa { .. }
+            | Algorithm::Rsa {
+                hash: Some(HashAlg::Sha256 | HashAlg::Sha512)
+            }
+    )
 }
 
 /// Validate a server-presented OpenSSH host certificate against `~/.ssh/known_hosts`.
@@ -109,9 +313,9 @@ pub fn verify_server_certificate_in_path(
     now_unix: u64,
     path: &Path,
 ) -> CertCheckOutcome {
-    let entries = match load_marked_entries(path) {
+    let entries = match load_known_hosts_entries(path) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return CertCheckOutcome::NoMatchingCa;
         }
         Err(err) => {
@@ -123,7 +327,7 @@ pub fn verify_server_certificate_in_path(
     let cert_pubkey = PublicKey::from(cert.public_key().clone());
     let ca_pubkey = PublicKey::from(cert.signature_key().clone());
     for entry in &entries {
-        if entry.marker == Marker::Revoked
+        if entry.kind == EntryKind::Revoked
             && match_host_patterns(host, port, &entry.patterns)
             && (entry.key.key_data() == cert_pubkey.key_data()
                 || entry.key.key_data() == ca_pubkey.key_data())
@@ -136,7 +340,7 @@ pub fn verify_server_certificate_in_path(
     let ca_fps: Vec<_> = entries
         .iter()
         .filter(|e| {
-            e.marker == Marker::CertAuthority && match_host_patterns(host, port, &e.patterns)
+            e.kind == EntryKind::CertAuthority && match_host_patterns(host, port, &e.patterns)
         })
         .map(|e| e.key.fingerprint(HashAlg::Sha256))
         .collect();
@@ -153,7 +357,22 @@ pub fn verify_server_certificate_in_path(
         ));
     }
 
-    // 4. Verify host principal matches (empty valid_principals = wildcard cert in OpenSSH).
+    // 4. Reject any unrecognized critical options per OpenSSH PROTOCOL.certkeys §2.2.
+    if !cert.critical_options().is_empty() {
+        return CertCheckOutcome::Invalid(
+            "host certificate contains unsupported critical options".to_string(),
+        );
+    }
+
+    // 5. Enforce hardened CA signature algorithms (reject legacy SHA-1 `ssh-rsa` / DSA).
+    let sig_alg = cert.signature().algorithm();
+    if !is_allowed_ca_signature_algorithm(&sig_alg) {
+        return CertCheckOutcome::Invalid(format!(
+            "host certificate uses disallowed CA signature algorithm `{sig_alg}`"
+        ));
+    }
+
+    // 6. Verify host principal matches (empty valid_principals = wildcard cert in OpenSSH).
     let principals = cert.valid_principals();
     if !principals.is_empty()
         && !principals
@@ -165,7 +384,7 @@ pub fn verify_server_certificate_in_path(
         ));
     }
 
-    // 5. Cryptographically verify CA signature, trusted CA fingerprint, and validity window.
+    // 7. Cryptographically verify CA signature, trusted CA fingerprint, and validity window.
     if let Err(err) = cert.validate_at(now_unix, ca_fps.iter()) {
         return CertCheckOutcome::Invalid(format!("host certificate validation failed: {err}"));
     }
@@ -175,12 +394,75 @@ pub fn verify_server_certificate_in_path(
     }
 }
 
-fn load_marked_entries(path: &Path) -> std::io::Result<Vec<MarkedEntry>> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
+fn open_known_hosts_readonly(path: &Path) -> io::Result<File> {
+    let lmeta = std::fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing symlinked or non-regular known_hosts file",
+        ));
+    }
+    if lmeta.len() > MAX_KNOWN_HOSTS_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "known_hosts exceeds 4 MiB safety limit",
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() || fmeta.len() > MAX_KNOWN_HOSTS_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "known_hosts changed or exceeds safety limit",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "known_hosts changed during open",
+            ));
+        }
+    }
+    Ok(file)
+}
+
+fn load_known_hosts_entries(path: &Path) -> io::Result<Vec<KnownHostEntry>> {
+    let file = open_known_hosts_readonly(path)?;
+    let mut reader = BufReader::new(file);
     let mut out = Vec::new();
-    for (idx, line_res) in reader.lines().enumerate() {
-        let line = line_res?;
+    let mut raw_line = Vec::new();
+    let mut total_read: u64 = 0;
+    let mut line_no: usize = 0;
+
+    loop {
+        raw_line.clear();
+        let n = reader.read_until(b'\n', &mut raw_line)?;
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > MAX_KNOWN_HOSTS_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "known_hosts exceeds 4 MiB safety limit",
+            ));
+        }
+        line_no += 1;
+
+        // Decode lossily so a single non-UTF-8 byte in a comment can never disable `@revoked`
+        // or host-key verification on subsequent lines.
+        let line = String::from_utf8_lossy(&raw_line);
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -189,20 +471,25 @@ fn load_marked_entries(path: &Path) -> std::io::Result<Vec<MarkedEntry>> {
         let Some(first) = parts.next() else {
             continue;
         };
-        let marker = match first {
-            "@cert-authority" => Marker::CertAuthority,
-            "@revoked" => Marker::Revoked,
-            _ => continue,
+        let (kind, patterns) = match first {
+            "@cert-authority" => {
+                let Some(p) = parts.next() else { continue };
+                (EntryKind::CertAuthority, p)
+            }
+            "@revoked" => {
+                let Some(p) = parts.next() else { continue };
+                (EntryKind::Revoked, p)
+            }
+            other if other.starts_with('@') => continue,
+            plain => (EntryKind::Plain, plain),
         };
-        let (Some(patterns), Some(_key_type), Some(key_b64)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
+        let (Some(_key_type), Some(key_b64)) = (parts.next(), parts.next()) else {
             continue;
         };
         if let Ok(key) = parse_public_key_base64(key_b64) {
-            out.push(MarkedEntry {
-                line: idx + 1,
-                marker,
+            out.push(KnownHostEntry {
+                line: line_no,
+                kind,
                 patterns: patterns.to_string(),
                 key,
             });
@@ -212,28 +499,203 @@ fn load_marked_entries(path: &Path) -> std::io::Result<Vec<MarkedEntry>> {
 }
 
 /// Match `(host, port)` against an OpenSSH comma-separated `known_hosts` pattern list
-/// supporting `*`, `?`, `[host]:port`, and `!negation`.
+/// supporting `*`, `?`, `[host]:port` (including explicit `[host]:22`), `!negation`,
+/// and OpenSSH `HashKnownHosts` (`|1|<base64-salt>|<base64-hmac-sha1>`) entries.
 pub fn match_host_patterns(host: &str, port: u16, patterns: &str) -> bool {
-    let target = if port == 22 {
-        host.to_ascii_lowercase()
+    let host_lower = host.to_ascii_lowercase();
+    let bracketed = format!("[{host_lower}]:{port}");
+    let targets: [&str; 2] = if port == 22 {
+        [host_lower.as_str(), bracketed.as_str()]
     } else {
-        format!("[{}]:{port}", host.to_ascii_lowercase())
+        [bracketed.as_str(), bracketed.as_str()]
     };
+    let target_slice = if port == 22 {
+        &targets[..2]
+    } else {
+        &targets[..1]
+    };
+
     let mut matched = false;
     for raw in patterns.split(',') {
         let pat = raw.trim();
         if pat.is_empty() {
             continue;
         }
+        if pat.starts_with("|1|") {
+            if target_slice
+                .iter()
+                .any(|t| match_hashed_known_host_pattern(pat, t))
+            {
+                matched = true;
+            }
+            continue;
+        }
         if let Some(neg) = pat.strip_prefix('!') {
-            if wildcard_match(&neg.to_ascii_lowercase(), &target) {
+            let neg_lower = neg.to_ascii_lowercase();
+            if target_slice.iter().any(|t| wildcard_match(&neg_lower, t)) {
                 return false;
             }
-        } else if wildcard_match(&pat.to_ascii_lowercase(), &target) {
-            matched = true;
+        } else {
+            let pat_lower = pat.to_ascii_lowercase();
+            if target_slice.iter().any(|t| wildcard_match(&pat_lower, t)) {
+                matched = true;
+            }
         }
     }
     matched
+}
+
+/// Match an OpenSSH `|1|<base64-salt>|<base64-hmac-sha1>` hashed hostname pattern.
+fn match_hashed_known_host_pattern(pattern: &str, target: &str) -> bool {
+    let Some(rest) = pattern.strip_prefix("|1|") else {
+        return false;
+    };
+    let Some((salt_b64, hash_b64)) = rest.split_once('|') else {
+        return false;
+    };
+    if hash_b64.contains('|') {
+        return false;
+    }
+    let (Some(salt), Some(expected)) = (decode_b64_standard(salt_b64), decode_b64_standard(hash_b64))
+    else {
+        return false;
+    };
+    if salt.len() != 20 || expected.len() != 20 {
+        return false;
+    }
+    let computed = hmac_sha1(&salt, target.as_bytes());
+    let mut diff = 0u8;
+    for (a, b) in computed.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Minimal standard Base64 decoder (RFC 4648) strictly for 20-byte `known_hosts` `|1|` salts/hashes.
+fn decode_b64_standard(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) || bytes.len() > 64 {
+        return None;
+    }
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for (chunk_idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = (chunk_idx + 1) * 4 == bytes.len();
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return None;
+            }
+            break;
+        }
+        let c = val(chunk[2])?;
+        out.push((b << 4) | (c >> 2));
+        if chunk[3] == b'=' {
+            if !is_last {
+                return None;
+            }
+            break;
+        }
+        let d = val(chunk[3])?;
+        out.push((c << 6) | d);
+    }
+    Some(out)
+}
+
+/// RFC 3174 SHA-1 used exclusively for OpenSSH `HashKnownHosts` (`|1|...`) hostname matching.
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+/// RFC 2104 HMAC-SHA1 used exclusively for OpenSSH `HashKnownHosts` (`|1|...`) hostname matching.
+fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = sha1_digest(key);
+        key_block[..20].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    for &b in &key_block {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let inner_hash = sha1_digest(&inner);
+
+    let mut outer = [0u8; 84];
+    for (i, &b) in key_block.iter().enumerate() {
+        outer[i] = b ^ 0x5c;
+    }
+    outer[64..84].copy_from_slice(&inner_hash);
+    sha1_digest(&outer)
 }
 
 /// Iterative glob matcher supporting `*` (0+ chars) and `?` (1 char) without backtracking blowup.
@@ -276,6 +738,48 @@ mod tests {
         PrivateKey::from(kp)
     }
 
+    fn test_ecdsa_pubkey() -> PublicKey {
+        // Uncompressed SEC1 encoding of the standard NIST P-256 generator point G (FIPS 186-4).
+        let sec1: [u8; 65] = [
+            0x04,
+            0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47,
+            0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2,
+            0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0,
+            0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
+            0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b,
+            0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16,
+            0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce,
+            0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
+        ];
+        let ecdsa = russh::keys::ssh_key::public::EcdsaPublicKey::from_sec1_bytes(&sec1)
+            .expect("valid P-256 SEC1 point");
+        PublicKey::from(russh::keys::ssh_key::public::KeyData::Ecdsa(ecdsa))
+    }
+
+    fn encode_b64_standard(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
     fn build_host_cert(
         host_key: &PrivateKey,
         ca_key: &PrivateKey,
@@ -283,6 +787,7 @@ mod tests {
         principals: &[&str],
         valid_after: u64,
         valid_before: u64,
+        critical_options: &[(&str, &str)],
     ) -> Certificate {
         let nonce = [0x42u8; 32];
         let mut builder = certificate::Builder::new(
@@ -298,12 +803,22 @@ mod tests {
         for p in principals {
             builder.valid_principal(*p).expect("principal");
         }
+        for (name, val) in critical_options {
+            builder
+                .critical_option(*name, *val)
+                .expect("critical_option");
+        }
         builder.sign(ca_key).expect("sign cert")
     }
 
     #[test]
     fn matches_openssh_host_patterns_with_wildcards_ports_and_negation() {
         assert!(match_host_patterns("prod.example.com", 22, "*.example.com"));
+        assert!(match_host_patterns(
+            "PROD.EXAMPLE.COM",
+            22,
+            "[prod.example.com]:22"
+        ));
         assert!(!match_host_patterns(
             "staging.example.com",
             22,
@@ -316,6 +831,17 @@ mod tests {
         ));
         assert!(!match_host_patterns("db.internal", 22, "[*.internal]:2222"));
         assert!(match_host_patterns("node1.lan", 22, "node?.lan"));
+
+        // OpenSSH `HashKnownHosts` |1|<salt>|<hmac-sha1> pattern matching.
+        let salt = [0x5Au8; 20];
+        let digest = hmac_sha1(&salt, b"hashed.example.com");
+        let hashed_pat = format!(
+            "|1|{}|{}",
+            encode_b64_standard(&salt),
+            encode_b64_standard(&digest)
+        );
+        assert!(match_host_patterns("HASHED.EXAMPLE.COM", 22, &hashed_pat));
+        assert!(!match_host_patterns("other.example.com", 22, &hashed_pat));
     }
 
     #[test]
@@ -348,10 +874,26 @@ mod tests {
             &["app.example.com"],
             1_000,
             2_000,
+            &[],
         );
         assert!(matches!(
             verify_server_certificate_in_path("app.example.com", 22, &good_cert, 1_500, &kh),
             CertCheckOutcome::TrustedCa { .. }
+        ));
+
+        // Unrecognized critical_options must fail closed per PROTOCOL.certkeys §2.2.
+        let critical_cert = build_host_cert(
+            &host,
+            &ca,
+            CertType::Host,
+            &["app.example.com"],
+            1_000,
+            2_000,
+            &[("force-command", "/bin/false")],
+        );
+        assert!(matches!(
+            verify_server_certificate_in_path("app.example.com", 22, &critical_cert, 1_500, &kh),
+            CertCheckOutcome::Invalid(_)
         ));
 
         // Expired certificate fails closed.
@@ -374,6 +916,7 @@ mod tests {
             &["app.example.com"],
             1_000,
             2_000,
+            &[],
         );
         assert!(matches!(
             verify_server_certificate_in_path("app.example.com", 22, &user_cert, 1_500, &kh),
@@ -388,28 +931,84 @@ mod tests {
             &["app.example.com"],
             1_000,
             2_000,
+            &[],
         );
         assert!(matches!(
             verify_server_certificate_in_path("app.example.com", 22, &untrusted_cert, 1_500, &kh),
             CertCheckOutcome::Invalid(_)
         ));
 
-        // Revoked host key fails closed even when signed by trusted CA.
-        let revoked_line = format!(
-            "{}@revoked *.example.com {}\n",
-            ca_line,
-            host.public_key().to_openssh().unwrap()
+        // Revoked host key fails closed even when preceded by a non-UTF-8 comment line.
+        let mut raw_kh = Vec::new();
+        raw_kh.extend_from_slice(b"# non-utf8 comment: \xff\xfe\n");
+        raw_kh.extend_from_slice(ca_line.as_bytes());
+        raw_kh.extend_from_slice(
+            format!(
+                "@revoked *.example.com {}\n",
+                host.public_key().to_openssh().unwrap()
+            )
+            .as_bytes(),
         );
-        std::fs::write(&kh, &revoked_line).unwrap();
+        std::fs::write(&kh, &raw_kh).unwrap();
         assert!(matches!(
             verify_server_certificate_in_path("app.example.com", 22, &good_cert, 1_500, &kh),
-            CertCheckOutcome::Revoked { line: 2 }
+            CertCheckOutcome::Revoked { line: 3 }
         ));
         assert_eq!(
-            check_revoked_in_path("app.example.com", 22, host.public_key(), &kh),
-            Some(2)
+            check_revoked_in_path("app.example.com", 22, host.public_key(), &kh).unwrap(),
+            Some(3)
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_algorithm_switching_and_case_insensitive_plain_host_keys() {
+        let ed_key = test_ed25519_key(0x44);
+        let ecdsa_pub = test_ecdsa_pubkey();
+
+        let dir = std::env::temp_dir().join(format!("fjord-kh-alg-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let kh = dir.join("known_hosts");
+
+        learn_known_hosts_in_path("Prod.Example.com", 22, ed_key.public_key(), &kh).unwrap();
+
+        // Exact match works case-insensitively.
+        assert_eq!(
+            check_known_host_key_in_path("PROD.EXAMPLE.COM", 22, ed_key.public_key(), &kh).unwrap(),
+            KnownHostCheck::Matched
+        );
+
+        // Presenting a different algorithm (ECDSA instead of pinned Ed25519) flags KeyChanged,
+        // preventing downgrade to routine TOFU.
+        assert_eq!(
+            check_known_host_key_in_path("prod.example.com", 22, &ecdsa_pub, &kh)
+                .unwrap(),
+            KnownHostCheck::KeyChanged { line: 1 }
+        );
+
+        // Unknown host returns Unknown.
+        assert_eq!(
+            check_known_host_key_in_path("other.example.com", 22, ed_key.public_key(), &kh)
+                .unwrap(),
+            KnownHostCheck::Unknown
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ca_signature_policy_rejects_legacy_sha1_rsa() {
+        assert!(is_allowed_ca_signature_algorithm(&Algorithm::Ed25519));
+        assert!(is_allowed_ca_signature_algorithm(&Algorithm::Rsa {
+            hash: Some(HashAlg::Sha256),
+        }));
+        assert!(is_allowed_ca_signature_algorithm(&Algorithm::Rsa {
+            hash: Some(HashAlg::Sha512),
+        }));
+        assert!(!is_allowed_ca_signature_algorithm(&Algorithm::Rsa {
+            hash: None,
+        }));
+        assert!(!is_allowed_ca_signature_algorithm(&Algorithm::Dsa));
     }
 }

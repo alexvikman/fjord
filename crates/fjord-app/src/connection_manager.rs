@@ -339,7 +339,7 @@ impl ConnectionManagerModal {
     }
 
     fn submit_vault_passphrase(&mut self, cx: &mut Context<Self>) {
-        let passphrase = std::mem::take(&mut self.passphrase_buf);
+        let passphrase = zeroize::Zeroizing::new(std::mem::take(&mut self.passphrase_buf));
         let remember = self.remember_in_keychain;
         let exists = self.sidebar.read(cx).vault_exists();
 

@@ -2927,7 +2927,7 @@ impl SettingsModal {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |_, _, _, cx| {
-                                                    open_release_url(&rel_url);
+                                                    open_release_url(&rel_url, cx);
                                                     cx.stop_propagation();
                                                 }),
                                             )

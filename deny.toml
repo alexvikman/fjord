@@ -10,6 +10,7 @@ targets = [
 ]
 
 [advisories]
+yanked = "deny"
 # RustSec database checks: vulnerabilities, malicious crates, yanked releases, and unmaintained
 # crates. Only transitive unmaintained crates with no known security flaw and no upstream upgrade
 # are listed below; revisit whenever `gpui` is upgraded.
