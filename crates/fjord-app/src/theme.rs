@@ -24,6 +24,14 @@ pub struct UiThemeInfo {
 /// Built-in application layout & chrome themes.
 pub const UI_THEMES: &[UiThemeInfo] = &[
     UiThemeInfo {
+        id: "slate",
+        name: "Slate",
+        description: "Razor-sharp deep slate chrome with luminous borders and breathable spacing",
+        preview_chrome: 0x0c0d10,
+        preview_surface: 0x101218,
+        preview_accent: 0x5b6c8c,
+    },
+    UiThemeInfo {
         id: "minimal",
         name: "Minimal",
         description: "Borderless monochrome dark chrome with crisp hairline underline",
@@ -101,7 +109,6 @@ pub struct Theme {
     pub tab_height: f32,
     pub terminal_pad_x: f32,
     pub terminal_pad_y: f32,
-    pub minimal_tabs: bool,
     pub chrome_bg: Hsla,
     pub tab_hover_bg: Hsla,
     pub tab_active_bg: Hsla,
@@ -123,7 +130,7 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::compose("minimal", "pitch-black", &builtin_color_schemes())
+        Self::compose("slate", "slate-dark", &builtin_color_schemes())
     }
 }
 
@@ -145,9 +152,10 @@ impl Theme {
         }
     }
 
-    /// Elevated surface color for modal dialogs so they stand out clearly against pitch-black terminals.
+    /// Elevated surface color for modal dialogs so they stand out clearly against dark terminals.
     pub fn modal_bg(&self) -> Hsla {
         match self.ui_theme_id.as_str() {
+            "slate" => rgb(0x111319).into(),
             "obsidian" | "minimal" => rgb(0x161820).into(),
             "paper" => rgb(0xffffff).into(),
             _ => self.tab_active_bg,
@@ -157,6 +165,7 @@ impl Theme {
     /// Secondary recessed rail / header background inside modal dialogs.
     pub fn modal_sidebar_bg(&self) -> Hsla {
         match self.ui_theme_id.as_str() {
+            "slate" => rgb(0x0c0d11).into(),
             "obsidian" | "minimal" => rgb(0x11131a).into(),
             "paper" => rgb(0xf2f5f9).into(),
             _ => self.chrome_bg,
@@ -166,6 +175,7 @@ impl Theme {
     /// Card / row background inside modal dialogs.
     pub fn modal_card_bg(&self) -> Hsla {
         match self.ui_theme_id.as_str() {
+            "slate" => rgb(0x151821).into(),
             "obsidian" | "minimal" => rgb(0x1e212c).into(),
             "paper" => rgb(0xf7f9fc).into(),
             _ => self.tab_hover_bg,
@@ -175,7 +185,7 @@ impl Theme {
     /// Input field background inside modal dialogs.
     pub fn modal_input_bg(&self) -> Hsla {
         match self.ui_theme_id.as_str() {
-            "obsidian" | "minimal" => rgb(0x0d0f14).into(),
+            "slate" | "obsidian" | "minimal" => rgb(0x0b0d11).into(),
             "paper" => rgb(0xffffff).into(),
             _ => self.chrome_bg,
         }
@@ -184,9 +194,138 @@ impl Theme {
     /// Crisp border color separating modal dialogs and controls from dark backgrounds.
     pub fn modal_border(&self) -> Hsla {
         match self.ui_theme_id.as_str() {
+            "slate" => rgb(0x2d3342).into(),
             "obsidian" | "minimal" => rgb(0x343a49).into(),
             "paper" => rgb(0xcbd5e1).into(),
             _ => self.tab_border,
+        }
+    }
+
+    /// Outer matte canvas behind rounded terminal pane cards.
+    pub fn pane_canvas_bg(&self) -> Hsla {
+        match self.ui_theme_id.as_str() {
+            "slate" | "minimal" => rgb(0x08090c).into(),
+            "obsidian" => rgb(0x000000).into(),
+            "paper" => rgb(0xe1e6ef).into(),
+            "relaxed" => rgb(0x161920).into(),
+            "noctis" => rgb(0x031217).into(),
+            _ => rgb(0x0b0d12).into(),
+        }
+    }
+
+    /// Header strip background inside each rounded terminal pane card.
+    pub fn pane_header_bg(&self, active: bool) -> Hsla {
+        match (self.ui_theme_id.as_str(), active) {
+            ("slate", true) => rgb(0x101218).into(),
+            ("slate", false) => rgb(0x0d0e13).into(),
+            ("minimal", true) => rgb(0x101218).into(),
+            ("minimal", false) => rgb(0x0c0d12).into(),
+            ("obsidian", true) => rgb(0x0b0c10).into(),
+            ("obsidian", false) => rgb(0x060709).into(),
+            ("paper", true) => rgb(0xf3f6fa).into(),
+            ("paper", false) => rgb(0xe9eef5).into(),
+            ("relaxed", true) => rgb(0x21252f).into(),
+            ("relaxed", false) => rgb(0x1a1e26).into(),
+            ("noctis", true) => rgb(0x061f27).into(),
+            ("noctis", false) => rgb(0x04171d).into(),
+            (_, true) => rgb(0x141721).into(),
+            (_, false) => rgb(0x0f1219).into(),
+        }
+    }
+
+    /// Bottom hairline separating a pane card's header from its terminal grid.
+    pub fn pane_header_border(&self, active: bool) -> Hsla {
+        match (self.ui_theme_id.as_str(), active) {
+            ("slate", true) => rgb(0x1b1f29).into(),
+            ("slate", false) => rgb(0x161922).into(),
+            ("minimal", true) => rgb(0x1b1f29).into(),
+            ("minimal", false) => rgb(0x151820).into(),
+            ("obsidian", true) => rgb(0x1c1e26).into(),
+            ("obsidian", false) => rgb(0x14161c).into(),
+            ("paper", true) => rgb(0xd4dce7).into(),
+            ("paper", false) => rgb(0xdde3ec).into(),
+            ("noctis", true) => rgb(0x0e3440).into(),
+            ("noctis", false) => rgb(0x09242d).into(),
+            (_, true) => rgb(0x212636).into(),
+            (_, false) => rgb(0x191d29).into(),
+        }
+    }
+
+    /// Rounded pane card border: high-contrast on the focused split pane, quiet on inactive
+    /// split panes, and balanced when a tab contains a single pane.
+    pub fn pane_border(&self, multi_pane: bool, active: bool) -> Hsla {
+        if !multi_pane {
+            return match self.ui_theme_id.as_str() {
+                "slate" | "minimal" => rgb(0x262b38).into(),
+                "obsidian" => rgb(0x22252e).into(),
+                "paper" => rgb(0xc4cddb).into(),
+                "relaxed" => rgb(0x323948).into(),
+                "noctis" => rgb(0x123e4b).into(),
+                _ => rgb(0x283042).into(),
+            };
+        }
+        if active {
+            match self.ui_theme_id.as_str() {
+                "slate" | "minimal" => rgb(0x5b6c8c).into(),
+                "obsidian" => rgb(0x6d7891).into(),
+                "paper" => rgb(0x3b82f6).into(),
+                "relaxed" => rgb(0x6d84b0).into(),
+                "noctis" => rgb(0x38b29b).into(),
+                _ => rgb(0x5e78a8).into(),
+            }
+        } else {
+            match self.ui_theme_id.as_str() {
+                "slate" | "minimal" => rgb(0x1a1d26).into(),
+                "obsidian" => rgb(0x171920).into(),
+                "paper" => rgb(0xd2d9e4).into(),
+                "relaxed" => rgb(0x242934).into(),
+                "noctis" => rgb(0x0b2a34).into(),
+                _ => rgb(0x1b202c).into(),
+            }
+        }
+    }
+
+    /// Compact app icon badge background inside pane headers.
+    pub fn pane_icon_bg(&self) -> Hsla {
+        match self.ui_theme_id.as_str() {
+            "paper" => rgb(0xe3e8f0).into(),
+            "noctis" => rgb(0x0b2c36).into(),
+            "relaxed" => rgb(0x2a303d).into(),
+            _ => rgb(0x1a1e28).into(),
+        }
+    }
+
+    /// Compact app icon badge border inside pane headers.
+    pub fn pane_icon_border(&self) -> Hsla {
+        match self.ui_theme_id.as_str() {
+            "paper" => rgb(0xcbd5e1).into(),
+            "noctis" => rgb(0x164a59).into(),
+            "relaxed" => rgb(0x3c4456).into(),
+            _ => rgb(0x2b3142).into(),
+        }
+    }
+
+    /// Sleek rounded pill background for the active tab in the titlebar.
+    pub fn pill_tab_active_bg(&self) -> Hsla {
+        match self.ui_theme_id.as_str() {
+            "slate" | "minimal" => rgb(0x171a22).into(),
+            "obsidian" => rgb(0x14161c).into(),
+            "paper" => rgb(0xffffff).into(),
+            "relaxed" => rgb(0x272c37).into(),
+            "noctis" => rgb(0x092933).into(),
+            _ => rgb(0x1a1e2a).into(),
+        }
+    }
+
+    /// Sleek rounded pill border for the active tab in the titlebar.
+    pub fn pill_tab_active_border(&self) -> Hsla {
+        match self.ui_theme_id.as_str() {
+            "slate" | "minimal" => rgb(0x2a303f).into(),
+            "obsidian" => rgb(0x292d38).into(),
+            "paper" => rgb(0xc8d1df).into(),
+            "relaxed" => rgb(0x3b4354).into(),
+            "noctis" => rgb(0x164a59).into(),
+            _ => rgb(0x2f374b).into(),
         }
     }
 
@@ -199,13 +338,38 @@ impl Theme {
 
         let terminal_palette = scheme
             .map(|s| s.palette.clone())
-            .unwrap_or_else(TerminalPalette::pitch_black);
+            .unwrap_or_else(TerminalPalette::slate_dark);
         let resolved_scheme_id = scheme
             .map(|s| s.id.clone())
-            .unwrap_or_else(|| "pitch-black".to_string());
+            .unwrap_or_else(|| "slate-dark".to_string());
         let terminal_bg: Hsla = rgb(terminal_palette.background.to_hex()).into();
 
         match ui_theme_id {
+            "slate" => Self {
+                ui_theme_id: "slate".to_string(),
+                color_scheme_id: resolved_scheme_id,
+                titlebar_height: 38.0,
+                tab_height: 28.0,
+                terminal_pad_x: 14.0,
+                terminal_pad_y: 12.0,
+                chrome_bg: rgb(0x0c0d10).into(),
+                tab_hover_bg: rgb(0x141720).into(),
+                tab_active_bg: rgb(0x171a22).into(),
+                tab_border: rgb(0x262b36).into(),
+                chrome_border: rgb(0x1d2028).into(),
+                accent: rgb(0xe4e6eb).into(),
+                accent_fg: rgb(0x0a0b0f).into(),
+                text_primary: rgb(0xf3f5f9).into(),
+                text_secondary: rgb(0x8b92a2).into(),
+                text_muted: rgb(0x6b7285).into(),
+                button_hover_bg: rgb(0x1c202b).into(),
+                status_active: rgb(0x34d399).into(),
+                status_exited: rgb(0x6b7280).into(),
+                badge_bg: rgba(0x141720eb).into(),
+                overlay_backdrop: rgba(0x040508c8).into(),
+                terminal_bg,
+                terminal_palette,
+            },
             "obsidian" => Self {
                 ui_theme_id: "obsidian".to_string(),
                 color_scheme_id: resolved_scheme_id,
@@ -213,7 +377,6 @@ impl Theme {
                 tab_height: 28.0,
                 terminal_pad_x: 8.0,
                 terminal_pad_y: 6.0,
-                minimal_tabs: true,
                 chrome_bg: rgb(0x000000).into(),
                 tab_hover_bg: rgb(0x121212).into(),
                 tab_active_bg: rgb(0x0b0b0b).into(),
@@ -239,7 +402,6 @@ impl Theme {
                 tab_height: 24.0,
                 terminal_pad_x: 8.0,
                 terminal_pad_y: 6.0,
-                minimal_tabs: false,
                 chrome_bg: rgb(0x101219).into(),
                 tab_hover_bg: rgb(0x191d28).into(),
                 tab_active_bg: terminal_bg,
@@ -265,7 +427,6 @@ impl Theme {
                 tab_height: 30.0,
                 terminal_pad_x: 12.0,
                 terminal_pad_y: 10.0,
-                minimal_tabs: false,
                 chrome_bg: rgb(0xeaeef4).into(),
                 tab_hover_bg: rgb(0xdfe5ee).into(),
                 tab_active_bg: rgb(0xffffff).into(),
@@ -291,7 +452,6 @@ impl Theme {
                 tab_height: 31.0,
                 terminal_pad_x: 14.0,
                 terminal_pad_y: 12.0,
-                minimal_tabs: false,
                 chrome_bg: rgb(0x1c1f26).into(),
                 tab_hover_bg: rgb(0x252a34).into(),
                 tab_active_bg: rgb(0x262b34).into(),
@@ -317,7 +477,6 @@ impl Theme {
                 tab_height: 30.0,
                 terminal_pad_x: 12.0,
                 terminal_pad_y: 10.0,
-                minimal_tabs: true,
                 chrome_bg: rgb(0x0a0a0d).into(),
                 tab_hover_bg: rgb(0x14151a).into(),
                 tab_active_bg: rgb(0x121318).into(),
@@ -343,7 +502,6 @@ impl Theme {
                 tab_height: 30.0,
                 terminal_pad_x: 12.0,
                 terminal_pad_y: 10.0,
-                minimal_tabs: false,
                 chrome_bg: rgb(0x04181e).into(),
                 tab_hover_bg: rgb(0x08262f).into(),
                 tab_active_bg: rgb(0x07232b).into(),
@@ -369,7 +527,6 @@ impl Theme {
                 tab_height: 30.0,
                 terminal_pad_x: 12.0,
                 terminal_pad_y: 10.0,
-                minimal_tabs: false,
                 chrome_bg: rgb(0x101219).into(),
                 tab_hover_bg: rgb(0x191d28).into(),
                 tab_active_bg: rgb(0x161922).into(),
@@ -405,6 +562,12 @@ pub fn load_all_color_schemes() -> Vec<ColorScheme> {
 /// Curated built-in terminal color schemes.
 pub fn builtin_color_schemes() -> Vec<ColorScheme> {
     vec![
+        ColorScheme {
+            id: "slate-dark".to_string(),
+            name: "Slate Dark".to_string(),
+            is_custom: false,
+            palette: TerminalPalette::slate_dark(),
+        },
         ColorScheme {
             id: "pitch-black".to_string(),
             name: "Pitch Black".to_string(),
@@ -714,22 +877,22 @@ pub fn rgb_to_hsla(color: RgbColor) -> Hsla {
 
 /// Curated candidate monospace font families ordered by crispness and popularity.
 const PREFERRED_MONO_FONTS: &[&str] = &[
-    "Monaco",
     "SF Mono",
+    "Cascadia Mono",
+    "Cascadia Code",
     "Menlo",
     "JetBrains Mono",
     "JetBrainsMono Nerd Font",
+    "Geist Mono",
     "Fira Code",
-    "Cascadia Mono",
-    "Cascadia Code",
     "IBM Plex Mono",
+    "CommitMono",
     "MesloLGS NF",
     "Meslo LG M",
     "Hack",
     "Source Code Pro",
     "Iosevka",
-    "Geist Mono",
-    "CommitMono",
+    "Monaco",
     "Ubuntu Mono",
     "Inconsolata",
     "Roboto Mono",
@@ -761,7 +924,7 @@ pub fn all_installed_fonts(window: &Window) -> Vec<String> {
 /// Fast startup font selection that avoids enumerating all ~500 OS fonts via CoreText/DirectWrite.
 ///
 /// Uses the user's configured font family directly if non-empty, otherwise falls back to the
-/// platform's crisp built-in monospace font (`Monaco` on macOS, `Consolas` on Windows).
+/// platform's crisp built-in monospace font (`Menlo` on macOS, `Cascadia Mono` / `Consolas` on Windows).
 pub fn resolve_startup_mono_font_family(preferred: Option<&str>) -> String {
     if let Some(pref) = preferred {
         let trimmed = pref.trim();
@@ -795,11 +958,15 @@ pub fn resolve_mono_font_family(window: &Window, preferred: Option<&str>) -> Str
 fn default_fallback_mono() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        "Monaco"
+        "Menlo"
     }
     #[cfg(target_os = "windows")]
     {
-        "Consolas"
+        if Path::new(r"C:\Windows\Fonts\CascadiaMono.ttf").exists() {
+            "Cascadia Mono"
+        } else {
+            "Consolas"
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -919,6 +1086,18 @@ mod tests {
             assert_eq!(t.ui_theme_id, ui.id);
             assert_eq!(t.color_scheme_id, "tokyo-night");
         }
+
+        let default_theme = Theme::default();
+        assert_eq!(default_theme.ui_theme_id, "slate");
+        assert_eq!(default_theme.color_scheme_id, "slate-dark");
+        assert_eq!(
+            default_theme.terminal_palette.background,
+            RgbColor::from_hex(0x0a0b0f)
+        );
+        assert_eq!(
+            default_theme.terminal_palette.ansi[2],
+            RgbColor::from_hex(0x4ade80)
+        );
 
         let pitch = Theme::compose("minimal", "pitch-black", &schemes);
         assert_eq!(pitch.terminal_palette.background, RgbColor::from_hex(0x000000));

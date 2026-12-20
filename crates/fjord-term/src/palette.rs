@@ -58,12 +58,43 @@ pub struct TerminalPalette {
 
 impl Default for TerminalPalette {
     fn default() -> Self {
-        Self::pitch_black()
+        Self::slate_dark()
     }
 }
 
 impl TerminalPalette {
-    /// Default pitch-black high-contrast palette: pure `#000000` canvas with crisp vibrant ANSI accents.
+    /// Razor-sharp deep slate palette (`#0a0b0f` surface) with crisp emerald, cyan, and amber accents.
+    pub fn slate_dark() -> Self {
+        Self {
+            background: RgbColor::from_hex(0x0a0b0f),
+            foreground: RgbColor::from_hex(0xd4d8e1),
+            cursor: RgbColor::from_hex(0xe4e8f0),
+            cursor_text: RgbColor::from_hex(0x0a0b0f),
+            selection_bg: RgbColor::from_hex(0x263147),
+            ansi: [
+                // Normal 0..7
+                RgbColor::from_hex(0x1c202b), // Black
+                RgbColor::from_hex(0xf87171), // Red
+                RgbColor::from_hex(0x4ade80), // Green
+                RgbColor::from_hex(0xfbbf24), // Yellow
+                RgbColor::from_hex(0x60a5fa), // Blue
+                RgbColor::from_hex(0xc084fc), // Magenta
+                RgbColor::from_hex(0x67e8f9), // Cyan
+                RgbColor::from_hex(0xd4d8e1), // White
+                // Bright 8..15
+                RgbColor::from_hex(0x697082), // Bright Black
+                RgbColor::from_hex(0xfca5a5), // Bright Red
+                RgbColor::from_hex(0x6ee7b7), // Bright Green
+                RgbColor::from_hex(0xfde68a), // Bright Yellow
+                RgbColor::from_hex(0x93c5fd), // Bright Blue
+                RgbColor::from_hex(0xd8b4fe), // Bright Magenta
+                RgbColor::from_hex(0xa5f3fc), // Bright Cyan
+                RgbColor::from_hex(0xffffff), // Bright White
+            ],
+        }
+    }
+
+    /// Pitch-black high-contrast palette: pure `#000000` canvas with crisp vibrant ANSI accents.
     pub fn pitch_black() -> Self {
         Self {
             background: RgbColor::from_hex(0x000000),

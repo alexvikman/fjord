@@ -132,4 +132,10 @@ pub trait SessionTransport: Send + Sync {
     fn working_dir(&self) -> Option<std::path::PathBuf> {
         None
     }
+
+    /// Best-effort name of the currently running foreground application (e.g. `zsh`, `nvim`,
+    /// `cargo test`, `docker compose`).
+    fn foreground_process(&self) -> Option<String> {
+        None
+    }
 }

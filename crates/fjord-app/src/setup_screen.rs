@@ -338,14 +338,18 @@ impl SetupScreen {
                 let selected = self.config.ui_theme == ui.id;
                 let t = theme.clone();
                 let current_scheme = self.config.color_scheme.clone();
-                let auto_scheme = if ui.id == "minimal" || ui.id == "obsidian" {
+                let auto_scheme = if ui.id == "slate" {
+                    "slate-dark".to_string()
+                } else if ui.id == "minimal" || ui.id == "obsidian" {
                     "pitch-black".to_string()
                 } else if ui.id == "paper"
-                    && (current_scheme == "fjord-dark" || current_scheme == "pitch-black")
+                    && (current_scheme == "slate-dark"
+                        || current_scheme == "fjord-dark"
+                        || current_scheme == "pitch-black")
                 {
                     "paper-light".to_string()
                 } else if ui.id != "paper" && current_scheme == "paper-light" {
-                    "fjord-dark".to_string()
+                    "slate-dark".to_string()
                 } else if ui.id == "noctis" {
                     "noctis".to_string()
                 } else {

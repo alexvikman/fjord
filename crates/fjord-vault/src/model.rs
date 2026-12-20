@@ -371,7 +371,7 @@ pub struct VaultSettings {
 }
 
 fn default_line_height() -> f32 {
-    1.0
+    1.25
 }
 
 fn default_font_weight() -> String {
@@ -383,11 +383,11 @@ fn default_scrollback_lines() -> usize {
 }
 
 fn default_ui_theme() -> String {
-    "minimal".to_string()
+    "slate".to_string()
 }
 
 fn default_color_scheme() -> String {
-    "pitch-black".to_string()
+    "slate-dark".to_string()
 }
 
 fn default_cursor_style() -> String {
@@ -397,7 +397,7 @@ fn default_cursor_style() -> String {
 impl Default for VaultSettings {
     fn default() -> Self {
         Self {
-            font_size: 13.0,
+            font_size: 12.5,
             line_height: default_line_height(),
             font_weight: default_font_weight(),
             font_ligatures: false,

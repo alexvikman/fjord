@@ -1329,11 +1329,64 @@ fn parse_windows_prompt_cwd(line: &str) -> Option<PathBuf> {
     Some(PathBuf::from(candidate))
 }
 
+/// Lightweight `Send + Sync` handle for querying process metadata (foreground app & CWD)
+/// on a background thread without blocking the UI thread.
+#[derive(Clone)]
+pub struct TerminalMetadataProbe {
+    transport: Arc<dyn SessionTransport>,
+    osc_cwd: Arc<Mutex<Option<PathBuf>>>,
+    initial_cwd: Option<PathBuf>,
+    exited: Arc<AtomicBool>,
+}
+
+impl TerminalMetadataProbe {
+    /// Sample the current foreground application name and local working directory.
+    /// Intended to be invoked off the UI thread.
+    pub fn sample(&self) -> (Option<String>, Option<PathBuf>) {
+        if self.exited.load(Ordering::Acquire) {
+            return (None, None);
+        }
+        let app = self.transport.foreground_process();
+        let is_valid_local_dir = |p: &PathBuf| {
+            #[cfg(not(windows))]
+            if !p.is_absolute() {
+                return false;
+            }
+            p.to_str()
+                .is_some_and(|s| protocol::validate_safe_cwd_path(s).is_some())
+                && p.is_dir()
+        };
+        let cwd = self
+            .osc_cwd
+            .lock()
+            .clone()
+            .filter(is_valid_local_dir)
+            .or_else(|| self.transport.working_dir().filter(is_valid_local_dir))
+            .or_else(|| self.initial_cwd.clone().filter(is_valid_local_dir));
+        (app, cwd)
+    }
+}
+
 impl Terminal {
+
+    /// Returns a lightweight thread-safe probe for sampling foreground process & CWD off the UI thread.
+    pub fn metadata_probe(&self) -> TerminalMetadataProbe {
+        TerminalMetadataProbe {
+            transport: Arc::clone(&self.transport),
+            osc_cwd: Arc::clone(&self.current_working_dir),
+            initial_cwd: self.initial_working_dir.clone(),
+            exited: Arc::clone(&self.exited),
+        }
+    }
 
     /// Returns `true` if shell integration (`OSC 133;C`) reports a foreground command is running.
     pub fn is_command_running(&self) -> bool {
         self.command_running.load(Ordering::Acquire)
+    }
+
+    /// Best-effort OS-level foreground process name (e.g. `zsh`, `nvim`, `cargo test`).
+    pub fn foreground_process(&self) -> Option<String> {
+        self.transport.foreground_process()
     }
 
     /// Update the live terminal palette used to answer `OSC 10 / 11 / 12` color queries.

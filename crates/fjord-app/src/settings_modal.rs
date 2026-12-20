@@ -670,36 +670,31 @@ impl SettingsModal {
             .border_color(theme.modal_border())
             .flex()
             .flex_col()
-            // Simulated Window Theme titlebar + tab strip
+            // Simulated Window Theme titlebar + pill tab strip
             .child(
                 div()
                     .w_full()
-                    .h(px(32.0))
+                    .h(px(34.0))
                     .px(px(10.0))
                     .bg(theme.chrome_bg)
                     .border_b_1()
                     .border_color(theme.chrome_border)
                     .flex()
-                    .items_end()
+                    .items_center()
                     .justify_between()
                     .child(
                         div()
                             .flex()
-                            .items_end()
+                            .items_center()
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .relative()
-                                    .h(px(26.0))
-                                    .px(px(10.0))
-                                    .bg(theme.tab_active_bg)
-                                    .when(!theme.minimal_tabs, |d| {
-                                        d.rounded_t(px(6.0))
-                                            .border_t_1()
-                                            .border_l_1()
-                                            .border_r_1()
-                                            .border_color(theme.tab_border)
-                                    })
+                                    .h(px(24.0))
+                                    .px(px(9.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.pill_tab_active_bg())
+                                    .border_1()
+                                    .border_color(theme.pill_tab_active_border())
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
@@ -714,22 +709,13 @@ impl SettingsModal {
                                         div()
                                             .text_size(px(11.0))
                                             .text_color(theme.text_primary)
-                                            .child("fjord — zsh"),
-                                    )
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .bottom(px(0.0))
-                                            .left(px(0.0))
-                                            .right(px(0.0))
-                                            .h(px(2.0))
-                                            .bg(theme.accent),
+                                            .child("fjord"),
                                     ),
                             )
                             .child(
                                 div()
-                                    .h(px(26.0))
-                                    .px(px(10.0))
+                                    .h(px(24.0))
+                                    .px(px(9.0))
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
@@ -750,76 +736,140 @@ impl SettingsModal {
                     )
                     .child(
                         div()
-                            .mb(px(7.0))
                             .text_size(px(10.5))
                             .text_color(theme.text_muted)
                             .child(format!("{active_ui_name} · {active_scheme_name}")),
                     ),
             )
-            // Simulated Terminal Color Scheme viewport
+            // Simulated rounded terminal pane card on matte canvas
             .child(
                 div()
                     .w_full()
-                    .px(px(14.0))
-                    .py(px(12.0))
-                    .bg(rgb(p.background.to_hex()))
-                    .font_family(preview_mono)
-                    .text_size(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
+                    .p(px(8.0))
+                    .bg(theme.pane_canvas_bg())
                     .child(
                         div()
+                            .w_full()
+                            .rounded(px(8.0))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(theme.pane_border(true, true))
                             .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().text_color(rgb(p.ansi[2].to_hex())).child("➜"))
-                            .child(div().text_color(rgb(p.ansi[6].to_hex())).child("~/fjord"))
+                            .flex_col()
                             .child(
                                 div()
-                                    .text_color(rgb(p.ansi[4].to_hex()))
-                                    .child("git:(main)"),
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .bg(theme.pane_header_bg(true))
+                                    .border_b_1()
+                                    .border_color(theme.pane_header_border(true))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .px(px(4.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(theme.pane_icon_bg())
+                                                    .border_1()
+                                                    .border_color(theme.pane_icon_border())
+                                                    .font_family(preview_mono.clone())
+                                                    .text_size(px(9.0))
+                                                    .text_color(theme.text_primary)
+                                                    .child(">_"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_primary)
+                                                    .child("zsh"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(preview_mono.clone())
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child("~/Repositories/fjord"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(theme.status_active),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(p.foreground.to_hex()))
-                                    .child("ssh prod-eu-01"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(div().text_color(rgb(p.ansi[2].to_hex())).child("✓"))
-                            .child(
-                                div()
-                                    .text_color(rgb(p.foreground.to_hex()))
-                                    .child("Authenticated via 1Password SSH Agent"),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgb(p.ansi[3].to_hex()))
-                                    .child("14ms"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_color(rgb(p.ansi[5].to_hex()))
-                                    .child("deploy@prod-eu-01"),
-                            )
-                            .child(div().text_color(rgb(p.ansi[1].to_hex())).child("~"))
-                            .child(div().text_color(rgb(p.foreground.to_hex())).child("$"))
-                            .child(
-                                div()
-                                    .w(px(7.0))
-                                    .h(px(14.0))
-                                    .bg(rgb(p.cursor.to_hex())),
+                                    .w_full()
+                                    .px(px(12.0))
+                                    .py(px(10.0))
+                                    .bg(rgb(p.background.to_hex()))
+                                    .font_family(preview_mono)
+                                    .text_size(px(12.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(div().text_color(rgb(p.ansi[2].to_hex())).child("➜"))
+                                            .child(div().text_color(rgb(p.ansi[6].to_hex())).child("~/fjord"))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(p.ansi[4].to_hex()))
+                                                    .child("git:(main)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(p.foreground.to_hex()))
+                                                    .child("ssh prod-eu-01"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(div().text_color(rgb(p.ansi[2].to_hex())).child("✓"))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(p.foreground.to_hex()))
+                                                    .child("Authenticated via SSH Agent"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(p.ansi[3].to_hex()))
+                                                    .child("14ms"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(p.ansi[6].to_hex()))
+                                                    .child("deploy@prod-eu-01"),
+                                            )
+                                            .child(div().text_color(rgb(p.ansi[8].to_hex())).child("~"))
+                                            .child(div().text_color(rgb(p.foreground.to_hex())).child("$"))
+                                            .child(
+                                                div()
+                                                    .w(px(7.0))
+                                                    .h(px(13.0))
+                                                    .bg(rgb(p.cursor.to_hex())),
+                                            ),
+                                    ),
                             ),
                     ),
             );
@@ -1002,7 +1052,7 @@ impl SettingsModal {
         } else if let Some(first) = self.mono_fonts.first() {
             first.clone().into()
         } else {
-            "Monaco".into()
+            "Menlo".into()
         };
         let custom_font_installed = active_font_name.is_empty()
             || self.all_fonts.iter().any(|f| f == active_font_name);
@@ -1013,7 +1063,7 @@ impl SettingsModal {
             .find(|s| s.id == self.draft.color_scheme)
             .or_else(|| self.schemes.first())
             .map(|s| s.palette.clone())
-            .unwrap_or_else(fjord_term::TerminalPalette::pitch_black);
+            .unwrap_or_else(fjord_term::TerminalPalette::slate_dark);
         let preview_weight = parse_font_weight(&self.draft.font_weight);
         let preview_line_h = px((font_size * 1.2 * line_height).ceil());
 
@@ -1096,7 +1146,7 @@ impl SettingsModal {
             );
         }
 
-        let lh_presets = [(1.00f32, "Tight 1.0"), (1.15f32, "Crisp 1.15"), (1.35f32, "Relaxed 1.35")];
+        let lh_presets = [(1.00f32, "Tight 1.0"), (1.25f32, "Crisp 1.25"), (1.40f32, "Relaxed 1.4")];
         let mut lh_preset_pills = Vec::new();
         for (idx, (val, label)) in lh_presets.into_iter().enumerate() {
             let selected = (line_height - val).abs() < 0.02;
@@ -1263,7 +1313,7 @@ impl SettingsModal {
         let custom_font_input = self.render_text_input(
             "settings-custom-font-input",
             &self.custom_font_buf,
-            "Type any installed system font (e.g. Monaco, Menlo, JetBrains Mono)",
+            "Type any installed system font (e.g. SF Mono, Cascadia Mono, Menlo, JetBrains Mono)",
             ActiveField::CustomFont,
             cx,
         );

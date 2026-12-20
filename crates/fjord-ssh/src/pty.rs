@@ -253,6 +253,122 @@ impl SessionTransport for LocalPtySession {
         let pid = self.child_pid?;
         query_process_cwd(pid)
     }
+
+    fn foreground_process(&self) -> Option<String> {
+        if self.closed.load(Ordering::Relaxed) {
+            return None;
+        }
+        #[cfg(unix)]
+        let pid = self
+            .master
+            .lock()
+            .as_ref()
+            .and_then(|m| m.process_group_leader())
+            .filter(|&p| p > 0)
+            .map(|p| p as u32)
+            .or(self.child_pid)?;
+        #[cfg(not(unix))]
+        let pid = self.child_pid?;
+
+        query_foreground_process(pid)
+    }
+}
+
+/// Extract a concise, safe display label from a process command line (argv tokens).
+///
+/// Only the executable basename is kept, plus an optional alphanumeric subcommand for
+/// well-known multi-command CLI tools (`cargo`, `docker`, `git`, `npm`, etc.) so flags,
+/// paths, and potential credentials in arguments are never surfaced in the UI chrome.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+pub(crate) fn format_process_label(argv: &[&str]) -> Option<String> {
+    let raw_cmd = argv.first()?.trim();
+    if raw_cmd.is_empty() {
+        return None;
+    }
+    let stripped_login = raw_cmd.trim_start_matches('-');
+    let base = stripped_login
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(stripped_login);
+    let base = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(base)
+        .trim();
+    if base.is_empty() {
+        return None;
+    }
+    let base_clean: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(32)
+        .collect();
+    if base_clean.is_empty() {
+        return None;
+    }
+
+    let lower = base_clean.to_ascii_lowercase();
+    let allows_subcommand = matches!(
+        lower.as_str(),
+        "cargo" | "docker" | "podman" | "git" | "npm" | "pnpm" | "yarn" | "bun" | "kubectl" | "go" | "uv"
+    );
+    if allows_subcommand
+        && let Some(sub) = argv.get(1).map(|s| s.trim())
+        && !sub.is_empty()
+        && !sub.starts_with('-')
+        && sub.len() <= 24
+        && sub
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Some(format!("{base_clean} {sub}"));
+    }
+
+    Some(base_clean)
+}
+
+#[cfg(target_os = "macos")]
+fn query_foreground_process(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let line = text.lines().next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = line.split_whitespace().take(3).collect();
+    format_process_label(&parts)
+}
+
+#[cfg(target_os = "linux")]
+fn query_foreground_process(pid: u32) -> Option<String> {
+    if let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+        let tokens: Vec<String> = bytes
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .take(3)
+            .filter_map(|s| std::str::from_utf8(s).ok().map(ToString::to_string))
+            .collect();
+        let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        if let Some(label) = format_process_label(&refs) {
+            return Some(label);
+        }
+    }
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    let trimmed = comm.trim();
+    format_process_label(&[trimmed])
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn query_foreground_process(_pid: u32) -> Option<String> {
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -378,4 +494,40 @@ fn find_in_path(binary: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_process_label;
+
+    #[test]
+    fn formats_shells_and_subcommands_safely() {
+        assert_eq!(format_process_label(&["-zsh"]).as_deref(), Some("zsh"));
+        assert_eq!(
+            format_process_label(&["/opt/homebrew/bin/nvim", "src/main.rs"]).as_deref(),
+            Some("nvim")
+        );
+        assert_eq!(
+            format_process_label(&["cargo", "test", "--workspace"]).as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            format_process_label(&["docker", "compose", "up", "--build"]).as_deref(),
+            Some("docker compose")
+        );
+        // Flags and potentially sensitive arguments must never appear in the label.
+        assert_eq!(
+            format_process_label(&["curl", "-H", "Authorization: Bearer secret"]).as_deref(),
+            Some("curl")
+        );
+        assert_eq!(
+            format_process_label(&["cargo", "--version"]).as_deref(),
+            Some("cargo")
+        );
+        assert_eq!(
+            format_process_label(&[r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"])
+                .as_deref(),
+            Some("powershell")
+        );
+    }
 }

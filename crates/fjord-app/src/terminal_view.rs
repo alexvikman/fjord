@@ -99,6 +99,16 @@ pub enum SessionKind {
     Ssh,
 }
 
+/// Compact metadata rendered inside each terminal pane's rounded card header.
+#[derive(Debug, Clone)]
+pub struct PaneHeaderInfo {
+    pub app_icon: &'static str,
+    pub app_name: SharedString,
+    pub subtitle: Option<SharedString>,
+    pub is_busy: bool,
+    pub is_exited: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MetricsKey {
     font_size_bits: u32,
@@ -158,11 +168,15 @@ pub struct TerminalView {
     broadcast_enabled: bool,
     confirm_multiline_paste: bool,
     progress: ProgressState,
+    cached_foreground_app: Option<String>,
+    cached_cwd_display: Option<String>,
+    last_output_at: Option<Instant>,
     last_redraw_at: Instant,
     last_activity_emit: Instant,
     deferred_flush_deadline: Option<Instant>,
     deferred_flush_task: Option<Task<()>>,
     _event_task: Task<()>,
+    _metadata_task: Task<()>,
 }
 
 impl EventEmitter<TerminalViewEvent> for TerminalView {}
@@ -369,11 +383,12 @@ impl TerminalView {
                                 }
                             }
                         }
-                        if saw_output
-                            && this.last_activity_emit.elapsed() >= Duration::from_millis(400)
-                        {
-                            this.last_activity_emit = Instant::now();
-                            cx.emit(TerminalViewEvent::Activity);
+                        if saw_output {
+                            this.last_output_at = Some(Instant::now());
+                            if this.last_activity_emit.elapsed() >= Duration::from_millis(400) {
+                                this.last_activity_emit = Instant::now();
+                                cx.emit(TerminalViewEvent::Activity);
+                            }
                         }
                         if needs_redraw {
                             // First wakeup after idle paints immediately (0 ms latency). Back-to-back
@@ -407,6 +422,55 @@ impl TerminalView {
         let pad_y = theme.terminal_pad_y;
         let approx_cell_w = (font_config.size * 0.6).round().max(4.0);
         let approx_line_h = (font_config.size * 1.2 * font_config.line_height).ceil().max(10.0);
+
+        let probe = terminal.metadata_probe();
+        let metadata_task = cx.spawn(async move |weak_view, cx| {
+            if kind != SessionKind::Local {
+                return;
+            }
+            // Brief startup delay so the initial shell process and CWD settle.
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            loop {
+                let sample_probe = probe.clone();
+                let (fg_app, cwd) = cx
+                    .background_executor()
+                    .spawn(async move { sample_probe.sample() })
+                    .await;
+                let cwd_display = cwd.map(|p| shorten_home_path(&p.display().to_string()));
+                let keep_running = cx.update(|cx| {
+                    let Some(view) = weak_view.upgrade() else {
+                        return false;
+                    };
+                    view.update(cx, |this, cx| {
+                        if this.exited.is_some() {
+                            return false;
+                        }
+                        let mut changed = false;
+                        if this.cached_foreground_app != fg_app {
+                            this.cached_foreground_app = fg_app;
+                            changed = true;
+                        }
+                        if cwd_display.is_some() && this.cached_cwd_display != cwd_display {
+                            this.cached_cwd_display = cwd_display;
+                            changed = true;
+                        }
+                        if changed {
+                            cx.emit(TerminalViewEvent::TitleChanged);
+                            cx.notify();
+                        }
+                        true
+                    })
+                });
+                if !keep_running {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(1200))
+                    .await;
+            }
+        });
 
         Self {
             id: Uuid::new_v4(),
@@ -445,11 +509,15 @@ impl TerminalView {
             broadcast_enabled: false,
             confirm_multiline_paste: true,
             progress: ProgressState::None,
+            cached_foreground_app: None,
+            cached_cwd_display: None,
+            last_output_at: None,
             last_redraw_at: Instant::now() - Duration::from_secs(1),
             last_activity_emit: Instant::now() - Duration::from_secs(1),
             deferred_flush_deadline: None,
             deferred_flush_task: None,
             _event_task: event_task,
+            _metadata_task: metadata_task,
         }
     }
 
@@ -489,12 +557,96 @@ impl TerminalView {
         self.ssh_config.as_ref()
     }
 
-    pub fn title(&self) -> SharedString {
-        self.title.clone()
-    }
-
     pub fn is_exited(&self) -> bool {
         self.exited.is_some()
+    }
+
+    /// Returns a concise, human-friendly tab title when the user has not set a custom tab name.
+    pub fn default_tab_title(&self) -> SharedString {
+        if self.kind == SessionKind::Ssh {
+            if let Some(cfg) = &self.ssh_config {
+                return format!("{}@{}", cfg.username, cfg.host).into();
+            }
+            return self.title.clone();
+        }
+        // Prefer the current directory's leaf folder name (e.g. `fjord` or `gpu_worker`) when
+        // available; otherwise fall back to the clean running app / shell name so Windows does
+        // not display raw `C:\WINDOWS\System32\WindowsPowerShell\...` paths in the tab bar.
+        if let Some(cwd) = &self.cached_cwd_display {
+            let trimmed = cwd.trim_end_matches(['/', '\\']);
+            if trimmed == "~" {
+                return self.pane_header_info().app_name;
+            }
+            if let Some(leaf) = trimmed.rsplit(['/', '\\']).next()
+                && !leaf.is_empty()
+            {
+                return leaf.to_string().into();
+            }
+        }
+        let info = self.pane_header_info();
+        info.app_name
+    }
+
+    /// Returns cached O(1) metadata for rendering this pane's rounded card header.
+    pub fn pane_header_info(&self) -> PaneHeaderInfo {
+        let is_exited = self.exited.is_some();
+        let default_label = sanitize_terminal_text(self.terminal.default_label());
+        let raw_title = self.title.as_ref();
+
+        let (app_name, subtitle) = match self.kind {
+            SessionKind::Ssh => {
+                let host_label = self
+                    .ssh_config
+                    .as_ref()
+                    .map(|c| format!("{}@{}", c.username, c.host))
+                    .unwrap_or_else(|| default_label.clone());
+                let (remote_app, remote_sub) = parse_ssh_header(raw_title, &host_label);
+                (remote_app, Some(remote_sub))
+            }
+            SessionKind::Local => {
+                let app = self
+                    .cached_foreground_app
+                    .clone()
+                    .or_else(|| infer_app_from_title(raw_title))
+                    .unwrap_or_else(|| {
+                        if default_label.is_empty() {
+                            "shell".to_string()
+                        } else {
+                            default_label.clone()
+                        }
+                    });
+                let sub = self.cached_cwd_display.clone().or_else(|| {
+                    let trimmed = raw_title.trim();
+                    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(&app) {
+                        Some(shorten_home_path(trimmed))
+                    } else {
+                        None
+                    }
+                });
+                (app, sub)
+            }
+        };
+
+        let recent_output = self
+            .last_output_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(1600));
+        let is_busy = !is_exited
+            && (self.terminal.is_command_running()
+                || self.progress != ProgressState::None
+                || (!is_idle_shell(&app_name) && recent_output));
+
+        let app_icon = app_badge_icon(&app_name, self.kind);
+        PaneHeaderInfo {
+            app_icon,
+            app_name: app_name.into(),
+            subtitle: subtitle.map(SharedString::from),
+            is_busy,
+            is_exited,
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.pane_header_info().is_busy
     }
 
     pub fn set_broadcast_enabled(&mut self, enabled: bool) {
@@ -2447,5 +2599,182 @@ fn shape_row_chunks(
                 line: shaped,
             });
         }
+    }
+}
+
+fn shorten_home_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let home = std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok());
+    if let Some(home) = home
+        && !home.is_empty()
+    {
+        let home_norm = home.trim_end_matches(['/', '\\']);
+        if trimmed == home_norm {
+            return "~".to_string();
+        }
+        if let Some(rest) = trimmed.strip_prefix(home_norm)
+            && (rest.starts_with('/') || rest.starts_with('\\'))
+        {
+            return format!("~{rest}");
+        }
+    }
+    trimmed.to_string()
+}
+
+fn infer_app_from_title(raw_title: &str) -> Option<String> {
+    let trimmed = raw_title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Normalize Windows executable paths like `C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe`.
+    if trimmed.contains('\\')
+        && trimmed
+            .to_ascii_lowercase()
+            .ends_with(".exe")
+    {
+        let exe = trimmed.rsplit('\\').next().unwrap_or(trimmed);
+        let stem = exe
+            .strip_suffix(".exe")
+            .or_else(|| exe.strip_suffix(".EXE"))
+            .unwrap_or(exe)
+            .trim();
+        if !stem.is_empty() {
+            return Some(stem.to_ascii_lowercase());
+        }
+    }
+    // Common `cmd: cwd` or `user@host: cwd` or `app — detail` patterns.
+    let head = trimmed
+        .split(['—', '–', '|'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    let first = head.split_whitespace().next()?;
+    let base = first
+        .trim_start_matches('-')
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first);
+    let base = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    // Avoid treating bare directory paths (`~/Repositories/fjord`, `/usr/local`) as app names.
+    if first.starts_with('/') || first.starts_with('~') || first.contains(":\\") {
+        return None;
+    }
+    if base.is_empty() || base.contains('@') || base.contains(':') {
+        return None;
+    }
+    let lower = base.to_ascii_lowercase();
+    let multi = matches!(
+        lower.as_str(),
+        "cargo" | "docker" | "podman" | "git" | "npm" | "pnpm" | "yarn" | "bun" | "kubectl" | "go" | "uv"
+    );
+    if multi
+        && let Some(second) = head.split_whitespace().nth(1)
+        && !second.starts_with('-')
+        && second.len() <= 24
+        && second
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Some(format!("{base} {second}"));
+    }
+    Some(base.chars().take(32).collect())
+}
+
+fn parse_ssh_header(raw_title: &str, host_label: &str) -> (String, String) {
+    let trimmed = raw_title.trim();
+    if trimmed.is_empty() || trimmed == host_label {
+        return ("ssh".to_string(), host_label.to_string());
+    }
+    // Typical remote prompt title: `deploy@prod-eu-01: ~/app` -> app `ssh`, subtitle `deploy@prod-eu-01 · ~/app`.
+    if let Some((lhs, rhs)) = trimmed.split_once(':')
+        && lhs.contains('@')
+    {
+        let dir = rhs.trim();
+        let sub = if dir.is_empty() {
+            host_label.to_string()
+        } else {
+            format!("{host_label} · {dir}")
+        };
+        return ("ssh".to_string(), sub);
+    }
+    if let Some(app) = infer_app_from_title(trimmed)
+        && !app.eq_ignore_ascii_case(host_label)
+        && !is_idle_shell(&app)
+    {
+        return (app, host_label.to_string());
+    }
+    ("ssh".to_string(), host_label.to_string())
+}
+
+fn is_idle_shell(app: &str) -> bool {
+    matches!(
+        app.to_ascii_lowercase().as_str(),
+        "zsh" | "bash" | "sh" | "fish" | "pwsh" | "powershell" | "cmd" | "nushell" | "nu" | "shell" | "ssh"
+    )
+}
+
+fn app_badge_icon(app: &str, kind: SessionKind) -> &'static str {
+    let first = app
+        .split_whitespace()
+        .next()
+        .unwrap_or(app)
+        .to_ascii_lowercase();
+    match first.as_str() {
+        "ssh" | "sftp" | "scp" | "mosh" => "⇄",
+        "nvim" | "vim" | "vi" | "nano" | "hx" | "helix" | "emacs" => "vi",
+        "cargo" | "rustc" | "rustup" => "rs",
+        "docker" | "podman" | "nerdctl" => "dk",
+        "git" | "lazygit" | "gh" => "gt",
+        "python" | "python3" | "uv" | "pytest" | "ipython" => "py",
+        "node" | "npm" | "pnpm" | "yarn" | "bun" | "deno" => "js",
+        "go" => "go",
+        "kubectl" | "k9s" | "helm" => "k8",
+        "htop" | "btop" | "top" | "glances" => "◷",
+        _ if kind == SessionKind::Ssh => "⇄",
+        _ => ">_",
+    }
+}
+
+#[cfg(test)]
+mod pane_header_tests {
+    use super::*;
+
+    #[test]
+    fn infers_windows_and_unix_apps_cleanly() {
+        assert_eq!(
+            infer_app_from_title(r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe")
+                .as_deref(),
+            Some("powershell")
+        );
+        assert_eq!(
+            infer_app_from_title("docker compose up").as_deref(),
+            Some("docker compose")
+        );
+        assert_eq!(infer_app_from_title("~/Repositories/fjord"), None);
+        assert_eq!(infer_app_from_title("/usr/local/bin"), None);
+    }
+
+    #[test]
+    fn parses_ssh_titles_and_icons() {
+        assert_eq!(
+            parse_ssh_header("deploy@prod-eu-01: /var/www", "deploy@prod-eu-01"),
+            ("ssh".to_string(), "deploy@prod-eu-01 · /var/www".to_string())
+        );
+        assert_eq!(
+            parse_ssh_header("nvim nginx.conf", "deploy@prod-eu-01"),
+            ("nvim".to_string(), "deploy@prod-eu-01".to_string())
+        );
+        assert_eq!(app_badge_icon("docker compose", SessionKind::Local), "dk");
+        assert_eq!(app_badge_icon("cargo test", SessionKind::Local), "rs");
+        assert_eq!(app_badge_icon("zsh", SessionKind::Local), ">_");
+        assert_eq!(app_badge_icon("ssh", SessionKind::Ssh), "⇄");
     }
 }

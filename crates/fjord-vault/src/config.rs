@@ -82,19 +82,19 @@ fn default_true() -> bool {
 }
 
 fn default_ui_theme() -> String {
-    "minimal".to_string()
+    "slate".to_string()
 }
 
 fn default_color_scheme() -> String {
-    "pitch-black".to_string()
+    "slate-dark".to_string()
 }
 
 fn default_font_size() -> f32 {
-    13.0
+    12.5
 }
 
 fn default_line_height() -> f32 {
-    1.0
+    1.25
 }
 
 fn default_font_weight() -> String {

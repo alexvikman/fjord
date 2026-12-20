@@ -15,11 +15,10 @@ use fjord_ssh::ssh_config::{ImportedSshHost, load_default_ssh_config};
 use fjord_term::{ProgressState, TerminalNotification};
 use fjord_vault::{HostGroup, HostProfile, LocalAppConfig, VaultSettings, VaultStore};
 use gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton,
-    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, PromptButton, PromptLevel, SharedString,
-    Subscription, Task, Window, WindowControlArea, canvas, div, point, prelude::*, px, relative,
-    rgb, rgba,
+    AnyElement, App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, PromptButton,
+    PromptLevel, SharedString, Subscription, Task, Window, WindowControlArea, canvas, div, point,
+    prelude::*, px, relative, rgb, rgba,
 };
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -59,11 +58,13 @@ use crate::updater::{
     download_and_install, open_release_url,
 };
 
-const DEFAULT_FONT_SIZE: f32 = 13.0;
+const DEFAULT_FONT_SIZE: f32 = 12.5;
 const MIN_FONT_SIZE: f32 = 8.0;
 const MAX_FONT_SIZE: f32 = 32.0;
 const SIDEBAR_WIDTH_PX: f32 = 260.0;
-const SPLITTER_THICKNESS_PX: f32 = 5.0;
+const SPLITTER_THICKNESS_PX: f32 = 9.0;
+const PANE_CANVAS_PAD_PX: f32 = 9.0;
+const PANE_HEADER_HEIGHT_PX: f32 = 33.0;
 
 struct PaneEntry {
     view: Entity<TerminalView>,
@@ -1079,6 +1080,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.renaming_tab.is_some() {
+            self.commit_rename_tab(window, cx);
+        }
         let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
@@ -2086,15 +2090,17 @@ impl Workspace {
     }
 
     fn sync_window_title(&self, window: &mut Window, cx: &App) {
-        if self
-            .tabs
-            .get(self.active_tab)
-            .is_some_and(Tab::is_settings)
-        {
-            window.set_window_title("Settings — Fjord");
-        } else if let Some(view) = self.active_pane_view() {
-            let title = view.read(cx).title();
-            window.set_window_title(&format!("{title} — Fjord"));
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if tab.is_settings() {
+                window.set_window_title("Settings — Fjord");
+            } else if let Some(custom) = &tab.custom_title {
+                window.set_window_title(&format!("{custom} — Fjord"));
+            } else if let Some(view) = tab.active_view() {
+                let title = view.read(cx).default_tab_title();
+                window.set_window_title(&format!("{title} — Fjord"));
+            } else {
+                window.set_window_title("Fjord");
+            }
         } else {
             window.set_window_title("Fjord");
         }
@@ -2533,10 +2539,13 @@ impl Workspace {
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
+        if tab.is_settings() {
+            return;
+        }
         let initial = tab
             .custom_title
             .clone()
-            .or_else(|| tab.active_view().map(|v| v.read(cx).title().to_string()))
+            .or_else(|| tab.active_view().map(|v| v.read(cx).default_tab_title().to_string()))
             .unwrap_or_default();
         self.renaming_tab = Some((tab_id, initial));
         self.rename_focus_handle.focus(window, cx);
@@ -3530,7 +3539,7 @@ impl Workspace {
     fn render_tab_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
         let active_idx = self.active_tab;
-        let minimal_tabs = theme.minimal_tabs;
+        let tab_count = self.tabs.len();
         let active_zoomed = self
             .tabs
             .get(active_idx)
@@ -3548,13 +3557,24 @@ impl Workspace {
                 let is_active = idx == active_idx;
                 let is_settings = tab.is_settings();
                 let pane_count = tab.pane_count();
-                let (auto_title, is_exited, kind) = if is_settings {
-                    ("Settings".into(), false, SessionKind::Local)
+                let (auto_title, is_exited, kind, any_busy) = if is_settings {
+                    ("Settings".into(), false, SessionKind::Local, false)
                 } else if let Some(view_entity) = tab.active_view() {
                     let view_ref = view_entity.read(cx);
-                    (view_ref.title(), view_ref.is_exited(), view_ref.kind())
+                    let mut busy = false;
+                    tab.for_each_view(&mut |v| {
+                        if v.read(cx).is_busy() {
+                            busy = true;
+                        }
+                    });
+                    (
+                        view_ref.default_tab_title(),
+                        view_ref.is_exited(),
+                        view_ref.kind(),
+                        busy,
+                    )
                 } else {
-                    ("Terminal".into(), false, SessionKind::Local)
+                    ("Terminal".into(), false, SessionKind::Local, false)
                 };
                 let title: SharedString = tab
                     .custom_title
@@ -3608,10 +3628,16 @@ impl Workspace {
                 };
                 let progress_bar = match tab_progress {
                     ProgressState::None => None,
-                    ProgressState::Normal(pct) => Some((pct.max(4) as f32 / 100.0, tab_theme.accent)),
-                    ProgressState::Error(pct) => Some((pct.max(10) as f32 / 100.0, rgb(0xe06c75).into())),
+                    ProgressState::Normal(pct) => {
+                        Some((pct.max(4) as f32 / 100.0, tab_theme.accent))
+                    }
+                    ProgressState::Error(pct) => {
+                        Some((pct.max(10) as f32 / 100.0, rgb(0xe06c75).into()))
+                    }
                     ProgressState::Indeterminate => Some((0.45, tab_theme.accent)),
-                    ProgressState::Paused(pct) => Some((pct.max(4) as f32 / 100.0, rgb(0xf0a040).into())),
+                    ProgressState::Paused(pct) => {
+                        Some((pct.max(4) as f32 / 100.0, rgb(0xf0a040).into()))
+                    }
                 };
                 let tooltip_title = title.to_string();
                 let tooltip_view = tab.active_view().cloned();
@@ -3630,10 +3656,20 @@ impl Workspace {
                     if pane_count > 1 {
                         parts.push(format!("{pane_count} panes"));
                     }
+                    if !is_settings {
+                        parts.push("Double-click to rename".to_string());
+                    }
                     (!parts.is_empty()).then(|| parts.join(" · "))
                 };
                 let tooltip_theme = tab_theme.clone();
                 let tooltip_font = self.ui_font_family.clone();
+                let pill_height = tab_theme
+                    .tab_height
+                    .min(tab_theme.titlebar_height - 8.0)
+                    .clamp(22.0, 28.0);
+                let active_bg = tab_theme.pill_tab_active_bg();
+                let active_border = tab_theme.pill_tab_active_border();
+                let show_inline_controls = is_active && !is_renaming;
 
                 div()
                     .id(("tab", tab_id.as_u128() as usize))
@@ -3641,40 +3677,43 @@ impl Workspace {
                     .relative()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .h(px(tab_theme.tab_height))
-                    .min_w(px(110.0))
-                    .max_w(px(220.0))
-                    .px(px(11.0))
-                    .when(!minimal_tabs, |s| s.rounded_t(px(7.0)))
+                    .gap(px(7.0))
+                    .h(px(pill_height))
+                    .min_w(px(92.0))
+                    .max_w(px(230.0))
+                    .pl(px(10.0))
+                    .pr(px(7.0))
+                    .rounded(px(7.0))
+                    .border_1()
                     .cursor_pointer()
-                    .when(is_active && !minimal_tabs, |s| {
-                        s.bg(tab_theme.tab_active_bg)
-                            .border_t_1()
-                            .border_l_1()
-                            .border_r_1()
-                            .border_color(tab_theme.tab_border)
-                            .text_color(tab_theme.text_primary)
-                    })
-                    .when(is_active && minimal_tabs, |s| {
-                        s.bg(tab_theme.tab_active_bg)
+                    .when(is_active, |s| {
+                        s.bg(active_bg)
+                            .border_color(active_border)
                             .text_color(tab_theme.text_primary)
                     })
                     .when(!is_active, |s| {
-                        s.text_color(if has_attention {
-                            tab_theme.text_primary
-                        } else {
-                            tab_theme.text_secondary
-                        })
-                        .hover(|h| h.bg(tab_theme.tab_hover_bg).text_color(tab_theme.text_primary))
+                        s.border_color(rgba(0x00000000))
+                            .text_color(if has_attention {
+                                tab_theme.text_primary
+                            } else {
+                                tab_theme.text_secondary
+                            })
+                            .hover(|h| {
+                                h.bg(tab_theme.tab_hover_bg)
+                                    .text_color(tab_theme.text_primary)
+                            })
                     })
                     .tooltip(move |_window, cx| {
                         let title = tooltip_title.clone();
                         let cwd = tooltip_view
                             .as_ref()
-                            .and_then(|v| v.read(cx).current_working_dir())
-                            .map(|p| fjord_ssh::sanitize_terminal_text(&p.display().to_string()))
-                            .filter(|cwd| cwd != &title);
+                            .and_then(|v| {
+                                let info = v.read(cx).pane_header_info();
+                                info.subtitle
+                                    .map(|s| format!("{} — {}", info.app_name, s))
+                                    .or_else(|| Some(info.app_name.to_string()))
+                            })
+                            .filter(|detail| detail != &title);
                         let status = tooltip_status.clone();
                         let theme = tooltip_theme.clone();
                         let ui_font_family = tooltip_font.clone();
@@ -3695,6 +3734,13 @@ impl Workspace {
                                 this.select_tab(idx, window, cx);
                                 this.start_rename_tab(tab_id, window, cx);
                             } else {
+                                if this
+                                    .renaming_tab
+                                    .as_ref()
+                                    .is_some_and(|(rid, _)| *rid != tab_id)
+                                {
+                                    this.commit_rename_tab(window, cx);
+                                }
                                 this.dragging_tab = Some(tab_id);
                                 this.select_tab(idx, window, cx);
                             }
@@ -3709,29 +3755,6 @@ impl Workspace {
                             this.reorder_tab_to(dragged_id, idx, cx);
                         }
                     }))
-                    .when(is_active && !minimal_tabs, |s| {
-                        s.child(
-                            div()
-                                .absolute()
-                                .top(px(0.0))
-                                .left(px(10.0))
-                                .right(px(10.0))
-                                .h(px(2.0))
-                                .rounded_b(px(2.0))
-                                .bg(tab_theme.accent),
-                        )
-                    })
-                    .when(is_active && minimal_tabs && progress_bar.is_none(), |s| {
-                        s.child(
-                            div()
-                                .absolute()
-                                .bottom(px(0.0))
-                                .left(px(0.0))
-                                .right(px(0.0))
-                                .h(px(2.0))
-                                .bg(tab_theme.accent),
-                        )
-                    })
                     .when(!is_active && has_attention && progress_bar.is_none(), |s| {
                         let bar_color = if is_bell {
                             rgb(0xf0a040)
@@ -3758,32 +3781,49 @@ impl Workspace {
                             div()
                                 .absolute()
                                 .bottom(px(0.0))
-                                .left(px(0.0))
+                                .left(px(4.0))
                                 .w(relative(fraction))
-                                .h(px(2.5))
+                                .h(px(2.0))
+                                .rounded(px(1.0))
                                 .bg(color),
                         )
                     })
-                    .child(
+                    .child(if any_busy && !has_attention && !is_exited && !is_settings {
+                        div()
+                            .flex_none()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(rgb(0x60a5fa))
+                            .into_any_element()
+                    } else {
                         div()
                             .flex_none()
                             .w(px(6.0))
                             .h(px(6.0))
                             .rounded_full()
-                            .bg(dot_color),
-                    )
+                            .bg(dot_color)
+                            .when(!is_active && !has_attention, |d| d.opacity(0.75))
+                            .into_any_element()
+                    })
                     .child(if is_renaming {
                         div()
                             .id(("tab-rename-input", tab_id.as_u128() as usize))
                             .track_focus(&self.rename_focus_handle)
                             .on_key_down(cx.listener(Self::on_rename_key_down))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                            )
                             .flex_1()
-                            .px(px(4.0))
+                            .min_w(px(86.0))
+                            .px(px(5.0))
                             .py(px(1.0))
-                            .rounded(px(3.0))
-                            .bg(tab_theme.chrome_bg)
+                            .rounded(px(4.0))
+                            .bg(tab_theme.modal_input_bg())
                             .border_1()
-                            .border_color(tab_theme.accent)
+                            .border_color(rgb(0x6b7fa6))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_size(px(11.5))
@@ -3797,6 +3837,7 @@ impl Workspace {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_size(px(12.0))
+                            .when(is_active, |d| d.font_weight(FontWeight::MEDIUM))
                             .child(title)
                             .into_any_element()
                     })
@@ -3822,12 +3863,12 @@ impl Workspace {
                                 .child(badge_text),
                         )
                     })
-                    .when(pane_count > 1, |el| {
+                    .when(pane_count > 1 && !is_renaming, |el| {
                         el.child(
                             div()
                                 .flex_none()
                                 .px(px(4.0))
-                                .py(px(1.0))
+                                .py(px(0.5))
                                 .rounded(px(3.5))
                                 .bg(tab_theme.chrome_bg)
                                 .border_1()
@@ -3837,32 +3878,69 @@ impl Workspace {
                                 .child(format!("{pane_count}")),
                         )
                     })
-                    .child(
-                        div()
-                            .id(("tab-close", tab_id.as_u128() as usize))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(18.0))
-                            .h(px(18.0))
-                            .rounded(px(4.0))
-                            .text_size(px(13.0))
-                            .text_color(tab_theme.text_muted)
-                            .hover(|h| {
-                                h.bg(tab_theme.button_hover_bg)
-                                    .text_color(tab_theme.text_primary)
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.dragging_tab = None;
-                                    this.close_tab_by_id(tab_id, window, cx);
-                                }),
-                            )
-                            .child("×"),
-                    )
+                    .when(!is_settings && !is_renaming, |el| {
+                        el.child(
+                            div()
+                                .id(("tab-rename-btn", tab_id.as_u128() as usize))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded(px(4.0))
+                                .text_size(px(11.0))
+                                .text_color(tab_theme.text_muted)
+                                .when(!show_inline_controls, |d| {
+                                    d.opacity(0.0).group_hover("tab-item", |g| g.opacity(1.0))
+                                })
+                                .hover(|h| {
+                                    h.bg(tab_theme.button_hover_bg)
+                                        .text_color(tab_theme.text_primary)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.dragging_tab = None;
+                                        this.select_tab(idx, window, cx);
+                                        this.start_rename_tab(tab_id, window, cx);
+                                    }),
+                                )
+                                .child("✎"),
+                        )
+                    })
+                    .when(tab_count > 1 || is_settings, |el| {
+                        el.child(
+                            div()
+                                .id(("tab-close", tab_id.as_u128() as usize))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded(px(4.0))
+                                .text_size(px(13.0))
+                                .text_color(tab_theme.text_muted)
+                                .when(!show_inline_controls, |d| {
+                                    d.opacity(0.0).group_hover("tab-item", |g| g.opacity(1.0))
+                                })
+                                .hover(|h| {
+                                    h.bg(tab_theme.button_hover_bg)
+                                        .text_color(tab_theme.text_primary)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.dragging_tab = None;
+                                        this.close_tab_by_id(tab_id, window, cx);
+                                    }),
+                                )
+                                .child("×"),
+                        )
+                    })
             })
             .collect();
 
@@ -3870,10 +3948,11 @@ impl Workspace {
         // GPUI checks `window_control_hitboxes` in paint order (parent before children), so a
         // parent `Drag` hitbox masks child `Min`/`Max`/`Close` areas on Windows (`HTCAPTION`
         // swallows `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE`) and intercepts menu clicks.
+        let sidebar_open = self.sidebar_open;
         let titlebar = div()
             .id("titlebar")
             .flex()
-            .items_end()
+            .items_center()
             .w_full()
             .h(px(theme.titlebar_height))
             .bg(theme.chrome_bg)
@@ -3900,7 +3979,6 @@ impl Workspace {
                         .gap(px(3.0))
                         .ml(px(6.0))
                         .mr(px(4.0))
-                        .mb(px(3.0))
                         .w(px(28.0))
                         .h(px(26.0))
                         .rounded(px(6.0))
@@ -3924,7 +4002,7 @@ impl Workspace {
             .child(
                 div()
                     .flex()
-                    .items_end()
+                    .items_center()
                     .gap(px(4.0))
                     .h_full()
                     .overflow_hidden()
@@ -3937,10 +4015,9 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .ml(px(6.0))
-                    .mb(px(3.0))
-                    .w(px(24.0))
-                    .h(px(24.0))
+                    .ml(px(4.0))
+                    .w(px(26.0))
+                    .h(px(26.0))
                     .rounded(px(6.0))
                     .text_size(px(15.0))
                     .text_color(theme.text_secondary)
@@ -3974,10 +4051,9 @@ impl Workspace {
                             .px(px(8.0))
                             .py(px(2.0))
                             .mr(px(8.0))
-                            .mb(px(6.0))
-                            .rounded(px(4.0))
+                            .rounded(px(5.0))
                             .bg(theme.accent)
-                            .text_size(px(10.0))
+                            .text_size(px(10.5))
                             .text_color(theme.accent_fg)
                             .cursor_pointer()
                             .hover(|h| h.opacity(0.9))
@@ -4000,15 +4076,14 @@ impl Workspace {
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .mr(px(10.0))
-                        .mb(px(6.0))
+                        .mr(px(8.0))
                         .when(active_zoomed, |row| {
                             row.child(
                                 div()
                                     .id("status-pill-zoomed")
                                     .px(px(7.0))
                                     .py(px(2.0))
-                                    .rounded(px(4.0))
+                                    .rounded(px(5.0))
                                     .bg(theme.badge_bg)
                                     .border_1()
                                     .border_color(theme.accent)
@@ -4031,7 +4106,7 @@ impl Workspace {
                                     .id("status-pill-broadcast")
                                     .px(px(7.0))
                                     .py(px(2.0))
-                                    .rounded(px(4.0))
+                                    .rounded(px(5.0))
                                     .bg(rgb(0x4a2a0a))
                                     .border_1()
                                     .border_color(rgb(0xf0a040))
@@ -4049,7 +4124,44 @@ impl Workspace {
                             )
                         }),
                 )
-            });
+            })
+            .child(
+                div()
+                    .id("toggle-hosts-button")
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(24.0))
+                    .px(px(9.0))
+                    .mr(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .when(sidebar_open, |b| {
+                        b.bg(theme.pill_tab_active_bg())
+                            .border_color(theme.pill_tab_active_border())
+                            .text_color(theme.text_primary)
+                    })
+                    .when(!sidebar_open, |b| {
+                        b.bg(theme.chrome_bg)
+                            .border_color(theme.tab_border)
+                            .text_color(theme.text_secondary)
+                            .hover(|h| {
+                                h.bg(theme.button_hover_bg)
+                                    .text_color(theme.text_primary)
+                            })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.on_toggle_sidebar(&ToggleSidebar, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("Hosts"),
+            );
 
         #[cfg(target_os = "windows")]
         let titlebar = titlebar.child(self.render_windows_controls(window));
@@ -4060,8 +4172,264 @@ impl Workspace {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_pane_card(
+        &self,
+        tab_id: Uuid,
+        pane_id: Uuid,
+        entry: &PaneEntry,
+        is_active: bool,
+        multi_pane: bool,
+        broadcast_active: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = &self.theme;
+        let active_chrome = !multi_pane || is_active;
+        let header_info = entry.view.read(cx).pane_header_info();
+
+        let border_color = if broadcast_active {
+            rgb(0xf0a040).into()
+        } else {
+            theme.pane_border(multi_pane, is_active)
+        };
+        let header_bg = theme.pane_header_bg(active_chrome);
+        let header_border = theme.pane_header_border(active_chrome);
+        let title_color = if active_chrome {
+            theme.text_primary
+        } else {
+            theme.text_secondary
+        };
+        let subtitle_color = theme.text_muted;
+        let show_pane_tools = is_active;
+
+        div()
+            .id(("pane-leaf", pane_id.as_u128() as usize))
+            .group("pane-card")
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .rounded(px(10.0))
+            .overflow_hidden()
+            .bg(theme.terminal_bg)
+            .border_1()
+            .border_color(border_color)
+            .child(
+                div()
+                    .id(("pane-header", pane_id.as_u128() as usize))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .h(px(PANE_HEADER_HEIGHT_PX))
+                    .px(px(11.0))
+                    .bg(header_bg)
+                    .border_b_1()
+                    .border_color(header_border)
+                    .font_family(self.ui_font_family.clone())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                            this.focus_active_terminal(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(17.0))
+                                    .h(px(17.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.pane_icon_bg())
+                                    .border_1()
+                                    .border_color(theme.pane_icon_border())
+                                    .font_family(self.mono_font_family.clone())
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(title_color)
+                                    .when(!active_chrome, |d| d.opacity(0.65))
+                                    .child(header_info.app_icon),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(title_color)
+                                    .child(header_info.app_name),
+                            )
+                            .when_some(header_info.subtitle, |row, sub| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .font_family(self.mono_font_family.clone())
+                                        .text_size(px(11.5))
+                                        .text_color(subtitle_color)
+                                        .when(!active_chrome, |d| d.opacity(0.7))
+                                        .child(sub),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .when(!show_pane_tools, |d| {
+                                        d.opacity(0.0).group_hover("pane-card", |g| g.opacity(1.0))
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("pane-split-right", pane_id.as_u128() as usize))
+                                            .px(px(5.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .hover(|h| {
+                                                h.bg(theme.button_hover_bg)
+                                                    .text_color(theme.text_primary)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.focus_pane_by_id(
+                                                        tab_id, pane_id, window, cx,
+                                                    );
+                                                    this.split_active_pane_local(
+                                                        SplitAxis::Vertical,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("◫"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("pane-split-down", pane_id.as_u128() as usize))
+                                            .px(px(5.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .hover(|h| {
+                                                h.bg(theme.button_hover_bg)
+                                                    .text_color(theme.text_primary)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.focus_pane_by_id(
+                                                        tab_id, pane_id, window, cx,
+                                                    );
+                                                    this.split_active_pane_local(
+                                                        SplitAxis::Horizontal,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("⬓"),
+                                    )
+                                    .when(multi_pane, |tools| {
+                                        tools.child(
+                                            div()
+                                                .id(("pane-close-btn", pane_id.as_u128() as usize))
+                                                .px(px(5.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .cursor_pointer()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.text_muted)
+                                                .hover(|h| {
+                                                    h.bg(theme.button_hover_bg)
+                                                        .text_color(theme.text_primary)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        this.close_pane_by_id(
+                                                            tab_id, pane_id, window, cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("×"),
+                                        )
+                                    }),
+                            )
+                            .child(if header_info.is_exited {
+                                div()
+                                    .flex_none()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(theme.status_exited)
+                                    .into_any_element()
+                            } else if header_info.is_busy {
+                                div()
+                                    .flex_none()
+                                    .w(px(10.0))
+                                    .h(px(10.0))
+                                    .rounded_full()
+                                    .border_2()
+                                    .border_color(rgb(0x60a5fa))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex_none()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(theme.status_active)
+                                    .when(!active_chrome, |d| d.opacity(0.6))
+                                    .into_any_element()
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(entry.view.clone()),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_pane_node(
         &self,
+        tab_id: Uuid,
         node: &PaneNode<PaneEntry>,
         active_pane: Uuid,
         multi_pane: bool,
@@ -4071,23 +4439,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
-            PaneNode::Leaf { id, value } => {
-                let is_active = *id == active_pane;
-                let border_color = if broadcast_active {
-                    rgb(0xf0a040).into()
-                } else if is_active {
-                    self.theme.accent
-                } else {
-                    self.theme.chrome_border
-                };
-                div()
-                    .id(("pane-leaf", id.as_u128() as usize))
-                    .size_full()
-                    .overflow_hidden()
-                    .when(multi_pane, |el| el.border_1().border_color(border_color))
-                    .child(value.view.clone())
-                    .into_any_element()
-            }
+            PaneNode::Leaf { id, value } => self.render_pane_card(
+                tab_id,
+                *id,
+                value,
+                *id == active_pane,
+                multi_pane,
+                broadcast_active,
+                cx,
+            ),
             PaneNode::Split {
                 split_id,
                 axis,
@@ -4101,12 +4461,12 @@ impl Workspace {
                 let is_dragging = self
                     .split_drag
                     .is_some_and(|d| d.split_id == split_id);
-                let handle_bg = if is_dragging {
+                let grip_color = if is_dragging {
                     self.theme.accent
                 } else {
-                    self.theme.chrome_border
+                    self.theme.pane_border(true, true)
                 };
-                let hover_bg = self.theme.accent;
+                let canvas_bg = self.theme.pane_canvas_bg();
 
                 match axis {
                     SplitAxis::Vertical => {
@@ -4114,6 +4474,7 @@ impl Workspace {
                         let first_w = (usable_w * ratio).round().max(20.0);
                         let second_w = (usable_w - first_w).max(20.0);
                         let first_el = self.render_pane_node(
+                            tab_id,
                             first,
                             active_pane,
                             multi_pane,
@@ -4123,6 +4484,7 @@ impl Workspace {
                             cx,
                         );
                         let second_el = self.render_pane_node(
+                            tab_id,
                             second,
                             active_pane,
                             multi_pane,
@@ -4151,15 +4513,15 @@ impl Workspace {
                             .child(
                                 div()
                                     .id(("splitter", split_id.as_u128() as usize))
+                                    .group("split-handle")
                                     .flex_none()
                                     .w(px(SPLITTER_THICKNESS_PX))
                                     .h_full()
-                                    .bg(self.theme.chrome_bg)
+                                    .bg(canvas_bg)
                                     .cursor(CursorStyle::ResizeLeftRight)
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .hover(move |h| h.bg(hover_bg))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -4174,7 +4536,17 @@ impl Workspace {
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child(div().w(px(1.0)).h_full().bg(handle_bg)),
+                                    .child(
+                                        div()
+                                            .w(px(2.0))
+                                            .h(px(36.0))
+                                            .rounded_full()
+                                            .bg(grip_color)
+                                            .when(!is_dragging, |d| {
+                                                d.opacity(0.0)
+                                                    .group_hover("split-handle", |g| g.opacity(0.85))
+                                            }),
+                                    ),
                             )
                             .child(
                                 div()
@@ -4191,6 +4563,7 @@ impl Workspace {
                         let first_h = (usable_h * ratio).round().max(20.0);
                         let second_h = (usable_h - first_h).max(20.0);
                         let first_el = self.render_pane_node(
+                            tab_id,
                             first,
                             active_pane,
                             multi_pane,
@@ -4200,6 +4573,7 @@ impl Workspace {
                             cx,
                         );
                         let second_el = self.render_pane_node(
+                            tab_id,
                             second,
                             active_pane,
                             multi_pane,
@@ -4228,15 +4602,15 @@ impl Workspace {
                             .child(
                                 div()
                                     .id(("splitter", split_id.as_u128() as usize))
+                                    .group("split-handle")
                                     .flex_none()
                                     .h(px(SPLITTER_THICKNESS_PX))
                                     .w_full()
-                                    .bg(self.theme.chrome_bg)
+                                    .bg(canvas_bg)
                                     .cursor(CursorStyle::ResizeUpDown)
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .hover(move |h| h.bg(hover_bg))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -4251,7 +4625,17 @@ impl Workspace {
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child(div().h(px(1.0)).w_full().bg(handle_bg)),
+                                    .child(
+                                        div()
+                                            .h(px(2.0))
+                                            .w(px(36.0))
+                                            .rounded_full()
+                                            .bg(grip_color)
+                                            .when(!is_dragging, |d| {
+                                                d.opacity(0.0)
+                                                    .group_hover("split-handle", |g| g.opacity(0.85))
+                                            }),
+                                    ),
                             )
                             .child(
                                 div()
@@ -4317,9 +4701,22 @@ impl Render for Workspace {
             0.0
         };
         let border_inset = if draw_manual_border { 2.0 } else { 0.0 };
-        let pane_avail_w = (f32::from(viewport.width) - sidebar_w - border_inset).max(200.0);
-        let pane_avail_h =
-            (f32::from(viewport.height) - self.theme.titlebar_height - border_inset).max(120.0);
+        let is_settings_active = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(Tab::is_settings);
+        let canvas_inset = if is_settings_active {
+            0.0
+        } else {
+            PANE_CANVAS_PAD_PX * 2.0
+        };
+        let pane_avail_w =
+            (f32::from(viewport.width) - sidebar_w - border_inset - canvas_inset).max(200.0);
+        let pane_avail_h = (f32::from(viewport.height)
+            - self.theme.titlebar_height
+            - border_inset
+            - canvas_inset)
+            .max(120.0);
 
         self.sync_secure_keyboard_entry(window, cx);
         let active_pane_tree = self.tabs.get(self.active_tab).and_then(|tab| {
@@ -4330,21 +4727,18 @@ impl Render for Workspace {
                 if let Some(zoomed_id) = tab.zoomed_pane
                     && let Some(entry) = root.find(zoomed_id)
                 {
-                    let border_color = if tab.broadcast_input {
-                        rgb(0xf0a040).into()
-                    } else {
-                        self.theme.accent
-                    };
-                    return div()
-                        .id(("pane-zoomed", zoomed_id.as_u128() as usize))
-                        .size_full()
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(border_color)
-                        .child(entry.view.clone())
-                        .into_any_element();
+                    return self.render_pane_card(
+                        tab.id,
+                        zoomed_id,
+                        entry,
+                        true,
+                        false,
+                        tab.broadcast_input,
+                        cx,
+                    );
                 }
                 self.render_pane_node(
+                    tab.id,
                     root,
                     tab.active_pane,
                     tab.pane_count() > 1,
@@ -4362,7 +4756,7 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .size_full()
-            .bg(self.theme.terminal_bg)
+            .bg(self.theme.pane_canvas_bg())
             .when(draw_manual_border, |el| {
                 el.border_1().border_color(window_border).overflow_hidden()
             })
@@ -4372,8 +4766,11 @@ impl Render for Workspace {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
+                cx.listener(|this, _, window, cx| {
                     this.last_activity = Instant::now();
+                    if this.renaming_tab.is_some() {
+                        this.commit_rename_tab(window, cx);
+                    }
                 }),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -4446,6 +4843,9 @@ impl Render for Workspace {
                             .min_w_0()
                             .h_full()
                             .overflow_hidden()
+                            .when(!is_settings_active, |el| {
+                                el.bg(self.theme.pane_canvas_bg()).p(px(PANE_CANVAS_PAD_PX))
+                            })
                             .when_some(active_pane_tree, |container, tree| container.child(tree)),
                     ),
             )
