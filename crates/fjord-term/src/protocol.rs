@@ -18,6 +18,12 @@ use parking_lot::Mutex;
 /// ensuring a buggy or stalled remote application can never freeze terminal rendering.
 const SYNC_OUTPUT_MAX_DURATION: Duration = Duration::from_millis(150);
 
+/// Short implicit synchronized-frame window for transient cursor hide/show redraws
+/// (`CSI ? 25 l` ... redraw ... `CSI ? 25 h`), which Windows ConPTY, PowerShell PSReadLine,
+/// and terminal progress bars emit across separate pipe writes. Holding intermediate torn
+/// frames for at most one frame prevents cursor flicker without delaying intentional hidden cursors.
+const DECTCEM_SYNC_WINDOW: Duration = Duration::from_millis(20);
+
 /// Maximum parameter buffer length for CSI sequences inspected by the interceptor.
 const MAX_CSI_BUF: usize = 32;
 
@@ -82,10 +88,13 @@ pub(crate) enum PromptMarkEvent {
 pub(crate) struct ScanOutcome {
     /// Replies to write back to the PTY/SSH transport (e.g. `DECRQM` / `CSI ? 997 n` responses).
     pub replies: Vec<Vec<u8>>,
-    /// True when the terminal is currently inside an active, non-expired `DEC 2026` sync block
-    /// and intermediate UI wakeups should be suppressed.
+    /// True when the terminal is currently inside an active, non-expired `DEC 2026` or transient
+    /// `DECTCEM` (`CSI ? 25 l`) sync block and intermediate UI wakeups should be suppressed.
     pub suppress_wakeup: bool,
-    /// True if a `DEC 2026` sync block ended during this chunk (force immediate UI flush).
+    /// When `suppress_wakeup` is true, the remaining watchdog duration after which the UI should
+    /// still flush if the sync/cursor-hide block has not ended.
+    pub defer_wakeup_for: Option<Duration>,
+    /// True if a `DEC 2026` or transient `DECTCEM` sync block ended during this chunk (force immediate UI flush).
     pub sync_ended: bool,
     /// Updated local current working directory from `OSC 7`, if reported in this chunk.
     pub cwd: Option<PathBuf>,
@@ -127,6 +136,8 @@ pub(crate) struct ProtocolInterceptor {
     apc_buf: Vec<u8>,
     sync_active: bool,
     sync_started_at: Option<Instant>,
+    cursor_hidden: bool,
+    dectcem_hidden_at: Option<Instant>,
     color_scheme_reporting: Arc<AtomicBool>,
     is_dark_theme: Arc<AtomicBool>,
     in_band_resize_reporting: Arc<AtomicBool>,
@@ -148,6 +159,8 @@ impl ProtocolInterceptor {
             apc_buf: Vec::new(),
             sync_active: false,
             sync_started_at: None,
+            cursor_hidden: false,
+            dectcem_hidden_at: None,
             color_scheme_reporting,
             is_dark_theme,
             in_band_resize_reporting,
@@ -155,19 +168,31 @@ impl ProtocolInterceptor {
         }
     }
 
-    /// Returns `true` if a synchronized update block is active and within its watchdog window.
-    pub(crate) fn is_sync_suppressed(&mut self, now: Instant) -> bool {
-        if !self.sync_active {
-            return false;
-        }
-        if let Some(started) = self.sync_started_at
-            && now.saturating_duration_since(started) >= SYNC_OUTPUT_MAX_DURATION
-        {
+    /// Returns the remaining sync watchdog delay if an explicit `DEC 2026` block or a transient
+    /// `DECTCEM` (`CSI ? 25 l`) hide window is currently suppressing intermediate wakeups.
+    pub(crate) fn sync_defer_remaining(&mut self, now: Instant) -> Option<Duration> {
+        if self.sync_active {
+            if let Some(started) = self.sync_started_at {
+                let elapsed = now.saturating_duration_since(started);
+                if elapsed < SYNC_OUTPUT_MAX_DURATION {
+                    return Some(SYNC_OUTPUT_MAX_DURATION - elapsed);
+                }
+            }
             self.sync_active = false;
             self.sync_started_at = None;
-            return false;
         }
-        true
+        if self.cursor_hidden
+            && let Some(started) = self.dectcem_hidden_at
+        {
+            let elapsed = now.saturating_duration_since(started);
+            if elapsed < DECTCEM_SYNC_WINDOW {
+                return Some(DECTCEM_SYNC_WINDOW - elapsed);
+            }
+            // Watchdog expired: cursor remains intentionally hidden, so stop deferring
+            // subsequent frames until cursor becomes visible and hides again.
+            self.dectcem_hidden_at = None;
+        }
+        None
     }
 
     /// Scan an incoming PTY/SSH output chunk.
@@ -179,7 +204,10 @@ impl ProtocolInterceptor {
         let mut outcome = ScanOutcome::default();
 
         if self.state == ScanState::Ground && !chunk.contains(&0x1b) {
-            outcome.suppress_wakeup = self.is_sync_suppressed(now);
+            if let Some(delay) = self.sync_defer_remaining(now) {
+                outcome.suppress_wakeup = true;
+                outcome.defer_wakeup_for = Some(delay);
+            }
             return outcome;
         }
 
@@ -338,39 +366,81 @@ impl ProtocolInterceptor {
             }
         }
 
-        outcome.suppress_wakeup = !outcome.sync_ended && self.is_sync_suppressed(now);
+        if !outcome.sync_ended
+            && let Some(delay) = self.sync_defer_remaining(now)
+        {
+            outcome.suppress_wakeup = true;
+            outcome.defer_wakeup_for = Some(delay);
+        }
         outcome
     }
 
     fn handle_csi(&mut self, final_byte: u8, now: Instant, outcome: &mut ScanOutcome) {
-        match (self.csi_buf.as_slice(), final_byte) {
-            // DEC mode 2026: begin synchronized update (`CSI ? 2026 h`)
-            (b"?2026", b'h') => {
-                self.sync_active = true;
-                self.sync_started_at = Some(now);
-            }
-            // DEC mode 2026: end synchronized update (`CSI ? 2026 l`)
-            (b"?2026", b'l') => {
-                if self.sync_active {
-                    self.sync_active = false;
-                    self.sync_started_at = None;
-                    outcome.sync_ended = true;
+        // Handle single and compound DEC private modes (`CSI ? 25 l`, `CSI ? 12 ; 25 h`, etc.).
+        if matches!(final_byte, b'h' | b'l')
+            && let Some(params) = self.csi_buf.strip_prefix(b"?")
+        {
+            let enable = final_byte == b'h';
+            for param in params.split(|&b| b == b';') {
+                match (param, enable) {
+                    // DECTCEM (DEC mode 25): cursor visibility.
+                    // Transitioning visible -> hidden starts a brief implicit sync window so
+                    // split ConPTY / PSReadLine / progress-bar redraws don't flicker the cursor.
+                    (b"25", false) => {
+                        if !self.cursor_hidden {
+                            self.cursor_hidden = true;
+                            self.dectcem_hidden_at = Some(now);
+                        }
+                    }
+                    (b"25", true) => {
+                        let was_transient = self.dectcem_hidden_at.take().is_some();
+                        self.cursor_hidden = false;
+                        if was_transient && !self.sync_active {
+                            outcome.sync_ended = true;
+                        }
+                    }
+                    // DEC mode 2026: synchronized update
+                    (b"2026", true) => {
+                        self.sync_active = true;
+                        self.sync_started_at = Some(now);
+                    }
+                    (b"2026", false) => {
+                        if self.sync_active {
+                            self.sync_active = false;
+                            self.sync_started_at = None;
+                            outcome.sync_ended = true;
+                        }
+                    }
+                    // DEC mode 2031: live light/dark color scheme notifications
+                    (b"2031", true) => {
+                        self.color_scheme_reporting.store(true, Ordering::Release);
+                    }
+                    (b"2031", false) => {
+                        self.color_scheme_reporting.store(false, Ordering::Release);
+                    }
+                    // DEC mode 2048: in-band window resize reporting (emit current size on enable)
+                    (b"2048", true) => {
+                        self.in_band_resize_reporting.store(true, Ordering::Release);
+                        let sz = *self.size.lock();
+                        outcome.replies.push(format_in_band_resize_report(sz));
+                    }
+                    (b"2048", false) => {
+                        self.in_band_resize_reporting
+                            .store(false, Ordering::Release);
+                    }
+                    _ => {}
                 }
             }
+            return;
+        }
+
+        match (self.csi_buf.as_slice(), final_byte) {
             // DECRQM query for DEC mode 2026 (`CSI ? 2026 $ p`)
             (b"?2026$", b'p') => {
                 let ps = if self.sync_active { b'1' } else { b'2' };
                 outcome
                     .replies
                     .push(vec![0x1b, b'[', b'?', b'2', b'0', b'2', b'6', b';', ps, b'$', b'y']);
-            }
-            // DEC mode 2031: enable live light/dark color scheme notifications
-            (b"?2031", b'h') => {
-                self.color_scheme_reporting.store(true, Ordering::Release);
-            }
-            // DEC mode 2031: disable live light/dark color scheme notifications
-            (b"?2031", b'l') => {
-                self.color_scheme_reporting.store(false, Ordering::Release);
             }
             // DECRQM query for DEC mode 2031 (`CSI ? 2031 $ p`)
             (b"?2031$", b'p') => {
@@ -386,17 +456,6 @@ impl ProtocolInterceptor {
                 outcome
                     .replies
                     .push(format_color_scheme_report(is_dark).to_vec());
-            }
-            // DEC mode 2048: enable in-band window resize reporting (and immediately emit current size)
-            (b"?2048", b'h') => {
-                self.in_band_resize_reporting.store(true, Ordering::Release);
-                let sz = *self.size.lock();
-                outcome.replies.push(format_in_band_resize_report(sz));
-            }
-            // DEC mode 2048: disable in-band window resize reporting
-            (b"?2048", b'l') => {
-                self.in_band_resize_reporting
-                    .store(false, Ordering::Release);
             }
             // DECRQM query for DEC mode 2048 (`CSI ? 2048 $ p`)
             (b"?2048$", b'p') => {
@@ -745,6 +804,27 @@ mod tests {
 
         let rq2 = interceptor.scan(b"\x1b[?2026$p");
         assert_eq!(rq2.replies, vec![b"\x1b[?2026;2$y".to_vec()]);
+    }
+
+    #[test]
+    fn coalesces_transient_dectcem_cursor_hide_redraws() {
+        let (mut interceptor, _, _) = make_interceptor(true);
+
+        // Windows ConPTY / PSReadLine split redraw: chunk 1 hides cursor and rewrites line.
+        let r1 = interceptor.scan(b"\x1b[?25l\x1b[1Gprompt> ");
+        assert!(r1.suppress_wakeup);
+        assert!(r1.defer_wakeup_for.is_some());
+        assert!(!r1.sync_ended);
+
+        // Chunk 2 (compound DECSET `?12;25h`) restores cursor -> immediate flush.
+        let r2 = interceptor.scan(b"docker up\x1b[?12;25h");
+        assert!(!r2.suppress_wakeup);
+        assert!(r2.sync_ended);
+
+        // Same-chunk hide + show flushes immediately without deferral.
+        let r3 = interceptor.scan(b"\x1b[?25lredraw\x1b[?25h");
+        assert!(!r3.suppress_wakeup);
+        assert!(r3.sync_ended);
     }
 
     #[test]

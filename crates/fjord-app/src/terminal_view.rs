@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use fjord_ssh::pty::LocalPtyConfig;
 use fjord_ssh::ssh::{SshConfig, sanitize_terminal_text};
@@ -151,6 +152,9 @@ pub struct TerminalView {
     broadcast_enabled: bool,
     confirm_multiline_paste: bool,
     progress: ProgressState,
+    last_redraw_at: Instant,
+    deferred_flush_deadline: Option<Instant>,
+    deferred_flush_task: Option<Task<()>>,
     _event_task: Task<()>,
 }
 
@@ -167,7 +171,10 @@ fn make_event_sink(
 ) -> impl Fn(TerminalEvent) + Send + Sync + 'static {
     move |event| {
         // Wakeup bursts can safely coalesce when the channel is already full.
-        if matches!(event, TerminalEvent::Wakeup) {
+        if matches!(
+            event,
+            TerminalEvent::Wakeup | TerminalEvent::DeferredWakeup(_)
+        ) {
             let _ = tx.try_send(event);
         } else if tx.try_send(event).is_err() {
             warn!("terminal event channel saturated; dropping non-wakeup event");
@@ -276,10 +283,17 @@ impl TerminalView {
                     };
                     view.update(cx, |this, cx| {
                         let mut needs_redraw = false;
+                        let mut deferred_delay: Option<Duration> = None;
                         for event in pending {
                             match event {
                                 TerminalEvent::Wakeup => {
                                     needs_redraw = true;
+                                }
+                                TerminalEvent::DeferredWakeup(delay) => {
+                                    deferred_delay = Some(match deferred_delay {
+                                        Some(prev) => prev.min(delay),
+                                        None => delay,
+                                    });
                                 }
                                 TerminalEvent::Title(new_title) => {
                                     // Strip control chars, Bidi overrides, and bound length from untrusted OSC titles.
@@ -330,7 +344,21 @@ impl TerminalView {
                             }
                         }
                         if needs_redraw {
-                            cx.notify();
+                            // First wakeup after idle paints immediately (0 ms latency). Back-to-back
+                            // output bursts within 4 ms coalesce so fragmented ConPTY / SSH reads
+                            // paint one crisp frame without cursor jitter.
+                            const BURST_COALESCE: Duration = Duration::from_millis(4);
+                            let elapsed = this.last_redraw_at.elapsed();
+                            if elapsed >= BURST_COALESCE {
+                                this.deferred_flush_task = None;
+                                this.deferred_flush_deadline = None;
+                                this.last_redraw_at = Instant::now();
+                                cx.notify();
+                            } else {
+                                this.schedule_deferred_flush(BURST_COALESCE - elapsed, cx);
+                            }
+                        } else if let Some(delay) = deferred_delay {
+                            this.schedule_deferred_flush(delay, cx);
                         }
                     });
                     true
@@ -384,8 +412,35 @@ impl TerminalView {
             broadcast_enabled: false,
             confirm_multiline_paste: true,
             progress: ProgressState::None,
+            last_redraw_at: Instant::now() - Duration::from_secs(1),
+            deferred_flush_deadline: None,
+            deferred_flush_task: None,
             _event_task: event_task,
         }
+    }
+
+    fn schedule_deferred_flush(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        let target = Instant::now() + delay;
+        if let Some(existing) = self.deferred_flush_deadline
+            && existing <= target
+        {
+            return;
+        }
+        self.deferred_flush_deadline = Some(target);
+        let task = cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(delay).await;
+            cx.update(|cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.deferred_flush_deadline = None;
+                        this.deferred_flush_task = None;
+                        this.last_redraw_at = Instant::now();
+                        cx.notify();
+                    });
+                }
+            });
+        });
+        self.deferred_flush_task = Some(task);
     }
 
     pub fn id(&self) -> Uuid {

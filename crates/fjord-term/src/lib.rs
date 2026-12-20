@@ -148,6 +148,9 @@ pub use protocol::{ProgressState, TerminalNotification};
 #[derive(Debug, Clone)]
 pub enum TerminalEvent {
     Wakeup,
+    /// Deferred wakeup used while a `DEC 2026` or transient `DECTCEM` (`CSI ? 25 l`) frame
+    /// is in flight so the UI flushes automatically if the app never ends the block.
+    DeferredWakeup(std::time::Duration),
     Title(String),
     ResetTitle,
     ClipboardStore(String),
@@ -373,7 +376,9 @@ struct EventProxy {
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
         match event {
-            Event::Wakeup => (self.on_event)(TerminalEvent::Wakeup),
+            // Output wakeups are dispatched authoritatively by `on_output` after protocol
+            // sync/DECTCEM coalescing so `Event::Wakeup` cannot bypass `DEC 2026` or `CSI ? 25 l`.
+            Event::Wakeup => {}
             Event::Title(title) => (self.on_event)(TerminalEvent::Title(title)),
             Event::ResetTitle => (self.on_event)(TerminalEvent::ResetTitle),
             Event::ClipboardStore(_, text) => {
@@ -452,6 +457,7 @@ pub struct Terminal {
     exited: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     wakeup_pending: Arc<AtomicBool>,
+    deferred_wakeup_pending: Arc<AtomicBool>,
     default_label: String,
     on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync>,
 }
@@ -531,11 +537,13 @@ impl Terminal {
         let exited = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicU64::new(1));
         let wakeup_pending = Arc::new(AtomicBool::new(false));
+        let deferred_wakeup_pending = Arc::new(AtomicBool::new(false));
 
         let reader_term = Arc::clone(&term);
         let reader_on_event = Arc::clone(&on_event);
         let reader_gen = Arc::clone(&generation);
         let reader_wakeup = Arc::clone(&wakeup_pending);
+        let reader_deferred = Arc::clone(&deferred_wakeup_pending);
         let reader_transport = Arc::clone(&transport_slot);
         let reader_cwd = Arc::clone(&current_working_dir);
         let reader_prompts = Arc::clone(&prompt_marks);
@@ -680,9 +688,18 @@ impl Terminal {
 
             if !scan.suppress_wakeup || graphics_dirty {
                 reader_gen.fetch_add(1, Ordering::Release);
+                reader_deferred.store(false, Ordering::Release);
                 // Coalesce bursty reader wakeups so heavy output floods don't hammer the UI channel.
                 if !reader_wakeup.swap(true, Ordering::AcqRel) {
                     (reader_on_event)(TerminalEvent::Wakeup);
+                }
+            } else {
+                reader_gen.fetch_add(1, Ordering::Release);
+                if let Some(delay) = scan.defer_wakeup_for
+                    && !reader_wakeup.load(Ordering::Acquire)
+                    && !reader_deferred.swap(true, Ordering::AcqRel)
+                {
+                    (reader_on_event)(TerminalEvent::DeferredWakeup(delay));
                 }
             }
         });
@@ -711,6 +728,7 @@ impl Terminal {
             exited,
             generation,
             wakeup_pending,
+            deferred_wakeup_pending,
             default_label,
             on_event,
         })
@@ -1148,9 +1166,10 @@ impl Terminal {
 
     /// Populate `out` in place, reusing its existing `Vec` capacities for zero heap allocations per frame.
     pub fn snapshot_into(&self, palette: &TerminalPalette, out: &mut RenderSnapshot) {
-        // Clear coalesced wakeup flag before locking so any concurrent output arriving during
+        // Clear coalesced wakeup flags before locking so any concurrent output arriving during
         // snapshot capture will schedule a fresh wakeup frame.
         self.wakeup_pending.store(false, Ordering::Release);
+        self.deferred_wakeup_pending.store(false, Ordering::Release);
         let term = self.term.lock();
         build_render_snapshot_into(&term, palette, out);
         let display_offset = out.display_offset;
