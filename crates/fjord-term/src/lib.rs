@@ -157,6 +157,11 @@ pub enum TerminalEvent {
     Bell,
     Progress(ProgressState),
     Notification(TerminalNotification),
+    /// Emitted when shell integration (`OSC 133;D`) reports a completed foreground command.
+    CommandFinished {
+        exit_code: Option<i32>,
+        duration_secs: u64,
+    },
     Exit(SessionExit),
 }
 
@@ -566,6 +571,8 @@ impl Terminal {
             Arc::clone(&size),
         );
 
+        let mut cmd_started_at: Option<std::time::Instant> = None;
+
         let exit_flag = Arc::clone(&exited);
         let exit_on_event = Arc::clone(&on_event);
 
@@ -686,9 +693,18 @@ impl Terminal {
                         }
                         protocol::PromptMarkEvent::CommandStart => {
                             reader_cmd_running.store(true, Ordering::Release);
+                            cmd_started_at = Some(std::time::Instant::now());
                         }
-                        protocol::PromptMarkEvent::CommandEnd => {
+                        protocol::PromptMarkEvent::CommandEnd(exit_code) => {
                             reader_cmd_running.store(false, Ordering::Release);
+                            let duration_secs = cmd_started_at
+                                .take()
+                                .map(|t| t.elapsed().as_secs())
+                                .unwrap_or(0);
+                            (reader_on_event)(TerminalEvent::CommandFinished {
+                                exit_code,
+                                duration_secs,
+                            });
                         }
                     }
                 }

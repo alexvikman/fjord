@@ -1726,6 +1726,68 @@ impl SettingsModal {
                             .child(if inherit_cwd { "On" } else { "Off" }),
                     )
             })
+            // Highlight inactive tabs when new output or finished commands arrive
+            .child({
+                let highlight_activity = self.draft.highlight_tab_activity;
+                div()
+                    .id("settings-tab-activity-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .cursor_pointer()
+                    .hover(|h| h.border_color(theme.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.highlight_tab_activity =
+                                !this.draft.highlight_tab_activity;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Highlight background tab activity"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Show a badge when inactive tabs receive new output or finish a command"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if highlight_activity {
+                                theme.accent
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if highlight_activity {
+                                theme.accent_fg
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(if highlight_activity { "On" } else { "Off" }),
+                    )
+            })
             // Confirm before closing active sessions
             .child({
                 let confirm_quit = self.draft.confirm_before_quit;

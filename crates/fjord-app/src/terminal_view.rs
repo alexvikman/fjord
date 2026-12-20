@@ -81,6 +81,11 @@ pub enum TerminalViewEvent {
     SplitRight,
     SplitDown,
     Bell,
+    Activity,
+    CommandFinished {
+        exit_code: Option<i32>,
+        duration_secs: u64,
+    },
     ProgressChanged(ProgressState),
     Notification(TerminalNotification),
     BroadcastBytes(Vec<u8>),
@@ -153,6 +158,7 @@ pub struct TerminalView {
     confirm_multiline_paste: bool,
     progress: ProgressState,
     last_redraw_at: Instant,
+    last_activity_emit: Instant,
     deferred_flush_deadline: Option<Instant>,
     deferred_flush_task: Option<Task<()>>,
     _event_task: Task<()>,
@@ -283,13 +289,16 @@ impl TerminalView {
                     };
                     view.update(cx, |this, cx| {
                         let mut needs_redraw = false;
+                        let mut saw_output = false;
                         let mut deferred_delay: Option<Duration> = None;
                         for event in pending {
                             match event {
                                 TerminalEvent::Wakeup => {
                                     needs_redraw = true;
+                                    saw_output = true;
                                 }
                                 TerminalEvent::DeferredWakeup(delay) => {
+                                    saw_output = true;
                                     deferred_delay = Some(match deferred_delay {
                                         Some(prev) => prev.min(delay),
                                         None => delay,
@@ -327,6 +336,15 @@ impl TerminalView {
                                 TerminalEvent::Notification(note) => {
                                     cx.emit(TerminalViewEvent::Notification(note));
                                 }
+                                TerminalEvent::CommandFinished {
+                                    exit_code,
+                                    duration_secs,
+                                } => {
+                                    cx.emit(TerminalViewEvent::CommandFinished {
+                                        exit_code,
+                                        duration_secs,
+                                    });
+                                }
                                 TerminalEvent::Exit(exit) => {
                                     let keep_open_for_ssh_error = this.kind == SessionKind::Ssh
                                         && (exit.code == Some(255) || exit.signal.is_some());
@@ -342,6 +360,12 @@ impl TerminalView {
                                     }
                                 }
                             }
+                        }
+                        if saw_output
+                            && this.last_activity_emit.elapsed() >= Duration::from_millis(400)
+                        {
+                            this.last_activity_emit = Instant::now();
+                            cx.emit(TerminalViewEvent::Activity);
                         }
                         if needs_redraw {
                             // First wakeup after idle paints immediately (0 ms latency). Back-to-back
@@ -413,6 +437,7 @@ impl TerminalView {
             confirm_multiline_paste: true,
             progress: ProgressState::None,
             last_redraw_at: Instant::now() - Duration::from_secs(1),
+            last_activity_emit: Instant::now() - Duration::from_secs(1),
             deferred_flush_deadline: None,
             deferred_flush_task: None,
             _event_task: event_task,

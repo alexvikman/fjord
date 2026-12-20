@@ -79,8 +79,8 @@ pub(crate) enum PromptMarkEvent {
     PromptStart,
     /// `OSC 133;C` — command execution started.
     CommandStart,
-    /// `OSC 133;D` — command finished.
-    CommandEnd,
+    /// `OSC 133;D[;<exit_code>]` — command finished with optional exit status.
+    CommandEnd(Option<i32>),
 }
 
 /// Result produced after scanning one incoming PTY/SSH byte chunk.
@@ -546,11 +546,19 @@ impl ProtocolInterceptor {
             }
             // OSC 133: Semantic prompt / command marks
             "133" => {
-                let kind = body.split(';').next().unwrap_or("");
+                let mut parts = body.split(';');
+                let kind = parts.next().unwrap_or("");
                 match kind {
                     "A" => outcome.prompt_events.push(PromptMarkEvent::PromptStart),
                     "C" => outcome.prompt_events.push(PromptMarkEvent::CommandStart),
-                    "D" => outcome.prompt_events.push(PromptMarkEvent::CommandEnd),
+                    "D" => {
+                        let exit_code = parts
+                            .next()
+                            .and_then(|s| s.trim().parse::<i32>().ok());
+                        outcome
+                            .prompt_events
+                            .push(PromptMarkEvent::CommandEnd(exit_code));
+                    }
                     _ => {}
                 }
             }
@@ -907,7 +915,7 @@ mod tests {
             vec![
                 PromptMarkEvent::PromptStart,
                 PromptMarkEvent::CommandStart,
-                PromptMarkEvent::CommandEnd,
+                PromptMarkEvent::CommandEnd(Some(0)),
             ]
         );
 

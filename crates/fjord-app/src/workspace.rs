@@ -75,7 +75,58 @@ struct Tab {
     zoomed_pane: Option<Uuid>,
     broadcast_input: bool,
     has_bell: bool,
+    has_activity: bool,
+    finished_command: Option<Option<i32>>,
     progress: ProgressState,
+}
+
+/// Hover tooltip rendered when resting the pointer over a tab in the titlebar.
+struct TabTooltip {
+    title: String,
+    cwd: Option<String>,
+    status: Option<String>,
+    theme: Theme,
+    ui_font_family: SharedString,
+}
+
+impl Render for TabTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .font_family(self.ui_font_family.clone())
+            .max_w(px(480.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .bg(self.theme.tab_active_bg)
+            .border_1()
+            .border_color(self.theme.chrome_border)
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(self.theme.text_primary)
+                    .child(self.title.clone()),
+            )
+            .when_some(self.cwd.clone(), |el, cwd| {
+                el.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(self.theme.text_muted)
+                        .child(cwd),
+                )
+            })
+            .when_some(self.status.clone(), |el, status| {
+                el.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(self.theme.accent)
+                        .child(status),
+                )
+            })
+    }
 }
 
 impl Tab {
@@ -679,6 +730,31 @@ impl Workspace {
                         cx.notify();
                     }
                 }
+                TerminalViewEvent::Activity => {
+                    if let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id)
+                        && tab_idx != this.active_tab
+                        && !this.tabs[tab_idx].has_activity
+                    {
+                        this.tabs[tab_idx].has_activity = true;
+                        if this.config.highlight_tab_activity {
+                            cx.notify();
+                        }
+                    }
+                }
+                TerminalViewEvent::CommandFinished {
+                    exit_code,
+                    duration_secs,
+                } => {
+                    if let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id)
+                        && tab_idx != this.active_tab
+                        && (*duration_secs >= 3 || exit_code.is_some_and(|c| c != 0))
+                    {
+                        this.tabs[tab_idx].finished_command = Some(*exit_code);
+                        if this.config.highlight_tab_activity {
+                            cx.notify();
+                        }
+                    }
+                }
                 TerminalViewEvent::ProgressChanged(progress) => {
                     if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.progress = *progress;
@@ -817,6 +893,8 @@ impl Workspace {
             zoomed_pane: None,
             broadcast_input: false,
             has_bell: false,
+            has_activity: false,
+            finished_command: None,
             progress: ProgressState::None,
         });
         self.active_tab = self.tabs.len() - 1;
@@ -1753,6 +1831,8 @@ impl Workspace {
         }
         self.active_tab = index;
         self.tabs[index].has_bell = false;
+        self.tabs[index].has_activity = false;
+        self.tabs[index].finished_command = None;
         self.focus_active_terminal(window, cx);
         self.sync_window_title(window, cx);
         cx.notify();
@@ -3173,12 +3253,28 @@ impl Workspace {
                     .filter(|(rid, _)| *rid == tab_id)
                     .map(|(_, buf)| buf.clone())
                     .unwrap_or_default();
+                let show_activity = self.config.highlight_tab_activity;
                 let is_bell = !is_active && tab.has_bell;
+                let cmd_finished = if !is_active && show_activity {
+                    tab.finished_command
+                } else {
+                    None
+                };
+                let is_cmd_failed = cmd_finished.is_some_and(|c| c.is_some_and(|n| n != 0));
+                let is_cmd_ok = cmd_finished.is_some() && !is_cmd_failed;
+                let is_activity = !is_active && show_activity && tab.has_activity;
+                let has_attention = is_bell || is_cmd_failed || is_cmd_ok || is_activity;
                 let tab_progress = tab.progress;
                 let dot_color = if is_exited {
                     theme.status_exited
                 } else if is_bell {
                     rgb(0xf0a040).into()
+                } else if is_cmd_failed {
+                    rgb(0xe06c75).into()
+                } else if is_cmd_ok {
+                    rgb(0x4ade80).into()
+                } else if is_activity {
+                    rgb(0x38bdf8).into()
                 } else if let Some(hex) = host_color_hex(tab.color_tag.as_deref()) {
                     rgb(hex).into()
                 } else {
@@ -3194,6 +3290,27 @@ impl Workspace {
                     ProgressState::Indeterminate => Some((0.45, tab_theme.accent)),
                     ProgressState::Paused(pct) => Some((pct.max(4) as f32 / 100.0, rgb(0xf0a040).into())),
                 };
+                let tooltip_title = title.to_string();
+                let tooltip_view = tab.active_view().cloned();
+                let tooltip_status = {
+                    let mut parts: Vec<String> = Vec::new();
+                    if is_bell {
+                        parts.push("Bell / Notification".to_string());
+                    } else if let Some(code_opt) = cmd_finished {
+                        match code_opt {
+                            Some(0) | None => parts.push("Command succeeded".to_string()),
+                            Some(code) => parts.push(format!("Command failed (exit {code})")),
+                        }
+                    } else if is_activity {
+                        parts.push("New output".to_string());
+                    }
+                    if pane_count > 1 {
+                        parts.push(format!("{pane_count} panes"));
+                    }
+                    (!parts.is_empty()).then(|| parts.join(" · "))
+                };
+                let tooltip_theme = tab_theme.clone();
+                let tooltip_font = self.ui_font_family.clone();
 
                 div()
                     .id(("tab", tab_id.as_u128() as usize))
@@ -3221,8 +3338,31 @@ impl Workspace {
                             .text_color(tab_theme.text_primary)
                     })
                     .when(!is_active, |s| {
-                        s.text_color(tab_theme.text_secondary)
-                            .hover(|h| h.bg(tab_theme.tab_hover_bg).text_color(tab_theme.text_primary))
+                        s.text_color(if has_attention {
+                            tab_theme.text_primary
+                        } else {
+                            tab_theme.text_secondary
+                        })
+                        .hover(|h| h.bg(tab_theme.tab_hover_bg).text_color(tab_theme.text_primary))
+                    })
+                    .tooltip(move |_window, cx| {
+                        let title = tooltip_title.clone();
+                        let cwd = tooltip_view
+                            .as_ref()
+                            .and_then(|v| v.read(cx).current_working_dir())
+                            .map(|p| p.display().to_string())
+                            .filter(|cwd| cwd != &title);
+                        let status = tooltip_status.clone();
+                        let theme = tooltip_theme.clone();
+                        let ui_font_family = tooltip_font.clone();
+                        cx.new(move |_| TabTooltip {
+                            title,
+                            cwd,
+                            status,
+                            theme,
+                            ui_font_family,
+                        })
+                        .into()
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -3267,6 +3407,27 @@ impl Workspace {
                                 .right(px(0.0))
                                 .h(px(2.0))
                                 .bg(tab_theme.accent),
+                        )
+                    })
+                    .when(!is_active && has_attention && progress_bar.is_none(), |s| {
+                        let bar_color = if is_bell {
+                            rgb(0xf0a040)
+                        } else if is_cmd_failed {
+                            rgb(0xe06c75)
+                        } else if is_cmd_ok {
+                            rgb(0x4ade80)
+                        } else {
+                            rgb(0x38bdf8)
+                        };
+                        s.child(
+                            div()
+                                .absolute()
+                                .bottom(px(0.0))
+                                .left(px(10.0))
+                                .right(px(10.0))
+                                .h(px(2.0))
+                                .rounded_t(px(1.5))
+                                .bg(bar_color),
                         )
                     })
                     .when_some(progress_bar, |s, (fraction, color)| {
@@ -3315,6 +3476,28 @@ impl Workspace {
                             .text_size(px(12.0))
                             .child(title)
                             .into_any_element()
+                    })
+                    .when(is_bell || is_cmd_failed || is_cmd_ok, |el| {
+                        let (badge_text, badge_color) = if is_bell {
+                            ("!", rgb(0xf0a040))
+                        } else if is_cmd_failed {
+                            ("!", rgb(0xe06c75))
+                        } else {
+                            ("✓", rgb(0x4ade80))
+                        };
+                        el.child(
+                            div()
+                                .flex_none()
+                                .px(px(4.0))
+                                .py(px(0.5))
+                                .rounded(px(3.5))
+                                .bg(tab_theme.chrome_bg)
+                                .border_1()
+                                .border_color(badge_color)
+                                .text_size(px(9.5))
+                                .text_color(badge_color)
+                                .child(badge_text),
+                        )
                     })
                     .when(pane_count > 1, |el| {
                         el.child(

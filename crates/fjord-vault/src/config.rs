@@ -43,6 +43,9 @@ pub struct LocalAppConfig {
     /// Inherit the active terminal's working directory when opening a new local tab or split pane.
     #[serde(default = "default_true")]
     pub open_new_tab_in_cwd: bool,
+    /// Highlight inactive tabs when new output, bells, or completed commands arrive.
+    #[serde(default = "default_true")]
+    pub highlight_tab_activity: bool,
     #[serde(default = "default_true")]
     pub confirm_before_quit: bool,
     /// Prompt before pasting multiline text or control characters into a terminal.
@@ -144,6 +147,7 @@ impl Default for LocalAppConfig {
             font_ligatures: false,
             scrollback_lines: default_scrollback_lines(),
             open_new_tab_in_cwd: true,
+            highlight_tab_activity: true,
             confirm_before_quit: true,
             confirm_multiline_paste: true,
             secure_keyboard_entry: false,
