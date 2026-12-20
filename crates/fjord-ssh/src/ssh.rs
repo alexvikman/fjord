@@ -1,5 +1,6 @@
 //! Native Rust SSH client session powered by `russh`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
@@ -8,19 +9,24 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use russh::client::{self, Handle, Handler};
-use russh::keys::PublicKeyOrCertificate;
+use russh::client::{self, AuthResult, ChannelOpenHandle, Handle, Handler};
 use russh::keys::agent::AgentIdentity;
-use russh::keys::known_hosts;
-use russh::{Channel, ChannelMsg, Disconnect};
+use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKeyOrCertificate, known_hosts};
+use russh::{
+    Channel, ChannelMsg, ChannelOpenFailure, Disconnect, MethodKind, MethodSet, Preferred, Pty,
+    Sig, cipher, compression, kex, mac,
+};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 use crate::agent::{connect_agent, discover_agent_endpoints};
+use crate::known_hosts::{
+    CertCheckOutcome, check_revoked, has_cert_authority_for_host, verify_server_certificate,
+};
 use crate::{SessionError, SessionExit, SessionSize, SessionTransport};
 
 static SSH_RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -39,6 +45,9 @@ pub(crate) fn runtime() -> &'static Runtime {
 const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SSH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(90);
 const HOST_KEY_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
+const KEYBOARD_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_AUTH_BANNER_BYTES: usize = 8 * 1024;
+const MAX_REMOTE_FORWARD_CONNS: usize = 64;
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(150);
 const MAX_HAPPY_EYEBALLS_ADDRS: usize = 8;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
@@ -104,6 +113,125 @@ pub fn set_host_key_prompt_handler(handler: Option<HostKeyPromptHandler>) {
     *HOST_KEY_PROMPT_HANDLER
         .get_or_init(|| Mutex::new(None))
         .lock() = handler;
+}
+
+/// A single input field in an RFC 4256 `keyboard-interactive` authentication challenge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthPromptField {
+    pub prompt: String,
+    pub echo: bool,
+}
+
+/// Interactive MFA / PAM challenge (`keyboard-interactive`, RFC 4256) dispatched to the UI.
+pub struct KeyboardInteractivePrompt {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub name: String,
+    pub instructions: String,
+    pub fields: Vec<AuthPromptField>,
+    responder: Option<oneshot::Sender<Option<Vec<Zeroizing<String>>>>>,
+}
+
+impl KeyboardInteractivePrompt {
+    /// Submit user-entered answers, or `None` to cancel authentication.
+    pub fn respond(mut self, answers: Option<Vec<String>>) {
+        if let Some(tx) = self.responder.take() {
+            let wrapped = answers.map(|list| list.into_iter().map(Zeroizing::new).collect());
+            let _ = tx.send(wrapped);
+        }
+    }
+}
+
+impl Drop for KeyboardInteractivePrompt {
+    fn drop(&mut self) {
+        if let Some(tx) = self.responder.take() {
+            let _ = tx.send(None);
+        }
+    }
+}
+
+type KeyboardInteractiveHandler = Arc<dyn Fn(KeyboardInteractivePrompt) + Send + Sync>;
+
+static KEYBOARD_INTERACTIVE_HANDLER: OnceLock<Mutex<Option<KeyboardInteractiveHandler>>> =
+    OnceLock::new();
+
+/// Register a UI callback to interactively answer RFC 4256 MFA / PAM prompts.
+pub fn set_keyboard_interactive_handler(handler: Option<KeyboardInteractiveHandler>) {
+    *KEYBOARD_INTERACTIVE_HANDLER
+        .get_or_init(|| Mutex::new(None))
+        .lock() = handler;
+}
+
+async fn prompt_keyboard_interactive_ui(
+    host: &str,
+    port: u16,
+    username: &str,
+    name: String,
+    instructions: String,
+    fields: Vec<AuthPromptField>,
+) -> Option<Vec<Zeroizing<String>>> {
+    let handler = KEYBOARD_INTERACTIVE_HANDLER
+        .get()
+        .and_then(|slot| slot.lock().clone())?;
+    let (tx, rx) = oneshot::channel();
+    handler(KeyboardInteractivePrompt {
+        host: host.to_string(),
+        port,
+        username: username.to_string(),
+        name,
+        instructions,
+        fields,
+        responder: Some(tx),
+    });
+    match tokio::time::timeout(KEYBOARD_INTERACTIVE_TIMEOUT, rx).await {
+        Ok(Ok(answers)) => answers,
+        _ => None,
+    }
+}
+
+/// Active remote port-forward target registered for RFC 4254 `-R` (`forwarded-tcpip`) channels.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteForwardTarget {
+    pub(crate) bind_address: String,
+    pub(crate) bound_port: u32,
+    pub(crate) local_host: String,
+    pub(crate) local_port: u16,
+}
+
+pub(crate) struct RemoteForwardRegistry {
+    target: Mutex<Option<RemoteForwardTarget>>,
+    permits: Arc<Semaphore>,
+}
+
+impl RemoteForwardRegistry {
+    pub(crate) fn new() -> Self {
+        Self {
+            target: Mutex::new(None),
+            permits: Arc::new(Semaphore::new(MAX_REMOTE_FORWARD_CONNS)),
+        }
+    }
+
+    pub(crate) fn set_target(&self, target: RemoteForwardTarget) {
+        *self.target.lock() = Some(target);
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.target.lock() = None;
+    }
+
+    fn match_target(&self, connected_address: &str, connected_port: u32) -> Option<(String, u16)> {
+        let guard = self.target.lock();
+        let t = guard.as_ref()?;
+        if t.bound_port != connected_port {
+            return None;
+        }
+        // OpenSSH servers may echo `"localhost"` or `"127.0.0.1"` or `"::1"` for loopback binds.
+        let addr_matches = t.bind_address.eq_ignore_ascii_case(connected_address)
+            || (crate::forward::is_loopback_host(&t.bind_address)
+                && crate::forward::is_loopback_host(connected_address));
+        addr_matches.then(|| (t.local_host.clone(), t.local_port))
+    }
 }
 
 async fn confirm_new_host_key(
@@ -615,6 +743,8 @@ pub(crate) struct FjordClientHandler {
     pub(crate) port: u16,
     pub(crate) policy: HostKeyPolicy,
     pub(crate) status_tx: mpsc::UnboundedSender<String>,
+    /// Optional `-R` remote port-forwarding target registry; `None` rejects all server-initiated forwards.
+    pub(crate) remote_forward: Option<Arc<RemoteForwardRegistry>>,
     /// Keeps any underlying bastion/jump SSH session alive for the lifetime of this session.
     pub(crate) _jump_session: Option<Box<Handle<FjordClientHandler>>>,
 }
@@ -685,10 +815,142 @@ impl FjordClientHandler {
 impl Handler for FjordClientHandler {
     type Error = SshClientError;
 
+    async fn auth_banner(
+        &mut self,
+        banner: &str,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let formatted = sanitize_auth_banner(banner);
+        if !formatted.is_empty() {
+            let _ = self.status_tx.send(format!("\x1b[2m{formatted}\x1b[0m"));
+        }
+        Ok(())
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let Some(ref registry) = self.remote_forward else {
+            warn!(
+                connected_address,
+                connected_port,
+                "rejecting unsolicited forwarded-tcpip channel on non-forwarding SSH session"
+            );
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        let Some((local_host, local_port)) =
+            registry.match_target(connected_address, connected_port)
+        else {
+            warn!(
+                connected_address,
+                connected_port,
+                "rejecting forwarded-tcpip channel for unregistered remote port"
+            );
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        let Ok(permit) = Arc::clone(&registry.permits).try_acquire_owned() else {
+            warn!(
+                connected_address,
+                connected_port,
+                "remote port forward concurrency limit ({MAX_REMOTE_FORWARD_CONNS}) reached; rejecting"
+            );
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        };
+
+        reply.accept().await;
+        tokio::spawn(async move {
+            let _permit = permit;
+            match tokio::time::timeout(
+                SSH_CONNECT_TIMEOUT,
+                TcpStream::connect((local_host.as_str(), local_port)),
+            )
+            .await
+            {
+                Ok(Ok(mut local_stream)) => {
+                    let _ = local_stream.set_nodelay(true);
+                    let mut ssh_stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut local_stream, &mut ssh_stream).await;
+                }
+                Ok(Err(err)) => {
+                    debug!(%local_host, local_port, "remote forward local connect failed: {err}");
+                    let _ = channel.close().await;
+                }
+                Err(_) => {
+                    debug!(%local_host, local_port, "remote forward local connect timed out");
+                    let _ = channel.close().await;
+                }
+            }
+        });
+        Ok(())
+    }
+
     async fn check_server_key(
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        let safe_host = sanitize_terminal_text(&self.host);
+
+        // If the server presented an OpenSSH host certificate, validate it against `@cert-authority`
+        // and `@revoked` entries in `~/.ssh/known_hosts` first.
+        if let PublicKeyOrCertificate::Certificate(cert) = server_public_key {
+            let check_host = self.host.clone();
+            let check_port = self.port;
+            let check_cert = cert.clone();
+            let cert_outcome = tokio::task::spawn_blocking(move || {
+                verify_server_certificate(&check_host, check_port, &check_cert)
+            })
+            .await
+            .map_err(|err| SshClientError(format!("certificate check task failed: {err}")))?;
+
+            match cert_outcome {
+                CertCheckOutcome::TrustedCa { ca_fingerprint } => {
+                    let safe_ca = sanitize_terminal_text(&ca_fingerprint);
+                    debug!(
+                        host = %self.host,
+                        port = self.port,
+                        ca = %safe_ca,
+                        "host certificate verified via @cert-authority"
+                    );
+                    let _ = self.status_tx.send(format!(
+                        "\x1b[2mVerified host certificate via CA {safe_ca}.\x1b[0m\r\n"
+                    ));
+                    return Ok(true);
+                }
+                CertCheckOutcome::Revoked { line } => {
+                    let _ = self.status_tx.send(format!(
+                        "\r\n\x1b[1;31mWARNING: REMOTE HOST CERTIFICATE OR CA IS REVOKED!\x1b[0m\r\n\
+                         \x1b[31mRevoked entry in ~/.ssh/known_hosts:{line}\r\n\
+                         Connection aborted.\x1b[0m\r\n"
+                    ));
+                    return Ok(false);
+                }
+                CertCheckOutcome::Invalid(reason) => {
+                    let safe_reason = sanitize_terminal_text(&reason);
+                    let _ = self.status_tx.send(format!(
+                        "\x1b[31mHost certificate verification failed for {safe_host}: {safe_reason}\x1b[0m\r\n"
+                    ));
+                    return Ok(false);
+                }
+                CertCheckOutcome::NoMatchingCa => {
+                    // Fall through to bare public-key check in known_hosts.
+                }
+            }
+        }
+
         let pubkey = match server_public_key {
             PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
             PublicKeyOrCertificate::Certificate(cert) => {
@@ -696,9 +958,25 @@ impl Handler for FjordClientHandler {
             }
         };
 
-        let fingerprint = sanitize_terminal_text(&pubkey.fingerprint(russh::keys::HashAlg::Sha256).to_string());
+        let fingerprint =
+            sanitize_terminal_text(&pubkey.fingerprint(HashAlg::Sha256).to_string());
         let alg = sanitize_terminal_text(pubkey.algorithm().as_ref());
-        let safe_host = sanitize_terminal_text(&self.host);
+
+        // Enforce `@revoked` entries before consulting plain known_hosts matches.
+        let rev_host = self.host.clone();
+        let rev_port = self.port;
+        let rev_key = pubkey.clone();
+        if let Ok(Some(line)) =
+            tokio::task::spawn_blocking(move || check_revoked(&rev_host, rev_port, &rev_key)).await
+        {
+            let _ = self.status_tx.send(format!(
+                "\r\n\x1b[1;31mWARNING: REMOTE HOST KEY IS REVOKED!\x1b[0m\r\n\
+                 \x1b[31mRevoked key in ~/.ssh/known_hosts:{line}\r\n\
+                 Presented fingerprint: {alg} {fingerprint}\r\n\
+                 Connection aborted.\x1b[0m\r\n"
+            ));
+            return Ok(false);
+        }
 
         let check_host = self.host.clone();
         let check_port = self.port;
@@ -755,7 +1033,91 @@ impl Handler for FjordClientHandler {
     }
 }
 
-fn build_client_config(keepalive_interval_secs: u16) -> Arc<client::Config> {
+/// Hardened SSH algorithm preference list aligned with RFC 9142, RFC 8709, and RFC 8332:
+/// - Post-quantum hybrid + Curve25519 + strong DH SHA-2 KEX with strict KEX (`kex-strict-c-v00`).
+/// - Ed25519, NIST ECDSA, and RSA-SHA2 host keys (excludes legacy SHA-1 `ssh-rsa`).
+/// - AEAD (`chacha20-poly1305`, `aes256-gcm`) and AES-CTR ciphers (no CBC/3DES).
+/// - Encrypt-then-MAC SHA-2 MACs only (no non-EtM, no SHA-1).
+/// - Compression disabled (`none`).
+pub(crate) fn hardened_preferred(advertise_host_certs: bool) -> Preferred {
+    const HARDENED_KEX: &[kex::Name] = &[
+        kex::MLKEM768X25519_SHA256,
+        kex::CURVE25519,
+        kex::CURVE25519_PRE_RFC_8731,
+        kex::DH_G16_SHA512,
+        kex::DH_G14_SHA256,
+        kex::EXTENSION_SUPPORT_AS_CLIENT,
+        kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+    ];
+    const HARDENED_KEYS: &[Algorithm] = &[
+        Algorithm::Ed25519,
+        Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP256,
+        },
+        Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP384,
+        },
+        Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP521,
+        },
+        Algorithm::Rsa {
+            hash: Some(HashAlg::Sha512),
+        },
+        Algorithm::Rsa {
+            hash: Some(HashAlg::Sha256),
+        },
+    ];
+    const HARDENED_CIPHERS: &[cipher::Name] = &[
+        cipher::CHACHA20_POLY1305,
+        cipher::AES_256_GCM,
+        cipher::AES_256_CTR,
+        cipher::AES_128_CTR,
+    ];
+    const HARDENED_MACS: &[mac::Name] = &[mac::HMAC_SHA512_ETM, mac::HMAC_SHA256_ETM];
+    const NO_COMPRESSION: &[compression::Name] = &[compression::NONE];
+
+    Preferred {
+        kex: Cow::Borrowed(HARDENED_KEX),
+        key: Cow::Borrowed(HARDENED_KEYS),
+        host_key_certificates: if advertise_host_certs {
+            Cow::Borrowed(HARDENED_KEYS)
+        } else {
+            Cow::Borrowed(&[])
+        },
+        cipher: Cow::Borrowed(HARDENED_CIPHERS),
+        mac: Cow::Borrowed(HARDENED_MACS),
+        compression: Cow::Borrowed(NO_COMPRESSION),
+    }
+}
+
+/// Sanitize an RFC 4252 §5.3 `SSH_MSG_USERAUTH_BANNER` for safe terminal display:
+/// bounds total size and strips all control/ANSI/OSC/Bidi sequences while preserving line breaks.
+fn sanitize_auth_banner(banner: &str) -> String {
+    if banner.trim().is_empty() {
+        return String::new();
+    }
+    let truncated = if banner.len() > MAX_AUTH_BANNER_BYTES {
+        let mut end = MAX_AUTH_BANNER_BYTES;
+        while end > 0 && !banner.is_char_boundary(end) {
+            end -= 1;
+        }
+        &banner[..end]
+    } else {
+        banner
+    };
+    let mut out = String::new();
+    for line in truncated.lines() {
+        let clean = sanitize_terminal_text(line);
+        out.push_str(&clean);
+        out.push_str("\r\n");
+    }
+    out
+}
+
+fn build_client_config(
+    keepalive_interval_secs: u16,
+    advertise_host_certs: bool,
+) -> Arc<client::Config> {
     let keepalive_interval = if keepalive_interval_secs > 0 {
         Some(Duration::from_secs(keepalive_interval_secs as u64))
     } else {
@@ -767,6 +1129,7 @@ fn build_client_config(keepalive_interval_secs: u16) -> Arc<client::Config> {
         keepalive_max: 3,
         nodelay: true,
         channel_buffer_size: 256,
+        preferred: hardened_preferred(advertise_host_certs),
         ..Default::default()
     };
     client_cfg.window_size = 4 * 1024 * 1024;
@@ -873,6 +1236,28 @@ async fn connect_fresh_and_authenticate<F>(
 where
     F: FnMut(&[u8]),
 {
+    connect_fresh_with_options(config, None, on_output).await
+}
+
+/// Establish a dedicated (non-pooled) SSH connection wired to accept `-R` remote port forwards
+/// for `registry` only.
+pub(crate) async fn connect_dedicated_for_remote_forward(
+    config: &SshConfig,
+    registry: Arc<RemoteForwardRegistry>,
+) -> Result<Handle<FjordClientHandler>, String> {
+    let mut sink = |_bytes: &[u8]| {};
+    let (handle, _) = connect_fresh_with_options(config, Some(registry), &mut sink).await?;
+    Ok(handle)
+}
+
+async fn connect_fresh_with_options<F>(
+    config: &SshConfig,
+    remote_forward: Option<Arc<RemoteForwardRegistry>>,
+    on_output: &mut F,
+) -> Result<(Handle<FjordClientHandler>, bool), String>
+where
+    F: FnMut(&[u8]),
+{
     config.validate()?;
 
     // Collect the hop chain from outermost bastion to final target (max MAX_JUMP_HOPS + 1).
@@ -888,17 +1273,32 @@ where
     let mut all_used_agent = true;
 
     for (idx, hop) in chain.iter().enumerate() {
-        let is_jump = idx + 1 < chain.len();
+        let is_final = idx + 1 == chain.len();
+        let is_jump = !is_final;
         if is_jump {
             let hop_label = sanitize_terminal_text(&hop.display_target());
             emit_line(
                 on_output,
-                &format!("\x1b[36m[Fjord]\x1b[0m Tunneling via jump host \x1b[1m{hop_label}\x1b[0m...\r\n"),
+                &format!(
+                    "\x1b[36m[Fjord]\x1b[0m Tunneling via jump host \x1b[1m{hop_label}\x1b[0m...\r\n"
+                ),
             );
         }
 
         let (status_tx, mut status_rx) = mpsc::unbounded_channel::<String>();
-        let client_cfg = build_client_config(hop.keepalive_interval_secs);
+        let hop_host = hop.host.clone();
+        let hop_port = hop.port;
+        let advertise_certs = tokio::task::spawn_blocking(move || {
+            has_cert_authority_for_host(&hop_host, hop_port)
+        })
+        .await
+        .unwrap_or(false);
+        let client_cfg = build_client_config(hop.keepalive_interval_secs, advertise_certs);
+        let hop_remote_forward = if is_final {
+            remote_forward.clone()
+        } else {
+            None
+        };
 
         let connect_result: Result<Handle<FjordClientHandler>, String> = match current_session.take() {
             None => {
@@ -907,6 +1307,7 @@ where
                     port: hop.port,
                     policy: hop.host_key_policy,
                     status_tx,
+                    remote_forward: hop_remote_forward,
                     _jump_session: None,
                 };
                 let tcp = match tokio::time::timeout(
@@ -949,6 +1350,7 @@ where
                             port: hop.port,
                             policy: hop.host_key_policy,
                             status_tx,
+                            remote_forward: hop_remote_forward,
                             _jump_session: Some(Box::new(prev_session)),
                         };
                         let stream = channel.into_stream();
@@ -992,7 +1394,12 @@ where
 
         let mut session = connect_result?;
 
-        let used_agent = match authenticate(&mut session, hop, on_output).await {
+        let auth_result = authenticate(&mut session, hop, &mut status_rx, on_output).await;
+        while let Ok(msg) = status_rx.try_recv() {
+            emit_line(on_output, &msg);
+        }
+
+        let used_agent = match auth_result {
             Ok(used_agent) => used_agent,
             Err(err) => {
                 let _ = session
@@ -1128,7 +1535,7 @@ where
             on_output,
             &format!("\x1b[31mInvalid SSH target:\x1b[0m {safe_err}\r\n"),
         );
-        return SessionExit { code: Some(255) };
+        return SessionExit::from_code(Some(255));
     }
 
     let target = sanitize_terminal_text(&config.display_target());
@@ -1146,7 +1553,7 @@ where
         Err(err) => {
             let safe_err = sanitize_terminal_text(&err);
             emit_line(on_output, &format!("\x1b[31m{safe_err}\x1b[0m\r\n"));
-            return SessionExit { code: Some(255) };
+            return SessionExit::from_code(Some(255));
         }
     };
 
@@ -1166,13 +1573,14 @@ where
             SshCommand::Close => {
                 let _ = channel.close().await;
                 acquired.release().await;
-                return SessionExit { code: Some(0) };
+                return SessionExit::from_code(Some(0));
             }
         }
     }
 
-    // Pipeline PTY allocation (want_reply=false) with shell startup (want_reply=true)
-    // to eliminate one full network RTT on every interactive SSH open.
+    // Pipeline RFC 4254 §8 / RFC 8160 PTY allocation (`IUTF8 = 1` for multibyte UTF-8 erase)
+    // and RFC 4254 §6.4 environment hints (`COLORTERM`, UTF-8 `LANG`) with `want_reply=false`
+    // before `request_shell(true)` so we add zero extra network RTTs.
     if let Err(err) = channel
         .request_pty(
             false,
@@ -1181,7 +1589,7 @@ where
             initial_size.rows.max(1) as u32,
             initial_size.pixel_width as u32,
             initial_size.pixel_height as u32,
-            &[],
+            &[(Pty::IUTF8, 1)],
         )
         .await
     {
@@ -1191,7 +1599,12 @@ where
             &format!("\x1b[31mFailed to allocate remote PTY:\x1b[0m {safe_err}\r\n"),
         );
         acquired.release().await;
-        return SessionExit { code: Some(255) };
+        return SessionExit::from_code(Some(255));
+    }
+
+    let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
+    if let Some(locale) = detect_utf8_locale_env() {
+        let _ = channel.set_env(false, "LANG", locale).await;
     }
 
     if let Err(err) = channel.request_shell(true).await {
@@ -1201,17 +1614,15 @@ where
             &format!("\x1b[31mFailed to start remote shell:\x1b[0m {safe_err}\r\n"),
         );
         acquired.release().await;
-        return SessionExit { code: Some(255) };
+        return SessionExit::from_code(Some(255));
     }
-
-    // Clear the connecting status lines so the remote shell starts cleanly at top-left.
-    emit_line(on_output, "\x1b[2J\x1b[H");
 
     for bytes in pending_writes {
         let _ = channel.data(bytes.as_slice()).await;
     }
 
     let mut exit_code: Option<u32> = None;
+    let mut exit_signal: Option<String> = None;
 
     loop {
         tokio::select! {
@@ -1225,6 +1636,28 @@ where
                     }
                     Some(ChannelMsg::ExitStatus { exit_status }) => {
                         exit_code = Some(exit_status);
+                    }
+                    Some(ChannelMsg::ExitSignal {
+                        signal_name,
+                        core_dumped,
+                        error_message,
+                        ..
+                    }) => {
+                        let sig = format_ssh_signal(&signal_name);
+                        let dumped = if core_dumped { " (core dumped)" } else { "" };
+                        let detail = sanitize_terminal_text(&error_message);
+                        if detail.is_empty() {
+                            emit_line(
+                                on_output,
+                                &format!("\r\n\x1b[31m[Remote process terminated by SIG{sig}{dumped}]\x1b[0m\r\n"),
+                            );
+                        } else {
+                            emit_line(
+                                on_output,
+                                &format!("\r\n\x1b[31m[Remote process terminated by SIG{sig}{dumped}: {detail}]\x1b[0m\r\n"),
+                            );
+                        }
+                        exit_signal = Some(sig);
                     }
                     Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
                         break;
@@ -1297,7 +1730,51 @@ where
     }
     acquired.release().await;
 
-    SessionExit { code: exit_code }
+    SessionExit {
+        code: exit_code,
+        signal: exit_signal,
+    }
+}
+
+fn format_ssh_signal(sig: &Sig) -> String {
+    match sig {
+        Sig::ABRT => "ABRT".to_string(),
+        Sig::ALRM => "ALRM".to_string(),
+        Sig::FPE => "FPE".to_string(),
+        Sig::HUP => "HUP".to_string(),
+        Sig::ILL => "ILL".to_string(),
+        Sig::INT => "INT".to_string(),
+        Sig::KILL => "KILL".to_string(),
+        Sig::PIPE => "PIPE".to_string(),
+        Sig::QUIT => "QUIT".to_string(),
+        Sig::SEGV => "SEGV".to_string(),
+        Sig::TERM => "TERM".to_string(),
+        Sig::USR1 => "USR1".to_string(),
+        Sig::Custom(name) => {
+            let clean = sanitize_terminal_text(name);
+            if clean.is_empty() {
+                "UNKNOWN".to_string()
+            } else {
+                clean
+            }
+        }
+    }
+}
+
+/// Detect a safe UTF-8 locale value from the local environment for RFC 4254 `env` forwarding.
+fn detect_utf8_locale_env() -> Option<String> {
+    let raw = std::env::var("LANG")
+        .or_else(|_| std::env::var("LC_CTYPE"))
+        .ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    (upper.contains("UTF-8") || upper.contains("UTF8")).then(|| trimmed.to_string())
 }
 
 fn identity_fingerprint(identity: &AgentIdentity) -> String {
@@ -1342,10 +1819,12 @@ fn prioritize_by_fingerprint<T>(items: &mut [T], preferred_fp: Option<&str>, fp_
     }
 }
 
-/// Returns `Ok(true)` if authenticated via SSH agent, `Ok(false)` if authenticated via password.
+/// Returns `Ok(true)` if authenticated via SSH agent alone (eligible for connection pooling),
+/// or `Ok(false)` if password or interactive MFA was used.
 async fn authenticate<F>(
     session: &mut Handle<FjordClientHandler>,
     config: &SshConfig,
+    status_rx: &mut mpsc::UnboundedReceiver<String>,
     on_output: &mut F,
 ) -> Result<bool, String>
 where
@@ -1359,6 +1838,7 @@ where
 
     let mut agent_notes: Vec<String> = Vec::new();
     let preferred_fp = lookup_key_hint(&config.host, config.port, &config.username);
+    let mut partial_remaining: Option<MethodSet> = None;
 
     if try_agent {
         let endpoints = discover_agent_endpoints();
@@ -1372,7 +1852,7 @@ where
                 .flatten()
                 .flatten();
 
-            for endpoint in &endpoints {
+            'agent_loop: for endpoint in &endpoints {
                 emit_line(
                     on_output,
                     &format!("\x1b[2mAuthenticating via {}...\x1b[0m\r\n", endpoint),
@@ -1438,12 +1918,33 @@ where
                         }
                     };
 
+                    while let Ok(msg) = status_rx.try_recv() {
+                        emit_line(on_output, &msg);
+                    }
+
                     match result {
-                        Ok(auth_res) if auth_res.success() => {
+                        Ok(AuthResult::Success) => {
                             cache_key_hint(&config.host, config.port, &config.username, fp);
                             return Ok(true);
                         }
-                        Ok(_) => continue,
+                        Ok(AuthResult::Failure {
+                            remaining_methods,
+                            partial_success: true,
+                        }) => {
+                            // RFC 4252 §5.1 partial success: public key accepted, server requires a
+                            // second authentication factor (e.g. keyboard-interactive TOTP/MFA).
+                            cache_key_hint(&config.host, config.port, &config.username, fp);
+                            emit_line(
+                                on_output,
+                                "\x1b[2mPublic key accepted; server requires additional authentication...\x1b[0m\r\n",
+                            );
+                            partial_remaining = Some(remaining_methods);
+                            break 'agent_loop;
+                        }
+                        Ok(AuthResult::Failure {
+                            partial_success: false,
+                            ..
+                        }) => continue,
                         Err(err) => {
                             debug!("agent signing declined or failed: {err}");
                             agent_notes.push(format!("{endpoint}: {err}"));
@@ -1454,21 +1955,92 @@ where
         }
     }
 
-    if let Some(pwd) = password {
+    let is_mfa_second_factor = partial_remaining.is_some();
+    let allow_password = partial_remaining
+        .as_ref()
+        .is_none_or(|methods| methods.contains(&MethodKind::Password));
+    let allow_kbd_int = partial_remaining
+        .as_ref()
+        .is_none_or(|methods| methods.contains(&MethodKind::KeyboardInteractive));
+
+    if allow_password
+        && let Some(pwd) = password
+    {
         emit_line(
             on_output,
             "\x1b[2mAuthenticating with password...\x1b[0m\r\n",
         );
         match session.authenticate_password(&config.username, pwd).await {
-            Ok(res) if res.success() => return Ok(false),
-            Ok(_) => {
+            Ok(AuthResult::Success) => return Ok(false),
+            Ok(AuthResult::Failure {
+                remaining_methods,
+                partial_success: true,
+            }) => {
+                emit_line(
+                    on_output,
+                    "\x1b[2mPassword accepted; server requires additional authentication...\x1b[0m\r\n",
+                );
+                if remaining_methods.contains(&MethodKind::KeyboardInteractive)
+                    && try_keyboard_interactive(
+                        session,
+                        config,
+                        None,
+                        true,
+                        status_rx,
+                        on_output,
+                    )
+                    .await
+                {
+                    return Ok(false);
+                }
+                return Err("Server rejected second-factor authentication".to_string());
+            }
+            Ok(AuthResult::Failure {
+                partial_success: false,
+                ..
+            }) => {
                 // Some servers (e.g. PAM-backed OpenSSH) require keyboard-interactive instead of password.
-                if try_keyboard_interactive(session, &config.username, pwd).await {
+                if allow_kbd_int
+                    && try_keyboard_interactive(
+                        session,
+                        config,
+                        Some(pwd),
+                        is_mfa_second_factor,
+                        status_rx,
+                        on_output,
+                    )
+                    .await
+                {
                     return Ok(false);
                 }
                 return Err("Server rejected password authentication".to_string());
             }
             Err(err) => return Err(err.to_string()),
+        }
+    }
+
+    // Handle RFC 4256 keyboard-interactive MFA (either after publickey partial success or standalone
+    // when an interactive UI handler is registered).
+    if allow_kbd_int
+        && (is_mfa_second_factor
+            || KEYBOARD_INTERACTIVE_HANDLER
+                .get()
+                .is_some_and(|slot| slot.lock().is_some()))
+    {
+        if try_keyboard_interactive(
+            session,
+            config,
+            password.filter(|_| !is_mfa_second_factor),
+            is_mfa_second_factor,
+            status_rx,
+            on_output,
+        )
+        .await
+        {
+            return Ok(false);
+        }
+        if is_mfa_second_factor {
+            return Err("Additional authentication (keyboard-interactive / MFA) failed or was cancelled".to_string());
         }
     }
 
@@ -1482,39 +2054,117 @@ where
     }
 }
 
-async fn try_keyboard_interactive(
+fn looks_like_otp_prompt(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    lower.contains("verification")
+        || lower.contains("code")
+        || lower.contains("token")
+        || lower.contains("otp")
+        || lower.contains("duo")
+        || lower.contains("authenticator")
+        || lower.contains("passcode")
+        || lower.contains("yubikey")
+        || lower.contains("mfa")
+        || lower.contains("2fa")
+}
+
+async fn try_keyboard_interactive<F>(
     session: &mut Handle<FjordClientHandler>,
-    username: &str,
-    password: &str,
-) -> bool {
+    config: &SshConfig,
+    saved_password: Option<&str>,
+    is_mfa_second_factor: bool,
+    status_rx: &mut mpsc::UnboundedReceiver<String>,
+    on_output: &mut F,
+) -> bool
+where
+    F: FnMut(&[u8]),
+{
     let mut response = match session
-        .authenticate_keyboard_interactive_start(username, None)
+        .authenticate_keyboard_interactive_start(&config.username, None)
         .await
     {
         Ok(res) => res,
         Err(_) => return false,
     };
 
-    for _ in 0..4 {
+    let mut used_saved_password = false;
+
+    for _ in 0..6 {
+        while let Ok(msg) = status_rx.try_recv() {
+            emit_line(on_output, &msg);
+        }
         match response {
             client::KeyboardInteractiveAuthResponse::Success => return true,
             client::KeyboardInteractiveAuthResponse::Failure { .. } => return false,
-            client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                if prompts.len() > 4 {
+            client::KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
+                if prompts.len() > 8 {
                     return false;
                 }
-                // Only send the password to masked (non-echo) prompts so a hostile server
-                // cannot trick the client into sending a password to an echoed field.
-                let answers = prompts
-                    .iter()
-                    .map(|p| {
-                        if p.echo {
-                            String::new()
-                        } else {
-                            password.to_string()
+                let safe_name = sanitize_terminal_text(&name);
+                let safe_instructions = sanitize_auth_banner(&instructions);
+
+                // RFC 4256 §3.3: servers may send an informational round with 0 prompts.
+                if prompts.is_empty() {
+                    if !safe_name.is_empty() {
+                        emit_line(on_output, &format!("\x1b[2m{safe_name}\x1b[0m\r\n"));
+                    }
+                    if !safe_instructions.is_empty() {
+                        emit_line(on_output, &format!("\x1b[2m{safe_instructions}\x1b[0m"));
+                    }
+                    match session
+                        .authenticate_keyboard_interactive_respond(Vec::new())
+                        .await
+                    {
+                        Ok(next) => {
+                            response = next;
+                            continue;
                         }
-                    })
-                    .collect();
+                        Err(_) => return false,
+                    }
+                }
+
+                // Auto-answer a single non-echo password prompt once when we have a saved password
+                // and the prompt does not ask for an OTP/2FA code.
+                let can_auto_answer = !is_mfa_second_factor
+                    && !used_saved_password
+                    && saved_password.is_some()
+                    && prompts.len() == 1
+                    && !prompts[0].echo
+                    && !looks_like_otp_prompt(&prompts[0].prompt);
+
+                let answers: Vec<String> = if can_auto_answer {
+                    used_saved_password = true;
+                    vec![saved_password.unwrap_or_default().to_string()]
+                } else {
+                    let fields: Vec<AuthPromptField> = prompts
+                        .iter()
+                        .map(|p| AuthPromptField {
+                            prompt: sanitize_terminal_text(&p.prompt),
+                            echo: p.echo,
+                        })
+                        .collect();
+                    let Some(ui_answers) = prompt_keyboard_interactive_ui(
+                        &config.host,
+                        config.port,
+                        &config.username,
+                        safe_name,
+                        safe_instructions.replace("\r\n", "\n"),
+                        fields,
+                    )
+                    .await
+                    else {
+                        return false;
+                    };
+                    if ui_answers.len() != prompts.len() {
+                        return false;
+                    }
+                    ui_answers.into_iter().map(|z| z.to_string()).collect()
+                };
+
                 match session
                     .authenticate_keyboard_interactive_respond(answers)
                     .await
@@ -1660,5 +2310,44 @@ mod tests {
             deep = outer;
         }
         assert!(deep.validate().is_err());
+    }
+
+    #[test]
+    fn hardened_crypto_policy_excludes_legacy_sha1_and_compression() {
+        let plain = hardened_preferred(false);
+        assert!(plain.host_key_certificates.is_empty());
+        assert!(!plain.key.contains(&Algorithm::Rsa { hash: None }));
+        assert!(plain.key.contains(&Algorithm::Ed25519));
+        assert!(plain.key.contains(&Algorithm::Rsa {
+            hash: Some(HashAlg::Sha256),
+        }));
+        assert_eq!(plain.compression.as_ref(), &[compression::NONE]);
+        assert!(plain.mac.contains(&mac::HMAC_SHA512_ETM));
+        assert!(!plain.mac.contains(&mac::HMAC_SHA256));
+        assert!(plain.kex.contains(&kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT));
+
+        let with_certs = hardened_preferred(true);
+        assert!(!with_certs.host_key_certificates.is_empty());
+        assert!(with_certs.host_key_certificates.contains(&Algorithm::Ed25519));
+    }
+
+    #[test]
+    fn sanitizes_auth_banners_and_detects_otp_prompts() {
+        let evil = "PRODUCTION\n\x1b]52;c;AAAA\x07\u{202E}Alert\nLine 3";
+        let clean = sanitize_auth_banner(evil);
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\u{202E}'));
+        assert!(clean.contains("PRODUCTION\r\n"));
+        assert!(clean.contains("Line 3\r\n"));
+
+        assert!(looks_like_otp_prompt("Verification code: "));
+        assert!(looks_like_otp_prompt("Enter 2FA OTP token:"));
+        assert!(!looks_like_otp_prompt("Password: "));
+
+        assert_eq!(format_ssh_signal(&Sig::KILL), "KILL");
+        assert_eq!(
+            format_ssh_signal(&Sig::Custom("USR2\x1b[31m".to_string())),
+            "USR2[31m"
+        );
     }
 }

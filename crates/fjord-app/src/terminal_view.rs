@@ -314,9 +314,9 @@ impl TerminalView {
                                     cx.emit(TerminalViewEvent::Notification(note));
                                 }
                                 TerminalEvent::Exit(exit) => {
+                                    let keep_open_for_ssh_error = this.kind == SessionKind::Ssh
+                                        && (exit.code == Some(255) || exit.signal.is_some());
                                     this.exited = Some(exit);
-                                    let keep_open_for_ssh_error =
-                                        this.kind == SessionKind::Ssh && exit.code == Some(255);
                                     if keep_open_for_ssh_error {
                                         // Keep SSH transport/auth failures visible so the error can be read.
                                         cx.emit(TerminalViewEvent::Exited);
@@ -1289,7 +1289,7 @@ impl Render for TerminalView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
         let display_offset = self.display_offset;
-        let exited = self.exited;
+        let exited = self.exited.clone();
         let context_menu = self.context_menu;
         let has_selection = context_menu.is_some() && self.terminal.has_selection();
         let hovered_url = self.hovered_url.clone();

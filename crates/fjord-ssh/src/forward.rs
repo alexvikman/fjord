@@ -10,7 +10,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, oneshot};
 use tracing::{debug, info, warn};
 
-use crate::ssh::{SshConfig, acquire_pooled_session, runtime, validate_ssh_host};
+use crate::ssh::{
+    RemoteForwardRegistry, RemoteForwardTarget, SshConfig, acquire_pooled_session,
+    connect_dedicated_for_remote_forward, runtime, validate_ssh_host,
+};
 
 const MAX_CONCURRENT_FORWARD_CONNS: usize = 256;
 const FORWARD_START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -32,6 +35,10 @@ pub fn is_loopback_bind_host(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    is_loopback_bind_host(host)
+}
+
 /// Specification for a single local port-forward tunnel (`-L bind_host:bind_port:target_host:target_port`).
 #[derive(Debug, Clone)]
 pub struct LocalForwardSpec {
@@ -41,6 +48,21 @@ pub struct LocalForwardSpec {
     pub bind_port: u16,
     pub target_host: String,
     pub target_port: u16,
+}
+
+/// Specification for a single remote port-forward tunnel (`-R remote_bind_host:remote_bind_port:local_target_host:local_target_port`, RFC 4254 §7.2).
+#[derive(Debug, Clone)]
+pub struct RemoteForwardSpec {
+    pub id: String,
+    pub ssh: SshConfig,
+    /// Loopback bind address on the remote SSH server (defaults to `127.0.0.1`).
+    pub remote_bind_host: String,
+    /// Listening port on the remote SSH server (`1..=65535`).
+    pub remote_bind_port: u16,
+    /// Local destination host reachable from Fjord (typically `127.0.0.1`).
+    pub local_target_host: String,
+    /// Local destination port (`1..=65535`).
+    pub local_target_port: u16,
 }
 
 struct RunningTunnel {
@@ -232,6 +254,154 @@ impl PortForwardManager {
         }
     }
 
+    /// Start a remote port forward (`-R remote_bind_host:remote_bind_port -> local_target_host:local_target_port`, RFC 4254 §7.2).
+    pub fn start_remote(&self, spec: RemoteForwardSpec) -> Result<u16, String> {
+        if spec.remote_bind_port == 0 || spec.local_target_port == 0 {
+            return Err("Remote bind port and local target port must be non-zero".to_string());
+        }
+        spec.ssh.validate()?;
+        validate_ssh_host(spec.local_target_host.trim())?;
+        if self.tunnels.lock().contains_key(&spec.id) {
+            return Ok(spec.remote_bind_port);
+        }
+
+        let remote_bind_host = if spec.remote_bind_host.trim().is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            spec.remote_bind_host.trim().to_string()
+        };
+        if !is_loopback_bind_host(&remote_bind_host) {
+            return Err(format!(
+                "Refusing non-loopback remote bind address `{remote_bind_host}` (use 127.0.0.1, ::1, or localhost)"
+            ));
+        }
+
+        let local_target_host = spec.local_target_host.trim().to_string();
+        let local_target_port = spec.local_target_port;
+        let requested_port = spec.remote_bind_port;
+        let ssh_cfg = spec.ssh.clone();
+        let tunnel_id = spec.id.clone();
+
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<u16, String>>();
+
+        let remote_bind_for_task = remote_bind_host.clone();
+        let local_host_for_task = local_target_host.clone();
+        runtime().spawn(async move {
+            let registry = Arc::new(RemoteForwardRegistry::new());
+            let handle =
+                match connect_dedicated_for_remote_forward(&ssh_cfg, Arc::clone(&registry)).await {
+                    Ok(h) => h,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+            let bound_port = match tokio::time::timeout(
+                FORWARD_CHANNEL_OPEN_TIMEOUT,
+                handle.tcpip_forward(&remote_bind_for_task, requested_port as u32),
+            )
+            .await
+            {
+                Ok(Ok(port)) => {
+                    if port == 0 {
+                        requested_port as u32
+                    } else {
+                        port
+                    }
+                }
+                Ok(Err(err)) => {
+                    let _ = handle
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await;
+                    let _ = ready_tx.send(Err(format!(
+                        "Remote tcpip-forward {remote_bind_for_task}:{requested_port} failed: {err}"
+                    )));
+                    return;
+                }
+                Err(_) => {
+                    let _ = handle
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await;
+                    let _ = ready_tx.send(Err(
+                        "Timed out requesting remote tcpip-forward from SSH server".to_string(),
+                    ));
+                    return;
+                }
+            };
+
+            registry.set_target(RemoteForwardTarget {
+                bind_address: remote_bind_for_task.clone(),
+                bound_port,
+                local_host: local_host_for_task.clone(),
+                local_port: local_target_port,
+            });
+
+            info!(
+                %tunnel_id,
+                remote_bind = %remote_bind_for_task,
+                bound_port,
+                local_host = %local_host_for_task,
+                local_target_port,
+                "SSH remote port forward started"
+            );
+            let _ = ready_tx.send(Ok(bound_port.min(u16::MAX as u32) as u16));
+
+            // Keep the dedicated SSH session alive until stopped or the server disconnects.
+            let mut cancel_rx = cancel_rx;
+            loop {
+                tokio::select! {
+                    _ = &mut cancel_rx => {
+                        debug!(%tunnel_id, "stopping remote port forward");
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                        if handle.is_closed() {
+                            debug!(%tunnel_id, "remote port forward SSH transport closed");
+                            break;
+                        }
+                    }
+                }
+            }
+
+            registry.clear();
+            let _ = handle
+                .cancel_tcpip_forward(&remote_bind_for_task, bound_port)
+                .await;
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+        });
+
+        match runtime().block_on(tokio::time::timeout(FORWARD_START_TIMEOUT, ready_rx)) {
+            Ok(Ok(Ok(bound_port))) => {
+                let summary = format!(
+                    "R {}:{} -> {}:{} via {}",
+                    remote_bind_host,
+                    bound_port,
+                    local_target_host,
+                    local_target_port,
+                    spec.ssh.display_target()
+                );
+                self.tunnels.lock().insert(
+                    spec.id,
+                    RunningTunnel {
+                        cancel_tx: Some(cancel_tx),
+                        summary,
+                    },
+                );
+                Ok(bound_port)
+            }
+            Ok(Ok(Err(err))) => Err(err),
+            Ok(Err(_)) => Err("Remote port forward task exited unexpectedly".to_string()),
+            Err(_) => {
+                let _ = cancel_tx.send(());
+                Err("Timed out starting SSH remote port forward".to_string())
+            }
+        }
+    }
+
     /// Stop an active tunnel by ID.
     pub fn stop(&self, id: &str) {
         if let Some(mut running) = self.tunnels.lock().remove(id)
@@ -289,5 +459,16 @@ mod tests {
         };
         let err = mgr.start_local(spec).unwrap_err();
         assert!(err.contains("non-loopback"));
+
+        let remote_spec = RemoteForwardSpec {
+            id: "test-remote".to_string(),
+            ssh: SshConfig::parse_target("alice@example.com").unwrap(),
+            remote_bind_host: "0.0.0.0".to_string(),
+            remote_bind_port: 9000,
+            local_target_host: "127.0.0.1".to_string(),
+            local_target_port: 3000,
+        };
+        let remote_err = mgr.start_remote(remote_spec).unwrap_err();
+        assert!(remote_err.contains("non-loopback"));
     }
 }

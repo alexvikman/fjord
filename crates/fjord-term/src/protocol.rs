@@ -1,13 +1,18 @@
 //! Lightweight streaming escape-sequence scanner for modern terminal protocol extensions:
 //! - DEC mode 2026 (`CSI ? 2026 h/l` & `DECRQM`) synchronized rendering
 //! - DEC mode 2031 (`CSI ? 2031 h/l`, `DECRQM`, `CSI ? 996 n`) light/dark color scheme reporting
-//! - OSC 7 (`file://host/path`) current working directory tracking
+//! - DEC mode 2048 (`CSI ? 2048 h/l`, `DECRQM`, `CSI 48 ; ... t`) in-band window resize reporting
+//! - XTGETTCAP (`DCS + q <hex-cap> ST`) terminfo capability queries
+//! - OSC 7 (`file://host/path`) current working directory tracking with RFC 8089 host validation
 //! - OSC 133 (`A/B/C/D`) semantic shell prompt & command marks
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+use fjord_ssh::SessionSize;
+use parking_lot::Mutex;
 
 /// Upper bound on how long a synchronized output frame (`DEC 2026`) may defer UI wakeups,
 /// ensuring a buggy or stalled remote application can never freeze terminal rendering.
@@ -19,6 +24,9 @@ const MAX_CSI_BUF: usize = 32;
 /// Maximum payload length for OSC sequences inspected by the interceptor.
 const MAX_OSC_BUF: usize = 4096;
 
+/// Maximum payload length for DCS sequences (e.g. `XTGETTCAP`).
+const MAX_DCS_BUF: usize = 512;
+
 /// Maximum single APC G graphics chunk size (4 MiB).
 const MAX_APC_BUF: usize = 4 * 1024 * 1024;
 
@@ -29,6 +37,8 @@ enum ScanState {
     Csi,
     Osc,
     OscEsc,
+    Dcs,
+    DcsEsc,
     ApcStart,
     ApcG,
     ApcEsc,
@@ -98,32 +108,50 @@ pub(crate) fn format_color_scheme_report(is_dark: bool) -> &'static [u8] {
     }
 }
 
+/// Format a DEC 2048 in-band window resize notification:
+/// `CSI 48 ; rows ; cols ; height_px ; width_px t`.
+pub(crate) fn format_in_band_resize_report(size: SessionSize) -> Vec<u8> {
+    format!(
+        "\x1b[48;{};{};{};{}t",
+        size.rows, size.cols, size.pixel_height, size.pixel_width
+    )
+    .into_bytes()
+}
+
 /// Stateful byte-stream scanner that handles escape sequences split across arbitrary read chunks.
 pub(crate) struct ProtocolInterceptor {
     state: ScanState,
     csi_buf: Vec<u8>,
     osc_buf: Vec<u8>,
+    dcs_buf: Vec<u8>,
     apc_buf: Vec<u8>,
     sync_active: bool,
     sync_started_at: Option<Instant>,
     color_scheme_reporting: Arc<AtomicBool>,
     is_dark_theme: Arc<AtomicBool>,
+    in_band_resize_reporting: Arc<AtomicBool>,
+    size: Arc<Mutex<SessionSize>>,
 }
 
 impl ProtocolInterceptor {
     pub(crate) fn new(
         color_scheme_reporting: Arc<AtomicBool>,
         is_dark_theme: Arc<AtomicBool>,
+        in_band_resize_reporting: Arc<AtomicBool>,
+        size: Arc<Mutex<SessionSize>>,
     ) -> Self {
         Self {
             state: ScanState::Ground,
             csi_buf: Vec::with_capacity(MAX_CSI_BUF),
             osc_buf: Vec::with_capacity(256),
+            dcs_buf: Vec::with_capacity(64),
             apc_buf: Vec::new(),
             sync_active: false,
             sync_started_at: None,
             color_scheme_reporting,
             is_dark_theme,
+            in_band_resize_reporting,
+            size,
         }
     }
 
@@ -169,6 +197,9 @@ impl ProtocolInterceptor {
                     } else if b == b']' {
                         self.osc_buf.clear();
                         self.state = ScanState::Osc;
+                    } else if b == b'P' {
+                        self.dcs_buf.clear();
+                        self.state = ScanState::Dcs;
                     } else if b == b'_' {
                         self.state = ScanState::ApcStart;
                     } else if b == 0x1b {
@@ -221,8 +252,46 @@ impl ProtocolInterceptor {
                     } else if b == b']' {
                         self.osc_buf.clear();
                         self.state = ScanState::Osc;
+                    } else if b == b'P' {
+                        self.osc_buf.clear();
+                        self.dcs_buf.clear();
+                        self.state = ScanState::Dcs;
                     } else {
                         self.osc_buf.clear();
+                        self.state = ScanState::Ground;
+                    }
+                }
+                ScanState::Dcs => {
+                    if b == 0x1b {
+                        self.state = ScanState::DcsEsc;
+                    } else if self.dcs_buf.len() < MAX_DCS_BUF {
+                        self.dcs_buf.push(b);
+                    } else {
+                        self.dcs_buf.clear();
+                        self.state = ScanState::Ground;
+                    }
+                }
+                ScanState::DcsEsc => {
+                    if b == b'\\' {
+                        self.handle_dcs(&mut outcome);
+                        self.dcs_buf.clear();
+                        self.state = ScanState::Ground;
+                    } else if b == b'[' {
+                        self.dcs_buf.clear();
+                        self.csi_buf.clear();
+                        self.state = ScanState::Csi;
+                    } else if b == b']' {
+                        self.dcs_buf.clear();
+                        self.osc_buf.clear();
+                        self.state = ScanState::Osc;
+                    } else if b == b'P' {
+                        self.dcs_buf.clear();
+                        self.state = ScanState::Dcs;
+                    } else if b == b'_' {
+                        self.dcs_buf.clear();
+                        self.state = ScanState::ApcStart;
+                    } else {
+                        self.dcs_buf.clear();
                         self.state = ScanState::Ground;
                     }
                 }
@@ -318,7 +387,64 @@ impl ProtocolInterceptor {
                     .replies
                     .push(format_color_scheme_report(is_dark).to_vec());
             }
+            // DEC mode 2048: enable in-band window resize reporting (and immediately emit current size)
+            (b"?2048", b'h') => {
+                self.in_band_resize_reporting.store(true, Ordering::Release);
+                let sz = *self.size.lock();
+                outcome.replies.push(format_in_band_resize_report(sz));
+            }
+            // DEC mode 2048: disable in-band window resize reporting
+            (b"?2048", b'l') => {
+                self.in_band_resize_reporting
+                    .store(false, Ordering::Release);
+            }
+            // DECRQM query for DEC mode 2048 (`CSI ? 2048 $ p`)
+            (b"?2048$", b'p') => {
+                let enabled = self.in_band_resize_reporting.load(Ordering::Acquire);
+                let ps = if enabled { b'1' } else { b'2' };
+                outcome
+                    .replies
+                    .push(vec![0x1b, b'[', b'?', b'2', b'0', b'4', b'8', b';', ps, b'$', b'y']);
+            }
             _ => {}
+        }
+    }
+
+    /// Handle `XTGETTCAP` (`DCS + q <hex-cap>[;<hex-cap>...] ST`) terminfo capability queries.
+    fn handle_dcs(&mut self, outcome: &mut ScanOutcome) {
+        let Some(rest) = self.dcs_buf.strip_prefix(b"+q") else {
+            return;
+        };
+        let Ok(spec) = std::str::from_utf8(rest) else {
+            return;
+        };
+        for hex_cap in spec.split(';').take(16) {
+            if hex_cap.is_empty() || hex_cap.len() > 128 {
+                continue;
+            }
+            let Some(cap_bytes) = hex_decode(hex_cap) else {
+                continue;
+            };
+            let Ok(cap_name) = std::str::from_utf8(&cap_bytes) else {
+                continue;
+            };
+            let canonical_hex = hex_encode(&cap_bytes);
+            if let Some(value) = lookup_terminfo_cap(cap_name) {
+                if value.is_empty() {
+                    outcome
+                        .replies
+                        .push(format!("\x1bP1+r{canonical_hex}\x1b\\").into_bytes());
+                } else {
+                    let val_hex = hex_encode(value.as_bytes());
+                    outcome
+                        .replies
+                        .push(format!("\x1bP1+r{canonical_hex}={val_hex}\x1b\\").into_bytes());
+                }
+            } else {
+                outcome
+                    .replies
+                    .push(format!("\x1bP0+r{canonical_hex}\x1b\\").into_bytes());
+            }
         }
     }
 
@@ -420,10 +546,104 @@ fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
         .to_string()
 }
 
-/// Parse an `OSC 7` `file://host/path` URI safely into a `PathBuf`.
+fn lookup_terminfo_cap(name: &str) -> Option<&'static str> {
+    match name {
+        "TN" | "name" => Some("xterm-256color"),
+        "RGB" => Some("8/8/8"),
+        "Tc" | "Sync" => Some(""),
+        "colors" | "Co" => Some("256"),
+        "Smulx" => Some("\x1b[4:%p1%dm"),
+        "Setulc" => Some("\x1b[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m"),
+        "setrgbf" => Some("\x1b[38:2:%p1%d:%p2%d:%p3%dm"),
+        "setrgbb" => Some("\x1b[48:2:%p1%d:%p2%d:%p3%dm"),
+        _ => None,
+    }
+}
+
+fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    let bytes = hex.as_bytes();
+    let (pairs, rem) = bytes.as_chunks::<2>();
+    if pairs.is_empty() || !rem.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[h, l] in pairs {
+        let hi = hex_nibble(h)?;
+        let lo = hex_nibble(l)?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn local_machine_hostname() -> Option<&'static str> {
+    static HOSTNAME: OnceLock<Option<String>> = OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| {
+            if let Ok(h) = std::env::var("HOSTNAME")
+                .or_else(|_| std::env::var("COMPUTERNAME"))
+                && !h.trim().is_empty()
+            {
+                return Some(h.trim().to_string());
+            }
+            let out = std::process::Command::new("hostname").output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8(out.stdout).ok()?;
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .as_deref()
+}
+
+/// RFC 8089 §2: a `file://host/path` URI only refers to a local filesystem path when `host`
+/// is empty, `localhost`, loopback (`127.0.0.1` / `::1`), or matches the local machine hostname.
+fn is_local_osc7_host(host: &str, local_hostname: Option<&str>) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed == "127.0.0.1"
+        || trimmed == "::1"
+        || trimmed == "[::1]"
+    {
+        return true;
+    }
+    let Some(local) = local_hostname else {
+        return false;
+    };
+    if trimmed.eq_ignore_ascii_case(local) {
+        return true;
+    }
+    fn strip_local(s: &str) -> &str {
+        s.strip_suffix(".local")
+            .or_else(|| s.strip_suffix(".LOCAL"))
+            .unwrap_or(s)
+    }
+    strip_local(trimmed).eq_ignore_ascii_case(strip_local(local))
+}
+
+/// Parse an `OSC 7` `file://host/path` URI safely into a local `PathBuf` per RFC 8089 §2.
 pub(crate) fn parse_osc7_cwd(uri: &str) -> Option<PathBuf> {
+    parse_osc7_cwd_for_host(uri, local_machine_hostname())
+}
+
+pub(crate) fn parse_osc7_cwd_for_host(uri: &str, local_hostname: Option<&str>) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let slash_idx = rest.find('/')?;
+    let host_part = &rest[..slash_idx];
+    if !is_local_osc7_host(host_part, local_hostname) {
+        return None;
+    }
     let raw_path = &rest[slash_idx..];
     if raw_path.is_empty() {
         return None;
@@ -481,18 +701,26 @@ fn hex_nibble(b: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
-    fn make_interceptor(is_dark: bool) -> (ProtocolInterceptor, Arc<AtomicBool>) {
+    fn make_interceptor(is_dark: bool) -> (ProtocolInterceptor, Arc<AtomicBool>, Arc<AtomicBool>) {
         let reporting = Arc::new(AtomicBool::new(false));
         let dark = Arc::new(AtomicBool::new(is_dark));
+        let resize_reporting = Arc::new(AtomicBool::new(false));
+        let size = Arc::new(Mutex::new(SessionSize::with_pixels(100, 30, 800, 480)));
         (
-            ProtocolInterceptor::new(Arc::clone(&reporting), dark),
+            ProtocolInterceptor::new(
+                Arc::clone(&reporting),
+                dark,
+                Arc::clone(&resize_reporting),
+                size,
+            ),
             reporting,
+            resize_reporting,
         )
     }
 
     #[test]
     fn tracks_dec_2026_synchronized_output_across_split_chunks() {
-        let (mut interceptor, _) = make_interceptor(true);
+        let (mut interceptor, _, _) = make_interceptor(true);
 
         let r0 = interceptor.scan(b"hello world");
         assert!(!r0.suppress_wakeup);
@@ -521,7 +749,7 @@ mod tests {
 
     #[test]
     fn handles_dec_2031_and_color_scheme_queries() {
-        let (mut interceptor, reporting) = make_interceptor(true);
+        let (mut interceptor, reporting, _) = make_interceptor(true);
         assert!(!reporting.load(Ordering::Relaxed));
 
         let r1 = interceptor.scan(b"\x1b[?2031h\x1b[?2031$p\x1b[?996n");
@@ -531,18 +759,47 @@ mod tests {
             vec![b"\x1b[?2031;1$y".to_vec(), b"\x1b[?997;1n".to_vec()]
         );
 
-        let (mut light_interceptor, _) = make_interceptor(false);
+        let (mut light_interceptor, _, _) = make_interceptor(false);
         let r2 = light_interceptor.scan(b"\x1b[?996n");
         assert_eq!(r2.replies, vec![b"\x1b[?997;2n".to_vec()]);
     }
 
     #[test]
-    fn parses_osc7_cwd_and_osc133_prompt_marks() {
-        let (mut interceptor, _) = make_interceptor(true);
+    fn handles_dec_2048_in_band_resize_and_xtgettcap() {
+        let (mut interceptor, _, resize_reporting) = make_interceptor(true);
+        assert!(!resize_reporting.load(Ordering::Relaxed));
 
-        // OSC 7 with percent-encoded space, terminated by BEL; plus OSC 133;A and 133;C with ST.
+        // Enabling DEC 2048 immediately reports current rows;cols;height_px;width_px.
+        let r1 = interceptor.scan(b"\x1b[?2048h\x1b[?2048$p");
+        assert!(resize_reporting.load(Ordering::Relaxed));
+        assert_eq!(
+            r1.replies,
+            vec![b"\x1b[48;30;100;480;800t".to_vec(), b"\x1b[?2048;1$y".to_vec()]
+        );
+
+        let r2 = interceptor.scan(b"\x1b[?2048l\x1b[?2048$p");
+        assert!(!resize_reporting.load(Ordering::Relaxed));
+        assert_eq!(r2.replies, vec![b"\x1b[?2048;2$y".to_vec()]);
+
+        // XTGETTCAP query for RGB (524742), Tc (5463), and unknown cap FOO (464F4F).
+        let r3 = interceptor.scan(b"\x1bP+q524742;5463;464f4f\x1b\\");
+        assert_eq!(
+            r3.replies,
+            vec![
+                format!("\x1bP1+r524742={}\x1b\\", hex_encode(b"8/8/8")).into_bytes(),
+                b"\x1bP1+r5463\x1b\\".to_vec(),
+                b"\x1bP0+r464F4F\x1b\\".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_osc7_cwd_and_osc133_prompt_marks() {
+        let (mut interceptor, _, _) = make_interceptor(true);
+
+        // OSC 7 with empty/localhost host and percent-encoded space, plus OSC 133;A/C/D.
         let r = interceptor.scan(
-            b"\x1b]7;file://MacBook.local/Users/alice/My%20Projects/fjord\x07\x1b]133;A\x1b\\\x1b]133;C\x07\x1b]133;D;0\x1b\\",
+            b"\x1b]7;file://localhost/Users/alice/My%20Projects/fjord\x07\x1b]133;A\x1b\\\x1b]133;C\x07\x1b]133;D;0\x1b\\",
         );
         assert_eq!(
             r.cwd,
@@ -557,14 +814,31 @@ mod tests {
             ]
         );
 
+        // RFC 8089 §2 host validation: accept matching local host, reject remote SSH hosts.
+        assert_eq!(
+            parse_osc7_cwd_for_host(
+                "file://MacBook.local/Users/alice/code",
+                Some("MacBook.local")
+            ),
+            Some(PathBuf::from("/Users/alice/code"))
+        );
+        assert_eq!(
+            parse_osc7_cwd_for_host("file:///Users/alice/code", Some("MacBook.local")),
+            Some(PathBuf::from("/Users/alice/code"))
+        );
+        assert!(
+            parse_osc7_cwd_for_host("file://prod-db.example.com/var/lib", Some("MacBook.local"))
+                .is_none()
+        );
+
         // Reject NUL-injected or non-file OSC 7 paths.
-        assert!(parse_osc7_cwd("http://example.com/tmp").is_none());
-        assert!(parse_osc7_cwd("file://host/tmp%00evil").is_none());
+        assert!(parse_osc7_cwd_for_host("http://example.com/tmp", Some("localhost")).is_none());
+        assert!(parse_osc7_cwd_for_host("file://localhost/tmp%00evil", Some("localhost")).is_none());
     }
 
     #[test]
     fn parses_osc9_progress_and_notifications() {
-        let (mut interceptor, _) = make_interceptor(true);
+        let (mut interceptor, _, _) = make_interceptor(true);
 
         let r1 = interceptor.scan(b"\x1b]9;4;1;42\x07");
         assert_eq!(r1.progress, Some(ProgressState::Normal(42)));

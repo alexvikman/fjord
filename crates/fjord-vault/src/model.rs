@@ -181,6 +181,27 @@ impl PortForwardRule {
         }
     }
 
+    pub fn new_remote(
+        name: impl Into<String>,
+        host_id: Option<Uuid>,
+        remote_bind_port: u16,
+        local_target_host: impl Into<String>,
+        local_target_port: u16,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            host_id,
+            direction: ForwardDirection::Remote,
+            bind_host: "127.0.0.1".to_string(),
+            bind_port: remote_bind_port,
+            target_host: local_target_host.into(),
+            target_port: local_target_port,
+            updated_at: now_millis(),
+            deleted: false,
+        }
+    }
+
     pub fn summary(&self) -> String {
         let arrow = match self.direction {
             ForwardDirection::Local => "L",

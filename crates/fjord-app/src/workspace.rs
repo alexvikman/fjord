@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use fjord_ssh::forward::PortForwardManager;
 use fjord_ssh::ssh::{
-    HostKeyPolicy, HostKeyPrompt, SshAuth, SshConfig, set_host_key_prompt_handler,
+    HostKeyPolicy, HostKeyPrompt, KeyboardInteractivePrompt, SshAuth, SshConfig,
+    set_host_key_prompt_handler, set_keyboard_interactive_handler,
 };
 use fjord_ssh::ssh_config::{ImportedSshHost, load_default_ssh_config};
 use fjord_term::{ProgressState, TerminalNotification};
@@ -34,6 +35,7 @@ use crate::actions::{
 use crate::command_palette::{CommandPalette, PaletteCommand, PaletteEvent};
 use crate::connection_manager::{ConnectionManagerEvent, ConnectionManagerModal};
 use crate::ipc::{IpcCommand, IpcServerHandle, SplitDirection, resolve_existing_cwd};
+use crate::mfa_modal::{MfaModal, MfaModalEvent};
 use crate::pane_tree::{PaneNode, SplitAxis};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
 use crate::security::set_secure_keyboard_entry;
@@ -109,6 +111,11 @@ struct ActiveSetup {
     _sub: Subscription,
 }
 
+struct ActiveMfa {
+    view: Entity<MfaModal>,
+    _sub: Subscription,
+}
+
 enum ActiveOverlay {
     ConnectionManager {
         view: Entity<ConnectionManagerModal>,
@@ -152,6 +159,7 @@ pub struct Workspace {
     forwards: Arc<PortForwardManager>,
     setup_screen: Option<ActiveSetup>,
     overlay: Option<ActiveOverlay>,
+    mfa_modal: Option<ActiveMfa>,
     app_menu_open: bool,
     split_drag: Option<SplitDrag>,
     quick_connect_split: Option<SplitAxis>,
@@ -168,6 +176,7 @@ pub struct Workspace {
     _ipc_server: Option<IpcServerHandle>,
     _ipc_task: Task<()>,
     _host_key_task: Task<()>,
+    _mfa_task: Task<()>,
     _auto_lock_task: Task<()>,
     _activation_subscription: Subscription,
 }
@@ -286,6 +295,35 @@ impl Workspace {
             }
         });
 
+        // Interactive SSH MFA / PAM (`keyboard-interactive`, RFC 4256) challenge channel.
+        let (mfa_tx, mfa_rx) = async_channel::bounded::<KeyboardInteractivePrompt>(8);
+        set_keyboard_interactive_handler(Some(Arc::new(move |prompt| {
+            if mfa_tx.try_send(prompt).is_err() {
+                warn!("SSH keyboard-interactive prompt queue full; rejecting challenge");
+            }
+        })));
+        let weak_mfa = cx.entity().downgrade();
+        let mfa_task = window.spawn(cx, async move |cx| {
+            while let Ok(prompt) = mfa_rx.recv().await {
+                let opened = cx
+                    .update(|window, cx| {
+                        let Some(entity) = weak_mfa.upgrade() else {
+                            return false;
+                        };
+                        cx.activate(true);
+                        window.activate_window();
+                        entity.update(cx, |this, cx| {
+                            this.show_mfa_prompt(prompt, window, cx);
+                        });
+                        true
+                    })
+                    .unwrap_or(false);
+                if !opened {
+                    break;
+                }
+            }
+        });
+
         // Idle auto-lock background check every 30s.
         let weak_lock = cx.entity().downgrade();
         let auto_lock_task = cx.spawn(async move |_weak, cx| {
@@ -329,6 +367,7 @@ impl Workspace {
             forwards: Arc::new(PortForwardManager::new()),
             setup_screen: None,
             overlay: None,
+            mfa_modal: None,
             app_menu_open: false,
             split_drag: None,
             quick_connect_split: None,
@@ -345,6 +384,7 @@ impl Workspace {
             _ipc_server: ipc_server,
             _ipc_task: ipc_task,
             _host_key_task: host_key_task,
+            _mfa_task: mfa_task,
             _auto_lock_task: auto_lock_task,
             _activation_subscription: activation_subscription,
         };
@@ -516,6 +556,7 @@ impl Workspace {
             return;
         }
         let sensitive_overlay = self.setup_screen.is_some()
+            || self.mfa_modal.is_some()
             || matches!(
                 self.overlay,
                 Some(ActiveOverlay::QuickConnect { .. })
@@ -523,6 +564,28 @@ impl Workspace {
             || (matches!(self.overlay, Some(ActiveOverlay::ConnectionManager { .. }))
                 && !self.sidebar.read(cx).is_unlocked());
         set_secure_keyboard_entry(self.config.secure_keyboard_entry || sensitive_overlay);
+    }
+
+    fn show_mfa_prompt(
+        &mut self,
+        prompt: KeyboardInteractivePrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let theme = self.theme.clone();
+        let ui_font = self.ui_font_family.clone();
+        let view = cx.new(|cx| MfaModal::new(theme, ui_font, prompt, window, cx));
+        let sub = cx.subscribe_in(&view, window, |this, _view, event: &MfaModalEvent, window, cx| {
+            match event {
+                MfaModalEvent::Closed => {
+                    this.mfa_modal = None;
+                    this.focus_active_terminal(window, cx);
+                    cx.notify();
+                }
+            }
+        });
+        self.mfa_modal = Some(ActiveMfa { view, _sub: sub });
+        cx.notify();
     }
 
     fn check_vault_auto_lock(&mut self, cx: &mut Context<Self>) {
@@ -3865,6 +3928,10 @@ impl Render for Workspace {
                     ),
             )
             .when_some(overlay, |root, ov| root.child(ov))
+            .when_some(
+                self.mfa_modal.as_ref().map(|m| m.view.clone()),
+                |root, modal| root.child(modal),
+            )
             .when(self.app_menu_open, |root| {
                 #[cfg(not(target_os = "macos"))]
                 {

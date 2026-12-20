@@ -447,6 +447,7 @@ pub struct Terminal {
     command_running: Arc<AtomicBool>,
     color_scheme_reporting: Arc<AtomicBool>,
     is_dark_theme: Arc<AtomicBool>,
+    in_band_resize_reporting: Arc<AtomicBool>,
     graphics: Arc<Mutex<graphics::GraphicsStore>>,
     exited: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
@@ -507,6 +508,7 @@ impl Terminal {
         let command_running = Arc::new(AtomicBool::new(false));
         let color_scheme_reporting = Arc::new(AtomicBool::new(false));
         let is_dark_theme = Arc::new(AtomicBool::new(true));
+        let in_band_resize_reporting = Arc::new(AtomicBool::new(false));
         let graphics = Arc::new(Mutex::new(graphics::GraphicsStore::new()));
 
         let proxy = EventProxy {
@@ -544,6 +546,8 @@ impl Terminal {
         let mut interceptor = protocol::ProtocolInterceptor::new(
             Arc::clone(&color_scheme_reporting),
             Arc::clone(&is_dark_theme),
+            Arc::clone(&in_band_resize_reporting),
+            Arc::clone(&size),
         );
 
         let exit_flag = Arc::clone(&exited);
@@ -702,6 +706,7 @@ impl Terminal {
             command_running,
             color_scheme_reporting,
             is_dark_theme,
+            in_band_resize_reporting,
             graphics,
             exited,
             generation,
@@ -832,6 +837,10 @@ impl Terminal {
         self.bump_generation();
         if let Err(err) = self.transport.resize(clamped) {
             debug!("failed to resize session transport: {err}");
+        }
+        if !self.is_exited() && self.in_band_resize_reporting.load(Ordering::Acquire) {
+            let report = protocol::format_in_band_resize_report(clamped);
+            let _ = self.transport.write(&report);
         }
     }
 

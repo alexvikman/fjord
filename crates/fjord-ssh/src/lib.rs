@@ -7,6 +7,7 @@
 
 pub mod agent;
 pub mod forward;
+pub mod known_hosts;
 pub mod pty;
 pub mod sftp;
 pub mod ssh;
@@ -56,16 +57,33 @@ impl Default for SessionSize {
 }
 
 /// Exit information reported when a session terminates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionExit {
     pub code: Option<u32>,
+    /// Optional POSIX signal name (without `SIG` prefix) from RFC 4254 `exit-signal`.
+    pub signal: Option<String>,
+}
+
+impl SessionExit {
+    pub const fn from_code(code: Option<u32>) -> Self {
+        Self { code, signal: None }
+    }
+
+    pub fn from_signal(signal: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            signal: Some(signal.into()),
+        }
+    }
 }
 
 impl fmt::Display for SessionExit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.code {
-            Some(code) => write!(f, "exited with status {code}"),
-            None => write!(f, "exited"),
+        match (&self.signal, self.code) {
+            (Some(sig), Some(code)) => write!(f, "terminated by SIG{sig} (status {code})"),
+            (Some(sig), None) => write!(f, "terminated by SIG{sig}"),
+            (None, Some(code)) => write!(f, "exited with status {code}"),
+            (None, None) => write!(f, "exited"),
         }
     }
 }

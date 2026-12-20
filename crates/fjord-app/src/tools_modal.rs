@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use fjord_ssh::forward::{LocalForwardSpec, PortForwardManager};
+use fjord_ssh::forward::{LocalForwardSpec, PortForwardManager, RemoteForwardSpec};
 use fjord_ssh::ssh::SshConfig;
-use fjord_vault::{PortForwardRule, Snippet, VaultSnapshot};
+use fjord_vault::{ForwardDirection, PortForwardRule, Snippet, VaultSnapshot};
 use gpui::{
     AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     SharedString, Task, Window, div, prelude::*, px, rgba,
@@ -54,6 +54,7 @@ pub struct ToolsModal {
 
     snippet_name: String,
     snippet_cmd: String,
+    fwd_direction: ForwardDirection,
     fwd_name: String,
     fwd_local_port: String,
     fwd_target: String,
@@ -95,6 +96,7 @@ impl ToolsModal {
             forwards,
             snippet_name: String::new(),
             snippet_cmd: String::new(),
+            fwd_direction: ForwardDirection::Local,
             fwd_name: String::new(),
             fwd_local_port: "8080".to_string(),
             fwd_target: "127.0.0.1:80".to_string(),
@@ -159,11 +161,22 @@ impl ToolsModal {
             }
         };
         let name = if self.fwd_name.trim().is_empty() {
-            format!("Port {port} -> {target_host}:{target_port}")
+            let prefix = match self.fwd_direction {
+                ForwardDirection::Local => "Local",
+                ForwardDirection::Remote => "Remote",
+            };
+            format!("{prefix} {port} -> {target_host}:{target_port}")
         } else {
             self.fwd_name.trim().to_string()
         };
-        let rule = PortForwardRule::new_local(name, None, port, target_host.trim(), target_port);
+        let rule = match self.fwd_direction {
+            ForwardDirection::Local => {
+                PortForwardRule::new_local(name, None, port, target_host.trim(), target_port)
+            }
+            ForwardDirection::Remote => {
+                PortForwardRule::new_remote(name, None, port, target_host.trim(), target_port)
+            }
+        };
         self.fwd_name.clear();
         self.error = None;
         self.status = Some("Port forward rule saved".to_string());
@@ -187,14 +200,11 @@ impl ToolsModal {
             return;
         };
 
-        let spec = LocalForwardSpec {
-            id,
-            ssh: ssh_cfg,
-            bind_host: rule.bind_host.clone(),
-            bind_port: rule.bind_port,
-            target_host: rule.target_host.clone(),
-            target_port: rule.target_port,
-        };
+        let direction = rule.direction;
+        let bind_host = rule.bind_host.clone();
+        let bind_port = rule.bind_port;
+        let target_host = rule.target_host.clone();
+        let target_port = rule.target_port;
         let summary = rule.summary();
         let forwards = Arc::clone(&self.forwards);
 
@@ -205,7 +215,28 @@ impl ToolsModal {
         let task = cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { forwards.start_local(spec) })
+                .spawn(async move {
+                    match direction {
+                        ForwardDirection::Local => forwards.start_local(LocalForwardSpec {
+                            id,
+                            ssh: ssh_cfg,
+                            bind_host,
+                            bind_port,
+                            target_host,
+                            target_port,
+                        }),
+                        ForwardDirection::Remote => forwards
+                            .start_remote(RemoteForwardSpec {
+                                id,
+                                ssh: ssh_cfg,
+                                remote_bind_host: bind_host,
+                                remote_bind_port: bind_port,
+                                local_target_host: target_host,
+                                local_target_port: target_port,
+                            })
+                            .map(|_| ()),
+                    }
+                })
                 .await;
 
             cx.update(|cx| {
@@ -577,17 +608,26 @@ impl Render for ToolsModal {
             ActiveInput::FwdName,
             cx,
         );
+        let is_remote = self.fwd_direction == ForwardDirection::Remote;
         let fwd_port_field = self.render_field(
             "fwd-port-in",
             &self.fwd_local_port,
-            "Local port (e.g. 5432)",
+            if is_remote {
+                "Remote port (e.g. 9000)"
+            } else {
+                "Local port (e.g. 5432)"
+            },
             ActiveInput::FwdLocalPort,
             cx,
         );
         let fwd_target_field = self.render_field(
             "fwd-target-in",
             &self.fwd_target,
-            "Remote target (e.g. 127.0.0.1:5432)",
+            if is_remote {
+                "Local target (e.g. 127.0.0.1:3000)"
+            } else {
+                "Remote target (e.g. 127.0.0.1:5432)"
+            },
             ActiveInput::FwdTarget,
             cx,
         );
@@ -771,43 +811,128 @@ impl Render for ToolsModal {
                                     )
                             })
                             .when(!is_snippets, |body| {
-                                body.child(fwd_name_field)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(8.0))
-                                            .child(div().w(px(150.0)).child(fwd_port_field))
-                                            .child(div().flex_1().child(fwd_target_field)),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("add-fwd-btn")
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .h(px(28.0))
-                                            .rounded(px(6.0))
-                                            .bg(theme.accent)
-                                            .text_size(px(12.0))
-                                            .text_color(gpui::rgb(0x0f1218))
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.submit_forward(cx);
-                                                    cx.stop_propagation();
-                                                }),
-                                            )
-                                            .child("Add Local Forward (-L)"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.0))
-                                            .pt(px(4.0))
-                                            .children(forward_rows),
-                                    )
+                                body.child(
+                                    div()
+                                        .flex()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("fwd-dir-local")
+                                                .flex_1()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .h(px(26.0))
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(if !is_remote {
+                                                    theme.accent
+                                                } else {
+                                                    theme.chrome_border
+                                                })
+                                                .bg(if !is_remote {
+                                                    theme.tab_active_bg
+                                                } else {
+                                                    theme.chrome_bg
+                                                })
+                                                .text_size(px(11.5))
+                                                .text_color(if !is_remote {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.fwd_direction =
+                                                            ForwardDirection::Local;
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Local (-L)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("fwd-dir-remote")
+                                                .flex_1()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .h(px(26.0))
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(if is_remote {
+                                                    theme.accent
+                                                } else {
+                                                    theme.chrome_border
+                                                })
+                                                .bg(if is_remote {
+                                                    theme.tab_active_bg
+                                                } else {
+                                                    theme.chrome_bg
+                                                })
+                                                .text_size(px(11.5))
+                                                .text_color(if is_remote {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.fwd_direction =
+                                                            ForwardDirection::Remote;
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Remote (-R)"),
+                                        ),
+                                )
+                                .child(fwd_name_field)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(8.0))
+                                        .child(div().w(px(150.0)).child(fwd_port_field))
+                                        .child(div().flex_1().child(fwd_target_field)),
+                                )
+                                .child(
+                                    div()
+                                        .id("add-fwd-btn")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(28.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.accent)
+                                        .text_size(px(12.0))
+                                        .text_color(gpui::rgb(0x0f1218))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.submit_forward(cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(if is_remote {
+                                            "Add Remote Forward (-R)"
+                                        } else {
+                                            "Add Local Forward (-L)"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .pt(px(4.0))
+                                        .children(forward_rows),
+                                )
                             }),
                     )
                     // Footer

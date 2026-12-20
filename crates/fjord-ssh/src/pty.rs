@@ -145,7 +145,7 @@ impl LocalPtySession {
                     .recv_timeout(Duration::from_secs(2))
                     .ok()
                     .flatten();
-                on_exit(SessionExit { code });
+                on_exit(SessionExit::from_code(code));
             })
             .map_err(|err| SessionError::OpenPty(err.to_string()))?;
 
