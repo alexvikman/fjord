@@ -13,8 +13,7 @@
 
     <!-- Allow clean upgrades in any direction (Stable <-> Nightly and Nightly -> Nightly). -->
     <MajorUpgrade Schedule="afterInstallInitialize"
-                  AllowDowngrades="yes"
-                  AllowSameVersionUpgrades="yes" />
+                  AllowDowngrades="yes" />
 
     <Icon Id="FjordIcon" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="FjordIcon" />
