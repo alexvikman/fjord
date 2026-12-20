@@ -420,19 +420,20 @@ impl TerminalView {
                         return false;
                     };
                     view.update(cx, |this, cx| {
-                        let mut needs_redraw = false;
+                        let mut saw_wakeup = false;
+                        let mut needs_chrome_redraw = false;
                         let mut saw_output = false;
                         let mut deferred_delay: Option<Duration> = None;
                         for event in pending {
                             match event {
                                 TerminalEvent::Wakeup => {
-                                    needs_redraw = true;
+                                    saw_wakeup = true;
                                     saw_output = true;
                                 }
                                 TerminalEvent::DeferredWakeup(delay) => {
                                     saw_output = true;
                                     deferred_delay = Some(match deferred_delay {
-                                        Some(prev) => prev.min(delay),
+                                        Some(prev) => prev.max(delay),
                                         None => delay,
                                     });
                                 }
@@ -446,14 +447,14 @@ impl TerminalView {
                                     if !trimmed.is_empty() {
                                         this.title = trimmed.to_string().into();
                                         cx.emit(TerminalViewEvent::TitleChanged);
-                                        needs_redraw = true;
+                                        needs_chrome_redraw = true;
                                     }
                                 }
                                 TerminalEvent::ResetTitle => {
                                     this.title =
                                         sanitize_terminal_text(this.terminal.default_label()).into();
                                     cx.emit(TerminalViewEvent::TitleChanged);
-                                    needs_redraw = true;
+                                    needs_chrome_redraw = true;
                                 }
                                 TerminalEvent::CwdChanged(path) => {
                                     if this.kind == SessionKind::Local {
@@ -461,7 +462,7 @@ impl TerminalView {
                                         if this.cached_cwd_display != next {
                                             this.cached_cwd_display = next;
                                             cx.emit(TerminalViewEvent::TitleChanged);
-                                            needs_redraw = true;
+                                            needs_chrome_redraw = true;
                                         }
                                     }
                                 }
@@ -499,7 +500,7 @@ impl TerminalView {
                                     if keep_open_for_ssh_error {
                                         // Keep SSH transport/auth failures visible so the error can be read.
                                         cx.emit(TerminalViewEvent::Exited);
-                                        needs_redraw = true;
+                                        needs_chrome_redraw = true;
                                     } else {
                                         // Interactive shells return the last command's status (e.g. 130 after Ctrl+C)
                                         // on Ctrl+D / exit; close the pane/tab immediately.
@@ -515,7 +516,7 @@ impl TerminalView {
                                 cx.emit(TerminalViewEvent::Activity);
                             }
                         }
-                        if needs_redraw {
+                        if saw_wakeup {
                             // First wakeup after idle paints immediately (0 ms latency). Back-to-back
                             // output bursts coalesce so fragmented ConPTY / SSH reads paint one crisp
                             // frame without cursor jitter.
@@ -528,14 +529,24 @@ impl TerminalView {
                             if elapsed >= BURST_COALESCE {
                                 this.deferred_flush_task = None;
                                 this.deferred_flush_deadline = None;
-                                this.terminal.flush_deferred();
-                                this.last_redraw_at = Instant::now();
-                                cx.notify();
+                                if let Some(remaining) = this.terminal.flush_deferred() {
+                                    this.schedule_deferred_flush(remaining, cx);
+                                } else {
+                                    this.last_redraw_at = Instant::now();
+                                    cx.notify();
+                                }
                             } else {
                                 this.schedule_deferred_flush(BURST_COALESCE - elapsed, cx);
                             }
-                        } else if let Some(delay) = deferred_delay {
-                            this.schedule_deferred_flush(delay, cx);
+                        } else {
+                            if needs_chrome_redraw {
+                                // Repaint tab/pane chrome without prematurely flushing a deferred
+                                // terminal redraw (canvas keeps rendering its clean cached frame).
+                                cx.notify();
+                            }
+                            if let Some(delay) = deferred_delay {
+                                this.schedule_deferred_flush(delay, cx);
+                            }
                         }
                     });
                     true
@@ -672,7 +683,8 @@ impl TerminalView {
     fn schedule_deferred_flush(&mut self, delay: Duration, cx: &mut Context<Self>) {
         let target = Instant::now() + delay;
         if let Some(existing) = self.deferred_flush_deadline
-            && existing <= target
+            && existing >= target
+            && existing.saturating_duration_since(target) < Duration::from_millis(2)
         {
             return;
         }
@@ -684,9 +696,14 @@ impl TerminalView {
                     view.update(cx, |this, cx| {
                         this.deferred_flush_deadline = None;
                         this.deferred_flush_task = None;
-                        this.terminal.flush_deferred();
-                        this.last_redraw_at = Instant::now();
-                        cx.notify();
+                        if let Some(remaining) = this.terminal.flush_deferred() {
+                            // A newer mid-redraw chunk extended the coalesce deadline; keep
+                            // waiting so we never paint a torn cursor position.
+                            this.schedule_deferred_flush(remaining, cx);
+                        } else {
+                            this.last_redraw_at = Instant::now();
+                            cx.notify();
+                        }
                     });
                 }
             });
@@ -2403,8 +2420,9 @@ impl Element for TerminalElement {
             ));
 
             let revision = view.terminal.generation();
+            let defer_snapshot = view.terminal.is_redraw_deferred();
             if let Some(cached) = &view.cached_frame
-                && cached.generation == revision
+                && (cached.generation == revision || defer_snapshot)
                 && cached.cols == cols
                 && cached.rows == rows
                 && cached.metrics_key == metrics_key

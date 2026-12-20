@@ -22,13 +22,53 @@ const SYNC_OUTPUT_MAX_DURATION: Duration = Duration::from_millis(150);
 /// Short implicit synchronized-frame window for transient cursor hide/show redraws
 /// (`CSI ? 25 l` ... redraw ... `CSI ? 25 h`), which Windows ConPTY, PowerShell PSReadLine,
 /// and terminal progress bars emit across separate pipe writes. Holding intermediate torn
-/// frames for at most one frame prevents cursor flicker without delaying intentional hidden cursors.
-const DECTCEM_SYNC_WINDOW: Duration = Duration::from_millis(20);
+/// frames prevents cursor flicker without delaying intentional hidden cursors.
+const DECTCEM_SYNC_WINDOW: Duration = if cfg!(windows) {
+    Duration::from_millis(32)
+} else {
+    Duration::from_millis(20)
+};
 
-/// Short coalescing window for cursor-reposition / line-erase redraws (e.g. `CSI A/H/K/J`
-/// or bare `\r` without `\n`) that ConPTY and CLI progress bars (such as Docker Compose)
-/// split across back-to-back pipe reads without emitting `DEC 2026` or `CSI ? 25 l`.
-const REDRAW_COALESCE_WINDOW: Duration = Duration::from_millis(12);
+/// Trailing quiet window for in-place redraw sequences (e.g. `CSI A/H/K/J` or bare `\r`
+/// without `\n`) that ConPTY and CLI progress bars split across back-to-back pipe reads.
+const REDRAW_COALESCE_QUIET: Duration = if cfg!(windows) {
+    Duration::from_millis(16)
+} else {
+    Duration::from_millis(8)
+};
+
+/// Hard cap on how long same-row/in-place redraw coalescing may defer a frame during
+/// continuous output so live progress animations always remain responsive.
+const REDRAW_COALESCE_MAX: Duration = if cfg!(windows) {
+    Duration::from_millis(48)
+} else {
+    Duration::from_millis(24)
+};
+
+/// Trailing quiet window when a primary-screen redraw moves the cursor *upward* above its
+/// resting row (e.g. Docker BuildKit / CLI progress spinners repainting rows above the bottom
+/// line while ConPTY flushes intermediate `VtEngine` ticks wrapped in `CSI ? 25 l ... ? 25 h`).
+const UPWARD_JUMP_QUIET: Duration = if cfg!(windows) {
+    Duration::from_millis(36)
+} else {
+    Duration::from_millis(16)
+};
+
+/// Hard cap on upward-jump deferral so intentional upward cursor moves (e.g. multi-line prompt
+/// editing) still appear promptly while multi-chunk progress redraws coalesce atomically.
+const UPWARD_JUMP_MAX: Duration = if cfg!(windows) {
+    Duration::from_millis(96)
+} else {
+    Duration::from_millis(48)
+};
+
+/// Brief settle window after the cursor returns to (or passes) its pre-jump resting row so
+/// an immediately following line write lands in the same frame.
+const RETURN_SETTLE_DELAY: Duration = if cfg!(windows) {
+    Duration::from_millis(8)
+} else {
+    Duration::from_millis(0)
+};
 
 /// Maximum parameter buffer length for CSI sequences inspected by the interceptor.
 const MAX_CSI_BUF: usize = 32;
@@ -100,8 +140,12 @@ pub(crate) struct ScanOutcome {
     /// When `suppress_wakeup` is true, the remaining watchdog duration after which the UI should
     /// still flush if the sync/cursor-hide block has not ended.
     pub defer_wakeup_for: Option<Duration>,
-    /// True if a `DEC 2026` or transient `DECTCEM` sync block ended during this chunk (force immediate UI flush).
+    /// True if a `DEC 2026` or cross-chunk `DECTCEM` sync block ended during this chunk (force immediate UI flush).
     pub sync_ended: bool,
+    /// True if this chunk contained cursor-reposition / line-erase / bare-CR redraw sequences.
+    pub(crate) had_redraw_csi: bool,
+    /// True if this chunk cleared the full display (`CSI 2 J` / `CSI 3 J`).
+    pub(crate) had_full_clear: bool,
     /// Updated local current working directory from `OSC 7`, if reported in this chunk.
     pub cwd: Option<PathBuf>,
     /// Semantic prompt/command events from `OSC 133` observed in this chunk.
@@ -152,7 +196,11 @@ pub(crate) struct ProtocolInterceptor {
     sync_started_at: Option<Instant>,
     cursor_hidden: bool,
     dectcem_hidden_at: Option<Instant>,
+    dectcem_hidden_in_chunk: bool,
+    redraw_coalesce_started_at: Option<Instant>,
     redraw_coalesce_until: Option<Instant>,
+    redraw_coalesce_cap: Option<Instant>,
+    redraw_return_row: Option<i32>,
     color_scheme_reporting: Arc<AtomicBool>,
     is_dark_theme: Arc<AtomicBool>,
     in_band_resize_reporting: Arc<AtomicBool>,
@@ -179,7 +227,11 @@ impl ProtocolInterceptor {
             sync_started_at: None,
             cursor_hidden: false,
             dectcem_hidden_at: None,
+            dectcem_hidden_in_chunk: false,
+            redraw_coalesce_started_at: None,
             redraw_coalesce_until: None,
+            redraw_coalesce_cap: None,
+            redraw_return_row: None,
             color_scheme_reporting,
             is_dark_theme,
             in_band_resize_reporting,
@@ -230,19 +282,41 @@ impl ProtocolInterceptor {
             self.dectcem_hidden_at = None;
         }
         if let Some(until) = self.redraw_coalesce_until {
-            if now < until {
-                return Some(until.saturating_duration_since(now));
+            let effective_until = match self.redraw_coalesce_cap {
+                Some(cap) => until.min(cap),
+                None => until,
+            };
+            if now < effective_until {
+                return Some(effective_until.saturating_duration_since(now));
             }
-            self.redraw_coalesce_until = None;
+            self.clear_redraw_coalesce();
         }
         None
     }
 
-    fn arm_redraw_coalesce(&mut self, now: Instant) {
-        // Never push an active deadline forward so rapid output streams always flush on time.
-        if self.redraw_coalesce_until.is_none_or(|until| now >= until) {
-            self.redraw_coalesce_until = Some(now + REDRAW_COALESCE_WINDOW);
-        }
+    fn arm_redraw_coalesce(&mut self, now: Instant, quiet: Duration, max_cap: Duration) {
+        let started = match (self.redraw_coalesce_started_at, self.redraw_coalesce_cap) {
+            (Some(started), Some(cap)) if now < cap => started,
+            _ => now,
+        };
+        let cap = match self.redraw_coalesce_cap {
+            Some(existing) if now < existing => existing.max(started + max_cap),
+            _ => started + max_cap,
+        };
+        let target = (now + quiet).min(cap);
+        self.redraw_coalesce_started_at = Some(started);
+        self.redraw_coalesce_cap = Some(cap);
+        self.redraw_coalesce_until = Some(match self.redraw_coalesce_until {
+            Some(prev) if prev > target => prev.min(cap),
+            _ => target,
+        });
+    }
+
+    fn clear_redraw_coalesce(&mut self) {
+        self.redraw_coalesce_started_at = None;
+        self.redraw_coalesce_until = None;
+        self.redraw_coalesce_cap = None;
+        self.redraw_return_row = None;
     }
 
     /// Scan an incoming PTY/SSH output chunk.
@@ -252,11 +326,13 @@ impl ProtocolInterceptor {
     pub(crate) fn scan(&mut self, chunk: &[u8]) -> ScanOutcome {
         let now = Instant::now();
         let mut outcome = ScanOutcome::default();
+        self.dectcem_hidden_in_chunk = false;
 
         if self.state == ScanState::Ground && !chunk.contains(&0x1b) {
             // Bare CR without LF (e.g. inline progress bar overwrite) often precedes a follow-up write.
             if chunk.contains(&b'\r') && !chunk.contains(&b'\n') {
-                self.arm_redraw_coalesce(now);
+                outcome.had_redraw_csi = true;
+                self.arm_redraw_coalesce(now, REDRAW_COALESCE_QUIET, REDRAW_COALESCE_MAX);
             }
             if let Some(delay) = self.sync_defer_remaining(now) {
                 outcome.suppress_wakeup = true;
@@ -429,6 +505,68 @@ impl ProtocolInterceptor {
         outcome
     }
 
+    /// Refine redraw coalescing after `parser.advance` using actual grid cursor transitions.
+    ///
+    /// On Windows ConPTY (and split CLI progress bars such as Docker BuildKit), an in-place
+    /// multi-line redraw jumps the cursor *upward* to repaint earlier rows and then returns
+    /// back down to the bottom line across several pipe reads—often with ConPTY wrapping each
+    /// intermediate flush in `CSI ? 25 l ... CSI ? 25 h`. Holding the frame while the cursor
+    /// is stranded above its pre-jump resting row (bounded by `UPWARD_JUMP_MAX`) keeps the
+    /// rendered cursor steady instead of jumping up and down between rows.
+    pub(crate) fn finalize_chunk(
+        &mut self,
+        outcome: &mut ScanOutcome,
+        prev_cursor_line: i32,
+        new_cursor_line: i32,
+        was_alt: bool,
+        is_alt: bool,
+        scrolled_lines: i32,
+    ) {
+        let now = Instant::now();
+
+        if was_alt != is_alt || outcome.had_full_clear || outcome.sync_ended {
+            self.clear_redraw_coalesce();
+        } else if !is_alt {
+            if let Some(mut anchor) = self.redraw_return_row {
+                if scrolled_lines > 0 {
+                    anchor = (anchor - scrolled_lines).max(0);
+                    self.redraw_return_row = Some(anchor);
+                }
+                if new_cursor_line < anchor {
+                    // Cursor is still above its pre-jump resting row (mid multi-line redraw).
+                    self.arm_redraw_coalesce(now, UPWARD_JUMP_QUIET, UPWARD_JUMP_MAX);
+                } else {
+                    // Cursor returned to (or moved past) its resting row -> redraw finished.
+                    self.redraw_return_row = None;
+                    if RETURN_SETTLE_DELAY.is_zero() {
+                        self.redraw_coalesce_until = None;
+                        self.redraw_coalesce_cap = None;
+                    } else {
+                        let settle_until = now + RETURN_SETTLE_DELAY;
+                        self.redraw_coalesce_until = Some(settle_until);
+                        self.redraw_coalesce_cap = Some(settle_until);
+                    }
+                }
+            } else if new_cursor_line < prev_cursor_line {
+                // Primary-screen cursor jumped upward without clearing the screen:
+                // hold until it returns to `prev_cursor_line` or the quiet timer expires.
+                self.redraw_return_row = Some(prev_cursor_line);
+                self.arm_redraw_coalesce(now, UPWARD_JUMP_QUIET, UPWARD_JUMP_MAX);
+            }
+        }
+
+        if outcome.sync_ended {
+            outcome.suppress_wakeup = false;
+            outcome.defer_wakeup_for = None;
+        } else if let Some(delay) = self.sync_defer_remaining(now) {
+            outcome.suppress_wakeup = true;
+            outcome.defer_wakeup_for = Some(delay);
+        } else {
+            outcome.suppress_wakeup = false;
+            outcome.defer_wakeup_for = None;
+        }
+    }
+
     fn handle_csi(&mut self, final_byte: u8, now: Instant, outcome: &mut ScanOutcome) {
         // Handle single and compound DEC private modes (`CSI ? 25 l`, `CSI ? 12 ; 25 h`, etc.).
         if matches!(final_byte, b'h' | b'l')
@@ -445,13 +583,27 @@ impl ProtocolInterceptor {
                         if !self.cursor_hidden {
                             self.cursor_hidden = true;
                             self.dectcem_hidden_at = Some(now);
+                            self.dectcem_hidden_in_chunk = true;
                         }
                     }
                     (b"25", true) => {
                         let was_transient = self.dectcem_hidden_at.take().is_some();
                         self.cursor_hidden = false;
-                        self.redraw_coalesce_until = None;
-                        if was_transient && !self.sync_active {
+                        // Only treat `CSI ? 25 h` as an explicit immediate flush when the cursor
+                        // was hidden in an *earlier* chunk and no in-place/upward redraw is active.
+                        // Windows ConPTY wraps every micro-flush in a same-chunk `?25l ... ?25h`
+                        // pair, so clearing redraw coalescing here would expose mid-redraw cursor
+                        // jumps on upper rows.
+                        if was_transient
+                            && !self.dectcem_hidden_in_chunk
+                            && !self.sync_active
+                            && !outcome.had_redraw_csi
+                            && self.redraw_return_row.is_none()
+                        {
+                            self.redraw_coalesce_started_at = None;
+                            self.redraw_coalesce_until = None;
+                            self.redraw_coalesce_cap = None;
+                            self.redraw_return_row = None;
                             outcome.sync_ended = true;
                         }
                     }
@@ -466,7 +618,10 @@ impl ProtocolInterceptor {
                         if self.sync_active {
                             self.sync_active = false;
                             self.sync_started_at = None;
+                            self.redraw_coalesce_started_at = None;
                             self.redraw_coalesce_until = None;
+                            self.redraw_coalesce_cap = None;
+                            self.redraw_return_row = None;
                             outcome.sync_ended = true;
                         }
                     }
@@ -533,13 +688,20 @@ impl ProtocolInterceptor {
                     .replies
                     .push(vec![0x1b, b'[', b'?', b'2', b'0', b'4', b'8', b';', ps, b'$', b'y']);
             }
+            // Full-display erase (`CSI 2 J` / `CSI 3 J`, e.g. `clear` / `cls`) resets any
+            // upward-jump anchor so the cleared screen paints promptly.
+            (b"2" | b"3", b'J') => {
+                outcome.had_full_clear = true;
+                self.clear_redraw_coalesce();
+            }
             // Cursor vertical/absolute repositioning or line/screen erase: coalesce split
             // ConPTY / progress-bar redraws into one atomic frame so the cursor never visibly
             // jumps between rows mid-update.
             (params, b'A' | b'B' | b'E' | b'F' | b'G' | b'H' | b'f' | b'd' | b'J' | b'K' | b's' | b'u')
                 if !params.starts_with(b"?") && !params.starts_with(b">") =>
             {
-                self.arm_redraw_coalesce(now);
+                outcome.had_redraw_csi = true;
+                self.arm_redraw_coalesce(now, REDRAW_COALESCE_QUIET, REDRAW_COALESCE_MAX);
             }
             _ => {}
         }
@@ -1068,10 +1230,9 @@ mod tests {
         assert!(!r2.suppress_wakeup);
         assert!(r2.sync_ended);
 
-        // Same-chunk hide + show flushes immediately without deferral.
+        // Same-chunk hide + plain text + show (no cursor repositioning) flushes immediately.
         let r3 = interceptor.scan(b"\x1b[?25lredraw\x1b[?25h");
         assert!(!r3.suppress_wakeup);
-        assert!(r3.sync_ended);
 
         // Plain printable text flushes immediately (0 ms keystroke echo latency).
         let r4 = interceptor.scan(b"a");
@@ -1086,6 +1247,49 @@ mod tests {
         let r6 = interceptor.scan(b"[+] Building 0.2s\r\n");
         assert!(r6.suppress_wakeup);
         assert!(r6.defer_wakeup_for.is_some());
+    }
+
+    #[test]
+    fn suppresses_conpty_same_chunk_dectcem_upward_cursor_jumps_until_return() {
+        let (mut interceptor, _, _) = make_interceptor(true);
+
+        // Simulate Windows ConPTY wrapping each BuildKit progress micro-flush in
+        // `CSI ? 25 l ... CSI <row>;1 H ... CSI ? 25 h`:
+        // Chunk 1 jumps cursor UP from resting row 5 to row 2.
+        let mut c1 = interceptor.scan(b"\x1b[?25l\x1b[3;1H[+] Building 0.3s (1/2)\x1b[?25h");
+        interceptor.finalize_chunk(&mut c1, 5, 2, false, false, 0);
+        assert!(
+            c1.suppress_wakeup,
+            "same-chunk ?25l..?25h must not expose cursor jumped up to row 2"
+        );
+        assert!(c1.defer_wakeup_for.is_some());
+
+        // Chunk 2 updates row 3 (still above resting row 5) -> remains suppressed.
+        let mut c2 = interceptor.scan(b"\x1b[?25l\x1b[4;1H => [internal] load bake\x1b[?25h");
+        interceptor.finalize_chunk(&mut c2, 2, 3, false, false, 0);
+        assert!(
+            c2.suppress_wakeup,
+            "cursor still stranded on row 3 above anchor row 5 must stay suppressed"
+        );
+
+        // Chunk 3 returns cursor to resting row 5 -> anchor cleared.
+        let mut c3 = interceptor.scan(b"\x1b[?25l\x1b[6;1H\x1b[?25h");
+        interceptor.finalize_chunk(&mut c3, 3, 5, false, false, 0);
+        assert!(interceptor.redraw_return_row.is_none());
+        if RETURN_SETTLE_DELAY.is_zero() {
+            assert!(!c3.suppress_wakeup);
+        }
+
+        // Normal append-only log streaming (row 5 -> row 6) paints immediately with zero deferral.
+        let mut c4 = interceptor.scan(b"embed-1 | 0 embedded here\r\n");
+        interceptor.finalize_chunk(&mut c4, 5, 6, false, false, 0);
+        assert!(!c4.suppress_wakeup);
+        assert!(c4.defer_wakeup_for.is_none());
+
+        // Full-screen clear (`CSI 2 J` + `CSI H`) resets upward-jump deferral immediately.
+        let mut c5 = interceptor.scan(b"\x1b[2J\x1b[H");
+        interceptor.finalize_chunk(&mut c5, 6, 0, false, false, 0);
+        assert!(interceptor.redraw_return_row.is_none());
     }
 
     #[test]

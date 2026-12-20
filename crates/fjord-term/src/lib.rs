@@ -653,6 +653,7 @@ pub struct Terminal {
     generation: Arc<AtomicU64>,
     wakeup_pending: Arc<AtomicBool>,
     deferred_wakeup_pending: Arc<AtomicBool>,
+    deferred_until: Arc<Mutex<Option<std::time::Instant>>>,
     default_label: String,
     on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync>,
 }
@@ -741,12 +742,14 @@ impl Terminal {
         let generation = Arc::new(AtomicU64::new(1));
         let wakeup_pending = Arc::new(AtomicBool::new(false));
         let deferred_wakeup_pending = Arc::new(AtomicBool::new(false));
+        let deferred_until: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
 
         let reader_term = Arc::clone(&term);
         let reader_on_event = Arc::clone(&on_event);
         let reader_gen = Arc::clone(&generation);
         let reader_wakeup = Arc::clone(&wakeup_pending);
         let reader_deferred = Arc::clone(&deferred_wakeup_pending);
+        let reader_deferred_until = Arc::clone(&deferred_until);
         let reader_transport = Arc::clone(&transport_slot);
         let reader_cwd = Arc::clone(&current_working_dir);
         let reader_prompts = Arc::clone(&prompt_marks);
@@ -771,7 +774,7 @@ impl Terminal {
         let exit_on_event = Arc::clone(&on_event);
 
         let on_output: OutputCallback = Box::new(move |bytes| {
-            let scan = interceptor.scan(bytes);
+            let mut scan = interceptor.scan(bytes);
             let mut reply_count = 0usize;
             let mut reply_bytes = 0usize;
             let mut send_budgeted_reply = |reply: &[u8]| {
@@ -786,7 +789,7 @@ impl Terminal {
             for reply in &scan.replies {
                 send_budgeted_reply(reply);
             }
-            if let Some(cwd) = scan.cwd {
+            if let Some(cwd) = scan.cwd.take() {
                 *reader_cwd.lock() = Some(cwd.clone());
                 (reader_on_event)(TerminalEvent::CwdChanged(cwd));
             }
@@ -795,13 +798,22 @@ impl Terminal {
                 has_active_progress = progress != ProgressState::None;
                 (reader_on_event)(TerminalEvent::Progress(progress));
             }
-            for note in scan.notifications {
+            for note in std::mem::take(&mut scan.notifications) {
                 (reader_on_event)(TerminalEvent::Notification(note));
             }
 
             let safe_vte_bytes = osc_guard.filter(bytes, &mut osc_scratch);
 
-            let (scrolled_lines, cursor_line, cursor_col, min_history_line, screen_cols) = {
+            let (
+                scrolled_lines,
+                prev_cursor_line,
+                cursor_line,
+                cursor_col,
+                min_history_line,
+                screen_cols,
+                was_alt,
+                is_alt,
+            ) = {
                 let mut locked = reader_term.lock();
                 let was_alt = locked.mode().contains(TermMode::ALT_SCREEN);
                 let prev_history = locked.history_size();
@@ -830,12 +842,24 @@ impl Terminal {
                 };
                 (
                     scrolled,
+                    prev_cursor_line,
                     new_cursor_line,
                     new_cursor_col,
                     -(new_history as i32),
                     cols,
+                    was_alt,
+                    is_alt,
                 )
             };
+
+            interceptor.finalize_chunk(
+                &mut scan,
+                prev_cursor_line,
+                cursor_line,
+                was_alt,
+                is_alt,
+                scrolled_lines,
+            );
 
             // Flush PTY replies collected during `parser.advance` AFTER releasing `reader_term.lock()`.
             let deferred_replies = std::mem::take(&mut *reader_proxy_replies.lock());
@@ -968,6 +992,7 @@ impl Terminal {
             }
 
             if !scan.suppress_wakeup || graphics_dirty {
+                *reader_deferred_until.lock() = None;
                 reader_gen.fetch_add(1, Ordering::Release);
                 reader_deferred.store(false, Ordering::Release);
                 // Coalesce bursty reader wakeups so heavy output floods don't hammer the UI channel.
@@ -978,11 +1003,13 @@ impl Terminal {
                 // Keep `reader_gen` frozen while an explicit or implicit redraw frame is in flight
                 // so unrelated UI repaints (e.g. mouse move) keep displaying the clean previous
                 // frame instead of snapshotting a torn mid-redraw cursor position.
-                if let Some(delay) = scan.defer_wakeup_for
-                    && !reader_wakeup.load(Ordering::Acquire)
-                    && !reader_deferred.swap(true, Ordering::AcqRel)
-                {
-                    (reader_on_event)(TerminalEvent::DeferredWakeup(delay));
+                if let Some(delay) = scan.defer_wakeup_for {
+                    *reader_deferred_until.lock() = Some(std::time::Instant::now() + delay);
+                    if !reader_wakeup.load(Ordering::Acquire)
+                        && !reader_deferred.swap(true, Ordering::AcqRel)
+                    {
+                        (reader_on_event)(TerminalEvent::DeferredWakeup(delay));
+                    }
                 }
             }
         });
@@ -1015,6 +1042,7 @@ impl Terminal {
             generation,
             wakeup_pending,
             deferred_wakeup_pending,
+            deferred_until,
             default_label,
             on_event,
         })
@@ -1026,12 +1054,35 @@ impl Terminal {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// True while a synchronized output (`DEC 2026`), transient cursor-hide (`DECTCEM`), or
+    /// multi-chunk in-place redraw is actively holding intermediate snapshots.
+    pub fn is_redraw_deferred(&self) -> bool {
+        self.deferred_until
+            .lock()
+            .is_some_and(|deadline| std::time::Instant::now() < deadline)
+    }
+
     /// Release any deferred frame held during a synchronized/redraw-coalesced window so the
     /// next UI paint snapshots the completed terminal state.
-    pub fn flush_deferred(&self) {
+    ///
+    /// If a newer mid-redraw chunk extended the coalescing deadline, returns `Some(remaining)`
+    /// without bumping `generation` so the caller can wait for the remaining duration instead
+    /// of painting a torn cursor position.
+    pub fn flush_deferred(&self) -> Option<std::time::Duration> {
+        let now = std::time::Instant::now();
+        {
+            let mut until = self.deferred_until.lock();
+            if let Some(deadline) = *until {
+                if now < deadline {
+                    return Some(deadline.saturating_duration_since(now));
+                }
+                *until = None;
+            }
+        }
         if self.deferred_wakeup_pending.swap(false, Ordering::AcqRel) {
             self.generation.fetch_add(1, Ordering::Release);
         }
+        None
     }
 
     #[inline]
@@ -1680,9 +1731,12 @@ impl Terminal {
     /// Populate `out` in place, reusing its existing `Vec` capacities for zero heap allocations per frame.
     pub fn snapshot_into(&self, palette: &TerminalPalette, out: &mut RenderSnapshot) {
         // Clear coalesced wakeup flags before locking so any concurrent output arriving during
-        // snapshot capture will schedule a fresh wakeup frame.
+        // snapshot capture will schedule a fresh wakeup frame. Preserve `deferred_wakeup_pending`
+        // if an active redraw deadline is still holding a newer mid-redraw frame.
         self.wakeup_pending.store(false, Ordering::Release);
-        self.deferred_wakeup_pending.store(false, Ordering::Release);
+        if self.deferred_until.lock().is_none() {
+            self.deferred_wakeup_pending.store(false, Ordering::Release);
+        }
         let term = self.term.lock();
         build_render_snapshot_into(&term, palette, out);
         let display_offset = out.display_offset;
