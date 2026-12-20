@@ -28,16 +28,14 @@ pub const NIGHTLY_SIG_NAMESPACE: &str = "fjord-nightly";
 
 /// Trusted Ed25519 public keys (`ssh-ed25519 AAAA...`) authorized to sign stable `vX.Y.Z`
 /// releases.
-pub const RELEASE_KEYS: &[&str] = &[
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIPCGgmUm6XdYL0PzdL4iEevvUwQLh/8dR+cGhxmiroB",
-];
+pub const RELEASE_KEYS: &[&str] =
+    &["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIPCGgmUm6XdYL0PzdL4iEevvUwQLh/8dR+cGhxmiroB"];
 
 /// Trusted Ed25519 public keys (`ssh-ed25519 AAAA...`) authorized to sign rolling `nightly`
 /// pre-releases. Kept separate from [`RELEASE_KEYS`] so CI nightly credentials can never forge a
 /// stable release.
-pub const NIGHTLY_KEYS: &[&str] = &[
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM+IOgkOit06uI2tApfdhaOkB586JSfnxjAhu4FIQpBh",
-];
+pub const NIGHTLY_KEYS: &[&str] =
+    &["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM+IOgkOit06uI2tApfdhaOkB586JSfnxjAhu4FIQpBh"];
 
 /// Returns the `(namespace, trusted_keys)` pair required to verify `release`.
 pub fn signing_policy_for(release: &ReleaseInfo) -> (&'static str, &'static [&'static str]) {
@@ -177,6 +175,7 @@ pub struct ReleaseInfo {
     pub name: String,
     #[serde(default)]
     pub target_commitish: String,
+    #[allow(dead_code)]
     #[serde(default)]
     pub published_at: String,
     #[allow(dead_code)]
@@ -238,7 +237,9 @@ impl ReleaseInfo {
         let running_short = running_nightly_commit.and_then(short_sha);
         match channel {
             UpdateChannel::Stable => {
-                if self.is_nightly() || self.prerelease || parse_semver_tag(&self.tag_name).is_none()
+                if self.is_nightly()
+                    || self.prerelease
+                    || parse_semver_tag(&self.tag_name).is_none()
                 {
                     return false;
                 }
@@ -273,7 +274,9 @@ impl ReleaseInfo {
 pub enum UpdateState {
     Idle,
     Checking,
-    UpToDate { checked_channel: UpdateChannel },
+    UpToDate {
+        checked_channel: UpdateChannel,
+    },
     Available(Box<ReleaseInfo>),
     Downloading {
         release: Box<ReleaseInfo>,
@@ -404,9 +407,7 @@ impl InstallTarget {
                     .context("failed to relaunch updated fjord.exe")?;
                 Ok(())
             }
-            Self::WindowsMsi { exe, staging_msi } => {
-                launch_windows_msi_upgrade(exe, staging_msi)
-            }
+            Self::WindowsMsi { exe, staging_msi } => launch_windows_msi_upgrade(exe, staging_msi),
         }
     }
 }
@@ -542,22 +543,11 @@ pub fn select_release_for_channel(
         .find(|r| !r.draft && r.is_nightly())
         .cloned();
 
-    match (nightly, stable) {
-        (Some(n), Some(s)) => {
-            // If a newer stable release was published after the latest nightly, prefer stable.
-            if !s.published_at.is_empty()
-                && !n.published_at.is_empty()
-                && s.published_at > n.published_at
-            {
-                Some(s)
-            } else {
-                Some(n)
-            }
-        }
-        (Some(n), None) => Some(n),
-        (None, Some(s)) => Some(s),
-        (None, None) => None,
-    }
+    // Nightly always tracks the rolling `nightly` release (from `main`), regardless of
+    // `published_at`, because GitHub keeps `published_at` frozen across in-place edits and
+    // manually approved stable releases must never downgrade Nightly users. Fall back to
+    // the latest stable release only if no `nightly` release exists yet.
+    nightly.or(stable)
 }
 
 /// Query GitHub Releases for an update on `channel`.
@@ -636,10 +626,18 @@ pub fn download_and_install(
 
     let agent = http_agent();
     on_progress(0.02);
-    let sums_bytes =
-        http_get_bounded(&agent, &sums_asset.browser_download_url, MAX_SUMS_BYTES, |_, _| {})?;
-    let sig_bytes =
-        http_get_bounded(&agent, &sig_asset.browser_download_url, MAX_SIG_BYTES, |_, _| {})?;
+    let sums_bytes = http_get_bounded(
+        &agent,
+        &sums_asset.browser_download_url,
+        MAX_SUMS_BYTES,
+        |_, _| {},
+    )?;
+    let sig_bytes = http_get_bounded(
+        &agent,
+        &sig_asset.browser_download_url,
+        MAX_SIG_BYTES,
+        |_, _| {},
+    )?;
     verify_checksums_signature(&sums_bytes, &sig_bytes, namespace, allowed_keys)?;
 
     let sums_text =
@@ -662,9 +660,7 @@ pub fn download_and_install(
     on_progress(0.92);
     let actual_hash = sha256_hex(&pkg_bytes);
     if actual_hash != expected_hash {
-        bail!(
-            "SHA-256 mismatch for {asset_name} (expected {expected_hash}, got {actual_hash})"
-        );
+        bail!("SHA-256 mismatch for {asset_name} (expected {expected_hash}, got {actual_hash})");
     }
 
     on_progress(0.96);
@@ -920,12 +916,7 @@ mod tests {
     fn stable_and_nightly_channel_switching_rules() {
         let stable_020 = fake_release("v0.2.0", "main", false, "2026-12-20T08:00:00Z");
         let stable_010 = fake_release("v0.1.0", "main", false, "2026-12-19T08:00:00Z");
-        let nightly_new = fake_release(
-            "nightly",
-            "abcdef1234567890",
-            true,
-            "2026-12-20T09:00:00Z",
-        );
+        let nightly_new = fake_release("nightly", "abcdef1234567890", true, "2026-12-20T09:00:00Z");
 
         // Stable user sees newer stable, not same stable, not nightly.
         assert!(stable_020.is_update_for("0.1.0", None, UpdateChannel::Stable));
@@ -944,6 +935,45 @@ mod tests {
     }
 
     #[test]
+    fn select_release_keeps_channels_strictly_separated() {
+        let stable_010 = fake_release("v0.1.0", "main", false, "2026-12-20T12:08:03Z");
+        let stable_020 = fake_release("v0.2.0", "main", false, "2026-12-21T12:00:00Z");
+        // Rolling nightly keeps its original published_at when updated in-place on GitHub.
+        let nightly_rolling = fake_release(
+            "nightly",
+            "8878c1501f0468e8facf14cc53a8eeb0abe00f82",
+            true,
+            "2026-12-20T10:29:58Z",
+        );
+
+        let releases = vec![
+            stable_010.clone(),
+            stable_020.clone(),
+            nightly_rolling.clone(),
+        ];
+
+        // Stable always picks highest semver tag.
+        let picked_stable =
+            select_release_for_channel(&releases, UpdateChannel::Stable).expect("stable");
+        assert_eq!(picked_stable.tag_name, "v0.2.0");
+
+        // Nightly always picks the rolling `nightly` release even when stable has a newer published_at.
+        let picked_nightly =
+            select_release_for_channel(&releases, UpdateChannel::Nightly).expect("nightly");
+        assert_eq!(picked_nightly.tag_name, "nightly");
+        assert_eq!(
+            picked_nightly.nightly_short_sha().as_deref(),
+            Some("8878c15")
+        );
+
+        // Nightly falls back to latest stable only if no `nightly` release exists.
+        let stable_only = vec![stable_010, stable_020];
+        let fallback =
+            select_release_for_channel(&stable_only, UpdateChannel::Nightly).expect("fallback");
+        assert_eq!(fallback.tag_name, "v0.2.0");
+    }
+
+    #[test]
     fn validates_download_urls_and_parses_sha256sums() {
         assert!(
             validate_download_url(
@@ -951,9 +981,7 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(
-            validate_download_url("https://objects.githubusercontent.com/some/asset").is_ok()
-        );
+        assert!(validate_download_url("https://objects.githubusercontent.com/some/asset").is_ok());
         assert!(validate_download_url("http://github.com/alexvikman/fjord").is_err());
         assert!(validate_download_url("https://evil.example.com/fjord.zip").is_err());
         assert!(validate_download_url("https://user@github.com/alexvikman/fjord").is_err());
