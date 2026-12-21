@@ -2715,7 +2715,7 @@ impl SettingsModal {
                         div()
                             .text_size(px(10.5))
                             .text_color(theme.text_muted)
-                            .child("Automatically wipes the vault key from RAM and clears pooled SSH sessions when idle."),
+                            .child("Locks the vault when idle and on app restart, wiping the vault key from RAM and clearing pooled SSH sessions."),
                     )
                     .child({
                         let current = self.draft.vault_auto_lock_mins;

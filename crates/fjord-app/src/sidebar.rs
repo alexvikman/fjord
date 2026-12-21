@@ -89,12 +89,23 @@ impl Drop for VaultSidebar {
     }
 }
 
+/// Whether Fjord may silently unlock the encrypted vault from the OS keychain on launch.
+///
+/// Only allowed when the user explicitly enabled keychain storage AND disabled both biometric
+/// verification and Auto-Lock (`vault_auto_lock_mins == 0`). Otherwise, restarting the app would
+/// bypass Auto-Lock or a manual lock.
+fn should_auto_unlock_on_launch(config: &LocalAppConfig) -> bool {
+    config.remember_in_keychain
+        && !config.require_biometric_unlock
+        && config.vault_auto_lock_mins == 0
+}
+
 impl VaultSidebar {
     pub fn new(theme: Theme, ui_font_family: SharedString, cx: &mut Context<Self>) -> Self {
         let config = LocalAppConfig::load();
         let mut store = VaultStore::open(&config.vault_dir);
 
-        if config.remember_in_keychain && !config.require_biometric_unlock && store.exists() {
+        if should_auto_unlock_on_launch(&config) && store.exists() {
             match store.try_unlock_from_keychain() {
                 Ok(true) => debug!("unlocked vault silently from OS keychain"),
                 Ok(false) => {}
@@ -421,7 +432,7 @@ impl VaultSidebar {
         self._watcher = None;
         self._watch_task = None;
         self.store = VaultStore::open(&config.vault_dir);
-        if config.remember_in_keychain && !config.require_biometric_unlock && self.store.exists() {
+        if should_auto_unlock_on_launch(&config) && self.store.exists() {
             let _ = self.store.try_unlock_from_keychain();
         }
         if self.store.is_unlocked() {
@@ -1587,5 +1598,37 @@ impl Render for VaultSidebar {
             .font_family(self.ui_font_family.clone())
             .when(!unlocked, |el| el.child(self.render_locked_view(cx)))
             .when(unlocked, |el| el.child(self.render_unlocked_view(is_focused, cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_lock_prevents_silent_keychain_unlock_on_restart() {
+        let mut cfg = LocalAppConfig {
+            remember_in_keychain: true,
+            require_biometric_unlock: false,
+            vault_auto_lock_mins: 30,
+            ..LocalAppConfig::default()
+        };
+        assert!(
+            !should_auto_unlock_on_launch(&cfg),
+            "restarting the app must not bypass Auto-Lock"
+        );
+
+        cfg.vault_auto_lock_mins = 0;
+        assert!(
+            should_auto_unlock_on_launch(&cfg),
+            "silent unlock allowed only when Auto-Lock is Off and biometrics are not required"
+        );
+
+        cfg.require_biometric_unlock = true;
+        assert!(!should_auto_unlock_on_launch(&cfg));
+
+        cfg.require_biometric_unlock = false;
+        cfg.remember_in_keychain = false;
+        assert!(!should_auto_unlock_on_launch(&cfg));
     }
 }
