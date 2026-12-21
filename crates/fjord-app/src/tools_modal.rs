@@ -1,11 +1,13 @@
 //! Snippets & SSH Port Forwarding management modal backed by `fjord-vault` and `fjord-ssh`.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use fjord_ssh::forward::{
     DynamicForwardSpec, LocalForwardSpec, PortForwardManager, RemoteForwardSpec,
 };
-use fjord_ssh::ssh::SshConfig;
+use fjord_ssh::ssh::{SshConfig, validate_ssh_host};
 use fjord_vault::{ForwardDirection, PortForwardRule, Snippet, VaultSnapshot};
 use gpui::{
     AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
@@ -63,7 +65,9 @@ pub struct ToolsModal {
     fwd_target: TextFieldState,
     status: Option<String>,
     error: Option<String>,
-    _tunnel_task: Option<Task<()>>,
+    starting_ids: HashSet<Uuid>,
+    tunnel_tasks: HashMap<Uuid, Task<()>>,
+    _poll_task: Task<()>,
 }
 
 impl EventEmitter<ToolsModalEvent> for ToolsModal {}
@@ -87,6 +91,43 @@ impl ToolsModal {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
+        let poll_forwards = Arc::clone(&forwards);
+        let poll_task = cx.spawn(async move |weak, cx| {
+            let mut last_active: Vec<String> = poll_forwards
+                .active_summaries()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            last_active.sort();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(2))
+                    .await;
+                let mut current: Vec<String> = poll_forwards
+                    .active_summaries()
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                current.sort();
+                if current != last_active {
+                    last_active = current;
+                    let still_alive = cx.update(|cx| {
+                        if let Some(entity) = weak.upgrade() {
+                            entity.update(cx, |_, cx| cx.notify());
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if !still_alive {
+                        break;
+                    }
+                } else if weak.upgrade().is_none() {
+                    break;
+                }
+            }
+        });
+
         Self {
             theme,
             ui_font_family,
@@ -105,7 +146,9 @@ impl ToolsModal {
             fwd_target: TextFieldState::with_text("127.0.0.1:80"),
             status: None,
             error: None,
-            _tunnel_task: None,
+            starting_ids: HashSet::new(),
+            tunnel_tasks: HashMap::new(),
+            _poll_task: poll_task,
         }
     }
 
@@ -160,19 +203,18 @@ impl ToolsModal {
             };
             PortForwardRule::new_dynamic(name, None, port)
         } else {
-            let Some((target_host, target_port_str)) = fwd_target_raw.trim().rsplit_once(':')
-            else {
-                self.error = Some("Target must be host:port (e.g. 127.0.0.1:5432)".to_string());
-                cx.notify();
-                return;
-            };
-            let target_port: u16 = match target_port_str.parse() {
-                Ok(p) if p > 0 => p,
-                _ => {
-                    self.error = Some("Invalid target port".to_string());
+            let (target_host, target_port) = match parse_forward_target(&fwd_target_raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    self.error = Some(err);
                     cx.notify();
                     return;
                 }
+            };
+            let display_host = if target_host.contains(':') {
+                format!("[{target_host}]")
+            } else {
+                target_host.clone()
             };
             let name = if fwd_name_raw.trim().is_empty() {
                 let prefix = match self.fwd_direction {
@@ -180,16 +222,16 @@ impl ToolsModal {
                     ForwardDirection::Remote => "Remote",
                     ForwardDirection::Dynamic => "SOCKS5",
                 };
-                format!("{prefix} {port} -> {target_host}:{target_port}")
+                format!("{prefix} {port} -> {display_host}:{target_port}")
             } else {
                 fwd_name_raw.trim().to_string()
             };
             match self.fwd_direction {
                 ForwardDirection::Local => {
-                    PortForwardRule::new_local(name, None, port, target_host.trim(), target_port)
+                    PortForwardRule::new_local(name, None, port, target_host, target_port)
                 }
                 ForwardDirection::Remote => {
-                    PortForwardRule::new_remote(name, None, port, target_host.trim(), target_port)
+                    PortForwardRule::new_remote(name, None, port, target_host, target_port)
                 }
                 ForwardDirection::Dynamic => PortForwardRule::new_dynamic(name, None, port),
             }
@@ -202,9 +244,12 @@ impl ToolsModal {
     }
 
     fn toggle_tunnel(&mut self, rule: &PortForwardRule, cx: &mut Context<Self>) {
-        let id = rule.id.to_string();
-        if self.forwards.is_active(&id) {
+        let rule_id = rule.id;
+        let id = rule_id.to_string();
+        if self.forwards.is_active(&id) || self.starting_ids.contains(&rule_id) {
             self.forwards.stop(&id);
+            self.starting_ids.remove(&rule_id);
+            self.tunnel_tasks.remove(&rule_id);
             self.status = Some(format!("Stopped tunnel {}", rule.name));
             self.error = None;
             cx.notify();
@@ -225,6 +270,7 @@ impl ToolsModal {
         let summary = rule.summary();
         let forwards = Arc::clone(&self.forwards);
 
+        self.starting_ids.insert(rule_id);
         self.status = Some(format!("Starting tunnel {summary}..."));
         self.error = None;
         cx.notify();
@@ -265,6 +311,8 @@ impl ToolsModal {
             cx.update(|cx| {
                 if let Some(entity) = weak.upgrade() {
                     entity.update(cx, |this, cx| {
+                        this.starting_ids.remove(&rule_id);
+                        this.tunnel_tasks.remove(&rule_id);
                         match result {
                             Ok(()) => {
                                 this.status = Some(format!("Tunnel active: {summary}"));
@@ -280,7 +328,7 @@ impl ToolsModal {
                 }
             });
         });
-        self._tunnel_task = Some(task);
+        self.tunnel_tasks.insert(rule_id, task);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -305,7 +353,11 @@ impl ToolsModal {
                     (ActiveTab::Snippets, ActiveInput::SnippetName) => ActiveInput::SnippetCmd,
                     (ActiveTab::Snippets, _) => ActiveInput::SnippetName,
                     (ActiveTab::PortForwards, ActiveInput::FwdName) => ActiveInput::FwdLocalPort,
-                    (ActiveTab::PortForwards, ActiveInput::FwdLocalPort) => ActiveInput::FwdTarget,
+                    (ActiveTab::PortForwards, ActiveInput::FwdLocalPort)
+                        if self.fwd_direction != ForwardDirection::Dynamic =>
+                    {
+                        ActiveInput::FwdTarget
+                    }
                     (ActiveTab::PortForwards, _) => ActiveInput::FwdName,
                 };
                 cx.notify();
@@ -431,7 +483,7 @@ impl Render for ToolsModal {
                                     .rounded(px(4.0))
                                     .bg(t.accent)
                                     .text_size(px(11.0))
-                                    .text_color(gpui::rgb(0x0f1218))
+                                    .text_color(t.accent_fg)
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -473,6 +525,7 @@ impl Render for ToolsModal {
             let r_clone = rule.clone();
             let r_id = rule.id;
             let active = self.forwards.is_active(&r_id.to_string());
+            let starting = self.starting_ids.contains(&r_id);
             let t = theme.clone();
             forward_rows.push(
                 div()
@@ -499,6 +552,8 @@ impl Render for ToolsModal {
                                     .rounded_full()
                                     .bg(if active {
                                         t.status_active
+                                    } else if starting {
+                                        t.accent
                                     } else {
                                         t.status_exited
                                     }),
@@ -534,13 +589,17 @@ impl Render for ToolsModal {
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(4.0))
-                                    .bg(if active {
+                                    .bg(if active || starting {
                                         gpui::rgb(0xe06c75).into()
                                     } else {
                                         t.accent
                                     })
                                     .text_size(px(11.0))
-                                    .text_color(gpui::rgb(0x0f1218))
+                                    .text_color(if active || starting {
+                                        gpui::rgb(0xffffff).into()
+                                    } else {
+                                        t.accent_fg
+                                    })
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -549,7 +608,13 @@ impl Render for ToolsModal {
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child(if active { "Stop" } else { "Start" }),
+                                    .child(if active {
+                                        "Stop"
+                                    } else if starting {
+                                        "Cancel"
+                                    } else {
+                                        "Start"
+                                    }),
                             )
                             .child(
                                 div()
@@ -567,6 +632,8 @@ impl Render for ToolsModal {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
+                                            this.starting_ids.remove(&r_id);
+                                            this.tunnel_tasks.remove(&r_id);
                                             this.forwards.stop(&r_id.to_string());
                                             cx.emit(ToolsModalEvent::DeleteForward(r_id));
                                             cx.stop_propagation();
@@ -785,7 +852,7 @@ impl Render for ToolsModal {
                                             .rounded(px(6.0))
                                             .bg(theme.accent)
                                             .text_size(px(12.0))
-                                            .text_color(gpui::rgb(0x0f1218))
+                                            .text_color(theme.accent_fg)
                                             .cursor_pointer()
                                             .on_mouse_down(
                                                 MouseButton::Left,
@@ -798,6 +865,9 @@ impl Render for ToolsModal {
                                     )
                                     .child(
                                         div()
+                                            .id("tools-snippets-scroll")
+                                            .max_h(px(240.0))
+                                            .overflow_y_scroll()
                                             .flex()
                                             .flex_col()
                                             .gap(px(6.0))
@@ -918,6 +988,12 @@ impl Render for ToolsModal {
                                                     cx.listener(|this, _, _, cx| {
                                                         this.fwd_direction =
                                                             ForwardDirection::Dynamic;
+                                                        if this.active_input
+                                                            == ActiveInput::FwdTarget
+                                                        {
+                                                            this.active_input =
+                                                                ActiveInput::FwdLocalPort;
+                                                        }
                                                         if this.fwd_local_port.text() == "8080" {
                                                             this.fwd_local_port.set_text("1080");
                                                         }
@@ -953,7 +1029,7 @@ impl Render for ToolsModal {
                                         .rounded(px(6.0))
                                         .bg(theme.accent)
                                         .text_size(px(12.0))
-                                        .text_color(gpui::rgb(0x0f1218))
+                                        .text_color(theme.accent_fg)
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -972,6 +1048,9 @@ impl Render for ToolsModal {
                                 )
                                 .child(
                                     div()
+                                        .id("tools-forwards-scroll")
+                                        .max_h(px(240.0))
+                                        .overflow_y_scroll()
                                         .flex()
                                         .flex_col()
                                         .gap(px(6.0))
@@ -1002,5 +1081,56 @@ impl Render for ToolsModal {
                             }),
                     ),
             )
+    }
+}
+
+/// Parse a `host:port` or `[ipv6]:port` port-forward target string and validate both host and port.
+fn parse_forward_target(raw: &str) -> Result<(String, u16), String> {
+    let trimmed = raw.trim();
+    let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((h, after)) = rest.split_once("]:") else {
+            return Err("IPv6 target must use [host]:port (e.g. [::1]:5432)".to_string());
+        };
+        (h.trim(), after.trim())
+    } else {
+        let Some((h, p)) = trimmed.rsplit_once(':') else {
+            return Err("Target must be host:port (e.g. 127.0.0.1:5432)".to_string());
+        };
+        if h.contains(':') {
+            return Err("IPv6 target must use [host]:port (e.g. [::1]:5432)".to_string());
+        }
+        (h.trim(), p.trim())
+    };
+    validate_ssh_host(host)?;
+    let port: u16 = port_str
+        .parse()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| "Invalid target port".to_string())?;
+    Ok((host.to_string(), port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ipv4_hostname_and_bracketed_ipv6_forward_targets() {
+        assert_eq!(
+            parse_forward_target("127.0.0.1:5432").unwrap(),
+            ("127.0.0.1".to_string(), 5432)
+        );
+        assert_eq!(
+            parse_forward_target(" db.internal:3306 ").unwrap(),
+            ("db.internal".to_string(), 3306)
+        );
+        assert_eq!(
+            parse_forward_target("[::1]:8080").unwrap(),
+            ("::1".to_string(), 8080)
+        );
+        assert!(parse_forward_target("::1:8080").is_err());
+        assert!(parse_forward_target(":5432").is_err());
+        assert!(parse_forward_target("127.0.0.1:0").is_err());
+        assert!(parse_forward_target("bad host:80").is_err());
     }
 }

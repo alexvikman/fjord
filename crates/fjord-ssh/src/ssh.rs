@@ -259,20 +259,23 @@ async fn prompt_keyboard_interactive_ui(
 pub(crate) struct RemoteForwardTarget {
     pub(crate) bind_address: String,
     pub(crate) bound_port: u32,
-    pub(crate) local_host: String,
-    pub(crate) local_port: u16,
+    /// Pinned local destination socket addresses resolved once at tunnel startup (prevents DNS
+    /// rebinding while supporting dual-stack `localhost` -> `::1` / `127.0.0.1` seamlessly).
+    pub(crate) local_addrs: Vec<std::net::SocketAddr>,
 }
 
 pub(crate) struct RemoteForwardRegistry {
     target: Mutex<Option<RemoteForwardTarget>>,
     permits: Arc<Semaphore>,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 impl RemoteForwardRegistry {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(cancel_rx: tokio::sync::watch::Receiver<bool>) -> Self {
         Self {
             target: Mutex::new(None),
             permits: Arc::new(Semaphore::new(MAX_REMOTE_FORWARD_CONNS)),
+            cancel_rx,
         }
     }
 
@@ -284,7 +287,11 @@ impl RemoteForwardRegistry {
         *self.target.lock() = None;
     }
 
-    fn match_target(&self, connected_address: &str, connected_port: u32) -> Option<(String, u16)> {
+    fn match_target(
+        &self,
+        connected_address: &str,
+        connected_port: u32,
+    ) -> Option<Vec<std::net::SocketAddr>> {
         let guard = self.target.lock();
         let t = guard.as_ref()?;
         if t.bound_port != connected_port {
@@ -294,7 +301,7 @@ impl RemoteForwardRegistry {
         let addr_matches = t.bind_address.eq_ignore_ascii_case(connected_address)
             || (crate::forward::is_loopback_host(&t.bind_address)
                 && crate::forward::is_loopback_host(connected_address));
-        addr_matches.then(|| (t.local_host.clone(), t.local_port))
+        addr_matches.then(|| t.local_addrs.clone())
     }
 }
 
@@ -988,9 +995,7 @@ impl Handler for FjordClientHandler {
                 .await;
             return Ok(());
         };
-        let Some((local_host, local_port)) =
-            registry.match_target(connected_address, connected_port)
-        else {
+        let Some(local_addrs) = registry.match_target(connected_address, connected_port) else {
             warn!(
                 connected_address,
                 connected_port,
@@ -1011,26 +1016,55 @@ impl Handler for FjordClientHandler {
             return Ok(());
         };
 
+        let mut cancel_rx = registry.cancel_rx.clone();
         reply.accept().await;
         tokio::spawn(async move {
+            const REMOTE_FORWARD_COPY_BUF_BYTES: usize = 64 * 1024;
             let _permit = permit;
-            match tokio::time::timeout(
-                SSH_CONNECT_TIMEOUT,
-                TcpStream::connect((local_host.as_str(), local_port)),
-            )
-            .await
-            {
+            let connect_fut = async {
+                let mut last_err = None;
+                for addr in &local_addrs {
+                    match TcpStream::connect(addr).await {
+                        Ok(stream) => return Ok(stream),
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        "no local forward target addresses",
+                    )
+                }))
+            };
+
+            let connect_res = tokio::select! {
+                _ = crate::forward::wait_cancelled(&mut cancel_rx) => {
+                    let _ = channel.close().await;
+                    return;
+                }
+                res = tokio::time::timeout(SSH_CONNECT_TIMEOUT, connect_fut) => res,
+            };
+
+            match connect_res {
                 Ok(Ok(mut local_stream)) => {
                     let _ = local_stream.set_nodelay(true);
                     let mut ssh_stream = channel.into_stream();
-                    let _ = tokio::io::copy_bidirectional(&mut local_stream, &mut ssh_stream).await;
+                    tokio::select! {
+                        _ = crate::forward::wait_cancelled(&mut cancel_rx) => {}
+                        _ = tokio::io::copy_bidirectional_with_sizes(
+                            &mut local_stream,
+                            &mut ssh_stream,
+                            REMOTE_FORWARD_COPY_BUF_BYTES,
+                            REMOTE_FORWARD_COPY_BUF_BYTES,
+                        ) => {}
+                    }
                 }
                 Ok(Err(err)) => {
-                    debug!(%local_host, local_port, "remote forward local connect failed: {err}");
+                    debug!(?local_addrs, "remote forward local connect failed: {err}");
                     let _ = channel.close().await;
                 }
                 Err(_) => {
-                    debug!(%local_host, local_port, "remote forward local connect timed out");
+                    debug!(?local_addrs, "remote forward local connect timed out");
                     let _ = channel.close().await;
                 }
             }
