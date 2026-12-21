@@ -7,8 +7,10 @@ mod overlays;
 mod panes_ui;
 mod session;
 mod tabs;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -40,13 +42,15 @@ use crate::actions::{
     ZoomIn, ZoomOut, ZoomReset, bind_keys_with_overrides,
 };
 use crate::command_palette::{CommandPalette, PaletteCommand, PaletteEvent};
-use crate::connection_manager::{ConnectionManagerEvent, ConnectionManagerModal};
+use crate::connection_manager::{
+    ConnectionManagerEvent, ConnectionManagerModal, ConnectionManagerTarget,
+};
 use crate::ipc::{
     CommandOrigin, DispatchedCommand, IpcCommand, SplitDirection, resolve_existing_cwd,
 };
 use crate::mfa_modal::{MfaModal, MfaModalEvent};
 use crate::native_menu::{self, NativeMenuItem};
-use crate::pane_tree::{MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneNode, SplitAxis};
+use crate::pane_tree::{MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneDropZone, PaneNode, SplitAxis};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
 use crate::security::{
     send_desktop_notification, set_secure_keyboard_entry, set_window_secure_keyboard_entry,
@@ -273,6 +277,47 @@ struct SplitDrag {
     extent: f32,
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum DockDragSource {
+    /// Dragging a terminal pane by its rounded card header.
+    Pane {
+        tab_id: Uuid,
+        pane_id: Uuid,
+        label: SharedString,
+    },
+    /// Dragging a tab pill from the titlebar (reorders horizontally or docks down into active tab).
+    Tab {
+        tab_id: Uuid,
+        is_terminal: bool,
+        label: SharedString,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DockDropTarget {
+    /// Dock or swap onto a pane inside the active tab.
+    Pane {
+        tab_id: Uuid,
+        pane_id: Uuid,
+        zone: PaneDropZone,
+    },
+    /// Move a dragged pane into another terminal tab pill in the tab bar.
+    TabPill {
+        tab_id: Uuid,
+    },
+    /// Detach a dragged pane from a multi-pane tab into its own new tab.
+    NewTab,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct DockDragState {
+    pub(super) source: DockDragSource,
+    pub(super) start_pos: gpui::Point<Pixels>,
+    pub(super) current_pos: gpui::Point<Pixels>,
+    pub(super) active: bool,
+    pub(super) target: Option<DockDropTarget>,
+}
+
 struct ActiveSetup {
     view: Entity<SetupScreen>,
     _sub: Subscription,
@@ -281,6 +326,13 @@ struct ActiveSetup {
 struct ActiveMfa {
     view: Entity<MfaModal>,
     _sub: Subscription,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum SshLaunchTarget {
+    NewTab,
+    Split(SplitAxis),
+    ReplacePane { tab_id: Uuid, pane_id: Uuid },
 }
 
 enum ActiveOverlay {
@@ -343,12 +395,14 @@ pub struct Workspace {
     tab_context_menu: Option<(Uuid, gpui::Point<Pixels>)>,
     _tab_menu_task: Option<Task<()>>,
     split_drag: Option<SplitDrag>,
-    quick_connect_split: Option<SplitAxis>,
+    ssh_launch_target: SshLaunchTarget,
     quit_prompt_open: bool,
     confirmed_close: bool,
     renaming_tab: Option<(Uuid, TextFieldState)>,
     rename_focus_handle: FocusHandle,
-    dragging_tab: Option<Uuid>,
+    dock_drag: Option<DockDragState>,
+    pane_bounds: Rc<RefCell<HashMap<Uuid, Bounds<Pixels>>>>,
+    tab_bounds: Rc<RefCell<HashMap<Uuid, Bounds<Pixels>>>>,
     last_notification_at: Option<Instant>,
     last_activity: Instant,
     last_activity_wall: SystemTime,
@@ -527,12 +581,14 @@ impl Workspace {
             tab_context_menu: None,
             _tab_menu_task: None,
             split_drag: None,
-            quick_connect_split: None,
+            ssh_launch_target: SshLaunchTarget::NewTab,
             quit_prompt_open: false,
             confirmed_close: false,
             renaming_tab: None,
             rename_focus_handle: cx.focus_handle(),
-            dragging_tab: None,
+            dock_drag: None,
+            pane_bounds: Rc::new(RefCell::new(HashMap::new())),
+            tab_bounds: Rc::new(RefCell::new(HashMap::new())),
             last_notification_at: None,
             last_activity: Instant::now(),
             last_activity_wall: SystemTime::now(),
@@ -620,6 +676,8 @@ impl Render for Workspace {
         let draw_manual_border = !cfg!(target_os = "macos") && !is_fullscreen;
         let window_border = self.theme.window_border();
 
+        self.pane_bounds.borrow_mut().clear();
+        self.tab_bounds.borrow_mut().clear();
         self.sync_secure_keyboard_entry(window, cx);
 
         if let Some(setup) = &self.setup_screen {
@@ -737,7 +795,7 @@ impl Render for Workspace {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.record_activity();
                 if event.keystroke.key == "escape" {
-                    if this.tab_context_menu.take().is_some() {
+                    if this.dock_drag.take().is_some() || this.tab_context_menu.take().is_some() {
                         cx.notify();
                         cx.stop_propagation();
                     } else if this.app_menu_open {
@@ -928,6 +986,7 @@ impl Render for Workspace {
             .when_some(self.render_rename_tab_modal(cx), |root, modal| {
                 root.child(modal)
             })
+            .when_some(self.render_dock_drag_overlay(), |root, ov| root.child(ov))
             .into_any_element()
     }
 }

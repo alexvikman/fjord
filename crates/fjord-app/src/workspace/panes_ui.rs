@@ -71,10 +71,25 @@ impl Workspace {
         let subtitle_color = theme.text_muted;
         let show_pane_tools = is_active;
         let dim_inactive = multi_pane && !is_active && self.config.dim_inactive_panes;
+        let is_being_dragged = self.dock_drag.as_ref().is_some_and(|d| {
+            d.active
+                && matches!(
+                    d.source,
+                    DockDragSource::Pane {
+                        pane_id: src_pane, ..
+                    } if src_pane == pane_id
+                )
+        });
+        let pane_bounds_ref = Rc::clone(&self.pane_bounds);
+        let drag_pane_label: SharedString = match &header_info.subtitle {
+            Some(sub) if !sub.is_empty() => format!("{} · {}", header_info.app_name, sub).into(),
+            _ => header_info.app_name.clone(),
+        };
 
         div()
             .id(("pane-leaf", pane_id.as_u128() as usize))
             .group("pane-card")
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -85,7 +100,18 @@ impl Workspace {
             .bg(theme.terminal_bg)
             .border_1()
             .border_color(border_color)
-            .when(dim_inactive, |d| d.opacity(0.72))
+            .when(is_being_dragged, |d| d.opacity(0.55))
+            .when(!is_being_dragged && dim_inactive, |d| d.opacity(0.72))
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        pane_bounds_ref.borrow_mut().insert(pane_id, bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(
                 div()
                     .id(("pane-header", pane_id.as_u128() as usize))
@@ -101,11 +127,23 @@ impl Workspace {
                     .border_b_1()
                     .border_color(header_border)
                     .font_family(self.ui_font_family.clone())
+                    .cursor(CursorStyle::OpenHand)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                             this.focus_pane_by_id(tab_id, pane_id, window, cx);
                             this.focus_active_terminal(window, cx);
+                            this.dock_drag = Some(DockDragState {
+                                source: DockDragSource::Pane {
+                                    tab_id,
+                                    pane_id,
+                                    label: drag_pane_label.clone(),
+                                },
+                                start_pos: event.position,
+                                current_pos: event.position,
+                                active: false,
+                                target: None,
+                            });
                             cx.stop_propagation();
                         }),
                     )
@@ -224,6 +262,41 @@ impl Workspace {
                                     .when(!show_pane_tools, |d| {
                                         d.opacity(0.0).group_hover("pane-card", |g| g.opacity(1.0))
                                     })
+                                    .child(
+                                        div()
+                                            .id(("pane-connect-ssh", pane_id.as_u128() as usize))
+                                            .px(px(5.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .hover(|h| {
+                                                h.bg(theme.button_hover_bg)
+                                                    .text_color(theme.text_primary)
+                                            })
+                                            .tooltip(action_tooltip(
+                                                "Connect SSH in This Pane…",
+                                                None::<&'static str>,
+                                                theme.clone(),
+                                                self.ui_font_family.clone(),
+                                            ))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.focus_pane_by_id(
+                                                        tab_id, pane_id, window, cx,
+                                                    );
+                                                    this.open_connection_manager_for_pane(
+                                                        Some((tab_id, pane_id)),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("⇄"),
+                                    )
                                     .child(
                                         div()
                                             .id(("pane-split-right", pane_id.as_u128() as usize))
@@ -395,6 +468,139 @@ impl Workspace {
                     .child(entry.view.clone()),
             )
             .into_any_element()
+    }
+
+    /// Render the directional drop-zone highlight and floating drag ghost while actively dragging
+    /// a pane header or tab pill to dock/split/swap/detach.
+    pub(super) fn render_dock_drag_overlay(&self) -> Option<AnyElement> {
+        let drag = self.dock_drag.as_ref().filter(|d| d.active)?;
+        let theme = &self.theme;
+        let accent = theme.accent;
+
+        let (source_label, is_tab_drag) = match &drag.source {
+            DockDragSource::Pane { label, .. } => (label.clone(), false),
+            DockDragSource::Tab { label, .. } => (label.clone(), true),
+        };
+
+        let pane_preview = match drag.target {
+            Some(DockDropTarget::Pane { pane_id, zone, .. }) => {
+                self.pane_bounds.borrow().get(&pane_id).copied().map(|b| {
+                    let x0 = f32::from(b.origin.x);
+                    let y0 = f32::from(b.origin.y);
+                    let w = f32::from(b.size.width);
+                    let h = f32::from(b.size.height);
+                    let (rx, ry, rw, rh) = match zone {
+                        PaneDropZone::Left => (x0 + 3.0, y0 + 3.0, (w * 0.5 - 5.0).max(16.0), (h - 6.0).max(16.0)),
+                        PaneDropZone::Right => (
+                            x0 + w * 0.5 + 2.0,
+                            y0 + 3.0,
+                            (w * 0.5 - 5.0).max(16.0),
+                            (h - 6.0).max(16.0),
+                        ),
+                        PaneDropZone::Top => (x0 + 3.0, y0 + 3.0, (w - 6.0).max(16.0), (h * 0.5 - 5.0).max(16.0)),
+                        PaneDropZone::Bottom => (
+                            x0 + 3.0,
+                            y0 + h * 0.5 + 2.0,
+                            (w - 6.0).max(16.0),
+                            (h * 0.5 - 5.0).max(16.0),
+                        ),
+                        PaneDropZone::Center => (x0 + 6.0, y0 + 6.0, (w - 12.0).max(16.0), (h - 12.0).max(16.0)),
+                    };
+                    div()
+                        .absolute()
+                        .left(px(rx))
+                        .top(px(ry))
+                        .w(px(rw))
+                        .h(px(rh))
+                        .rounded(px(9.0))
+                        .bg(accent.opacity(0.18))
+                        .border_2()
+                        .border_color(accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(theme.modal_bg())
+                                .border_1()
+                                .border_color(accent)
+                                .shadow_md()
+                                .font_family(self.ui_font_family.clone())
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child(zone.label()),
+                        )
+                })
+            }
+            _ => None,
+        };
+
+        let hint: Option<&'static str> = match drag.target {
+            Some(DockDropTarget::Pane { zone, .. }) => Some(zone.label()),
+            Some(DockDropTarget::TabPill { .. }) => Some("Move into Tab"),
+            Some(DockDropTarget::NewTab) => Some("Detach to New Tab"),
+            None if is_tab_drag => None,
+            None => Some("Drop on pane or tab bar"),
+        };
+
+        let ghost_x = f32::from(drag.current_pos.x) + 14.0;
+        let ghost_y = f32::from(drag.current_pos.y) + 14.0;
+
+        Some(
+            div()
+                .id("dock-drag-overlay")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .cursor(CursorStyle::ClosedHand)
+                .when_some(pane_preview, |root, prev| root.child(prev))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(ghost_x))
+                        .top(px(ghost_y))
+                        .max_w(px(260.0))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .bg(theme.modal_bg())
+                        .border_1()
+                        .border_color(accent)
+                        .shadow_lg()
+                        .font_family(self.ui_font_family.clone())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .child(source_label),
+                        )
+                        .when_some(hint, |row, h| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(accent.opacity(0.18))
+                                    .text_size(px(10.0))
+                                    .text_color(accent)
+                                    .child(h),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -39,6 +39,7 @@ pub struct QuickConnectModal {
     save_connection: bool,
     save_name: TextFieldState,
     active_field: ActiveField,
+    target_badge: Option<&'static str>,
     agent_status: AgentStatus,
     error: Option<String>,
 }
@@ -60,6 +61,7 @@ impl Drop for QuickConnectModal {
 impl QuickConnectModal {
     pub fn new(
         can_save: bool,
+        target_badge: Option<&'static str>,
         theme: Theme,
         ui_font_family: SharedString,
         window: &mut Window,
@@ -80,6 +82,7 @@ impl QuickConnectModal {
             save_connection: false,
             save_name: TextFieldState::new(),
             active_field: ActiveField::Target,
+            target_badge,
             agent_status,
             error: None,
         }
@@ -251,9 +254,29 @@ impl Render for QuickConnectModal {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(14.5))
-                                    .text_color(theme.text_primary)
-                                    .child("Quick Connect (SSH)"),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.5))
+                                            .text_color(theme.text_primary)
+                                            .child("Quick Connect (SSH)"),
+                                    )
+                                    .when_some(self.target_badge, |row, badge| {
+                                        row.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(theme.accent.opacity(0.16))
+                                                .border_1()
+                                                .border_color(theme.accent.opacity(0.45))
+                                                .text_size(px(10.5))
+                                                .text_color(theme.accent)
+                                                .child(badge),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()

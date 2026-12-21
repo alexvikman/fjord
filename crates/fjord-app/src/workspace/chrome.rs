@@ -657,6 +657,19 @@ impl Workspace {
                     None
                 };
 
+                let tab_drop_highlight = self.dock_drag.as_ref().is_some_and(|d| {
+                    d.active && d.target == Some(DockDropTarget::TabPill { tab_id })
+                });
+                let is_being_dragged_tab = self.dock_drag.as_ref().is_some_and(|d| {
+                    d.active
+                        && matches!(
+                            d.source,
+                            DockDragSource::Tab { tab_id: src_id, .. } if src_id == tab_id
+                        )
+                });
+                let tab_bounds_ref = Rc::clone(&self.tab_bounds);
+                let drag_tab_label = title.clone();
+
                 div()
                     .id(("tab", tab_id.as_u128() as usize))
                     .group("tab-item")
@@ -672,12 +685,18 @@ impl Workspace {
                     .rounded(px(7.0))
                     .border_1()
                     .cursor_pointer()
-                    .when(is_active, |s| {
+                    .when(is_being_dragged_tab, |s| s.opacity(0.55))
+                    .when(tab_drop_highlight, |s| {
+                        s.bg(tab_theme.accent.opacity(0.22))
+                            .border_color(tab_theme.accent)
+                            .text_color(tab_theme.text_primary)
+                    })
+                    .when(!tab_drop_highlight && is_active, |s| {
                         s.bg(active_bg)
                             .border_color(active_border)
                             .text_color(tab_theme.text_primary)
                     })
-                    .when(!is_active, |s| {
+                    .when(!tab_drop_highlight && !is_active, |s| {
                         s.border_color(rgba(0x00000000))
                             .text_color(if has_attention {
                                 tab_theme.text_primary
@@ -689,6 +708,16 @@ impl Workspace {
                                     .text_color(tab_theme.text_primary)
                             })
                     })
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                tab_bounds_ref.borrow_mut().insert(tab_id, bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .tooltip(move |_window, cx| {
                         let title = tooltip_title.clone();
                         let cwd = tooltip_view
@@ -714,10 +743,19 @@ impl Workspace {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                             this.tab_context_menu = None;
-                            this.dragging_tab = Some(tab_id);
-                            this.select_tab(idx, window, cx);
+                            this.dock_drag = Some(DockDragState {
+                                source: DockDragSource::Tab {
+                                    tab_id,
+                                    is_terminal: !is_special,
+                                    label: drag_tab_label.clone(),
+                                },
+                                start_pos: event.position,
+                                current_pos: event.position,
+                                active: false,
+                                target: None,
+                            });
                             cx.stop_propagation();
                         }),
                     )
@@ -726,19 +764,11 @@ impl Workspace {
                         cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                             this.app_menu_open = false;
                             this.app_menu_submenu = None;
-                            this.dragging_tab = None;
+                            this.dock_drag = None;
                             this.open_tab_context_menu(tab_id, event.position, window, cx);
                             cx.stop_propagation();
                         }),
                     )
-                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                        if event.pressed_button == Some(MouseButton::Left)
-                            && let Some(dragged_id) = this.dragging_tab
-                            && dragged_id != tab_id
-                        {
-                            this.reorder_tab_to(dragged_id, idx, cx);
-                        }
-                    }))
                     .when(!is_active && has_attention && progress_bar.is_none(), |s| {
                         let bar_color = if is_bell {
                             rgb(0xf0a040)
@@ -885,7 +915,7 @@ impl Workspace {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
-                                        this.dragging_tab = None;
+                                        this.dock_drag = None;
                                         this.close_tab_by_id(tab_id, window, cx);
                                     }),
                                 )
@@ -959,7 +989,11 @@ impl Workspace {
                     .overflow_hidden()
                     .children(tab_items),
             )
-            .child(
+            .child({
+                let detach_highlight = self
+                    .dock_drag
+                    .as_ref()
+                    .is_some_and(|d| d.active && d.target == Some(DockDropTarget::NewTab));
                 div()
                     .id("new-tab-button")
                     .flex_none()
@@ -970,8 +1004,19 @@ impl Workspace {
                     .w(px(26.0))
                     .h(px(26.0))
                     .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if detach_highlight {
+                        theme.accent
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .when(detach_highlight, |d| d.bg(theme.accent.opacity(0.22)))
                     .text_size(px(15.0))
-                    .text_color(theme.text_secondary)
+                    .text_color(if detach_highlight {
+                        theme.accent
+                    } else {
+                        theme.text_secondary
+                    })
                     .cursor_pointer()
                     .hover(|h| {
                         h.bg(theme.button_hover_bg)
@@ -990,8 +1035,8 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.add_local_tab(window, cx);
                     }))
-                    .child("+"),
-            )
+                    .child("+")
+            })
             .child(
                 div()
                     .id("titlebar-drag-spacer")

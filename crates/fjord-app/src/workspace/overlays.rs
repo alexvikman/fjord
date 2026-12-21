@@ -10,9 +10,31 @@ impl Workspace {
     }
 
     pub(super) fn open_connection_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_connection_manager_for_pane(None, window, cx);
+    }
+
+    pub(super) fn open_connection_manager_for_pane(
+        &mut self,
+        target_pane: Option<(Uuid, Uuid)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.setup_screen.is_some() {
             return;
         }
+        let active_terminal_pane = self
+            .tabs
+            .get(self.active_tab)
+            .filter(|t| !t.is_special() && t.root.is_some())
+            .map(|t| (t.id, t.active_pane));
+        let modal_target = if target_pane.is_some() {
+            ConnectionManagerTarget::ReplacePane
+        } else {
+            ConnectionManagerTarget::NewTab {
+                can_connect_in_pane: active_terminal_pane.is_some(),
+            }
+        };
+        let resolved_pane = target_pane.or(active_terminal_pane);
         let sidebar = self.sidebar.clone();
         let theme = Theme::resolve_surface(
             self.config.settings_theme.as_deref(),
@@ -21,20 +43,43 @@ impl Workspace {
             &self.schemes,
         );
         let ui_font = self.ui_font_family.clone();
-        let modal = cx.new(|cx| ConnectionManagerModal::new(sidebar, theme, ui_font, window, cx));
+        let modal = cx.new(|cx| {
+            ConnectionManagerModal::new(sidebar, modal_target, theme, ui_font, window, cx)
+        });
         let sub = cx.subscribe_in(
             &modal,
             window,
-            |this, _, event: &ConnectionManagerEvent, window, cx| match event {
+            move |this, _, event: &ConnectionManagerEvent, window, cx| match event {
                 ConnectionManagerEvent::Connect(profile) => {
                     let profile = profile.clone();
                     this.overlay = None;
                     this.connect_saved_host(&profile, window, cx);
                 }
+                ConnectionManagerEvent::ConnectInPane(profile) => {
+                    let profile = profile.clone();
+                    let config = this.ssh_config_for_host(&profile, cx);
+                    let color_tag = profile.color.clone();
+                    let tags = profile.tags.clone();
+                    this.overlay = None;
+                    if let Some((tab_id, pane_id)) = resolved_pane {
+                        this.replace_pane_with_ssh(
+                            tab_id, pane_id, config, color_tag, &tags, window, cx,
+                        );
+                    } else {
+                        this.add_ssh_tab_with_env(config, None, color_tag, &tags, window, cx);
+                    }
+                }
                 ConnectionManagerEvent::SplitRight(profile) => {
                     let config = this.ssh_config_for_host(profile, cx);
                     this.overlay = None;
-                    this.split_active_pane_ssh(SplitAxis::Vertical, config, window, cx);
+                    this.split_active_pane_ssh_with_env(
+                        SplitAxis::Vertical,
+                        config,
+                        profile.color.clone(),
+                        &profile.tags,
+                        window,
+                        cx,
+                    );
                 }
                 ConnectionManagerEvent::OpenSftp(profile) => {
                     let config = this.ssh_config_for_host(profile, cx);
@@ -57,14 +102,34 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let target = match split_axis {
+            Some(axis) => SshLaunchTarget::Split(axis),
+            None => SshLaunchTarget::NewTab,
+        };
+        self.open_quick_connect_with_target(target, window, cx);
+    }
+
+    pub(super) fn open_quick_connect_with_target(
+        &mut self,
+        target: SshLaunchTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.setup_screen.is_some() {
             return;
         }
-        self.quick_connect_split = split_axis;
+        self.ssh_launch_target = target;
+        let target_badge = match target {
+            SshLaunchTarget::NewTab => None,
+            SshLaunchTarget::Split(_) => Some("Split Pane"),
+            SshLaunchTarget::ReplacePane { .. } => Some("This Pane"),
+        };
         let can_save = self.sidebar.read(cx).is_unlocked();
         let theme = self.theme.clone();
         let ui_font = self.ui_font_family.clone();
-        let modal = cx.new(|cx| QuickConnectModal::new(can_save, theme, ui_font, window, cx));
+        let modal = cx.new(|cx| {
+            QuickConnectModal::new(can_save, target_badge, theme, ui_font, window, cx)
+        });
         let sub = cx.subscribe_in(
             &modal,
             window,
@@ -81,19 +146,37 @@ impl Workspace {
                         );
                         let _ = this.sidebar.update(cx, |sb, cx| sb.save_host(profile, cx));
                     }
-                    let target_split = this.quick_connect_split.take();
+                    let launch_target = this.ssh_launch_target;
+                    this.ssh_launch_target = SshLaunchTarget::NewTab;
                     this.overlay = None;
-                    match target_split {
-                        Some(axis) => this.split_active_pane_ssh(axis, config, window, cx),
-                        None => this.add_ssh_tab(config, window, cx),
+                    match launch_target {
+                        SshLaunchTarget::NewTab => this.add_ssh_tab(config, window, cx),
+                        SshLaunchTarget::Split(axis) => {
+                            this.split_active_pane_ssh(axis, config, window, cx);
+                        }
+                        SshLaunchTarget::ReplacePane { tab_id, pane_id } => {
+                            this.replace_pane_with_ssh(
+                                tab_id,
+                                pane_id,
+                                config,
+                                None,
+                                &[],
+                                window,
+                                cx,
+                            );
+                        }
                     }
                 }
                 QuickConnectEvent::OpenConnectionManager => {
-                    this.quick_connect_split = None;
-                    this.open_connection_manager(window, cx);
+                    let pane_target = match this.ssh_launch_target {
+                        SshLaunchTarget::ReplacePane { tab_id, pane_id } => Some((tab_id, pane_id)),
+                        _ => None,
+                    };
+                    this.ssh_launch_target = SshLaunchTarget::NewTab;
+                    this.open_connection_manager_for_pane(pane_target, window, cx);
                 }
                 QuickConnectEvent::Cancel => {
-                    this.quick_connect_split = None;
+                    this.ssh_launch_target = SshLaunchTarget::NewTab;
                     this.close_overlay(window, cx);
                 }
             },

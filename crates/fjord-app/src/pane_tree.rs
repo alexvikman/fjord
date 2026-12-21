@@ -11,6 +11,54 @@ pub enum SplitAxis {
     Horizontal,
 }
 
+/// Directional docking zone when dropping a dragged pane or tab onto a target pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneDropZone {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Center,
+}
+
+impl PaneDropZone {
+    /// Compute the drop zone for a normalized point `(nx, ny)` in `[0.0, 1.0]^2` inside a pane.
+    ///
+    /// When `allow_center` is `true`, the central 44% region maps to `Center` (swap panes);
+    /// otherwise the closest edge always wins.
+    pub fn from_normalized(nx: f32, ny: f32, allow_center: bool) -> Self {
+        let nx = nx.clamp(0.0, 1.0);
+        let ny = ny.clamp(0.0, 1.0);
+        if allow_center && (0.28..=0.72).contains(&nx) && (0.28..=0.72).contains(&ny) {
+            return Self::Center;
+        }
+        let d_left = nx;
+        let d_right = 1.0 - nx;
+        let d_top = ny;
+        let d_bottom = 1.0 - ny;
+        let min_d = d_left.min(d_right).min(d_top).min(d_bottom);
+        if (min_d - d_left).abs() < f32::EPSILON {
+            Self::Left
+        } else if (min_d - d_right).abs() < f32::EPSILON {
+            Self::Right
+        } else if (min_d - d_top).abs() < f32::EPSILON {
+            Self::Top
+        } else {
+            Self::Bottom
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Split Left",
+            Self::Right => "Split Right",
+            Self::Top => "Split Top",
+            Self::Bottom => "Split Bottom",
+            Self::Center => "Swap Panes",
+        }
+    }
+}
+
 /// Minimum and maximum fraction allowed for the first child of a split.
 pub const MIN_SPLIT_RATIO: f32 = 0.15;
 pub const MAX_SPLIT_RATIO: f32 = 0.85;
@@ -87,6 +135,17 @@ impl<T> PaneNode<T> {
             Self::Split { first, second, .. } => {
                 first.for_each_leaf(f);
                 second.for_each_leaf(f);
+            }
+        }
+    }
+
+    /// Visit every leaf pane mutably in order (e.g. to re-bind tab subscriptions on move).
+    pub fn for_each_leaf_mut(&mut self, f: &mut impl FnMut(Uuid, &mut T)) {
+        match self {
+            Self::Leaf { id, value } => f(*id, value),
+            Self::Split { first, second, .. } => {
+                first.for_each_leaf_mut(f);
+                second.for_each_leaf_mut(f);
             }
         }
     }
@@ -209,9 +268,15 @@ impl<T> PaneNode<T> {
     /// Remove `target_id` from the tree, collapsing its parent split into the surviving sibling.
     /// Returns `(remaining_tree, next_focus_pane_id)`.
     pub fn remove_pane(self, target_id: Uuid) -> (Option<Self>, Option<Uuid>) {
+        let (remaining, _taken, next_focus) = self.take_pane(target_id);
+        (remaining, next_focus)
+    }
+
+    /// Extract `target_id` from the tree, returning `(remaining_tree, taken_value, next_focus)`.
+    pub fn take_pane(self, target_id: Uuid) -> (Option<Self>, Option<T>, Option<Uuid>) {
         match self {
-            Self::Leaf { id, .. } if id == target_id => (None, None),
-            Self::Leaf { id, value } => (Some(Self::Leaf { id, value }), None),
+            Self::Leaf { id, value } if id == target_id => (None, Some(value), None),
+            Self::Leaf { id, value } => (Some(Self::Leaf { id, value }), None, None),
             Self::Split {
                 split_id,
                 axis,
@@ -220,11 +285,11 @@ impl<T> PaneNode<T> {
                 second,
             } => {
                 if first.find(target_id).is_some() {
-                    let (rem_first, next_focus) = first.remove_pane(target_id);
+                    let (rem_first, taken, next_focus) = first.take_pane(target_id);
                     match rem_first {
                         None => {
                             let focus = second.first_leaf_id();
-                            (Some(*second), Some(focus))
+                            (Some(*second), taken, Some(focus))
                         }
                         Some(f) => (
                             Some(Self::Split {
@@ -234,15 +299,16 @@ impl<T> PaneNode<T> {
                                 first: Box::new(f),
                                 second,
                             }),
+                            taken,
                             next_focus,
                         ),
                     }
                 } else if second.find(target_id).is_some() {
-                    let (rem_second, next_focus) = second.remove_pane(target_id);
+                    let (rem_second, taken, next_focus) = second.take_pane(target_id);
                     match rem_second {
                         None => {
                             let focus = first.first_leaf_id();
-                            (Some(*first), Some(focus))
+                            (Some(*first), taken, Some(focus))
                         }
                         Some(s) => (
                             Some(Self::Split {
@@ -252,6 +318,7 @@ impl<T> PaneNode<T> {
                                 first,
                                 second: Box::new(s),
                             }),
+                            taken,
                             next_focus,
                         ),
                     }
@@ -265,10 +332,137 @@ impl<T> PaneNode<T> {
                             second,
                         }),
                         None,
+                        None,
                     )
                 }
             }
         }
+    }
+
+    /// Dock `incoming` beside `target_id` according to `zone` (Left/Right/Top/Bottom).
+    pub fn insert_subtree(
+        self,
+        target_id: Uuid,
+        zone: PaneDropZone,
+        incoming: Self,
+    ) -> (Self, bool) {
+        self.insert_subtree_inner(target_id, zone, Some(incoming))
+    }
+
+    fn insert_subtree_inner(
+        self,
+        target_id: Uuid,
+        zone: PaneDropZone,
+        mut incoming: Option<Self>,
+    ) -> (Self, bool) {
+        match self {
+            Self::Leaf { id, value } if id == target_id => {
+                let Some(inc) = incoming.take() else {
+                    return (Self::Leaf { id, value }, false);
+                };
+                let target_leaf = Self::Leaf { id, value };
+                let (axis, first, second) = match zone {
+                    PaneDropZone::Left => (SplitAxis::Vertical, inc, target_leaf),
+                    PaneDropZone::Right | PaneDropZone::Center => {
+                        (SplitAxis::Vertical, target_leaf, inc)
+                    }
+                    PaneDropZone::Top => (SplitAxis::Horizontal, inc, target_leaf),
+                    PaneDropZone::Bottom => (SplitAxis::Horizontal, target_leaf, inc),
+                };
+                (
+                    Self::Split {
+                        split_id: Uuid::new_v4(),
+                        axis,
+                        ratio: 0.5,
+                        first: Box::new(first),
+                        second: Box::new(second),
+                    },
+                    true,
+                )
+            }
+            Self::Leaf { id, value } => (Self::Leaf { id, value }, false),
+            Self::Split {
+                split_id,
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                if first.find(target_id).is_some() {
+                    let (new_first, inserted) =
+                        first.insert_subtree_inner(target_id, zone, incoming);
+                    (
+                        Self::Split {
+                            split_id,
+                            axis,
+                            ratio,
+                            first: Box::new(new_first),
+                            second,
+                        },
+                        inserted,
+                    )
+                } else {
+                    let (new_second, inserted) =
+                        second.insert_subtree_inner(target_id, zone, incoming);
+                    (
+                        Self::Split {
+                            split_id,
+                            axis,
+                            ratio,
+                            first,
+                            second: Box::new(new_second),
+                        },
+                        inserted,
+                    )
+                }
+            }
+        }
+    }
+
+    /// Swap two leaves `(a, b)` in-place while preserving the exact split tree geometry and ratios.
+    pub fn swap_leaves(&mut self, a: Uuid, b: Uuid) -> bool {
+        if a == b || self.find(a).is_none() || self.find(b).is_none() {
+            return false;
+        }
+        fn swap_at_lca<T>(node: &mut PaneNode<T>, a: Uuid, b: Uuid) -> bool {
+            match node {
+                PaneNode::Leaf { .. } => false,
+                PaneNode::Split { first, second, .. } => {
+                    let a_in_first = first.find(a).is_some();
+                    let b_in_first = first.find(b).is_some();
+                    if a_in_first && b_in_first {
+                        swap_at_lca(first, a, b)
+                    } else if !a_in_first && !b_in_first {
+                        swap_at_lca(second, a, b)
+                    } else {
+                        let (first_id, second_id) = if a_in_first { (a, b) } else { (b, a) };
+                        if let (Some((id1, v1)), Some((id2, v2))) =
+                            (find_leaf_mut(first, first_id), find_leaf_mut(second, second_id))
+                        {
+                            std::mem::swap(id1, id2);
+                            std::mem::swap(v1, v2);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+            }
+        }
+        fn find_leaf_mut<T>(node: &mut PaneNode<T>, target: Uuid) -> Option<(&mut Uuid, &mut T)> {
+            match node {
+                PaneNode::Leaf { id, value } if *id == target => Some((id, value)),
+                PaneNode::Leaf { .. } => None,
+                PaneNode::Split { first, second, .. } => {
+                    if first.find(target).is_some() {
+                        find_leaf_mut(first, target)
+                    } else {
+                        find_leaf_mut(second, target)
+                    }
+                }
+            }
+        }
+        swap_at_lca(self, a, b)
     }
 
     /// Update the split ratio for `target_split_id`, clamped to `[MIN_SPLIT_RATIO, MAX_SPLIT_RATIO]`.
@@ -396,5 +590,44 @@ mod tests {
         // Remove final leaf -> None (tab should close).
         let (tree, _) = tree.remove_pane(p1);
         assert!(tree.is_none());
+    }
+
+    #[test]
+    fn supports_take_directional_dock_and_swap_leaves() {
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let p3 = Uuid::new_v4();
+
+        let tree = PaneNode::new_leaf(p1, "left");
+        let (mut tree, ok) = tree.split_pane(p1, SplitAxis::Vertical, p2, "right");
+        assert!(ok);
+
+        // Swap leaves in place: left <-> right.
+        assert!(tree.swap_leaves(p1, p2));
+        assert_eq!(tree.leaf_ids(), vec![p2, p1]);
+        assert_eq!(tree.find(p2), Some(&"right"));
+        assert_eq!(tree.find(p1), Some(&"left"));
+
+        // Dock a new subtree on top of p1.
+        let (tree, ok) = tree.insert_subtree(p1, PaneDropZone::Top, PaneNode::new_leaf(p3, "top"));
+        assert!(ok);
+        assert_eq!(tree.leaf_ids(), vec![p2, p3, p1]);
+
+        // Extract p3 without dropping its value and re-dock it to the left of p2.
+        let (rem, taken, _focus) = tree.take_pane(p3);
+        assert_eq!(taken, Some("top"));
+        let (tree, ok) = rem
+            .unwrap()
+            .insert_subtree(p2, PaneDropZone::Left, PaneNode::new_leaf(p3, taken.unwrap()));
+        assert!(ok);
+        assert_eq!(tree.leaf_ids(), vec![p3, p2, p1]);
+
+        // Drop zone geometry maps center to swap and edges to directions.
+        assert_eq!(PaneDropZone::from_normalized(0.5, 0.5, true), PaneDropZone::Center);
+        assert_eq!(PaneDropZone::from_normalized(0.1, 0.5, true), PaneDropZone::Left);
+        assert_eq!(PaneDropZone::from_normalized(0.9, 0.5, true), PaneDropZone::Right);
+        assert_eq!(PaneDropZone::from_normalized(0.5, 0.1, true), PaneDropZone::Top);
+        assert_eq!(PaneDropZone::from_normalized(0.5, 0.9, true), PaneDropZone::Bottom);
+        assert_eq!(PaneDropZone::from_normalized(0.45, 0.5, false), PaneDropZone::Left);
     }
 }

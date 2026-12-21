@@ -269,16 +269,38 @@ impl ConnectionManagerModal {
             cx.notify();
             return;
         }
+        let target_mode = self.target;
         let items = match &target {
-            ContextMenuTarget::Host(_) => vec![
-                NativeMenuItem::action(1, "Connect"),
-                NativeMenuItem::action(2, "Split Right"),
-                NativeMenuItem::action(3, "SFTP File Browser"),
-                NativeMenuItem::Separator,
-                NativeMenuItem::action(4, "Edit Connection…"),
-                NativeMenuItem::Separator,
-                NativeMenuItem::action(5, "Delete Connection"),
-            ],
+            ContextMenuTarget::Host(_) => {
+                let mut host_items = match target_mode {
+                    ConnectionManagerTarget::ReplacePane => vec![
+                        NativeMenuItem::action(6, "Connect in This Pane"),
+                        NativeMenuItem::action(1, "Connect in New Tab"),
+                        NativeMenuItem::action(2, "Open in Split Pane"),
+                    ],
+                    ConnectionManagerTarget::NewTab {
+                        can_connect_in_pane: true,
+                    } => vec![
+                        NativeMenuItem::action(1, "Connect (New Tab)"),
+                        NativeMenuItem::action(6, "Connect in Current Pane"),
+                        NativeMenuItem::action(2, "Open in Split Pane"),
+                    ],
+                    ConnectionManagerTarget::NewTab {
+                        can_connect_in_pane: false,
+                    } => vec![
+                        NativeMenuItem::action(1, "Connect (New Tab)"),
+                        NativeMenuItem::action(2, "Open in Split Pane"),
+                    ],
+                };
+                host_items.extend([
+                    NativeMenuItem::action(3, "SFTP File Browser"),
+                    NativeMenuItem::Separator,
+                    NativeMenuItem::action(4, "Edit Connection…"),
+                    NativeMenuItem::Separator,
+                    NativeMenuItem::action(5, "Delete Connection"),
+                ]);
+                host_items
+            }
             ContextMenuTarget::Group(_) => vec![
                 NativeMenuItem::action(10, "New Connection"),
                 NativeMenuItem::action(11, "Rename Group…"),
@@ -297,6 +319,9 @@ impl ConnectionManagerModal {
                 let _ = weak.update_in(cx, |this, window, cx| match (&target, choice) {
                     (ContextMenuTarget::Host(host), 1) => {
                         cx.emit(ConnectionManagerEvent::Connect((**host).clone()));
+                    }
+                    (ContextMenuTarget::Host(host), 6) => {
+                        cx.emit(ConnectionManagerEvent::ConnectInPane((**host).clone()));
                     }
                     (ContextMenuTarget::Host(host), 2) => {
                         cx.emit(ConnectionManagerEvent::SplitRight((**host).clone()));
@@ -348,7 +373,7 @@ impl ConnectionManagerModal {
         let viewport = window.viewport_size();
         let menu_w = 196.0_f32;
         let menu_h_est = match &target {
-            ContextMenuTarget::Host(_) => 196.0_f32,
+            ContextMenuTarget::Host(_) => 224.0_f32,
             ContextMenuTarget::Group(_) => 122.0_f32,
         };
         let left = f32::from(pos.x).clamp(8.0, (f32::from(viewport.width) - menu_w - 8.0).max(8.0));
@@ -415,20 +440,71 @@ impl ConnectionManagerModal {
         let menu = match target {
             ContextMenuTarget::Host(host) => {
                 let host_connect = (*host).clone();
+                let host_in_pane = (*host).clone();
                 let host_split = (*host).clone();
                 let host_sftp = (*host).clone();
                 let host_edit = (*host).clone();
                 let host_id = host.id;
-                menu.child(menu_row("conn-ctx-connect", "Connect", false).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.context_menu = None;
-                        cx.emit(ConnectionManagerEvent::Connect(host_connect.clone()));
-                        cx.stop_propagation();
-                    }),
-                ))
-                .child(
-                    menu_row("conn-ctx-split", "Split Right", false).on_mouse_down(
+                let menu = match self.target {
+                    ConnectionManagerTarget::ReplacePane => menu
+                        .child(
+                            menu_row("conn-ctx-in-pane", "Connect in This Pane", false)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        cx.emit(ConnectionManagerEvent::ConnectInPane(
+                                            host_in_pane.clone(),
+                                        ));
+                                        cx.stop_propagation();
+                                    }),
+                                ),
+                        )
+                        .child(
+                            menu_row("conn-ctx-connect", "Connect in New Tab", false)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        cx.emit(ConnectionManagerEvent::Connect(
+                                            host_connect.clone(),
+                                        ));
+                                        cx.stop_propagation();
+                                    }),
+                                ),
+                        ),
+                    ConnectionManagerTarget::NewTab { can_connect_in_pane } => menu
+                        .child(
+                            menu_row("conn-ctx-connect", "Connect (New Tab)", false)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        cx.emit(ConnectionManagerEvent::Connect(
+                                            host_connect.clone(),
+                                        ));
+                                        cx.stop_propagation();
+                                    }),
+                                ),
+                        )
+                        .when(can_connect_in_pane, |m| {
+                            m.child(
+                                menu_row("conn-ctx-in-pane", "Connect in Current Pane", false)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.context_menu = None;
+                                            cx.emit(ConnectionManagerEvent::ConnectInPane(
+                                                host_in_pane.clone(),
+                                            ));
+                                            cx.stop_propagation();
+                                        }),
+                                    ),
+                            )
+                        }),
+                };
+                menu.child(
+                    menu_row("conn-ctx-split", "Open in Split Pane", false).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             this.context_menu = None;
@@ -906,9 +982,18 @@ impl Render for ConnectionManagerModal {
                                         this.active_field = ActiveField::None;
                                         this.context_menu = None;
                                         if ev.click_count >= 2 {
-                                            cx.emit(ConnectionManagerEvent::Connect(
-                                                host_connect.clone(),
-                                            ));
+                                            if matches!(
+                                                this.target,
+                                                ConnectionManagerTarget::ReplacePane
+                                            ) {
+                                                cx.emit(ConnectionManagerEvent::ConnectInPane(
+                                                    host_connect.clone(),
+                                                ));
+                                            } else {
+                                                cx.emit(ConnectionManagerEvent::Connect(
+                                                    host_connect.clone(),
+                                                ));
+                                            }
                                         }
                                         cx.notify();
                                         cx.stop_propagation();
@@ -1082,6 +1167,18 @@ impl Render for ConnectionManagerModal {
                                         .into_any_element()
                                 } else {
                                     let host_connect_btn = host.clone();
+                                    let host_new_tab_btn = host.clone();
+                                    let host_in_pane_btn = host.clone();
+                                    let replace_mode = matches!(
+                                        self.target,
+                                        ConnectionManagerTarget::ReplacePane
+                                    );
+                                    let can_in_pane = matches!(
+                                        self.target,
+                                        ConnectionManagerTarget::NewTab {
+                                            can_connect_in_pane: true
+                                        }
+                                    );
                                     div()
                                         .flex()
                                         .items_center()
@@ -1101,43 +1198,121 @@ impl Render for ConnectionManagerModal {
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(move |_, _, _, cx| {
-                                                        cx.emit(ConnectionManagerEvent::Connect(
-                                                            host_connect_btn.clone(),
-                                                        ));
+                                                        if replace_mode {
+                                                            cx.emit(
+                                                                ConnectionManagerEvent::ConnectInPane(
+                                                                    host_connect_btn.clone(),
+                                                                ),
+                                                            );
+                                                        } else {
+                                                            cx.emit(
+                                                                ConnectionManagerEvent::Connect(
+                                                                    host_connect_btn.clone(),
+                                                                ),
+                                                            );
+                                                        }
                                                         cx.stop_propagation();
                                                     }),
                                                 )
-                                                .child("Connect"),
+                                                .child(if replace_mode {
+                                                    "Connect Here"
+                                                } else {
+                                                    "Connect"
+                                                }),
                                         )
-                                        .child(
-                                            div()
-                                                .id(("conn-btn-split", idx))
-                                                .px(px(7.0))
-                                                .h(px(26.0))
-                                                .rounded(px(5.0))
-                                                .bg(theme.tab_hover_bg)
-                                                .flex()
-                                                .items_center()
-                                                .text_size(px(11.0))
-                                                .text_color(theme.text_secondary)
-                                                .cursor_pointer()
-                                                .hover(|h| {
-                                                    h.bg(theme.button_hover_bg)
-                                                        .text_color(theme.text_primary)
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |_, _, _, cx| {
-                                                        cx.emit(
-                                                            ConnectionManagerEvent::SplitRight(
-                                                                host_split.clone(),
-                                                            ),
-                                                        );
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )
-                                                .child("Split"),
-                                        )
+                                        .when(replace_mode, |row| {
+                                            row.child(
+                                                div()
+                                                    .id(("conn-btn-new-tab", idx))
+                                                    .px(px(7.0))
+                                                    .h(px(26.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.tab_hover_bg)
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .cursor_pointer()
+                                                    .hover(|h| {
+                                                        h.bg(theme.button_hover_bg)
+                                                            .text_color(theme.text_primary)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |_, _, _, cx| {
+                                                            cx.emit(
+                                                                ConnectionManagerEvent::Connect(
+                                                                    host_new_tab_btn.clone(),
+                                                                ),
+                                                            );
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child("New Tab"),
+                                            )
+                                        })
+                                        .when(can_in_pane, |row| {
+                                            row.child(
+                                                div()
+                                                    .id(("conn-btn-in-pane", idx))
+                                                    .px(px(7.0))
+                                                    .h(px(26.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.tab_hover_bg)
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .cursor_pointer()
+                                                    .hover(|h| {
+                                                        h.bg(theme.button_hover_bg)
+                                                            .text_color(theme.text_primary)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |_, _, _, cx| {
+                                                            cx.emit(
+                                                                ConnectionManagerEvent::ConnectInPane(
+                                                                    host_in_pane_btn.clone(),
+                                                                ),
+                                                            );
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child("In Pane"),
+                                            )
+                                        })
+                                        .when(!replace_mode, |row| {
+                                            row.child(
+                                                div()
+                                                    .id(("conn-btn-split", idx))
+                                                    .px(px(7.0))
+                                                    .h(px(26.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.tab_hover_bg)
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .cursor_pointer()
+                                                    .hover(|h| {
+                                                        h.bg(theme.button_hover_bg)
+                                                            .text_color(theme.text_primary)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |_, _, _, cx| {
+                                                            cx.emit(
+                                                                ConnectionManagerEvent::SplitRight(
+                                                                    host_split.clone(),
+                                                                ),
+                                                            );
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child("Split Pane"),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .id(("conn-btn-sftp", idx))
@@ -1483,6 +1658,23 @@ impl Render for ConnectionManagerModal {
                                             } else {
                                                 "Vault Locked"
                                             }),
+                                    )
+                                    .when(
+                                        matches!(self.target, ConnectionManagerTarget::ReplacePane),
+                                        |row| {
+                                            row.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(theme.accent.opacity(0.16))
+                                                    .border_1()
+                                                    .border_color(theme.accent.opacity(0.45))
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.accent)
+                                                    .child("Connect in This Pane"),
+                                            )
+                                        },
                                     ),
                             )
                             .child(

@@ -72,6 +72,18 @@ impl Workspace {
                 TerminalViewEvent::RequestReconnect => {
                     this.reconnect_pane_by_id(tab_id, pane_id, window, cx);
                 }
+                TerminalViewEvent::RequestConnectSsh => {
+                    this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                    this.open_connection_manager_for_pane(Some((tab_id, pane_id)), window, cx);
+                }
+                TerminalViewEvent::RequestQuickConnectSsh => {
+                    this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                    this.open_quick_connect_with_target(
+                        SshLaunchTarget::ReplacePane { tab_id, pane_id },
+                        window,
+                        cx,
+                    );
+                }
                 TerminalViewEvent::RequestExportScrollback => {
                     this.focus_pane_by_id(tab_id, pane_id, window, cx);
                     this.export_active_scrollback(window, cx);
@@ -994,8 +1006,12 @@ impl Workspace {
         {
             self.renaming_tab = None;
         }
-        if self.dragging_tab == Some(removed_id) {
-            self.dragging_tab = None;
+        if self.dock_drag.as_ref().is_some_and(|d| match &d.source {
+            DockDragSource::Tab { tab_id, .. } | DockDragSource::Pane { tab_id, .. } => {
+                *tab_id == removed_id
+            }
+        }) {
+            self.dock_drag = None;
         }
         if self
             .tab_context_menu
@@ -1395,6 +1411,86 @@ impl Workspace {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn replace_pane_with_ssh(
+        &mut self,
+        tab_id: Uuid,
+        pane_id: Uuid,
+        mut config: SshConfig,
+        host_color: Option<String>,
+        tags: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id && !t.is_special()) else {
+            self.add_ssh_tab_with_env(config, None, host_color, tags, window, cx);
+            return;
+        };
+        if self.tabs[tab_idx]
+            .root
+            .as_ref()
+            .and_then(|r| r.find(pane_id))
+            .is_none()
+        {
+            self.add_ssh_tab_with_env(config, None, host_color, tags, window, cx);
+            return;
+        }
+        config.keepalive_interval_secs = self.config.ssh_keepalive_secs;
+        config.host_key_policy = if self.config.host_key_policy == "strict" {
+            HostKeyPolicy::Strict
+        } else {
+            HostKeyPolicy::TrustOnFirstUse
+        };
+        let font_config = self.current_font_config();
+        let theme = self.theme.clone();
+        let cursor_style = self.config.cursor_style.clone();
+        let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
+
+        let Ok(created) = TerminalView::spawn_ssh_entity(
+            config,
+            font_config,
+            theme,
+            &cursor_style,
+            scrollback,
+            cx,
+        ) else {
+            error!("failed to spawn SSH session in target pane");
+            return;
+        };
+
+        let new_pane_id = created.read(cx).id();
+        let broadcast = self.tabs[tab_idx].broadcast_input;
+        self.configure_terminal_view(&created, cx);
+        created.update(cx, |v, cx| {
+            v.set_broadcast_enabled(broadcast);
+            if host_color.is_some() || !tags.is_empty() {
+                v.set_host_environment(host_color, tags, cx);
+            }
+        });
+        let sub = self.subscribe_pane(tab_id, new_pane_id, &created, window, cx);
+
+        if let Some(root) = self.tabs[tab_idx].root.as_mut()
+            && root.replace_leaf(
+                pane_id,
+                new_pane_id,
+                PaneEntry {
+                    view: created.clone(),
+                    _subscription: sub,
+                },
+            )
+        {
+            self.active_tab = tab_idx;
+            self.tabs[tab_idx].active_pane = new_pane_id;
+            if self.tabs[tab_idx].zoomed_pane == Some(pane_id) {
+                self.tabs[tab_idx].zoomed_pane = Some(new_pane_id);
+            }
+            created.update(cx, |v, cx| v.focus(window, cx));
+            self.sync_window_title(window, cx);
+            self.schedule_persist_window_state(window, cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn export_active_scrollback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.active_pane_view() else {
             return;
@@ -1706,6 +1802,311 @@ impl Workspace {
         {
             self.active_tab = new_active;
         }
+        cx.notify();
+    }
+
+    /// Re-bind every leaf pane's `TerminalViewEvent` subscription and broadcast flag to `tab_id`
+    /// after moving a pane or subtree into another tab.
+    fn rebind_subtree_tab(
+        &self,
+        tab_id: Uuid,
+        broadcast: bool,
+        node: &mut PaneNode<PaneEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        node.for_each_leaf_mut(&mut |leaf_id, entry| {
+            entry.view.update(cx, |v, _| v.set_broadcast_enabled(broadcast));
+            entry._subscription = self.subscribe_pane(tab_id, leaf_id, &entry.view, window, cx);
+        });
+    }
+
+    /// Rearrange or swap two panes inside the same tab without restarting either session.
+    pub(super) fn move_pane_within_tab(
+        &mut self,
+        tab_id: Uuid,
+        src_pane_id: Uuid,
+        dst_pane_id: Uuid,
+        zone: PaneDropZone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if src_pane_id == dst_pane_id {
+            return;
+        }
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let Some(mut root) = self.tabs[tab_idx].root.take() else {
+            return;
+        };
+
+        let changed = if zone == PaneDropZone::Center {
+            root.swap_leaves(src_pane_id, dst_pane_id)
+        } else {
+            let (remaining, taken, _next_focus) = root.take_pane(src_pane_id);
+            match (remaining, taken) {
+                (Some(rem), Some(entry)) => {
+                    let (updated, inserted) =
+                        rem.insert_subtree(dst_pane_id, zone, PaneNode::new_leaf(src_pane_id, entry));
+                    root = updated;
+                    inserted
+                }
+                (Some(rem), None) => {
+                    root = rem;
+                    false
+                }
+                (None, Some(entry)) => {
+                    root = PaneNode::new_leaf(src_pane_id, entry);
+                    false
+                }
+                (None, None) => return,
+            }
+        };
+
+        let focus_view = root.find(src_pane_id).map(|e| e.view.clone());
+        self.tabs[tab_idx].root = Some(root);
+        if changed {
+            self.tabs[tab_idx].active_pane = src_pane_id;
+            self.tabs[tab_idx].zoomed_pane = None;
+            if let Some(view) = focus_view {
+                view.update(cx, |v, cx| v.focus(window, cx));
+            }
+            self.sync_window_title(window, cx);
+            self.schedule_persist_window_state(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Move a single pane from `src_tab_id` into another terminal tab `dst_tab_id` (as a vertical
+    /// split beside its active pane). Closes `src_tab_id` if that was its only pane.
+    pub(super) fn move_pane_to_tab(
+        &mut self,
+        src_tab_id: Uuid,
+        pane_id: Uuid,
+        dst_tab_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if src_tab_id == dst_tab_id {
+            return;
+        }
+        let Some(src_idx) = self.tabs.iter().position(|t| t.id == src_tab_id) else {
+            return;
+        };
+        if !self
+            .tabs
+            .iter()
+            .any(|t| t.id == dst_tab_id && !t.is_special() && t.root.is_some())
+        {
+            return;
+        }
+        let Some(src_root) = self.tabs[src_idx].root.take() else {
+            return;
+        };
+        let (remaining, taken, next_focus) = src_root.take_pane(pane_id);
+        let Some(entry) = taken else {
+            self.tabs[src_idx].root = remaining;
+            return;
+        };
+
+        match remaining {
+            Some(rem) => {
+                let rem_count = rem.pane_count();
+                let focus_id = next_focus.unwrap_or_else(|| rem.first_leaf_id());
+                let src_tab = &mut self.tabs[src_idx];
+                src_tab.root = Some(rem);
+                src_tab.active_pane = focus_id;
+                if src_tab.zoomed_pane == Some(pane_id) || rem_count <= 1 {
+                    src_tab.zoomed_pane = None;
+                }
+                if rem_count <= 1 && src_tab.broadcast_input {
+                    src_tab.broadcast_input = false;
+                    src_tab.for_each_view(&mut |v| {
+                        v.update(cx, |view, _| view.set_broadcast_enabled(false));
+                    });
+                }
+            }
+            None => {
+                self.tabs.remove(src_idx);
+                if self
+                    .renaming_tab
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == src_tab_id)
+                {
+                    self.renaming_tab = None;
+                }
+                if self
+                    .tab_context_menu
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == src_tab_id)
+                {
+                    self.tab_context_menu = None;
+                }
+            }
+        }
+
+        let Some(dst_idx) = self.tabs.iter().position(|t| t.id == dst_tab_id) else {
+            return;
+        };
+        let broadcast = self.tabs[dst_idx].broadcast_input;
+        let mut incoming = PaneNode::new_leaf(pane_id, entry);
+        self.rebind_subtree_tab(dst_tab_id, broadcast, &mut incoming, window, cx);
+
+        let dst_target_pane = self.tabs[dst_idx].active_pane;
+        if let Some(dst_root) = self.tabs[dst_idx].root.take() {
+            let (merged, _) = dst_root.insert_subtree(dst_target_pane, PaneDropZone::Right, incoming);
+            let focus_view = merged.find(pane_id).map(|e| e.view.clone());
+            self.tabs[dst_idx].root = Some(merged);
+            self.tabs[dst_idx].active_pane = pane_id;
+            self.tabs[dst_idx].zoomed_pane = None;
+            self.active_tab = dst_idx;
+            if let Some(view) = focus_view {
+                view.update(cx, |v, cx| v.focus(window, cx));
+            }
+        }
+        self.sync_window_title(window, cx);
+        self.schedule_persist_window_state(window, cx);
+        cx.notify();
+    }
+
+    /// Pop a pane out of a multi-pane split tab into its own standalone tab.
+    pub(super) fn detach_pane_to_new_tab(
+        &mut self,
+        src_tab_id: Uuid,
+        pane_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(src_idx) = self.tabs.iter().position(|t| t.id == src_tab_id) else {
+            return;
+        };
+        if self.tabs[src_idx].pane_count() <= 1 {
+            return;
+        }
+        let Some(src_root) = self.tabs[src_idx].root.take() else {
+            return;
+        };
+        let (remaining, taken, next_focus) = src_root.take_pane(pane_id);
+        let Some(entry) = taken else {
+            self.tabs[src_idx].root = remaining;
+            return;
+        };
+        if let Some(rem) = remaining {
+            let rem_count = rem.pane_count();
+            let focus_id = next_focus.unwrap_or_else(|| rem.first_leaf_id());
+            let src_tab = &mut self.tabs[src_idx];
+            src_tab.root = Some(rem);
+            src_tab.active_pane = focus_id;
+            if src_tab.zoomed_pane == Some(pane_id) || rem_count <= 1 {
+                src_tab.zoomed_pane = None;
+            }
+            if rem_count <= 1 && src_tab.broadcast_input {
+                src_tab.broadcast_input = false;
+                src_tab.for_each_view(&mut |v| {
+                    v.update(cx, |view, _| view.set_broadcast_enabled(false));
+                });
+            }
+        }
+
+        let new_tab_id = Uuid::new_v4();
+        let focus_view = entry.view.clone();
+        let mut new_root = PaneNode::new_leaf(pane_id, entry);
+        self.rebind_subtree_tab(new_tab_id, false, &mut new_root, window, cx);
+        self.tabs.push(Tab {
+            id: new_tab_id,
+            root: Some(new_root),
+            settings: None,
+            sftp: None,
+            active_pane: pane_id,
+            custom_title: None,
+            color_tag: None,
+            zoomed_pane: None,
+            broadcast_input: false,
+            has_bell: false,
+            has_activity: false,
+            finished_command: None,
+            progress: ProgressState::None,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        focus_view.update(cx, |v, cx| v.focus(window, cx));
+        self.sync_window_title(window, cx);
+        self.schedule_persist_window_state(window, cx);
+        cx.notify();
+    }
+
+    /// Dock an entire terminal tab `src_tab_id` into a specific pane of `dst_tab_id` along `zone`.
+    pub(super) fn dock_tab_into_pane(
+        &mut self,
+        src_tab_id: Uuid,
+        dst_tab_id: Uuid,
+        dst_pane_id: Uuid,
+        zone: PaneDropZone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if src_tab_id == dst_tab_id {
+            return;
+        }
+        let Some(src_idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.id == src_tab_id && !t.is_special() && t.root.is_some())
+        else {
+            return;
+        };
+        if !self.tabs.iter().any(|t| {
+            t.id == dst_tab_id
+                && !t.is_special()
+                && t.root.as_ref().is_some_and(|r| r.find(dst_pane_id).is_some())
+        }) {
+            return;
+        }
+
+        let src_tab = self.tabs.remove(src_idx);
+        let Some(mut src_root) = src_tab.root else {
+            return;
+        };
+        let src_focus_pane = src_tab.active_pane;
+        if self
+            .renaming_tab
+            .as_ref()
+            .is_some_and(|(id, _)| *id == src_tab_id)
+        {
+            self.renaming_tab = None;
+        }
+        if self
+            .tab_context_menu
+            .as_ref()
+            .is_some_and(|(id, _)| *id == src_tab_id)
+        {
+            self.tab_context_menu = None;
+        }
+
+        let Some(dst_idx) = self.tabs.iter().position(|t| t.id == dst_tab_id) else {
+            return;
+        };
+        let broadcast = self.tabs[dst_idx].broadcast_input;
+        self.rebind_subtree_tab(dst_tab_id, broadcast, &mut src_root, window, cx);
+
+        if let Some(dst_root) = self.tabs[dst_idx].root.take() {
+            let (merged, _) = dst_root.insert_subtree(dst_pane_id, zone, src_root);
+            let focus_id = if merged.find(src_focus_pane).is_some() {
+                src_focus_pane
+            } else {
+                merged.first_leaf_id()
+            };
+            let focus_view = merged.find(focus_id).map(|e| e.view.clone());
+            self.tabs[dst_idx].root = Some(merged);
+            self.tabs[dst_idx].active_pane = focus_id;
+            self.tabs[dst_idx].zoomed_pane = None;
+            self.active_tab = dst_idx;
+            if let Some(view) = focus_view {
+                view.update(cx, |v, cx| v.focus(window, cx));
+            }
+        }
+        self.sync_window_title(window, cx);
+        self.schedule_persist_window_state(window, cx);
         cx.notify();
     }
 

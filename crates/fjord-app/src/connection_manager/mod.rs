@@ -19,10 +19,22 @@ use crate::sidebar::VaultSidebar;
 use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::{HOST_COLOR_PRESETS, Theme, host_color_hex};
 
+/// Where the primary Connect action in `ConnectionManagerModal` should launch the chosen SSH host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionManagerTarget {
+    /// Default mode (opened from titlebar `Hosts` or shortcut): Connect opens a new tab,
+    /// with optional in-pane and split-pane actions alongside.
+    NewTab { can_connect_in_pane: bool },
+    /// Pane-targeted mode (opened via right-click "Connect SSH in This Pane…" or pane header):
+    /// Connect replaces the target pane in-place.
+    ReplacePane,
+}
+
 /// Events emitted by `ConnectionManagerModal` up to `Workspace`.
 #[derive(Debug, Clone)]
 pub enum ConnectionManagerEvent {
     Connect(HostProfile),
+    ConnectInPane(HostProfile),
     SplitRight(HostProfile),
     OpenSftp(HostProfile),
     Close,
@@ -83,6 +95,7 @@ pub struct ConnectionManagerModal {
     needs_initial_focus: bool,
     sidebar: Entity<VaultSidebar>,
     _sidebar_obs: Subscription,
+    target: ConnectionManagerTarget,
 
     view: ManagerView,
     group_filter: GroupFilter,
@@ -146,6 +159,7 @@ impl Drop for ConnectionManagerModal {
 impl ConnectionManagerModal {
     pub fn new(
         sidebar: Entity<VaultSidebar>,
+        target: ConnectionManagerTarget,
         theme: Theme,
         ui_font_family: SharedString,
         window: &mut Window,
@@ -196,6 +210,7 @@ impl ConnectionManagerModal {
             needs_initial_focus: true,
             sidebar,
             _sidebar_obs: sidebar_obs,
+            target,
             view: ManagerView::List,
             group_filter: GroupFilter::All,
             active_field: if unlocked {
@@ -492,7 +507,11 @@ impl ConnectionManagerModal {
                     format!("Saved connection `{name}`")
                 });
                 if and_connect {
-                    cx.emit(ConnectionManagerEvent::Connect(profile));
+                    if matches!(self.target, ConnectionManagerTarget::ReplacePane) {
+                        cx.emit(ConnectionManagerEvent::ConnectInPane(profile));
+                    } else {
+                        cx.emit(ConnectionManagerEvent::Connect(profile));
+                    }
                 }
                 cx.notify();
             }
@@ -692,6 +711,8 @@ impl ConnectionManagerModal {
                     if let Some(host) = hosts.get(self.selected_idx).cloned() {
                         if mods.platform || mods.control {
                             cx.emit(ConnectionManagerEvent::SplitRight(host));
+                        } else if matches!(self.target, ConnectionManagerTarget::ReplacePane) {
+                            cx.emit(ConnectionManagerEvent::ConnectInPane(host));
                         } else {
                             cx.emit(ConnectionManagerEvent::Connect(host));
                         }

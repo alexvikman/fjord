@@ -97,6 +97,8 @@ pub enum TerminalViewEvent {
     Exited,
     RequestClose,
     RequestReconnect,
+    RequestConnectSsh,
+    RequestQuickConnectSsh,
     RequestExportScrollback,
     RequestToggleSessionLog,
     SplitRight,
@@ -1355,6 +1357,51 @@ impl Render for TerminalView {
                                             }),
                                         )
                                         .child("Clear Terminal"),
+                                )
+                                .child(
+                                    div()
+                                        .my(px(2.0))
+                                        .h(px(1.0))
+                                        .w_full()
+                                        .bg(menu_theme.chrome_border),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-connect-ssh-pane")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .text_color(menu_theme.text_primary)
+                                        .cursor_default()
+                                        .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.context_menu = None;
+                                                cx.emit(TerminalViewEvent::RequestConnectSsh);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Connect SSH in This Pane…"),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-quick-connect-pane")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .text_color(menu_theme.text_primary)
+                                        .cursor_default()
+                                        .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.context_menu = None;
+                                                cx.emit(TerminalViewEvent::RequestQuickConnectSsh);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Quick Connect SSH…"),
                                 )
                                 .child(
                                     div()

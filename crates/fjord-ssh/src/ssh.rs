@@ -93,6 +93,8 @@ static SSH_POOL: OnceLock<Mutex<HashMap<PoolKey, PooledEntry>>> = OnceLock::new(
 static POOL_REAPER_STARTED: OnceLock<()> = OnceLock::new();
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 static AUTH_CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
+#[cfg(test)]
+pub(crate) static AUTH_EPOCH_TEST_LOCK: Mutex<()> = Mutex::new(());
 static LAST_KEY_CACHE: OnceLock<Mutex<KeyHintMap>> = OnceLock::new();
 
 pub(crate) fn auth_cache_epoch() -> u64 {
@@ -3017,6 +3019,7 @@ mod tests {
 
     #[test]
     fn clear_pooled_sessions_scrubs_cached_key_hints() {
+        let _guard = AUTH_EPOCH_TEST_LOCK.lock();
         cache_key_hint("Prod.Example.com", 22, "deploy", "SHA256:testfp".to_string());
         assert_eq!(
             lookup_key_hint("prod.example.com", 22, "deploy").as_deref(),

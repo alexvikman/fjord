@@ -3455,6 +3455,7 @@ mod tests {
 
     #[test]
     fn sftp_workers_share_tab_session_password_and_clear_on_vault_lock() {
+        let _guard = crate::ssh::AUTH_EPOCH_TEST_LOCK.lock();
         let cfg = SshConfig::parse_target("alice@127.0.0.1").unwrap();
         let browse = SftpSession::new(cfg.clone());
         let worker = browse.clone_for_worker();
@@ -3479,6 +3480,7 @@ mod tests {
 
     #[test]
     fn sftp_strips_initial_vault_password_and_purges_immediately_on_lock() {
+        let _guard = crate::ssh::AUTH_EPOCH_TEST_LOCK.lock();
         let mut cfg = SshConfig::parse_target("alice@127.0.0.1").unwrap();
         cfg.auth = SshAuth::agent_or_password("vault-saved-password".to_string());
 

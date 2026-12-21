@@ -389,25 +389,162 @@ impl Workspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(drag) = self.split_drag else {
+        if let Some(drag) = self.split_drag {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.split_drag = None;
+                return;
+            }
+            let current_pos = match drag.axis {
+                SplitAxis::Vertical => f32::from(event.position.x),
+                SplitAxis::Horizontal => f32::from(event.position.y),
+            };
+            let delta = current_pos - drag.start_pos;
+            let new_ratio = drag.start_ratio + delta / drag.extent.max(100.0);
+            if let Some(tab) = self.tabs.get_mut(self.active_tab)
+                && let Some(root) = tab.root.as_mut()
+                && root.set_ratio(drag.split_id, new_ratio)
+            {
+                cx.notify();
+            }
             return;
-        };
+        }
+
+        if self.dock_drag.is_none() {
+            return;
+        }
         if event.pressed_button != Some(MouseButton::Left) {
-            self.split_drag = None;
+            self.dock_drag = None;
+            cx.notify();
             return;
         }
-        let current_pos = match drag.axis {
-            SplitAxis::Vertical => f32::from(event.position.x),
-            SplitAxis::Horizontal => f32::from(event.position.y),
+
+        let pos = event.position;
+        let (became_or_is_active, source) = {
+            let drag = self.dock_drag.as_mut().unwrap();
+            drag.current_pos = pos;
+            if !drag.active {
+                let dx = f32::from(pos.x - drag.start_pos.x);
+                let dy = f32::from(pos.y - drag.start_pos.y);
+                if dx * dx + dy * dy >= 36.0 {
+                    drag.active = true;
+                }
+            }
+            (drag.active, drag.source.clone())
         };
-        let delta = current_pos - drag.start_pos;
-        let new_ratio = drag.start_ratio + delta / drag.extent.max(100.0);
-        if let Some(tab) = self.tabs.get_mut(self.active_tab)
-            && let Some(root) = tab.root.as_mut()
-            && root.set_ratio(drag.split_id, new_ratio)
-        {
-            cx.notify();
+        if !became_or_is_active {
+            return;
         }
+
+        let in_tab_bar = f32::from(pos.y) <= self.theme.titlebar_height + 12.0;
+        let new_target = match source {
+            DockDragSource::Tab {
+                tab_id,
+                is_terminal,
+                ..
+            } => {
+                if in_tab_bar {
+                    // Horizontal drag inside the tab bar reorders tabs immediately.
+                    let hovered_idx = {
+                        let bounds_map = self.tab_bounds.borrow();
+                        self.tabs.iter().enumerate().find_map(|(i, t)| {
+                            if t.id == tab_id {
+                                return None;
+                            }
+                            let b = bounds_map.get(&t.id)?;
+                            (pos.x >= b.origin.x && pos.x <= b.origin.x + b.size.width)
+                                .then_some(i)
+                        })
+                    };
+                    if let Some(target_idx) = hovered_idx {
+                        self.reorder_tab_to(tab_id, target_idx, cx);
+                    }
+                    None
+                } else if is_terminal {
+                    // Dragging a terminal tab down over the active tab's panes docks it as a split!
+                    self.resolve_pane_drop_target(pos, Some(tab_id), None, false)
+                } else {
+                    None
+                }
+            }
+            DockDragSource::Pane {
+                tab_id, pane_id, ..
+            } => {
+                if in_tab_bar {
+                    let hovered_tab = {
+                        let bounds_map = self.tab_bounds.borrow();
+                        self.tabs.iter().find_map(|t| {
+                            if t.id == tab_id || t.is_special() || t.root.is_none() {
+                                return None;
+                            }
+                            let b = bounds_map.get(&t.id)?;
+                            (pos.x >= b.origin.x && pos.x <= b.origin.x + b.size.width)
+                                .then_some(t.id)
+                        })
+                    };
+                    if let Some(dst_tab_id) = hovered_tab {
+                        Some(DockDropTarget::TabPill { tab_id: dst_tab_id })
+                    } else if self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .is_some_and(|t| t.pane_count() > 1)
+                    {
+                        Some(DockDropTarget::NewTab)
+                    } else {
+                        None
+                    }
+                } else {
+                    self.resolve_pane_drop_target(pos, None, Some(pane_id), true)
+                }
+            }
+        };
+
+        if let Some(drag) = self.dock_drag.as_mut() {
+            drag.target = new_target;
+        }
+        cx.notify();
+    }
+
+    fn resolve_pane_drop_target(
+        &self,
+        pos: gpui::Point<Pixels>,
+        exclude_tab_id: Option<Uuid>,
+        exclude_pane_id: Option<Uuid>,
+        allow_center: bool,
+    ) -> Option<DockDropTarget> {
+        let active_tab = self.tabs.get(self.active_tab)?;
+        if active_tab.is_special() || active_tab.root.is_none() {
+            return None;
+        }
+        if exclude_tab_id == Some(active_tab.id) {
+            return None;
+        }
+        let bounds_map = self.pane_bounds.borrow();
+        for (&pane_id, &b) in bounds_map.iter() {
+            if exclude_pane_id == Some(pane_id) {
+                continue;
+            }
+            let x0 = f32::from(b.origin.x);
+            let y0 = f32::from(b.origin.y);
+            let w = f32::from(b.size.width);
+            let h = f32::from(b.size.height);
+            if w <= 1.0 || h <= 1.0 {
+                continue;
+            }
+            let px_x = f32::from(pos.x);
+            let px_y = f32::from(pos.y);
+            if px_x >= x0 && px_x <= x0 + w && px_y >= y0 && px_y <= y0 + h {
+                let nx = (px_x - x0) / w;
+                let ny = (px_y - y0) / h;
+                let zone = PaneDropZone::from_normalized(nx, ny, allow_center);
+                return Some(DockDropTarget::Pane {
+                    tab_id: active_tab.id,
+                    pane_id,
+                    zone,
+                });
+            }
+        }
+        None
     }
 
     pub(super) fn on_split_mouse_up(
@@ -420,8 +557,68 @@ impl Workspace {
         if self.split_drag.take().is_some() {
             changed = true;
         }
-        if self.dragging_tab.take().is_some() {
+        if let Some(drag) = self.dock_drag.take() {
             changed = true;
+            if !drag.active {
+                // Normal click without drag: select the clicked tab if it wasn't active yet.
+                if let DockDragSource::Tab { tab_id, .. } = drag.source
+                    && let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id)
+                {
+                    self.select_tab(idx, window, cx);
+                }
+            } else {
+                match (drag.source, drag.target) {
+                    (
+                        DockDragSource::Pane {
+                            tab_id, pane_id, ..
+                        },
+                        Some(DockDropTarget::Pane {
+                            tab_id: dst_tab,
+                            pane_id: dst_pane,
+                            zone,
+                        }),
+                    ) if tab_id == dst_tab => {
+                        self.move_pane_within_tab(tab_id, pane_id, dst_pane, zone, window, cx);
+                    }
+                    (
+                        DockDragSource::Pane {
+                            tab_id, pane_id, ..
+                        },
+                        Some(DockDropTarget::TabPill { tab_id: dst_tab }),
+                    ) => {
+                        self.move_pane_to_tab(tab_id, pane_id, dst_tab, window, cx);
+                    }
+                    (
+                        DockDragSource::Pane {
+                            tab_id, pane_id, ..
+                        },
+                        Some(DockDropTarget::NewTab),
+                    ) => {
+                        self.detach_pane_to_new_tab(tab_id, pane_id, window, cx);
+                    }
+                    (
+                        DockDragSource::Tab {
+                            tab_id,
+                            is_terminal: true,
+                            ..
+                        },
+                        Some(DockDropTarget::Pane {
+                            tab_id: dst_tab,
+                            pane_id: dst_pane,
+                            zone,
+                        }),
+                    ) => {
+                        self.dock_tab_into_pane(tab_id, dst_tab, dst_pane, zone, window, cx);
+                    }
+                    (DockDragSource::Tab { tab_id, .. }, None) => {
+                        // Finished horizontal tab reorder: activate the moved tab.
+                        if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                            self.select_tab(idx, window, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         if changed {
             self.schedule_persist_window_state(window, cx);

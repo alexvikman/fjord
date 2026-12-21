@@ -642,6 +642,9 @@ impl TerminalView {
                 NativeMenuItem::action(1, "Paste"),
                 NativeMenuItem::action(2, "Clear Terminal"),
                 NativeMenuItem::Separator,
+                NativeMenuItem::action(11, "Connect SSH in This Pane…"),
+                NativeMenuItem::action(12, "Quick Connect SSH…"),
+                NativeMenuItem::Separator,
                 NativeMenuItem::action(3, "Split Right"),
                 NativeMenuItem::action(4, "Split Down"),
                 NativeMenuItem::action(5, "Close Pane"),
@@ -682,6 +685,8 @@ impl TerminalView {
                         8 => cx.emit(TerminalViewEvent::RequestExportScrollback),
                         9 => this.copy_last_command_output_to_clipboard(cx),
                         10 => cx.emit(TerminalViewEvent::RequestToggleSessionLog),
+                        11 => cx.emit(TerminalViewEvent::RequestConnectSsh),
+                        12 => cx.emit(TerminalViewEvent::RequestQuickConnectSsh),
                         _ => {}
                     });
                 }));
