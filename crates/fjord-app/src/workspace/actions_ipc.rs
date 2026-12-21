@@ -23,20 +23,33 @@ impl Workspace {
             let confirmation_detail = match &dispatched.command {
                 IpcCommand::Ssh { target, .. } => {
                     let safe = fjord_ssh::sanitize_terminal_text(target);
-                    let agent_note = self
-                        .resolve_ipc_ssh_config(target, cx)
-                        .ok()
+                    let resolved = self.resolve_ipc_ssh_config(target, cx).ok();
+                    let resolved_note = resolved
+                        .as_ref()
+                        .map(|cfg| fjord_ssh::sanitize_terminal_text(&cfg.display_target()))
+                        .filter(|dest| !dest.eq_ignore_ascii_case(&safe))
+                        .map(|dest| format!(" ({dest})"))
+                        .unwrap_or_default();
+                    let agent_note = resolved
+                        .as_ref()
                         .filter(|cfg| cfg.forward_agent)
                         .map(|_| "\n\nWarning: SSH Agent Forwarding (ForwardAgent) is enabled for this host.")
                         .unwrap_or("");
                     Some(format!(
-                        "An external link requested an SSH connection to:\n\n{safe}{agent_note}"
+                        "An external link requested an SSH connection to:\n\n{safe}{resolved_note}{agent_note}"
                     ))
                 }
                 IpcCommand::Sftp { target } => {
                     let safe = fjord_ssh::sanitize_terminal_text(target);
+                    let resolved_note = self
+                        .resolve_ipc_ssh_config(target, cx)
+                        .ok()
+                        .map(|cfg| fjord_ssh::sanitize_terminal_text(&cfg.display_target()))
+                        .filter(|dest| !dest.eq_ignore_ascii_case(&safe))
+                        .map(|dest| format!(" ({dest})"))
+                        .unwrap_or_default();
                     Some(format!(
-                        "An external link requested an SFTP connection to:\n\n{safe}"
+                        "An external link requested an SFTP connection to:\n\n{safe}{resolved_note}"
                     ))
                 }
                 IpcCommand::NewTab { cwd: Some(dir) } | IpcCommand::Split { cwd: Some(dir), .. } => {

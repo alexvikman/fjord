@@ -1,7 +1,9 @@
 //! Full-window first-run Setup / Welcome screen for Fjord.
 
+use std::sync::{Arc, Mutex};
+
 use fjord_ssh::agent::{AgentStatus, detect_agent_status};
-use fjord_vault::{LocalAppConfig, VaultStore, expand_user_path};
+use fjord_vault::{LocalAppConfig, VaultStore, expand_user_path, validate_vault_dir};
 use gpui::{
     AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     PathPromptOptions, ScrollHandle, SharedString, Task, Window, div, prelude::*, px, rgb,
@@ -12,7 +14,7 @@ use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::{ColorScheme, Theme, UI_THEMES};
 
 /// Events emitted by `SetupScreen` up to `Workspace`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum SetupEvent {
     /// Live preview whenever the user picks a window theme or terminal color scheme during setup.
     ThemeChanged {
@@ -20,8 +22,11 @@ pub enum SetupEvent {
         color_scheme_id: String,
     },
     /// User completed or skipped onboarding; transition into the main terminal workspace.
+    /// Carries the already-unlocked `VaultStore` (if created/unlocked during setup) so the
+    /// workspace adopts it without locking immediately when Auto-Lock is enabled.
     Complete {
         config: Box<LocalAppConfig>,
+        unlocked_store: Option<Arc<Mutex<Option<VaultStore>>>>,
     },
 }
 
@@ -152,12 +157,15 @@ impl SetupScreen {
     }
 
     fn submit_vault(&mut self, cx: &mut Context<Self>) {
-        let expanded = expand_user_path(&self.sync_path_buf.text());
-        if expanded.as_os_str().is_empty() {
-            self.error = Some("Enter or browse for a vault folder".to_string());
-            cx.notify();
-            return;
-        }
+        let expanded = match validate_vault_dir(&self.sync_path_buf.text()) {
+            Ok(path) => path,
+            Err(err) => {
+                self.error = Some(err);
+                self.active_input = ActiveInput::SyncFolder;
+                cx.notify();
+                return;
+            }
+        };
 
         let pass = Zeroizing::new(self.passphrase_buf.take_text());
         let remember = self.config.remember_in_keychain;
@@ -184,6 +192,7 @@ impl SetupScreen {
                 self.error = None;
                 cx.emit(SetupEvent::Complete {
                     config: Box::new(self.config.clone()),
+                    unlocked_store: Some(Arc::new(Mutex::new(Some(store)))),
                 });
             }
             Err(err) => {
@@ -200,6 +209,7 @@ impl SetupScreen {
         let _ = self.config.save();
         cx.emit(SetupEvent::Complete {
             config: Box::new(self.config.clone()),
+            unlocked_store: None,
         });
     }
 

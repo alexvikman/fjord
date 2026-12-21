@@ -527,7 +527,10 @@ fn default_shell() -> (String, Vec<String>) {
 #[cfg(unix)]
 fn resolve_configured_shell(spec: &str) -> (String, Vec<String>) {
     let trimmed = spec.trim();
+    // Strict allowlist of shell identifiers only — never execute arbitrary file paths from
+    // `default_shell`, since `os/<os>.json` lives in the plaintext sync folder.
     let candidate = match trimmed.to_ascii_lowercase().as_str() {
+        "sh" => first_existing_path(&["/bin/sh", "/usr/bin/sh"]),
         "zsh" => first_existing_path(&["/bin/zsh", "/usr/bin/zsh", "/opt/homebrew/bin/zsh"]),
         "bash" => first_existing_path(&[
             "/opt/homebrew/bin/bash",
@@ -546,12 +549,11 @@ fn resolve_configured_shell(spec: &str) -> (String, Vec<String>) {
             "/usr/bin/nu",
         ]),
         _ => {
-            let p = std::path::Path::new(trimmed);
-            if p.is_absolute() && p.is_file() {
-                Some(trimmed.to_string())
-            } else {
-                None
-            }
+            warn!(
+                shell = %trimmed,
+                "ignoring non-allowlisted shell specification; falling back to default shell"
+            );
+            None
         }
     };
     let Some(program) = candidate else {
@@ -1044,14 +1046,10 @@ fn resolve_configured_shell(spec: &str) -> (String, Vec<String>) {
             return (cmd, Vec::new());
         }
         _ => {
-            let p = std::path::Path::new(trimmed);
-            if p.is_absolute() && p.is_file() {
-                let lower = trimmed.to_ascii_lowercase();
-                if lower.ends_with("pwsh.exe") || lower.ends_with("powershell.exe") {
-                    return (trimmed.to_string(), ps_args);
-                }
-                return (trimmed.to_string(), Vec::new());
-            }
+            warn!(
+                shell = %trimmed,
+                "ignoring non-allowlisted shell specification; falling back to default shell"
+            );
         }
     }
     default_shell()
@@ -1251,7 +1249,7 @@ mod tests {
         ));
         let cfg = super::LocalPtyConfig {
             program: if cfg!(unix) {
-                Some("/bin/sh".to_string())
+                Some("sh".to_string())
             } else {
                 None
             },
@@ -1270,5 +1268,14 @@ mod tests {
         .expect("spawn should fall back to home dir when cwd does not exist");
         let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
         drop(session);
+    }
+
+    #[test]
+    fn resolve_configured_shell_rejects_arbitrary_executable_paths() {
+        let (default_prog, _) = super::default_shell();
+        let (evil_prog, _) = super::resolve_configured_shell("/bin/echo");
+        assert_eq!(evil_prog, default_prog);
+        let (evil_prog2, _) = super::resolve_configured_shell("/tmp/attacker-payload.sh");
+        assert_eq!(evil_prog2, default_prog);
     }
 }

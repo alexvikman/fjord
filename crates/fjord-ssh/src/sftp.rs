@@ -307,14 +307,23 @@ pub struct SftpSession {
 struct SftpSharedTransport {
     handle: AsyncMutex<Option<(u64, Arc<Handle<FjordClientHandler>>)>>,
     session_password: SyncMutex<Option<(u64, Zeroizing<String>)>>,
+    password_only: bool,
 }
 
 impl SftpSharedTransport {
-    fn new() -> Self {
+    fn new(initial_password: Option<Zeroizing<String>>, password_only: bool) -> Self {
+        let session_password = initial_password
+            .filter(|p| !p.is_empty())
+            .map(|p| (auth_cache_epoch(), p));
         Self {
             handle: AsyncMutex::new(None),
-            session_password: SyncMutex::new(None),
+            session_password: SyncMutex::new(session_password),
+            password_only,
         }
+    }
+
+    fn purge_session_password(&self) {
+        self.session_password.lock().take();
     }
 
     async fn live_handle(&self) -> Option<Arc<Handle<FjordClientHandler>>> {
@@ -373,7 +382,11 @@ impl SftpSharedTransport {
         drop(guard);
         let mut cfg = base.clone();
         if let Some(pwd) = cached {
-            cfg.auth = SshAuth::AgentOrPassword(pwd);
+            cfg.auth = if self.password_only {
+                SshAuth::Password(pwd)
+            } else {
+                SshAuth::AgentOrPassword(pwd)
+            };
         }
         cfg
     }
@@ -423,13 +436,32 @@ impl Drop for SftpSessionInner {
 
 impl SftpSession {
     pub fn new(config: SshConfig) -> Self {
+        // Move any vault/initial password into the epoch-scoped RAM cache and strip it from the
+        // long-lived `SshConfig` so locking the vault immediately invalidates and zeroizes it.
+        let (initial_password, password_only) = match &config.auth {
+            SshAuth::Agent => (None, false),
+            SshAuth::AgentOrPassword(pwd) => (Some(pwd.clone()), false),
+            SshAuth::Password(pwd) => (Some(pwd.clone()), true),
+        };
+        let sanitized_config = config.without_password();
         Self {
             inner: Arc::new(SftpSessionInner {
-                config,
-                shared: Arc::new(SftpSharedTransport::new()),
+                config: sanitized_config,
+                shared: Arc::new(SftpSharedTransport::new(initial_password, password_only)),
                 client: AsyncMutex::new(None),
             }),
         }
+    }
+
+    /// Immediately zeroize any RAM-cached session password for this SFTP tab and drop its
+    /// cached shared SSH transport handle (called when locking the encrypted vault).
+    pub fn purge_cached_credentials(&self) {
+        self.inner.shared.purge_session_password();
+        let shared = Arc::clone(&self.inner.shared);
+        runtime().spawn(async move {
+            let mut guard = shared.handle.lock().await;
+            guard.take();
+        });
     }
 
     /// Create an independent `SftpSession` sharing the same SSH configuration and tab-scoped
@@ -3443,6 +3475,30 @@ mod tests {
         crate::ssh::clear_pooled_sessions();
         let after_lock = worker.inner.shared.effective_config(&cfg);
         assert!(matches!(after_lock.auth, SshAuth::Agent));
+    }
+
+    #[test]
+    fn sftp_strips_initial_vault_password_and_purges_immediately_on_lock() {
+        let mut cfg = SshConfig::parse_target("alice@127.0.0.1").unwrap();
+        cfg.auth = SshAuth::agent_or_password("vault-saved-password".to_string());
+
+        let browse = SftpSession::new(cfg);
+        // Long-lived config stored inside SftpSessionInner must never retain the plaintext password.
+        assert!(matches!(browse.inner.config.auth, SshAuth::Agent));
+
+        // While the vault remains unlocked (same epoch), effective_config still supplies it.
+        let worker = browse.clone_for_worker();
+        match worker.inner.shared.effective_config(&worker.inner.config).auth {
+            SshAuth::AgentOrPassword(pwd) => assert_eq!(pwd.as_str(), "vault-saved-password"),
+            other => panic!("expected AgentOrPassword before lock, got {other:?}"),
+        }
+
+        // Eager purge (vault lock) immediately zeroes the cached password in RAM.
+        browse.purge_cached_credentials();
+        assert!(matches!(
+            worker.inner.shared.effective_config(&worker.inner.config).auth,
+            SshAuth::Agent
+        ));
     }
 
     #[test]

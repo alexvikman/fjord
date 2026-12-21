@@ -44,6 +44,12 @@ struct TextFieldCore {
     layout: TextFieldLayout,
 }
 
+impl Drop for TextFieldCore {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
+}
+
 /// Interactive single-line text field state (cheaply cloneable via internal `Rc<RefCell<...>>`).
 #[derive(Clone, Default)]
 pub struct TextFieldState {
@@ -78,18 +84,34 @@ impl TextFieldState {
         self.core.borrow().value.is_empty()
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.core.borrow().value.len()
     }
 
     pub fn set_text(&self, text: impl Into<String>) {
         let mut core = self.core.borrow_mut();
+        if core.layout.masked {
+            core.value.zeroize();
+        }
         core.value = text.into();
         let len = core.value.len();
         core.cursor = len;
         core.anchor = len;
         core.scroll_x = 0.0;
         core.dragging = false;
+    }
+
+    /// Truncate the field in-place to at most `max_chars` Unicode scalar values without cloning
+    /// secret contents into an unzeroized temporary buffer.
+    pub fn truncate_chars(&self, max_chars: usize) {
+        let mut core = self.core.borrow_mut();
+        if let Some((byte_idx, _)) = core.value.char_indices().nth(max_chars) {
+            core.value.truncate(byte_idx);
+            let len = core.value.len();
+            core.cursor = core.cursor.min(len);
+            core.anchor = core.anchor.min(len);
+        }
     }
 
     pub fn clear(&self) {
@@ -164,9 +186,15 @@ impl TextFieldState {
                 core.dragging = true;
             }
             2 => {
-                let (start, end) = word_bounds_at(&core.value, idx);
-                core.anchor = start;
-                core.cursor = end;
+                if core.layout.masked {
+                    // Never expose word/punctuation boundaries in masked password fields.
+                    core.anchor = 0;
+                    core.cursor = core.value.len();
+                } else {
+                    let (start, end) = word_bounds_at(&core.value, idx);
+                    core.anchor = start;
+                    core.cursor = end;
+                }
                 core.dragging = false;
             }
             _ => {
@@ -260,7 +288,7 @@ impl TextFieldState {
             if key.eq_ignore_ascii_case("v") {
                 let mut changed = false;
                 if let Some(item) = cx.read_from_clipboard()
-                    && let Some(raw) = item.text()
+                    && let Some(mut raw) = item.text()
                 {
                     let mut sanitized = sanitize_single_line(&raw);
                     if !sanitized.is_empty() {
@@ -268,6 +296,7 @@ impl TextFieldState {
                         changed = true;
                     }
                     if masked {
+                        raw.zeroize();
                         sanitized.zeroize();
                     }
                 }
@@ -381,8 +410,11 @@ impl TextFieldState {
             None
         };
 
-        if let Some(text) = insert {
+        if let Some(mut text) = insert {
             self.replace_selection_with(&text);
+            if masked {
+                text.zeroize();
+            }
             return KeyEditOutcome {
                 handled: true,
                 text_changed: true,
@@ -1047,5 +1079,17 @@ mod tests {
             sanitize_single_line("prod\r\n\u{202e}evil\u{2028}host\x1b[31m"),
             "prodevilhost[31m"
         );
+
+        // In-place char truncation handles multi-byte UTF-8 and clamps cursor cleanly.
+        let secret = TextFieldState::with_text("åäö-secret-pass");
+        secret.truncate_chars(5);
+        assert_eq!(secret.text(), "åäö-s");
+        assert_eq!(secret.selection_range(), secret.len()..secret.len());
+
+        // Double-click on a masked field must select the whole secret instead of leaking word breaks.
+        let masked_field = TextFieldState::with_text("word1 word2-word3");
+        masked_field.core.borrow_mut().layout.masked = true;
+        masked_field.mouse_down(point(px(0.0), px(0.0)), 2, false);
+        assert_eq!(masked_field.selection_range(), 0..masked_field.len());
     }
 }

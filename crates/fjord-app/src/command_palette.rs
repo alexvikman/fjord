@@ -1,10 +1,11 @@
 //! Keyboard-first Command Palette (`Cmd+K` / `Ctrl+K`) for hosts, snippets, and actions.
 
-use fjord_vault::{HostProfile, Snippet, VaultSnapshot};
+use fjord_vault::{Snippet, VaultSnapshot};
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, SharedString,
     Window, div, prelude::*, px, rgba,
 };
+use uuid::Uuid;
 
 use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::Theme;
@@ -39,7 +40,7 @@ pub enum PaletteCommand {
     ZoomIn,
     ZoomOut,
     ZoomReset,
-    ConnectHost(Box<HostProfile>),
+    ConnectHost(Uuid),
     RunSnippet(Snippet),
 }
 
@@ -122,7 +123,7 @@ impl CommandPalette {
                     "HOST",
                     host.name.clone(),
                     host.display_target(),
-                    PaletteCommand::ConnectHost(Box::new(host.clone())),
+                    PaletteCommand::ConnectHost(host.id),
                 ));
             }
             for snippet in &snap.snippets {

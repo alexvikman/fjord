@@ -166,16 +166,20 @@ pub struct KeyboardInteractivePrompt {
 
 impl KeyboardInteractivePrompt {
     /// Submit user-entered answers without saving to the vault, or `None` to cancel authentication.
-    pub fn respond(self, answers: Option<Vec<String>>) {
+    pub fn respond(self, answers: Option<Vec<Zeroizing<String>>>) {
         self.respond_with_save(answers, false);
     }
 
     /// Submit user-entered answers along with whether the user opted in to saving the password
     /// to the encrypted vault once authentication succeeds.
-    pub fn respond_with_save(mut self, answers: Option<Vec<String>>, save_password: bool) {
+    pub fn respond_with_save(
+        mut self,
+        answers: Option<Vec<Zeroizing<String>>>,
+        save_password: bool,
+    ) {
         if let Some(tx) = self.responder.take() {
-            let reply = answers.map(|list| KeyboardInteractiveReply {
-                answers: list.into_iter().map(Zeroizing::new).collect(),
+            let reply = answers.map(|answers| KeyboardInteractiveReply {
+                answers,
                 save_password: save_password && self.is_password_prompt,
             });
             let _ = tx.send(reply);

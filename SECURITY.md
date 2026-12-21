@@ -24,19 +24,29 @@ Only the latest release gets fixes.
 - **Synced vault files are encrypted, tamper-checked, and auto-locked.**
   Every saved host, group, snippet, port forward, and per-device session backup
   (`devices/`, including saved window layouts, tab titles, and working
-  directories) is encrypted with Argon2id + XChaCha20-Poly1305, with its vault
-  ID, collection, and UUID bound into the AEAD associated data. A compromised
-  sync folder (Dropbox, iCloud, OneDrive) cannot read, modify, or swap `.fjord`
-  files undetected. An inactivity timer automatically locks the vault, wipes
-  in-memory keys, and clears pooled SSH sessions — and auto-lock also prevents
-  silent keychain unlock across app restarts unless explicitly disabled.
-- **Plaintext sync dotfiles are strictly separated and sanitized.**
+  directories) is encrypted with Argon2id + XChaCha20-Poly1305. The vault
+  header (`vault.meta.json`) binds its `vault_id`, 256-bit random salt, and KDF
+  parameters into its canary AEAD associated data (re-verified on every sync
+  reload), while each `.fjord` object binds its collection and UUID into its
+  AEAD associated data. A compromised sync folder (Dropbox, iCloud, OneDrive)
+  cannot read, modify, or swap `.fjord` files undetected. An inactivity timer
+  (coordinated across all open windows and wake-from-sleep) automatically locks
+  every window's vault, wipes in-memory keys and cached SFTP session passwords,
+  and clears pooled SSH sessions — and auto-lock also prevents silent keychain
+  unlock across app restarts unless explicitly disabled. Disabling OS Keychain
+  storage immediately deletes the saved unlock key from macOS Keychain /
+  Windows Credential Manager.
+- **Plaintext sync dotfiles are strictly separated from security policies.**
   Non-secret UI preferences (`settings.json`) and per-OS preferences
   (`os/<os>.json`) live in plaintext in the sync folder so themes, fonts, and
   keybindings load immediately at startup without unlocking the vault. Fjord
-  refuses symlinks, caps file size at 64 KiB, sanitizes all parsed values
-  (unrecognized `host_key_policy` values fail closed to `strict`), and never
-  reads `vault_dir` or local machine identity from the sync folder.
+  refuses symlinks, caps file size at 64 KiB, restricts `default_shell` to a
+  strict allowlist of known shell IDs (never executing arbitrary paths), and
+  keeps all security & trust-policy settings (`vault_dir`, `remember_in_keychain`,
+  `require_biometric_unlock`, `vault_auto_lock_mins`, `secure_keyboard_entry`,
+  `host_key_policy`, `confirm_multiline_paste`, `update_channel`, and
+  `auto_check_updates`) exclusively in machine-local `0600` `config.json`
+  outside the sync folder.
 - **Hostile terminal output, pastejacking, and spoofed links are contained.**
   `OSC 52` clipboard reads are blocked, `OSC 8` links only open `http://`
   and `https://` and warn on spoofed domains or Punycode/IDN lookalikes,
@@ -76,13 +86,14 @@ Only the latest release gets fixes.
 - **Plaintext settings dotfiles in a shared or untrusted sync folder.**
   Because `settings.json` and `os/<os>.json` are stored unencrypted in your
   sync folder for instant startup, anyone with read access to that folder can
-  see your UI themes, fonts, keybindings, SFTP column preferences, update
-  channel, and optional `default_ssh_user` (never saved hosts, hostnames,
+  see your UI themes, fonts, keybindings, SFTP column preferences, allowlisted
+  shell choice, and optional `default_ssh_user` (never saved hosts, hostnames,
   snippets, port forwards, or `devices/` session paths). Anyone with write
-  access to the sync folder can modify those plaintext preferences (including
-  toggling `host_key_policy` between `tofu` and `strict`), though they cannot
-  inject commands, redirect `vault_dir`, or tamper with encrypted `.fjord`
-  files.
+  access to the sync folder can modify those non-security UI preferences,
+  though they cannot inject commands or arbitrary shell paths, weaken
+  `host_key_policy` / Auto-Lock / biometrics / pastejacking protection /
+  Secure Keyboard Entry / update channel, redirect `vault_dir`, or tamper with
+  encrypted `.fjord` files.
 - **Blindly trusting an unseen SSH host key.** Under interactive TOFU, Fjord
   shows the server's SHA-256 fingerprint before saving it, but verifying that
   fingerprint against your provider is up to you. Enable **Strict (Known

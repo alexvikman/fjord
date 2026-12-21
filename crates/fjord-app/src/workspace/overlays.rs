@@ -437,7 +437,7 @@ impl Workspace {
         let target = channel.as_str();
         if self.config.update_channel != target {
             self.config.update_channel = target.to_string();
-            if let Err(err) = self.config.save_global_settings() {
+            if let Err(err) = self.config.save_local() {
                 warn!("failed to persist update channel `{target}`: {err:#}");
             }
         }
@@ -674,7 +674,7 @@ impl Workspace {
         }
         let theme = self.theme.clone();
         let ui_font = self.ui_font_family.clone();
-        let snapshot = self.sidebar.read(cx).snapshot().clone();
+        let snapshot = self.sidebar.read(cx).snapshot().without_hosts();
         let active_ssh = self.active_ssh_config(cx);
         let forwards = Arc::clone(&self.forwards);
 
@@ -871,7 +871,17 @@ impl Workspace {
             PaletteCommand::ZoomIn => self.update_font_size(self.font_size + 1.0, cx),
             PaletteCommand::ZoomOut => self.update_font_size(self.font_size - 1.0, cx),
             PaletteCommand::ZoomReset => self.update_font_size(DEFAULT_FONT_SIZE, cx),
-            PaletteCommand::ConnectHost(profile) => self.connect_saved_host(&profile, window, cx),
+            PaletteCommand::ConnectHost(host_id) => {
+                let maybe_profile = {
+                    let sb = self.sidebar.read(cx);
+                    sb.is_unlocked()
+                        .then(|| sb.snapshot().hosts.iter().find(|h| h.id == host_id).cloned())
+                        .flatten()
+                };
+                if let Some(profile) = maybe_profile {
+                    self.connect_saved_host(&profile, window, cx);
+                }
+            }
             PaletteCommand::RunSnippet(snippet) => {
                 self.run_snippet_text(&snippet.command, window, cx);
             }

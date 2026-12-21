@@ -1,6 +1,45 @@
 //! Window geometry persistence, session restoration, 3-layer vault sync, and live config application.
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
+
 use super::*;
+
+static GLOBAL_ACTIVITY_EPOCH: OnceLock<Instant> = OnceLock::new();
+static GLOBAL_LAST_ACTIVITY_MONO_SECS: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_LAST_ACTIVITY_WALL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn mono_secs_since_epoch() -> u64 {
+    GLOBAL_ACTIVITY_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_secs()
+}
+
+fn wall_millis_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn record_global_activity() {
+    GLOBAL_LAST_ACTIVITY_MONO_SECS.store(mono_secs_since_epoch(), Ordering::Relaxed);
+    GLOBAL_LAST_ACTIVITY_WALL_MS.store(wall_millis_now(), Ordering::Relaxed);
+}
+
+fn global_activity_expired(timeout: Duration) -> (bool, bool) {
+    let mono_now = mono_secs_since_epoch();
+    let last_mono = GLOBAL_LAST_ACTIVITY_MONO_SECS.load(Ordering::Relaxed);
+    let mono_expired = mono_now.saturating_sub(last_mono) >= timeout.as_secs();
+
+    let wall_now = wall_millis_now();
+    let last_wall = GLOBAL_LAST_ACTIVITY_WALL_MS.load(Ordering::Relaxed);
+    let timeout_ms = timeout.as_millis() as u64;
+    let wall_expired = last_wall > 0 && wall_now.saturating_sub(last_wall) >= timeout_ms;
+    (mono_expired, wall_expired)
+}
 
 impl Workspace {
     pub(super) fn record_window_bounds(&mut self, window: &Window, cx: &App) {
@@ -293,16 +332,29 @@ impl Workspace {
                     this.config.color_scheme = color_scheme_id.clone();
                     this.apply_config_to_views(window, cx);
                 }
-                SetupEvent::Complete { config } => {
+                SetupEvent::Complete {
+                    config,
+                    unlocked_store,
+                } => {
                     this.config = (**config).clone();
                     this.config.reload_synced_dotfiles();
                     this.setup_screen = None;
                     bind_keys_with_overrides(cx, &this.config.keybindings);
                     this.apply_config_to_views(window, cx);
-                    let cfg_for_sidebar = this.config.clone();
-                    this.sidebar.update(cx, |sb, cx| {
-                        sb.reload_from_config(cfg_for_sidebar, cx);
-                    });
+                    let adopted = unlocked_store
+                        .as_ref()
+                        .and_then(|slot| slot.lock().ok().and_then(|mut g| g.take()));
+                    if let Some(store) = adopted {
+                        let remember = this.config.remember_in_keychain;
+                        this.sidebar.update(cx, |sb, cx| {
+                            sb.adopt_unlocked_store(store, remember, cx);
+                        });
+                    } else {
+                        let cfg_for_sidebar = this.config.clone();
+                        this.sidebar.update(cx, |sb, cx| {
+                            sb.reload_from_config(cfg_for_sidebar, cx);
+                        });
+                    }
                     this.sidebar_open = false;
                     if this.tabs.is_empty() {
                         this.add_local_tab(window, cx);
@@ -486,15 +538,23 @@ impl Workspace {
             return;
         }
         let vault_unlocked = self.sidebar.read(cx).is_unlocked();
+        let settings_entering_secret = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.settings.as_ref())
+            .is_some_and(|s| s.view.read(cx).is_entering_secret());
+        let conn_mgr_entering_secret = match &self.overlay {
+            Some(ActiveOverlay::ConnectionManager { view, .. }) => {
+                view.read(cx).is_entering_secret(cx)
+            }
+            _ => false,
+        };
         let sensitive_overlay = self.setup_screen.is_some()
             || self.mfa_modal.is_some()
+            || settings_entering_secret
+            || conn_mgr_entering_secret
             || (self.sidebar_open && !vault_unlocked)
-            || matches!(
-                self.overlay,
-                Some(ActiveOverlay::QuickConnect { .. })
-            )
-            || (matches!(self.overlay, Some(ActiveOverlay::ConnectionManager { .. }))
-                && !vault_unlocked);
+            || matches!(self.overlay, Some(ActiveOverlay::QuickConnect { .. }));
         set_window_secure_keyboard_entry(
             self.window_secure_id,
             self.config.secure_keyboard_entry || sensitive_overlay,
@@ -600,9 +660,62 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Scrub decrypted UI overlays, closed-tab SSH passwords, and SFTP cached session passwords
+    /// in this window when the encrypted vault locks.
+    pub(super) fn cleanup_unlocked_ui_state(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.overlay,
+            Some(ActiveOverlay::Tools { .. } | ActiveOverlay::CommandPalette { .. })
+        ) {
+            self.overlay = None;
+        }
+        for tab in &self.tabs {
+            if let Some(sftp) = &tab.sftp {
+                sftp.view.read(cx).purge_cached_credentials();
+            }
+        }
+        for item in &mut self.closed_items {
+            match item {
+                ClosedItem::LocalTab(_) => {}
+                ClosedItem::SshTab { config, .. } => {
+                    *config = config.without_password();
+                }
+                ClosedItem::SplitPane { ssh: Some((config, _, _)), .. } => {
+                    *config = config.without_password();
+                }
+                ClosedItem::SplitPane { ssh: None, .. } => {}
+            }
+        }
+    }
+
+    /// Coordinate vault locking across every open Fjord window so locking (or Auto-Locking) one
+    /// window can never leave a sibling window's `VaultKey`, `VaultSnapshot`, or SFTP session
+    /// credentials unlocked in RAM.
+    pub(super) fn broadcast_global_vault_lock(&mut self, cx: &mut Context<Self>) {
+        let origin_window_id = self.window_id;
+        cx.defer(move |cx| {
+            for handle in cx.windows() {
+                if let Some(ws_handle) = handle.downcast::<Workspace>() {
+                    let _ = ws_handle.update(cx, |ws, _window, cx| {
+                        if ws.window_id != origin_window_id {
+                            ws.apply_global_vault_lock(cx);
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    pub(crate) fn apply_global_vault_lock(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |sb, cx| sb.lock_vault_local(cx));
+        self.cleanup_unlocked_ui_state(cx);
+        cx.notify();
+    }
+
     pub(super) fn record_activity(&mut self) {
         self.last_activity = Instant::now();
         self.last_activity_wall = SystemTime::now();
+        record_global_activity();
     }
 
     pub(super) fn check_vault_auto_lock(&mut self, cx: &mut Context<Self>) {
@@ -611,12 +724,20 @@ impl Workspace {
             return;
         }
         let timeout = Duration::from_secs(u64::from(mins) * 60);
-        let mono_expired = self.last_activity.elapsed() >= timeout;
-        // On macOS, monotonic `Instant` freezes while the Mac is asleep; checking wall-clock
-        // forward delta ensures closing the laptop lid still triggers Auto-Lock on wake.
-        let wall_expired = SystemTime::now()
+        // Check shared global activity across all windows so active typing in Window 2 resets the
+        // idle timer for Window 1, and expiring idle/sleep locks every window simultaneously.
+        let (global_mono_expired, global_wall_expired) = global_activity_expired(timeout);
+        let local_mono_expired = self.last_activity.elapsed() >= timeout;
+        let local_wall_expired = SystemTime::now()
             .duration_since(self.last_activity_wall)
             .is_ok_and(|d| d >= timeout);
+        let has_global_wall = GLOBAL_LAST_ACTIVITY_WALL_MS.load(Ordering::Relaxed) > 0;
+        let mono_expired = global_mono_expired && local_mono_expired;
+        let wall_expired = if has_global_wall {
+            global_wall_expired
+        } else {
+            local_wall_expired
+        };
         if mono_expired || wall_expired {
             info!(
                 idle_mins = mins,

@@ -14,7 +14,9 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::VaultError;
-use crate::config::{atomic_write_private, read_bounded_regular_file, set_dir_permissions};
+use crate::config::{
+    atomic_write_private, create_private_dir_all, read_bounded_regular_file, set_dir_permissions,
+};
 use crate::crypto::{
     ENVELOPE_VERSION, EncryptedEnvelope, KdfParams, SALT_LEN, VaultKey, decrypt_envelope,
     derive_key, encrypt_envelope, random_bytes,
@@ -206,16 +208,66 @@ impl VaultStore {
 
     /// Lock the vault and zeroize the in-memory key and cached decrypted objects.
     pub fn lock(&mut self, forget_keychain: bool) {
-        if forget_keychain
-            && let Some(meta) = &self.meta {
-                let _ = keychain::delete_unlock_key(&meta.vault_id.to_string());
-            }
+        if forget_keychain {
+            self.forget_keychain_key();
+        }
         self.key = None;
         self.snapshot = VaultSnapshot::default();
     }
 
+    /// Delete any saved unlock key for this vault from the OS keychain / Credential Manager.
+    /// Works both while unlocked and while locked (reads `vault.meta.json` if needed).
+    pub fn forget_keychain_key(&self) {
+        let vault_id = self
+            .meta
+            .as_ref()
+            .map(|m| m.vault_id)
+            .or_else(|| read_meta(&self.root).ok().map(|m| m.vault_id));
+        if let Some(id) = vault_id
+            && let Err(err) = keychain::delete_unlock_key(&id.to_string())
+        {
+            warn!("could not delete vault unlock key from OS keychain: {err}");
+        }
+    }
+
+    /// Persist the currently unlocked vault key in the OS keychain / Credential Manager.
+    pub fn remember_keychain_key(&self) {
+        if let (Some(meta), Some(key)) = (&self.meta, &self.key)
+            && let Err(err) = keychain::store_unlock_key(&meta.vault_id.to_string(), key)
+        {
+            warn!("could not save vault unlock key to OS keychain: {err}");
+        }
+    }
+
     /// Reload all encrypted object files from disk (used on startup and when sync folders update).
     pub fn reload(&mut self) -> Result<(), VaultError> {
+        let meta_valid = {
+            let expected_meta = self.meta.as_ref().ok_or(VaultError::Locked)?;
+            let key = self.key.as_ref().ok_or(VaultError::Locked)?;
+            match read_meta(&self.root) {
+                Ok(disk_meta) => {
+                    if disk_meta.vault_id == expected_meta.vault_id
+                        && disk_meta.salt == expected_meta.salt
+                        && disk_meta.kdf == expected_meta.kdf
+                        && verify_canary(key, &disk_meta).is_ok()
+                    {
+                        Ok(())
+                    } else {
+                        Err(VaultError::InvalidPassphraseOrTampered)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        };
+        if let Err(err) = meta_valid {
+            warn!(
+                root = %self.root.display(),
+                "vault.meta.json failed integrity verification during reload; locking vault: {err}"
+            );
+            self.lock(false);
+            return Err(err);
+        }
+
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         ensure_vault_dirs(&self.root)?;
 
@@ -581,7 +633,7 @@ fn ensure_real_dir(dir: &Path) -> Result<(), VaultError> {
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)?;
+            create_private_dir_all(dir)?;
         }
         Err(err) => return Err(VaultError::Io(err)),
     }
@@ -1085,5 +1137,31 @@ mod tests {
             .find(|h| h.id == internal_id)
             .expect("internal host reloaded");
         assert_eq!(reloaded.jump_host_id, None);
+    }
+
+    #[test]
+    fn reload_locks_vault_when_meta_header_is_tampered_or_replaced() {
+        let dir = tempdir().unwrap();
+        let mut store = VaultStore::open(dir.path());
+        store
+            .initialize_with_params("vault-master-passphrase", KdfParams::fast_for_tests(), false)
+            .unwrap();
+        assert!(store.is_unlocked());
+
+        // Replace `vault.meta.json` with a different vault's valid header.
+        let other_dir = tempdir().unwrap();
+        let mut other = VaultStore::open(other_dir.path());
+        other
+            .initialize_with_params("other-vault-passphrase", KdfParams::fast_for_tests(), false)
+            .unwrap();
+        fs::copy(
+            other_dir.path().join(META_FILENAME),
+            dir.path().join(META_FILENAME),
+        )
+        .unwrap();
+
+        assert!(store.reload().is_err());
+        assert!(!store.is_unlocked());
+        assert!(store.snapshot().hosts.is_empty());
     }
 }

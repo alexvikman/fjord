@@ -30,6 +30,9 @@ pub enum SidebarEvent {
     /// Emitted when the encrypted vault transitions to unlocked (passphrase, biometrics,
     /// new vault creation, or switching to an auto-unlocked vault directory).
     VaultUnlocked,
+    /// Emitted when the vault transitions to locked (explicit lock or header integrity failure),
+    /// signalling `Workspace` to coordinate locking across all open windows and SFTP tabs.
+    VaultLocked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,18 +177,37 @@ impl VaultSidebar {
         self.store.is_unlocked()
     }
 
-    /// Lock the encrypted vault, zeroize in-memory key material, and clear pooled SSH sessions.
+    /// Lock the encrypted vault, zeroize in-memory key material, clear pooled SSH sessions,
+    /// and notify `Workspace` to coordinate locking across every open window.
     pub fn lock_vault(&mut self, cx: &mut Context<Self>) {
         if !self.store.is_unlocked() {
             return;
         }
+        self.lock_vault_inner(true, cx);
+    }
+
+    /// Lock this window's vault instance in response to a sibling window or app-wide lock
+    /// (does not re-emit `VaultLocked`, avoiding broadcast recursion).
+    pub fn lock_vault_local(&mut self, cx: &mut Context<Self>) {
+        if !self.store.is_unlocked() {
+            return;
+        }
+        self.lock_vault_inner(false, cx);
+    }
+
+    fn lock_vault_inner(&mut self, broadcast: bool, cx: &mut Context<Self>) {
+        self.clear_sensitive_inputs();
         self._watcher = None;
         self._watch_task = None;
         self.store.lock(false);
         fjord_ssh::ssh::clear_pooled_sessions();
         self.mode = SidebarMode::Browse;
         self.active_input = ActiveInput::Passphrase;
-        cx.emit(SidebarEvent::VaultChanged);
+        if broadcast {
+            cx.emit(SidebarEvent::VaultLocked);
+        } else {
+            cx.emit(SidebarEvent::VaultChanged);
+        }
         cx.notify();
     }
 
@@ -280,7 +302,43 @@ impl VaultSidebar {
         remember_in_keychain: bool,
         cx: &mut Context<Self>,
     ) {
+        let was_remember = self.remember_in_keychain;
         self.remember_in_keychain = remember_in_keychain;
+        if !remember_in_keychain {
+            self.store.forget_keychain_key();
+        } else if !was_remember && self.store.is_unlocked() {
+            self.store.remember_keychain_key();
+        }
+        cx.notify();
+    }
+
+    /// Adopt an already-unlocked `VaultStore` (e.g. handed off from the first-run Setup screen)
+    /// so the user doesn't immediately face a lock prompt right after creating/unlocking their vault.
+    pub fn adopt_unlocked_store(
+        &mut self,
+        store: VaultStore,
+        remember_in_keychain: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_sensitive_inputs();
+        self._watcher = None;
+        self._watch_task = None;
+        self.store = store;
+        self.remember_in_keychain = remember_in_keychain;
+        if !remember_in_keychain {
+            self.store.forget_keychain_key();
+        }
+        if self.store.is_unlocked() {
+            self.start_watcher(cx);
+        }
+        self.mode = SidebarMode::Browse;
+        self.active_input = ActiveInput::None;
+        self.error_message = None;
+        if self.store.is_unlocked() {
+            cx.emit(SidebarEvent::VaultUnlocked);
+        } else {
+            cx.emit(SidebarEvent::VaultChanged);
+        }
         cx.notify();
     }
 
@@ -585,6 +643,17 @@ impl VaultSidebar {
                                 if this.store.is_unlocked() {
                                     if let Err(err) = this.store.reload() {
                                         warn!("vault sync reload failed: {err}");
+                                        if !this.store.is_unlocked() {
+                                            this._watcher = None;
+                                            this._watch_task = None;
+                                            this.error_message = Some(
+                                                "Vault locked: vault.meta.json changed or failed verification."
+                                                    .to_string(),
+                                            );
+                                            fjord_ssh::ssh::clear_pooled_sessions();
+                                            cx.emit(SidebarEvent::VaultLocked);
+                                            cx.notify();
+                                        }
                                     } else {
                                         cx.emit(SidebarEvent::VaultChanged);
                                         cx.notify();
@@ -923,6 +992,11 @@ impl VaultSidebar {
                         cx.listener(|this, _, _, cx| {
                             let next = !this.remember_in_keychain;
                             this.remember_in_keychain = next;
+                            if !next {
+                                this.store.forget_keychain_key();
+                            } else if this.store.is_unlocked() {
+                                this.store.remember_keychain_key();
+                            }
                             this.persist_local_config(|cfg| {
                                 cfg.remember_in_keychain = next;
                             });

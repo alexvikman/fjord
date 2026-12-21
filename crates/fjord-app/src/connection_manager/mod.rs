@@ -244,6 +244,10 @@ impl ConnectionManagerModal {
         cx.notify();
     }
 
+    pub fn is_entering_secret(&self, cx: &App) -> bool {
+        !self.sidebar.read(cx).is_unlocked() || self.active_field == ActiveField::EditPassword
+    }
+
     fn refresh_agent_keys(&mut self, cx: &mut Context<Self>) {
         self.agent_keys_loading = true;
         self.agent_keys_error = None;

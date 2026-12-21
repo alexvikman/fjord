@@ -456,6 +456,20 @@ pub struct VaultSnapshot {
     pub devices: Vec<DeviceProfile>,
 }
 
+impl VaultSnapshot {
+    /// Return a copy omitting all host profiles (and saved SSH passwords) for surfaces such as
+    /// Snippets & Port Forwards that never need host credentials.
+    pub fn without_hosts(&self) -> Self {
+        Self {
+            hosts: Vec::new(),
+            groups: self.groups.clone(),
+            snippets: self.snippets.clone(),
+            forwards: self.forwards.clone(),
+            devices: self.devices.clone(),
+        }
+    }
+}
+
 impl fmt::Debug for VaultSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VaultSnapshot")

@@ -614,6 +614,7 @@ impl SftpBrowserView {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| ssh_config.display_target());
         let browse_session = SftpSession::new(ssh_config.clone());
+        let ssh_config = ssh_config.without_password();
         let worker_sessions: Vec<SftpSession> = (0..MAX_WORKER_POOL_CAP)
             .map(|_| browse_session.clone_for_worker())
             .collect();
@@ -770,6 +771,12 @@ impl SftpBrowserView {
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
+    }
+
+    /// Immediately zeroize any RAM-cached session password and cached shared SSH transport
+    /// handle for this SFTP tab (called whenever the encrypted vault locks).
+    pub fn purge_cached_credentials(&self) {
+        self.browse_session.purge_cached_credentials();
     }
 
     pub fn set_prefs(&mut self, prefs: SftpViewPrefs, cx: &mut Context<Self>) {

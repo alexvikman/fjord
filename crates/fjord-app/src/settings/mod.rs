@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use fjord_ssh::agent::{AgentStatus, detect_agent_status};
 use fjord_vault::{
     LocalAppConfig, OutputTriggerConfig, VaultStore, current_os_id, custom_themes_dir,
-    expand_user_path,
+    expand_user_path, validate_vault_dir,
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -175,7 +175,10 @@ impl SettingsModal {
         let initial_vault_dir = config.vault_dir.clone();
         let vault_unlocked = sidebar.read(cx).is_unlocked();
         let sidebar_sub = cx.subscribe(&sidebar, |this, sb, ev: &SidebarEvent, cx| {
-            if matches!(ev, SidebarEvent::VaultChanged | SidebarEvent::VaultUnlocked) {
+            if matches!(
+                ev,
+                SidebarEvent::VaultChanged | SidebarEvent::VaultUnlocked | SidebarEvent::VaultLocked
+            ) {
                 this.vault_unlocked = sb.read(cx).is_unlocked();
                 if this.vault_unlocked {
                     this.vault_error = None;
@@ -244,6 +247,10 @@ impl SettingsModal {
         cx.notify();
     }
 
+    pub fn is_entering_secret(&self) -> bool {
+        self.active_field == ActiveField::VaultPassphrase
+    }
+
     fn mark_dirty(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
         self.status_note = None;
@@ -268,13 +275,15 @@ impl SettingsModal {
     }
 
     fn submit_vault_unlock(&mut self, cx: &mut Context<Self>) -> bool {
-        let expanded = expand_user_path(&self.sync_path_buf.text());
-        if expanded.as_os_str().is_empty() {
-            self.vault_error = Some("Enter or browse for a sync folder path".to_string());
-            self.active_field = ActiveField::SyncFolder;
-            cx.notify();
-            return false;
-        }
+        let expanded = match validate_vault_dir(&self.sync_path_buf.text()) {
+            Ok(path) => path,
+            Err(err) => {
+                self.vault_error = Some(err);
+                self.active_field = ActiveField::SyncFolder;
+                cx.notify();
+                return false;
+            }
+        };
         let pass = Zeroizing::new(self.vault_passphrase_buf.take_text());
         if pass.is_empty() {
             self.vault_error = Some("Enter your master passphrase".to_string());
@@ -336,9 +345,18 @@ impl SettingsModal {
             Some(trimmed_dir)
         };
 
-        let expanded = expand_user_path(&self.sync_path_buf.text());
-        if !expanded.as_os_str().is_empty() {
-            self.draft.vault_dir = expanded;
+        let sync_raw = self.sync_path_buf.text();
+        if !sync_raw.trim().is_empty() {
+            match validate_vault_dir(&sync_raw) {
+                Ok(validated) => self.draft.vault_dir = validated,
+                Err(err) => {
+                    self.section = SettingsSection::Vault;
+                    self.vault_error = Some(err);
+                    self.active_field = ActiveField::SyncFolder;
+                    cx.notify();
+                    return;
+                }
+            }
         }
 
         let trimmed_user = self.default_user_buf.text().trim().to_string();

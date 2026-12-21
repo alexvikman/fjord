@@ -18,8 +18,8 @@ use thiserror::Error;
 pub use config::{
     CURRENT_CONFIG_VERSION, ConfigLoadNotice, ConfigLoadResult, LocalAppConfig,
     OutputTriggerConfig, SftpViewPrefs, SyncedGlobalSettings, SyncedOsSettings, custom_themes_dir,
-    default_vault_dir, expand_user_path, read_bounded_regular_file, window_state_file_path,
-    write_private_file_atomic,
+    default_vault_dir, expand_user_path, is_allowed_shell_id, read_bounded_regular_file,
+    validate_vault_dir, window_state_file_path, write_private_file_atomic,
 };
 pub use crypto::KdfParams;
 pub use model::{

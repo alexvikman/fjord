@@ -416,18 +416,23 @@ impl Workspace {
                 }
                 SidebarEvent::VaultChanged => {
                     let unlocked = this.sidebar.read(cx).is_unlocked();
-                    if !unlocked && matches!(this.overlay, Some(ActiveOverlay::Tools { .. })) {
-                        this.overlay = None;
+                    if !unlocked {
+                        this.cleanup_unlocked_ui_state(cx);
                     } else if let Some(ActiveOverlay::Tools { view, .. }) = &this.overlay {
-                        let snap = this.sidebar.read(cx).snapshot().clone();
+                        let snap = this.sidebar.read(cx).snapshot().without_hosts();
                         view.update(cx, |tools, cx| tools.update_snapshot(snap, cx));
                     }
+                    cx.notify();
+                }
+                SidebarEvent::VaultLocked => {
+                    this.cleanup_unlocked_ui_state(cx);
+                    this.broadcast_global_vault_lock(cx);
                     cx.notify();
                 }
                 SidebarEvent::VaultUnlocked => {
                     this.record_activity();
                     if let Some(ActiveOverlay::Tools { view, .. }) = &this.overlay {
-                        let snap = this.sidebar.read(cx).snapshot().clone();
+                        let snap = this.sidebar.read(cx).snapshot().without_hosts();
                         view.update(cx, |tools, cx| tools.update_snapshot(snap, cx));
                     }
                     this.ensure_device_backup_registered(cx);
@@ -554,6 +559,7 @@ impl Workspace {
         });
 
         sync_native_window_appearance(window, workspace.theme.is_ui_dark());
+        workspace.record_activity();
         workspace.sync_secure_keyboard_entry(window, cx);
         workspace.ensure_device_backup_registered(cx);
 

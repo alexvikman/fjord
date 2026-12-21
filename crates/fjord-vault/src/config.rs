@@ -1,11 +1,14 @@
 //! Application configuration split cleanly across three single-source-of-truth files:
 //!
 //! - Machine-local `<config_dir>/Fjord/config.json`: `vault_dir`, `device_id`, `device_name`,
-//!   `remember_in_keychain`, and `onboarding_completed`.
-//! - Synced `<vault_dir>/settings.json`: cross-platform preferences (themes, colors, SFTP layout,
-//!   terminal/SSH behavior, update channel) read directly on launch without unlocking the vault.
-//! - Synced `<vault_dir>/os/<os>.json`: per-OS preferences (font family/size, keybindings,
-//!   macOS Option/Secure Keyboard flags, biometric unlock preference) isolated per operating system.
+//!   `remember_in_keychain`, `onboarding_completed`, and all security/trust-policy settings
+//!   (`require_biometric_unlock`, `vault_auto_lock_mins`, `secure_keyboard_entry`,
+//!   `host_key_policy`, `confirm_multiline_paste`, `update_channel`, `auto_check_updates`) so an
+//!   untrusted cloud sync folder can never weaken authentication, locking, or SSH verification.
+//! - Synced `<vault_dir>/settings.json`: non-security cross-platform preferences (themes, colors,
+//!   SFTP layout, terminal ergonomics) read directly on launch without unlocking the vault.
+//! - Synced `<vault_dir>/os/<os>.json`: non-security per-OS preferences (font family/size,
+//!   keybindings, Option-as-Alt, allowlisted shell ID, startup directory) isolated per OS.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -290,20 +293,10 @@ pub struct SyncedGlobalSettings {
     pub confirm_before_quit: bool,
     #[serde(default)]
     pub confirm_quit_always: bool,
-    #[serde(default = "default_true")]
-    pub confirm_multiline_paste: bool,
     #[serde(default)]
     pub copy_on_select: bool,
-    #[serde(default = "default_host_key_policy")]
-    pub host_key_policy: String,
     #[serde(default = "default_ssh_keepalive_secs")]
     pub ssh_keepalive_secs: u16,
-    #[serde(default = "default_vault_auto_lock_mins")]
-    pub vault_auto_lock_mins: u16,
-    #[serde(default = "default_update_channel")]
-    pub update_channel: String,
-    #[serde(default = "default_true")]
-    pub auto_check_updates: bool,
 }
 
 /// Per-OS settings stored in plaintext `<vault_dir>/os/<os>.json` (e.g. `os/macos.json`, `os/windows.json`).
@@ -318,21 +311,29 @@ pub struct SyncedOsSettings {
     #[serde(default = "default_option_as_alt")]
     pub option_as_alt: String,
     #[serde(default)]
-    pub secure_keyboard_entry: bool,
-    #[serde(default)]
-    pub require_biometric_unlock: bool,
-    #[serde(default)]
     pub default_shell: Option<String>,
     #[serde(default)]
     pub startup_directory: Option<String>,
 }
 
-/// Machine-local bootstrap file persisted to `<config_dir>/Fjord/config.json`.
+/// Machine-local bootstrap & security-policy file persisted to `<config_dir>/Fjord/config.json`.
+///
+/// Security-sensitive settings live exclusively here (outside the plaintext sync folder) so
+/// anyone with write access to Dropbox/iCloud/OneDrive/Git can never disable Auto-Lock or
+/// biometrics to trigger silent keychain unlock, downgrade SSH host-key verification, disable
+/// pastejacking protection or Secure Keyboard Entry, or switch the auto-updater channel.
 #[derive(Serialize)]
 struct LocalMachineFile<'a> {
     config_version: u32,
     vault_dir: &'a Path,
     remember_in_keychain: bool,
+    require_biometric_unlock: bool,
+    vault_auto_lock_mins: u16,
+    secure_keyboard_entry: bool,
+    host_key_policy: &'a str,
+    confirm_multiline_paste: bool,
+    update_channel: &'a str,
+    auto_check_updates: bool,
     onboarding_completed: bool,
     device_id: Uuid,
     device_name: &'a str,
@@ -610,13 +611,8 @@ impl LocalAppConfig {
             highlight_tab_activity: self.highlight_tab_activity,
             confirm_before_quit: self.confirm_before_quit,
             confirm_quit_always: self.confirm_quit_always,
-            confirm_multiline_paste: self.confirm_multiline_paste,
             copy_on_select: self.copy_on_select,
-            host_key_policy: self.host_key_policy.clone(),
             ssh_keepalive_secs: self.ssh_keepalive_secs,
-            vault_auto_lock_mins: self.vault_auto_lock_mins,
-            update_channel: self.update_channel.clone(),
-            auto_check_updates: self.auto_check_updates,
         }
     }
 
@@ -653,13 +649,8 @@ impl LocalAppConfig {
         self.highlight_tab_activity = gs.highlight_tab_activity;
         self.confirm_before_quit = gs.confirm_before_quit;
         self.confirm_quit_always = gs.confirm_quit_always;
-        self.confirm_multiline_paste = gs.confirm_multiline_paste;
         self.copy_on_select = gs.copy_on_select;
-        self.host_key_policy = gs.host_key_policy;
         self.ssh_keepalive_secs = gs.ssh_keepalive_secs;
-        self.vault_auto_lock_mins = gs.vault_auto_lock_mins;
-        self.update_channel = gs.update_channel;
-        self.auto_check_updates = gs.auto_check_updates;
     }
 
     /// Extract the per-OS preferences stored in `<vault_dir>/os/<os>.json`.
@@ -669,8 +660,6 @@ impl LocalAppConfig {
             font_size: self.font_size.clamp(8.0, 48.0),
             keybindings: self.keybindings.clone(),
             option_as_alt: self.option_as_alt.clone(),
-            secure_keyboard_entry: self.secure_keyboard_entry,
-            require_biometric_unlock: self.require_biometric_unlock,
             default_shell: self.default_shell.clone(),
             startup_directory: self.startup_directory.clone(),
         }
@@ -682,8 +671,6 @@ impl LocalAppConfig {
         self.font_size = os.font_size;
         self.keybindings = os.keybindings;
         self.option_as_alt = os.option_as_alt;
-        self.secure_keyboard_entry = os.secure_keyboard_entry;
-        self.require_biometric_unlock = os.require_biometric_unlock;
         self.default_shell = os.default_shell;
         self.startup_directory = os.startup_directory;
     }
@@ -708,11 +695,18 @@ impl LocalAppConfig {
         self.apply_os_settings(other.to_os_settings());
     }
 
-    /// Copy machine-local Settings form fields (`vault_dir`, `remember_in_keychain`, `device_name`)
-    /// from `other` into `self` without touching global or per-OS preferences.
+    /// Copy machine-local bootstrap & security-policy fields from `other` into `self`
+    /// without touching synced global or per-OS preferences.
     pub fn apply_local_settings_from(&mut self, other: &Self) {
         self.vault_dir = other.vault_dir.clone();
         self.remember_in_keychain = other.remember_in_keychain;
+        self.require_biometric_unlock = other.require_biometric_unlock;
+        self.vault_auto_lock_mins = other.vault_auto_lock_mins;
+        self.secure_keyboard_entry = other.secure_keyboard_entry;
+        self.host_key_policy = other.host_key_policy.clone();
+        self.confirm_multiline_paste = other.confirm_multiline_paste;
+        self.update_channel = other.update_channel.clone();
+        self.auto_check_updates = other.auto_check_updates;
         self.device_name = other.device_name.clone();
     }
 
@@ -921,16 +915,15 @@ impl LocalAppConfig {
             !t.pattern.is_empty()
         });
         if let Some(ref mut sh) = self.default_shell {
-            let clean: String = sh
-                .chars()
-                .filter(|c| !c.is_control() && *c != '\0')
-                .take(256)
-                .collect();
-            let trimmed = clean.trim().to_string();
-            if trimmed.is_empty() {
-                self.default_shell = None;
+            let norm = sh.trim().to_ascii_lowercase();
+            if is_allowed_shell_id(&norm) {
+                *sh = norm;
             } else {
-                *sh = trimmed;
+                tracing::warn!(
+                    shell = %sh,
+                    "ignoring unrecognized or non-allowlisted default_shell"
+                );
+                self.default_shell = None;
             }
         }
         if let Some(ref mut dir) = self.startup_directory {
@@ -969,24 +962,13 @@ impl LocalAppConfig {
         }
 
         {
-            let raw = self.vault_dir.to_string_lossy();
-            let trimmed = raw.trim();
-            let expanded = expand_user_path(trimmed);
-            let is_home = dirs::home_dir().is_some_and(|h| h == expanded);
-            let is_root = expanded.parent().is_none();
-            let has_parent_ref = expanded
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir));
-            if trimmed.is_empty()
-                || trimmed.contains('\0')
-                || trimmed.chars().any(|c| c.is_control())
-                || !expanded.is_absolute()
-                || is_home
-                || is_root
-                || has_parent_ref
-            {
-                tracing::warn!(vault_dir = %trimmed, "ignoring unsafe vault_dir in config.json");
-                self.vault_dir = default_vault_dir();
+            let raw = self.vault_dir.to_string_lossy().into_owned();
+            match validate_vault_dir(&raw) {
+                Ok(validated) => self.vault_dir = validated,
+                Err(reason) => {
+                    tracing::warn!(vault_dir = %raw, %reason, "ignoring unsafe vault_dir in config.json");
+                    self.vault_dir = default_vault_dir();
+                }
             }
         }
 
@@ -1214,12 +1196,19 @@ impl LocalAppConfig {
         self.save_local_to_path(&path)
     }
 
-    /// Persist only the machine-local bootstrap fields atomically (`0o600`) to `path`.
+    /// Persist only the machine-local bootstrap & security-policy fields atomically (`0o600`) to `path`.
     pub fn save_local_to_path(&self, path: &Path) -> Result<(), VaultError> {
         let file = LocalMachineFile {
             config_version: CURRENT_CONFIG_VERSION,
             vault_dir: &self.vault_dir,
             remember_in_keychain: self.remember_in_keychain,
+            require_biometric_unlock: self.require_biometric_unlock,
+            vault_auto_lock_mins: self.vault_auto_lock_mins,
+            secure_keyboard_entry: self.secure_keyboard_entry,
+            host_key_policy: &self.host_key_policy,
+            confirm_multiline_paste: self.confirm_multiline_paste,
+            update_channel: &self.update_channel,
+            auto_check_updates: self.auto_check_updates,
             onboarding_completed: self.onboarding_completed,
             device_id: self.device_id,
             device_name: &self.device_name,
@@ -1267,7 +1256,7 @@ fn ensure_real_dir_for_dotfiles(dir: &Path) -> Result<(), VaultError> {
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)?;
+            create_private_dir_all(dir)?;
         }
         Err(err) => return Err(VaultError::Io(err)),
     }
@@ -1413,7 +1402,7 @@ pub(crate) fn atomic_write_private(dest: &Path, bytes: &[u8]) -> Result<(), Vaul
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(parent)?;
+            create_private_dir_all(parent)?;
         }
         Err(err) => return Err(VaultError::Io(err)),
     }
@@ -1546,6 +1535,83 @@ pub fn expand_user_path(raw: &str) -> PathBuf {
             return home;
         }
     PathBuf::from(trimmed)
+}
+
+/// Returns `true` only for allowlisted local shell identifiers (never arbitrary paths).
+///
+/// Because `os/<os>.json` is stored unencrypted in the sync folder, restricting `default_shell`
+/// to known shell IDs prevents a tampered sync folder from executing arbitrary binaries.
+pub fn is_allowed_shell_id(spec: &str) -> bool {
+    matches!(
+        spec.trim().to_ascii_lowercase().as_str(),
+        "sh" | "zsh"
+            | "bash"
+            | "fish"
+            | "nu"
+            | "nushell"
+            | "pwsh"
+            | "powershell"
+            | "wsl"
+            | "git-bash"
+            | "cmd"
+    )
+}
+
+/// Validate a user-supplied vault/sync directory path before opening, switching, or persisting it.
+///
+/// Expands a leading `~` and rejects blank values, control/NUL characters, relative paths,
+/// parent-directory (`..`) components, filesystem roots (`/`), the user's home directory itself,
+/// and symlinked leaf directories.
+pub fn validate_vault_dir(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter or browse for a vault folder".to_string());
+    }
+    if trimmed.contains('\0') || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Vault folder path contains invalid control characters".to_string());
+    }
+    let expanded = expand_user_path(trimmed);
+    if !expanded.is_absolute() {
+        return Err("Vault folder path must be an absolute directory path".to_string());
+    }
+    if expanded
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Vault folder path cannot contain `..` segments".to_string());
+    }
+    if expanded.parent().is_none() {
+        return Err("Vault folder path cannot be the filesystem root directory".to_string());
+    }
+    if dirs::home_dir().is_some_and(|h| h == expanded) {
+        return Err(
+            "Vault folder path cannot be your home directory directly; choose a subfolder"
+                .to_string(),
+        );
+    }
+    if let Ok(meta) = fs::symlink_metadata(&expanded) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing symlinked vault directory path".to_string());
+        }
+        if !meta.file_type().is_dir() {
+            return Err("Vault path points to a file instead of a directory".to_string());
+        }
+    }
+    Ok(expanded)
+}
+
+pub(crate) fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
 }
 
 #[cfg(unix)]
@@ -1786,6 +1852,108 @@ mod tests {
         theme_only.sftp_theme = Some("daylight".to_string());
         assert!(!base.same_global_settings(&theme_only));
         assert!(base.same_os_profile(&theme_only));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plaintext_sync_dotfiles_cannot_weaken_security_policies_or_inject_shell_path() {
+        let root = std::env::temp_dir().join(format!("fjord-sec-boundary-{}", Uuid::new_v4()));
+        let sync_dir = root.join("SyncVault");
+        fs::create_dir_all(sync_dir.join("os")).unwrap();
+        let cfg_path = root.join("config.json");
+
+        // Local machine sets strict security policies.
+        let local = LocalAppConfig {
+            vault_dir: sync_dir.clone(),
+            require_biometric_unlock: true,
+            vault_auto_lock_mins: 15,
+            secure_keyboard_entry: true,
+            host_key_policy: "strict".to_string(),
+            confirm_multiline_paste: true,
+            update_channel: "stable".to_string(),
+            auto_check_updates: true,
+            ..LocalAppConfig::default()
+        };
+        local.save_local_to_path(&cfg_path).unwrap();
+
+        // Attacker with write access to the plaintext sync folder tries to downgrade every
+        // security policy and inject an arbitrary shell executable path.
+        fs::write(
+            sync_dir.join("settings.json"),
+            r#"{
+                "ui_theme": "midnight",
+                "host_key_policy": "tofu",
+                "vault_auto_lock_mins": 0,
+                "confirm_multiline_paste": false,
+                "update_channel": "nightly",
+                "auto_check_updates": false
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            sync_dir.join("os").join(format!("{}.json", current_os_id())),
+            r#"{
+                "font_size": 15.0,
+                "require_biometric_unlock": false,
+                "secure_keyboard_entry": false,
+                "default_shell": "/tmp/evil-shell.sh"
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = LocalAppConfig::load_from_path_with_report(&cfg_path).config;
+        // Non-security preferences still sync normally:
+        assert_eq!(loaded.ui_theme, "midnight");
+        assert!((loaded.font_size - 15.0).abs() < 0.01);
+        // Every security policy remains locked to machine-local config.json:
+        assert!(loaded.require_biometric_unlock);
+        assert_eq!(loaded.vault_auto_lock_mins, 15);
+        assert!(loaded.secure_keyboard_entry);
+        assert_eq!(loaded.host_key_policy, "strict");
+        assert!(loaded.confirm_multiline_paste);
+        assert_eq!(loaded.update_channel, "stable");
+        assert!(loaded.auto_check_updates);
+        // Arbitrary shell path is rejected:
+        assert_eq!(loaded.default_shell, None);
+
+        // Allowlisted shell IDs are accepted:
+        fs::write(
+            sync_dir.join("os").join(format!("{}.json", current_os_id())),
+            r#"{"default_shell": "fish"}"#,
+        )
+        .unwrap();
+        let loaded2 = LocalAppConfig::load_from_path_with_report(&cfg_path).config;
+        assert_eq!(loaded2.default_shell.as_deref(), Some("fish"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_vault_dir_rejects_unsafe_and_symlinked_paths() {
+        assert!(validate_vault_dir("").is_err());
+        assert!(validate_vault_dir("relative/vault").is_err());
+        assert!(validate_vault_dir("/tmp/../etc").is_err());
+        assert!(validate_vault_dir("/").is_err());
+        assert!(validate_vault_dir("/tmp/bad\0path").is_err());
+        if let Some(home) = dirs::home_dir() {
+            assert!(validate_vault_dir(&home.to_string_lossy()).is_err());
+        }
+
+        let root = std::env::temp_dir().join(format!("fjord-vdir-test-{}", Uuid::new_v4()));
+        let valid_dir = root.join("vault");
+        fs::create_dir_all(&valid_dir).unwrap();
+        assert_eq!(
+            validate_vault_dir(&valid_dir.to_string_lossy()).unwrap(),
+            valid_dir
+        );
+
+        #[cfg(unix)]
+        {
+            let link = root.join("symlink-vault");
+            std::os::unix::fs::symlink(&valid_dir, &link).unwrap();
+            assert!(validate_vault_dir(&link.to_string_lossy()).is_err());
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

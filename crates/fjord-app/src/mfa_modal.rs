@@ -77,7 +77,11 @@ impl MfaModal {
 
     fn submit(&mut self, cx: &mut Context<Self>) {
         if let Some(prompt) = self.prompt.take() {
-            let plain: Vec<String> = self.answers.iter().map(|f| f.take_text()).collect();
+            let plain: Vec<zeroize::Zeroizing<String>> = self
+                .answers
+                .iter()
+                .map(|f| zeroize::Zeroizing::new(f.take_text()))
+                .collect();
             let save = self.save_password && self.save_password_label.is_some();
             self.clear_answers();
             prompt.respond_with_save(Some(plain), save);
@@ -138,9 +142,8 @@ impl MfaModal {
         if let Some(field) = self.answers.get(self.active_field).cloned() {
             let outcome = field.handle_key_down(event, masked, cx);
             if outcome.handled {
-                if outcome.text_changed && field.len() > 256 {
-                    let truncated: String = field.text().chars().take(256).collect();
-                    field.set_text(truncated);
+                if outcome.text_changed {
+                    field.truncate_chars(256);
                 }
                 cx.notify();
                 cx.stop_propagation();
