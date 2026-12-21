@@ -320,7 +320,10 @@ pub enum UpdateState {
     UpToDate {
         checked_channel: UpdateChannel,
     },
-    Available(Box<ReleaseInfo>),
+    Available {
+        release: Box<ReleaseInfo>,
+        channel: UpdateChannel,
+    },
     Downloading {
         release: Box<ReleaseInfo>,
         progress: f32,

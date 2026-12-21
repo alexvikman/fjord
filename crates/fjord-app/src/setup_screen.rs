@@ -140,6 +140,7 @@ impl SetupScreen {
                         entity.update(cx, |this, cx| {
                             this.sync_path_buf
                                 .set_text(chosen.to_string_lossy().into_owned());
+                            this.active_input = ActiveInput::Passphrase;
                             this.error = None;
                             cx.notify();
                         });

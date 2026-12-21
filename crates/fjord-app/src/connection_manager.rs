@@ -7,8 +7,8 @@ use fjord_ssh::ssh::{sanitize_terminal_text, validate_ssh_host, validate_ssh_use
 use fjord_vault::{HostGroup, HostProfile};
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, KeyDownEvent,
-    MouseButton, SharedString, Subscription, Task, Window, deferred, div, prelude::*, px, rgb,
-    rgba,
+    MouseButton, Pixels, Point, SharedString, Subscription, Task, Window, deferred, div,
+    prelude::*, px, rgb, rgba,
 };
 use uuid::Uuid;
 
@@ -22,8 +22,19 @@ pub enum ConnectionManagerEvent {
     Connect(HostProfile),
     SplitRight(HostProfile),
     OpenSftp(HostProfile),
-    ImportSshConfig,
     Close,
+}
+
+#[derive(Debug, Clone)]
+enum GroupDialog {
+    Create,
+    Rename(HostGroup),
+}
+
+#[derive(Debug, Clone)]
+enum ContextMenuTarget {
+    Host(HostProfile),
+    Group(HostGroup),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +86,8 @@ pub struct ConnectionManagerModal {
     selected_idx: usize,
     confirm_delete_host: Option<Uuid>,
     confirm_delete_group: Option<Uuid>,
-    adding_group: bool,
+    group_dialog: Option<GroupDialog>,
+    context_menu: Option<(ContextMenuTarget, Point<Pixels>)>,
     open_dropdown: Option<EditorDropdown>,
 
     // Unlock / create vault buffers
@@ -97,7 +109,8 @@ pub struct ConnectionManagerModal {
     edit_ssh_key_fp: Option<String>,
     edit_ssh_key_label: Option<String>,
     edit_forward_agent: bool,
-    edit_tags: TextFieldState,
+    edit_tags: Vec<String>,
+    edit_tag_input: TextFieldState,
     edit_notes: TextFieldState,
 
     agent_keys: Vec<AgentKeyInfo>,
@@ -160,7 +173,8 @@ impl ConnectionManagerModal {
             selected_idx: 0,
             confirm_delete_host: None,
             confirm_delete_group: None,
-            adding_group: false,
+            group_dialog: None,
+            context_menu: None,
             open_dropdown: None,
             passphrase_buf: TextFieldState::new(),
             remember_in_keychain: true,
@@ -176,7 +190,8 @@ impl ConnectionManagerModal {
             edit_ssh_key_fp: None,
             edit_ssh_key_label: None,
             edit_forward_agent: false,
-            edit_tags: TextFieldState::new(),
+            edit_tags: Vec::new(),
+            edit_tag_input: TextFieldState::new(),
             edit_notes: TextFieldState::new(),
             agent_keys: Vec::new(),
             agent_keys_loading: false,
@@ -213,13 +228,6 @@ impl ConnectionManagerModal {
             });
         });
         self._agent_keys_task = Some(task);
-    }
-
-    /// Show a feedback banner (for example after importing `~/.ssh/config`).
-    pub fn set_status(&mut self, msg: String, cx: &mut Context<Self>) {
-        self.status = Some(msg);
-        self.error = None;
-        cx.notify();
     }
 
     fn filtered_hosts(&self, cx: &App) -> Vec<HostProfile> {
@@ -261,7 +269,9 @@ impl ConnectionManagerModal {
         self.view = ManagerView::Editor { editing_id: None };
         self.active_field = ActiveField::EditName;
         self.open_dropdown = None;
+        self.context_menu = None;
         self.confirm_delete_host = None;
+        self.confirm_delete_group = None;
         self.edit_name.clear();
         self.edit_hostname.clear();
         self.edit_port.set_text("22");
@@ -276,6 +286,7 @@ impl ConnectionManagerModal {
         self.edit_ssh_key_label = None;
         self.edit_forward_agent = false;
         self.edit_tags.clear();
+        self.edit_tag_input.clear();
         self.edit_notes.clear();
         self.error = None;
         self.status = None;
@@ -288,7 +299,9 @@ impl ConnectionManagerModal {
         };
         self.active_field = ActiveField::EditName;
         self.open_dropdown = None;
+        self.context_menu = None;
         self.confirm_delete_host = None;
+        self.confirm_delete_group = None;
         self.edit_name.set_text(host.name.clone());
         self.edit_hostname.set_text(host.hostname.clone());
         self.edit_port.set_text(host.port.to_string());
@@ -300,11 +313,30 @@ impl ConnectionManagerModal {
         self.edit_ssh_key_fp = host.ssh_key_fingerprint.clone();
         self.edit_ssh_key_label = host.ssh_key_label.clone();
         self.edit_forward_agent = host.forward_agent;
-        self.edit_tags.set_text(host.tags.join(", "));
+        self.edit_tags = host.tags.clone();
+        self.edit_tag_input.clear();
         self.edit_notes.set_text(host.notes.clone());
         self.error = None;
         self.status = None;
         cx.notify();
+    }
+
+    fn commit_pending_tag(&mut self) -> bool {
+        let raw = self.edit_tag_input.text();
+        let cleaned = sanitize_terminal_text(raw.trim());
+        self.edit_tag_input.clear();
+        if cleaned.is_empty() || self.edit_tags.len() >= 12 {
+            return false;
+        }
+        if !self
+            .edit_tags
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&cleaned))
+        {
+            self.edit_tags.push(cleaned);
+            return true;
+        }
+        false
     }
 
     fn save_editor(&mut self, and_connect: bool, cx: &mut Context<Self>) {
@@ -353,9 +385,10 @@ impl ConnectionManagerModal {
             sanitize_terminal_text(name_raw.trim())
         };
 
-        let tags_raw = self.edit_tags.text();
-        let tags: Vec<String> = tags_raw
-            .split(',')
+        self.commit_pending_tag();
+        let tags: Vec<String> = self
+            .edit_tags
+            .iter()
             .map(|t| sanitize_terminal_text(t.trim()))
             .filter(|t| !t.is_empty())
             .take(12)
@@ -445,33 +478,58 @@ impl ConnectionManagerModal {
         }
     }
 
-    fn submit_new_group(&mut self, cx: &mut Context<Self>) {
+    fn submit_group_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.group_dialog.clone() else {
+            return;
+        };
         let name = sanitize_terminal_text(self.new_group_buf.text().trim());
         if name.is_empty() {
             self.error = Some("Enter a group name".to_string());
             cx.notify();
             return;
         }
-        let group = HostGroup::new(name.clone(), None);
-        let group_id = group.id;
-        let res = self.sidebar.update(cx, |sb, cx| sb.save_group(group, cx));
-        match res {
-            Ok(()) => {
-                self.new_group_buf.clear();
-                self.adding_group = false;
-                if matches!(self.view, ManagerView::Editor { .. }) {
-                    self.edit_group_id = Some(group_id);
-                } else {
-                    self.group_filter = GroupFilter::Group(group_id);
+        match dialog {
+            GroupDialog::Create => {
+                let group = HostGroup::new(name.clone(), None);
+                let group_id = group.id;
+                let res = self.sidebar.update(cx, |sb, cx| sb.save_group(group, cx));
+                match res {
+                    Ok(()) => {
+                        self.new_group_buf.clear();
+                        self.group_dialog = None;
+                        if matches!(self.view, ManagerView::Editor { .. }) {
+                            self.edit_group_id = Some(group_id);
+                        } else {
+                            self.group_filter = GroupFilter::Group(group_id);
+                        }
+                        self.active_field = ActiveField::None;
+                        self.status = Some(format!("Created group `{name}`"));
+                        self.error = None;
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        self.error = Some(err);
+                        cx.notify();
+                    }
                 }
-                self.active_field = ActiveField::None;
-                self.status = Some(format!("Created group `{name}`"));
-                self.error = None;
-                cx.notify();
             }
-            Err(err) => {
-                self.error = Some(err);
-                cx.notify();
+            GroupDialog::Rename(mut group) => {
+                group.name = name.clone();
+                let res = self.sidebar.update(cx, |sb, cx| sb.save_group(group, cx));
+                match res {
+                    Ok(()) => {
+                        self.new_group_buf.clear();
+                        self.group_dialog = None;
+                        self.active_field = ActiveField::None;
+                        self.status = Some(format!("Renamed group to `{name}`"));
+                        self.error = None;
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        self.error = Some(err);
+                        cx.notify();
+                    }
+                }
             }
         }
     }
@@ -486,7 +544,7 @@ impl ConnectionManagerModal {
             ActiveField::EditHostname => Some((&self.edit_hostname, false)),
             ActiveField::EditPort => Some((&self.edit_port, false)),
             ActiveField::EditUsername => Some((&self.edit_username, false)),
-            ActiveField::EditTags => Some((&self.edit_tags, false)),
+            ActiveField::EditTags => Some((&self.edit_tag_input, false)),
             ActiveField::EditNotes => Some((&self.edit_notes, false)),
         }
     }
@@ -521,8 +579,10 @@ impl ConnectionManagerModal {
 
         match key {
             "escape" => {
-                if self.adding_group {
-                    self.adding_group = false;
+                if self.context_menu.take().is_some() {
+                    cx.notify();
+                } else if self.group_dialog.is_some() {
+                    self.group_dialog = None;
                     self.new_group_buf.clear();
                     self.active_field = ActiveField::None;
                     self.error = None;
@@ -552,8 +612,18 @@ impl ConnectionManagerModal {
             "enter" => {
                 if !unlocked {
                     self.submit_vault_passphrase(cx);
-                } else if self.adding_group && self.active_field == ActiveField::NewGroup {
-                    self.submit_new_group(cx);
+                } else if self.group_dialog.is_some() && self.active_field == ActiveField::NewGroup
+                {
+                    self.submit_group_dialog(cx);
+                } else if matches!(self.view, ManagerView::Editor { .. })
+                    && self.active_field == ActiveField::EditTags
+                    && !mods.platform
+                    && !mods.control
+                    && !self.edit_tag_input.text().trim().is_empty()
+                {
+                    self.commit_pending_tag();
+                    self.error = None;
+                    cx.notify();
                 } else if matches!(self.view, ManagerView::Editor { .. }) {
                     self.save_editor(mods.platform || mods.control, cx);
                 } else {
@@ -569,13 +639,34 @@ impl ConnectionManagerModal {
                 cx.stop_propagation();
                 return;
             }
+            "backspace"
+                if unlocked
+                    && matches!(self.view, ManagerView::Editor { .. })
+                    && self.active_field == ActiveField::EditTags
+                    && self.edit_tag_input.is_empty()
+                    && !self.edit_tags.is_empty() =>
+            {
+                self.edit_tags.pop();
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             "tab" if unlocked && matches!(self.view, ManagerView::Editor { .. }) => {
+                if self.active_field == ActiveField::EditTags
+                    && !self.edit_tag_input.text().trim().is_empty()
+                {
+                    self.commit_pending_tag();
+                }
                 self.cycle_editor_field(!mods.shift);
                 cx.notify();
                 cx.stop_propagation();
                 return;
             }
-            "down" if unlocked && matches!(self.view, ManagerView::List) && !self.adding_group => {
+            "down"
+                if unlocked
+                    && matches!(self.view, ManagerView::List)
+                    && self.group_dialog.is_none() =>
+            {
                 let len = self.filtered_hosts(cx).len();
                 if len > 0 {
                     self.selected_idx = (self.selected_idx + 1) % len;
@@ -584,7 +675,10 @@ impl ConnectionManagerModal {
                 cx.stop_propagation();
                 return;
             }
-            "up" if unlocked && matches!(self.view, ManagerView::List) && !self.adding_group => {
+            "up" if unlocked
+                && matches!(self.view, ManagerView::List)
+                && self.group_dialog.is_none() =>
+            {
                 let len = self.filtered_hosts(cx).len();
                 if len > 0 {
                     self.selected_idx = if self.selected_idx == 0 {
@@ -1240,7 +1334,8 @@ impl ConnectionManagerModal {
                                                                 MouseButton::Left,
                                                                 cx.listener(|this, _, _, cx| {
                                                                     this.open_dropdown = None;
-                                                                    this.adding_group = true;
+                                                                    this.group_dialog =
+                                                                        Some(GroupDialog::Create);
                                                                     this.new_group_buf.clear();
                                                                     this.error = None;
                                                                     this.active_field =
@@ -1866,14 +1961,140 @@ impl ConnectionManagerModal {
                                     }),
                             ),
                     )
-                    .child(self.render_input_field(
-                        "conn-edit-tags",
-                        "Tags (comma-separated)",
-                        &self.edit_tags,
-                        "e.g. prod, eu-west, db",
-                        ActiveField::EditTags,
-                        cx,
-                    ))
+                    .child({
+                        let tags_active = self.active_field == ActiveField::EditTags;
+                        let tag_weak = cx.entity().downgrade();
+                        let tag_placeholder = if self.edit_tags.is_empty() {
+                            "Type a tag and press Enter (e.g. prod)…"
+                        } else {
+                            "Add tag…"
+                        };
+                        let mut chips_row = div()
+                            .id("conn-edit-tags-box")
+                            .min_h(px(34.0))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(theme.modal_input_bg())
+                            .border_1()
+                            .border_color(if tags_active {
+                                theme.accent
+                            } else {
+                                theme.modal_border()
+                            })
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(5.0))
+                            .cursor_text()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.active_field = ActiveField::EditTags;
+                                    this.open_dropdown = None;
+                                    this.focus_handle.focus(window, cx);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            );
+                        for (idx, tag) in self.edit_tags.iter().enumerate() {
+                            chips_row = chips_row.child(
+                                div()
+                                    .id(("conn-edit-tag-chip", idx))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.tab_active_bg)
+                                    .border_1()
+                                    .border_color(theme.modal_border())
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_primary)
+                                    .child(tag.clone())
+                                    .child(
+                                        div()
+                                            .id(("conn-edit-tag-remove", idx))
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .cursor_pointer()
+                                            .hover(|h| h.text_color(theme.text_primary))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    if idx < this.edit_tags.len() {
+                                                        this.edit_tags.remove(idx);
+                                                    }
+                                                    this.active_field = ActiveField::EditTags;
+                                                    this.focus_handle.focus(window, cx);
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("×"),
+                                    ),
+                            );
+                        }
+                        chips_row = chips_row.child(
+                            div().flex_1().min_w(px(120.0)).child(render_text_field(
+                                "conn-edit-tags-input",
+                                &self.edit_tag_input,
+                                tag_placeholder,
+                                tags_active,
+                                TextFieldStyle {
+                                    font_family: self.ui_font_family.clone(),
+                                    font_size: px(12.5),
+                                    height: px(24.0),
+                                    padding_x: px(2.0),
+                                    radius: px(4.0),
+                                    bg: gpui::transparent_black(),
+                                    border: gpui::transparent_black(),
+                                    focused_border: gpui::transparent_black(),
+                                    text_color: theme.text_primary,
+                                    placeholder_color: theme.text_muted,
+                                    caret_color: theme.accent,
+                                    selection_bg: theme.accent.opacity(0.32),
+                                    masked: false,
+                                },
+                                move |window, cx| {
+                                    if let Some(entity) = tag_weak.upgrade() {
+                                        entity.update(cx, |this, cx| {
+                                            this.active_field = ActiveField::EditTags;
+                                            this.open_dropdown = None;
+                                            this.focus_handle.focus(window, cx);
+                                            cx.notify();
+                                        });
+                                    }
+                                },
+                            )),
+                        );
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_secondary)
+                                            .child("Tags"),
+                                    )
+                                    .when(!self.edit_tags.is_empty(), |r| {
+                                        r.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(theme.text_muted)
+                                                .child(format!("{}/12", self.edit_tags.len())),
+                                        )
+                                    }),
+                            )
+                            .child(chips_row)
+                    })
                     .child(self.render_input_field(
                         "conn-edit-notes",
                         "Notes",
@@ -2046,6 +2267,212 @@ impl ConnectionManagerModal {
             )
             .into_any_element()
     }
+
+    fn render_context_menu(
+        &self,
+        target: ContextMenuTarget,
+        pos: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let viewport = window.viewport_size();
+        let menu_w = 196.0_f32;
+        let menu_h_est = match &target {
+            ContextMenuTarget::Host(_) => 196.0_f32,
+            ContextMenuTarget::Group(_) => 122.0_f32,
+        };
+        let left = f32::from(pos.x).clamp(8.0, (f32::from(viewport.width) - menu_w - 8.0).max(8.0));
+        let top = f32::from(pos.y).clamp(
+            8.0,
+            (f32::from(viewport.height) - menu_h_est - 8.0).max(8.0),
+        );
+
+        let hover_bg = theme.button_hover_bg;
+        let text_primary = theme.text_primary;
+        let sep_color = theme.modal_border();
+
+        let menu_row = |id_name: &'static str, label: &'static str, danger: bool| {
+            div()
+                .id(id_name)
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(9.0))
+                .py(px(6.0))
+                .rounded(px(5.0))
+                .cursor_default()
+                .text_size(px(12.0))
+                .text_color(if danger {
+                    Hsla::from(rgb(0xfca5a5))
+                } else {
+                    text_primary
+                })
+                .hover(move |h| {
+                    if danger {
+                        h.bg(rgba(0xf8717124)).text_color(rgb(0xfca5a5))
+                    } else {
+                        h.bg(hover_bg).text_color(text_primary)
+                    }
+                })
+                .child(label)
+        };
+
+        let separator = || div().h(px(1.0)).my(px(4.0)).mx(px(4.0)).bg(sep_color);
+
+        let menu = div()
+            .id("conn-ctx-menu")
+            .occlude()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(menu_w))
+            .p(px(5.0))
+            .rounded(px(8.0))
+            .bg(theme.modal_bg())
+            .border_1()
+            .border_color(theme.modal_border())
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            });
+
+        let menu = match target {
+            ContextMenuTarget::Host(host) => {
+                let host_connect = host.clone();
+                let host_split = host.clone();
+                let host_sftp = host.clone();
+                let host_edit = host.clone();
+                let host_id = host.id;
+                menu.child(menu_row("conn-ctx-connect", "Connect", false).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        cx.emit(ConnectionManagerEvent::Connect(host_connect.clone()));
+                        cx.stop_propagation();
+                    }),
+                ))
+                .child(
+                    menu_row("conn-ctx-split", "Split Right", false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            cx.emit(ConnectionManagerEvent::SplitRight(host_split.clone()));
+                            cx.stop_propagation();
+                        }),
+                    ),
+                )
+                .child(
+                    menu_row("conn-ctx-sftp", "SFTP File Browser", false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            cx.emit(ConnectionManagerEvent::OpenSftp(host_sftp.clone()));
+                            cx.stop_propagation();
+                        }),
+                    ),
+                )
+                .child(separator())
+                .child(
+                    menu_row("conn-ctx-edit", "Edit Connection…", false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.open_edit_editor(&host_edit, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+                )
+                .child(separator())
+                .child(
+                    menu_row("conn-ctx-delete-host", "Delete Connection", true).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.confirm_delete_host = Some(host_id);
+                            this.confirm_delete_group = None;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ),
+                )
+            }
+            ContextMenuTarget::Group(group) => {
+                let gid = group.id;
+                let group_rename = group.clone();
+                menu.child(
+                    menu_row("conn-ctx-group-new-conn", "New Connection", false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.group_filter = GroupFilter::Group(gid);
+                            this.open_new_editor(cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+                )
+                .child(
+                    menu_row("conn-ctx-group-rename", "Rename Group…", false).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.context_menu = None;
+                            this.new_group_buf.set_text(group_rename.name.clone());
+                            this.new_group_buf.select_all();
+                            this.group_dialog = Some(GroupDialog::Rename(group_rename.clone()));
+                            this.active_field = ActiveField::NewGroup;
+                            this.error = None;
+                            this.focus_handle.focus(window, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ),
+                )
+                .child(separator())
+                .child(
+                    menu_row("conn-ctx-group-delete", "Delete Group", true).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.confirm_delete_group = Some(gid);
+                            this.confirm_delete_host = None;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ),
+                )
+            }
+        };
+
+        div()
+            .id("conn-ctx-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .cursor_default()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .child(menu)
+            .into_any_element()
+    }
 }
 
 impl Render for ConnectionManagerModal {
@@ -2186,6 +2613,7 @@ impl Render for ConnectionManagerModal {
             for (idx, group) in groups.iter().enumerate() {
                 let gid = group.id;
                 let gname = group.name.clone();
+                let group_ctx = group.clone();
                 let count = group_counts.get(&gid).copied().unwrap_or(0);
                 let is_sel = self.group_filter == GroupFilter::Group(gid);
                 let confirming = self.confirm_delete_group == Some(gid);
@@ -2220,7 +2648,24 @@ impl Render for ConnectionManagerModal {
                                 this.view = ManagerView::List;
                                 this.active_field = ActiveField::None;
                                 this.selected_idx = 0;
+                                this.context_menu = None;
                                 this.confirm_delete_group = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                this.focus_handle.focus(window, cx);
+                                this.active_field = ActiveField::None;
+                                this.open_dropdown = None;
+                                this.confirm_delete_group = None;
+                                this.confirm_delete_host = None;
+                                this.context_menu = Some((
+                                    ContextMenuTarget::Group(group_ctx.clone()),
+                                    ev.position,
+                                ));
                                 cx.notify();
                                 cx.stop_propagation();
                             }),
@@ -2261,33 +2706,9 @@ impl Render for ConnectionManagerModal {
                                 .into_any_element()
                         } else {
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(theme.text_muted)
-                                        .child(count.to_string()),
-                                )
-                                .child(
-                                    div()
-                                        .id(("conn-group-del", idx))
-                                        .px(px(3.0))
-                                        .rounded(px(3.0))
-                                        .text_size(px(10.5))
-                                        .text_color(theme.text_muted)
-                                        .hover(|h| h.text_color(rgb(0xe06c75)))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.confirm_delete_group = Some(gid);
-                                                cx.notify();
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .child("×"),
-                                )
+                                .text_size(px(10.5))
+                                .text_color(theme.text_muted)
+                                .child(count.to_string())
                                 .into_any_element()
                         })
                         .into_any_element(),
@@ -2349,7 +2770,9 @@ impl Render for ConnectionManagerModal {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
-                                        this.adding_group = true;
+                                        this.context_menu = None;
+                                        this.new_group_buf.clear();
+                                        this.group_dialog = Some(GroupDialog::Create);
                                         this.active_field = ActiveField::NewGroup;
                                         this.error = None;
                                         cx.notify();
@@ -2357,31 +2780,6 @@ impl Render for ConnectionManagerModal {
                                     }),
                                 )
                                 .child("+ New Group"),
-                        )
-                        .child(
-                            div()
-                                .id("conn-import-ssh-config")
-                                .h(px(28.0))
-                                .px(px(10.0))
-                                .rounded(px(5.0))
-                                .bg(theme.tab_hover_bg)
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.5))
-                                .text_color(theme.text_secondary)
-                                .cursor_pointer()
-                                .hover(|h| {
-                                    h.bg(theme.button_hover_bg)
-                                        .text_color(theme.text_primary)
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|_, _, _, cx| {
-                                        cx.emit(ConnectionManagerEvent::ImportSshConfig);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child("Import ~/.ssh/config"),
                         ),
                 );
 
@@ -2396,6 +2794,7 @@ impl Render for ConnectionManagerModal {
                         let is_selected = idx == self.selected_idx;
                         let confirming_del = self.confirm_delete_host == Some(host.id);
                         let host_connect = host.clone();
+                        let host_ctx = host.clone();
                         let host_split = host.clone();
                         let host_sftp = host.clone();
                         let host_edit = host.clone();
@@ -2433,11 +2832,29 @@ impl Render for ConnectionManagerModal {
                                     cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                         this.selected_idx = idx;
                                         this.active_field = ActiveField::None;
+                                        this.context_menu = None;
                                         if ev.click_count >= 2 {
                                             cx.emit(ConnectionManagerEvent::Connect(
                                                 host_connect.clone(),
                                             ));
                                         }
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                        this.selected_idx = idx;
+                                        this.active_field = ActiveField::None;
+                                        this.open_dropdown = None;
+                                        this.confirm_delete_host = None;
+                                        this.confirm_delete_group = None;
+                                        this.context_menu = Some((
+                                            ContextMenuTarget::Host(host_ctx.clone()),
+                                            ev.position,
+                                        ));
                                         cx.notify();
                                         cx.stop_propagation();
                                     }),
@@ -2700,29 +3117,6 @@ impl Render for ConnectionManagerModal {
                                                 )
                                                 .child("Edit"),
                                         )
-                                        .child(
-                                            div()
-                                                .id(("conn-btn-del", idx))
-                                                .px(px(7.0))
-                                                .h(px(26.0))
-                                                .rounded(px(5.0))
-                                                .bg(theme.tab_hover_bg)
-                                                .flex()
-                                                .items_center()
-                                                .text_size(px(11.0))
-                                                .text_color(theme.text_muted)
-                                                .cursor_pointer()
-                                                .hover(|h| h.text_color(rgb(0xe06c75)))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.confirm_delete_host = Some(host_id);
-                                                        cx.notify();
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )
-                                                .child("×"),
-                                        )
                                         .into_any_element()
                                 })
                                 .into_any_element(),
@@ -2820,7 +3214,7 @@ impl Render for ConnectionManagerModal {
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(theme.text_muted)
-                                        .child("Save SSH hosts encrypted in your sync vault, or import from ~/.ssh/config."),
+                                        .child("Save SSH hosts encrypted in your sync vault, or import from Settings."),
                                 )
                                 .child(
                                     div()
@@ -2847,30 +3241,6 @@ impl Render for ConnectionManagerModal {
                                                     }),
                                                 )
                                                 .child("+ New Connection"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("conn-empty-import")
-                                                .px(px(12.0))
-                                                .h(px(30.0))
-                                                .rounded(px(6.0))
-                                                .bg(theme.tab_hover_bg)
-                                                .flex()
-                                                .items_center()
-                                                .text_size(px(12.0))
-                                                .text_color(theme.text_secondary)
-                                                .cursor_pointer()
-                                                .hover(|h| h.bg(theme.button_hover_bg))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|_, _, _, cx| {
-                                                        cx.emit(
-                                                            ConnectionManagerEvent::ImportSshConfig,
-                                                        );
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )
-                                                .child("Import ~/.ssh/config"),
                                         ),
                                 )
                                 .into_any_element()
@@ -2908,15 +3278,10 @@ impl Render for ConnectionManagerModal {
                                                 .clone()
                                                 .or_else(|| self.status.clone())
                                                 .unwrap_or_else(|| {
-                                                    "↑↓ select · / search · Enter connect · Cmd+Enter split · Double-click connect"
+                                                    "↑↓ select · / search · Enter connect · Right-click for actions"
                                                         .to_string()
                                                 }),
                                         ),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(theme.text_muted)
-                                        .child(format!("{} shown", filtered.len())),
                                 ),
                         )
                         .into_any_element()
@@ -2949,6 +3314,14 @@ impl Render for ConnectionManagerModal {
                     if this.open_dropdown.take().is_some() {
                         changed = true;
                     }
+                    if this.context_menu.take().is_some() {
+                        changed = true;
+                    }
+                    if this.confirm_delete_host.take().is_some()
+                        || this.confirm_delete_group.take().is_some()
+                    {
+                        changed = true;
+                    }
                     if changed {
                         cx.notify();
                     }
@@ -2976,6 +3349,14 @@ impl Render for ConnectionManagerModal {
                                 changed = true;
                             }
                             if this.open_dropdown.take().is_some() {
+                                changed = true;
+                            }
+                            if this.context_menu.take().is_some() {
+                                changed = true;
+                            }
+                            if this.confirm_delete_host.take().is_some()
+                                || this.confirm_delete_group.take().is_some()
+                            {
                                 changed = true;
                             }
                             if changed {
@@ -3029,9 +3410,9 @@ impl Render for ConnectionManagerModal {
                                             .text_size(px(10.5))
                                             .text_color(theme.text_secondary)
                                             .child(if unlocked {
-                                                format!("Encrypted Vault · {total_count} saved")
+                                                "Encrypted Vault"
                                             } else {
-                                                "Vault Locked".to_string()
+                                                "Vault Locked"
                                             }),
                                     ),
                             )
@@ -3061,10 +3442,22 @@ impl Render for ConnectionManagerModal {
                     )
                     .child(body),
             )
-            .when(self.adding_group, |el| {
+            .when_some(self.group_dialog.clone(), |el, dialog| {
                 let active = self.active_field == ActiveField::NewGroup;
                 let group_weak = cx.entity().downgrade();
                 let popup_err = self.error.clone();
+                let (title, subtitle, submit_label) = match dialog {
+                    GroupDialog::Create => (
+                        "New Group",
+                        "Organize saved SSH connections into a group.",
+                        "Create Group",
+                    ),
+                    GroupDialog::Rename(_) => (
+                        "Rename Group",
+                        "Choose a new name for this group.",
+                        "Save Name",
+                    ),
+                };
                 el.child(
                     div()
                         .id("conn-new-group-backdrop")
@@ -3078,7 +3471,7 @@ impl Render for ConnectionManagerModal {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.adding_group = false;
+                                this.group_dialog = None;
                                 this.new_group_buf.clear();
                                 this.active_field = ActiveField::None;
                                 this.error = None;
@@ -3115,13 +3508,13 @@ impl Render for ConnectionManagerModal {
                                             div()
                                                 .text_size(px(14.0))
                                                 .text_color(theme.text_primary)
-                                                .child("New Group"),
+                                                .child(title),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(11.5))
                                                 .text_color(theme.text_muted)
-                                                .child("Organize saved SSH connections into a group."),
+                                                .child(subtitle),
                                         ),
                                 )
                                 .child(render_text_field(
@@ -3185,7 +3578,7 @@ impl Render for ConnectionManagerModal {
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _, cx| {
-                                                        this.adding_group = false;
+                                                        this.group_dialog = None;
                                                         this.new_group_buf.clear();
                                                         this.active_field = ActiveField::None;
                                                         this.error = None;
@@ -3210,15 +3603,18 @@ impl Render for ConnectionManagerModal {
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _, cx| {
-                                                        this.submit_new_group(cx);
+                                                        this.submit_group_dialog(cx);
                                                         cx.stop_propagation();
                                                     }),
                                                 )
-                                                .child("Create Group"),
+                                                .child(submit_label),
                                         ),
                                 ),
                         ),
                 )
+            })
+            .when_some(self.context_menu.clone(), |el, (target, pos)| {
+                el.child(self.render_context_menu(target, pos, window, cx))
             })
     }
 }

@@ -147,6 +147,10 @@ impl TextFieldState {
         core.anchor != core.cursor
     }
 
+    pub fn is_dragging(&self) -> bool {
+        self.core.borrow().dragging
+    }
+
     /// Handle a primary-button mouse press inside the field (single, double, or triple click).
     pub fn mouse_down(&self, position: Point<Pixels>, click_count: usize, shift: bool) {
         let mut core = self.core.borrow_mut();
@@ -556,9 +560,20 @@ pub fn render_text_field<F>(
 where
     F: Fn(&mut Window, &mut App) + 'static,
 {
+    type FocusCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
     let placeholder: SharedString = placeholder.into();
+    let on_focus: FocusCallback = Rc::new(on_focus);
     let field_for_down = field.clone();
+    let field_for_move = field.clone();
+    let field_for_up = field.clone();
+    let field_for_up_out = field.clone();
     let field_for_canvas = field.clone();
+    let focus_for_down = Rc::clone(&on_focus);
+    let focus_for_move = Rc::clone(&on_focus);
+    let focus_for_up = Rc::clone(&on_focus);
+    let focus_for_up_out = Rc::clone(&on_focus);
+    let focus_for_canvas = Rc::clone(&on_focus);
     let style_for_canvas = style.clone();
 
     div()
@@ -579,8 +594,29 @@ where
         .cursor_text()
         .on_mouse_down(MouseButton::Left, move |event, window, cx| {
             field_for_down.mouse_down(event.position, event.click_count, event.modifiers.shift);
-            on_focus(window, cx);
+            focus_for_down(window, cx);
             cx.stop_propagation();
+        })
+        .on_mouse_move(move |event, window, cx| {
+            if field_for_move.is_dragging() {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    if field_for_move.mouse_up() {
+                        focus_for_move(window, cx);
+                    }
+                } else if field_for_move.mouse_drag(event.position) {
+                    focus_for_move(window, cx);
+                }
+            }
+        })
+        .on_mouse_up(MouseButton::Left, move |_event, window, cx| {
+            if field_for_up.mouse_up() {
+                focus_for_up(window, cx);
+            }
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_event, window, cx| {
+            if field_for_up_out.mouse_up() {
+                focus_for_up_out(window, cx);
+            }
         })
         .child(
             canvas(
@@ -696,17 +732,27 @@ where
                     let (field_ref, shaped, is_empty, cursor_x, sel_range, scroll_x, dragging, st) =
                         state;
 
-                    if dragging {
+                    // Keep drag selection responsive even when the cursor moves outside the input
+                    // box, notifying the owning view entity so GPUI repaints the selection quad.
+                    if focused || dragging {
                         let drag_field = field_ref.clone();
-                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _cx| {
-                            if phase == DispatchPhase::Bubble && drag_field.mouse_drag(event.position) {
-                                window.refresh();
+                        let drag_notify = Rc::clone(&focus_for_canvas);
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble && drag_field.is_dragging() {
+                                if event.pressed_button != Some(MouseButton::Left) {
+                                    if drag_field.mouse_up() {
+                                        drag_notify(window, cx);
+                                    }
+                                } else if drag_field.mouse_drag(event.position) {
+                                    drag_notify(window, cx);
+                                }
                             }
                         });
                         let up_field = field_ref.clone();
-                        window.on_mouse_event(move |_event: &MouseUpEvent, phase, window, _cx| {
+                        let up_notify = Rc::clone(&focus_for_canvas);
+                        window.on_mouse_event(move |_event: &MouseUpEvent, phase, window, cx| {
                             if phase == DispatchPhase::Bubble && up_field.mouse_up() {
-                                window.refresh();
+                                up_notify(window, cx);
                             }
                         });
                     }

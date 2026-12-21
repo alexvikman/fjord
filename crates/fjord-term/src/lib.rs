@@ -1005,9 +1005,12 @@ impl Terminal {
                 // frame instead of snapshotting a torn mid-redraw cursor position.
                 if let Some(delay) = scan.defer_wakeup_for {
                     *reader_deferred_until.lock() = Some(std::time::Instant::now() + delay);
-                    if !reader_wakeup.load(Ordering::Acquire)
-                        && !reader_deferred.swap(true, Ordering::AcqRel)
-                    {
+                    // Always mark deferred output pending and emit `DeferredWakeup` even when
+                    // `reader_wakeup` is already true: an earlier non-deferred `Wakeup` (such as
+                    // shell `precmd` OSC 7/133 output) may paint while `is_redraw_deferred()` is
+                    // true and skip `snapshot_into()`, which would otherwise leave `reader_wakeup`
+                    // stuck true and freeze the terminal until the next keystroke.
+                    if !reader_deferred.swap(true, Ordering::AcqRel) {
                         (reader_on_event)(TerminalEvent::DeferredWakeup(delay));
                     }
                 }
@@ -1060,6 +1063,16 @@ impl Terminal {
         self.deferred_until
             .lock()
             .is_some_and(|deadline| std::time::Instant::now() < deadline)
+    }
+
+    /// Clear a coalesced wakeup flag when the UI confirms its cached frame already reflects
+    /// `painted_generation` and no deferred redraw is active.
+    pub fn acknowledge_wakeup(&self, painted_generation: u64) {
+        if self.generation.load(Ordering::Acquire) == painted_generation
+            && self.deferred_until.lock().is_none()
+        {
+            self.wakeup_pending.store(false, Ordering::Release);
+        }
     }
 
     /// Release any deferred frame held during a synchronized/redraw-coalesced window so the
@@ -2932,5 +2945,88 @@ mod tests {
             "hello\n   world\n\n  keep_indent"
         );
         assert_eq!(trim_selection_trailing_spaces("line1   \n"), "line1\n");
+    }
+
+    #[test]
+    fn deferred_prompt_redraw_after_unconsumed_wakeup_still_schedules_flush_and_bumps_generation() {
+        use std::sync::Mutex as StdMutex;
+
+        struct NoopTransport;
+        impl SessionTransport for NoopTransport {
+            fn write(&self, _data: &[u8]) -> Result<(), fjord_ssh::SessionError> {
+                Ok(())
+            }
+            fn resize(&self, _size: SessionSize) -> Result<(), fjord_ssh::SessionError> {
+                Ok(())
+            }
+            fn close(&self) {}
+            fn label(&self) -> String {
+                "zsh".to_string()
+            }
+        }
+
+        let events: Arc<StdMutex<Vec<TerminalEvent>>> = Arc::new(StdMutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let output_sink: Arc<StdMutex<Option<OutputCallback>>> = Arc::new(StdMutex::new(None));
+        let sink_slot = Arc::clone(&output_sink);
+
+        let term = Terminal::spawn_with(
+            SessionSize::new(80, 24),
+            None,
+            move |ev| {
+                events_cb.lock().unwrap().push(ev);
+            },
+            move |on_output, _on_exit| {
+                *sink_slot.lock().unwrap() = Some(on_output);
+                Ok((Arc::new(NoopTransport), "zsh".to_string()))
+            },
+        )
+        .expect("spawn mock terminal");
+
+        let emit = |bytes: &[u8]| {
+            let mut guard = output_sink.lock().unwrap();
+            (guard.as_mut().unwrap())(bytes);
+        };
+
+        // 1) Shell precmd emits OSC 7 + OSC 133;A -> immediate Wakeup (wakeup_pending = true).
+        emit(b"\x1b]7;file://localhost/tmp\x1b\\\x1b]133;A\x1b\\");
+        let gen_after_precmd = term.generation();
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, TerminalEvent::Wakeup)),
+            "precmd must emit Wakeup"
+        );
+
+        // 2) Before the UI paints Chunk 1 (wakeup_pending is STILL true!), zsh ZLE draws the
+        //    prompt with CSI J (erase-to-end-of-display), triggering redraw coalescing.
+        emit(b"-> repo git:(main) \x1b[J");
+        let deferred_delay = events
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|e| match e {
+                TerminalEvent::DeferredWakeup(d) => Some(*d),
+                _ => None,
+            })
+            .expect("deferred prompt chunk MUST emit DeferredWakeup even while wakeup_pending is true");
+
+        // 3) Once the coalesce deadline elapses, flush_deferred() must bump generation so the
+        //    UI cannot stay stuck on the stale pre-prompt cached frame.
+        std::thread::sleep(deferred_delay + std::time::Duration::from_millis(5));
+        assert!(term.flush_deferred().is_none());
+        assert!(
+            term.generation() > gen_after_precmd,
+            "flush_deferred() must advance generation for the deferred prompt redraw"
+        );
+
+        let snap = term.snapshot(&TerminalPalette::default());
+        let row0: String = snap.row_cells(0).iter().map(|c| c.ch).collect();
+        assert!(
+            row0.contains("->") && row0.contains("git:(main)"),
+            "expected prompt in row 0, got: {row0:?}"
+        );
     }
 }

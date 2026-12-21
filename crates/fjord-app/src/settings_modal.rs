@@ -4,13 +4,16 @@
 use std::path::PathBuf;
 
 use fjord_ssh::agent::{AgentStatus, detect_agent_status};
-use fjord_vault::{LocalAppConfig, custom_themes_dir, expand_user_path};
+use fjord_vault::{LocalAppConfig, VaultStore, custom_themes_dir, expand_user_path};
 use gpui::{
-    AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    PathPromptOptions, ScrollHandle, SharedString, Task, Window, div, prelude::*, px, rgb,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, PathPromptOptions, ScrollHandle, SharedString, Subscription, Task, Window, div,
+    prelude::*, px, rgb,
 };
+use zeroize::Zeroizing;
 
 use crate::actions::{KEYBINDING_SPECS, display_keystroke, format_recorded_keystroke};
+use crate::sidebar::{SidebarEvent, VaultSidebar};
 use crate::terminal_view::parse_font_weight;
 use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::{
@@ -34,11 +37,13 @@ pub enum SettingsEvent {
         config: Box<LocalAppConfig>,
         sync_folder_changed: bool,
     },
+    /// User unlocked or initialized a vault directly from Vault & Sync settings.
+    VaultDirUpdated(Box<LocalAppConfig>),
     SchemesReloaded(Vec<ColorScheme>),
     ImportSshConfig,
     OpenSetupScreen,
     CheckUpdates(UpdateChannel),
-    InstallUpdate,
+    InstallUpdate(UpdateChannel),
     Close,
 }
 
@@ -57,6 +62,7 @@ enum ActiveField {
     None,
     CustomFont,
     SyncFolder,
+    VaultPassphrase,
     DefaultSshUser,
 }
 
@@ -77,10 +83,14 @@ pub struct SettingsModal {
     mono_fonts: Vec<String>,
     all_fonts: Vec<String>,
     agent_status: AgentStatus,
+    sidebar: Entity<VaultSidebar>,
+    _sidebar_sub: Subscription,
     vault_unlocked: bool,
 
     custom_font_buf: TextFieldState,
     sync_path_buf: TextFieldState,
+    vault_passphrase_buf: TextFieldState,
+    vault_error: Option<String>,
     default_user_buf: TextFieldState,
     recording_keybinding: Option<&'static str>,
     status_note: Option<String>,
@@ -96,6 +106,12 @@ impl Focusable for SettingsModal {
     }
 }
 
+impl Drop for SettingsModal {
+    fn drop(&mut self) {
+        self.vault_passphrase_buf.zeroize();
+    }
+}
+
 impl SettingsModal {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -103,7 +119,7 @@ impl SettingsModal {
         schemes: Vec<ColorScheme>,
         mono_fonts: Vec<String>,
         all_fonts: Vec<String>,
-        vault_unlocked: bool,
+        sidebar: Entity<VaultSidebar>,
         ui_font_family: SharedString,
         initial_section: SettingsSection,
         update_state: UpdateState,
@@ -114,6 +130,16 @@ impl SettingsModal {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let initial_vault_dir = config.vault_dir.clone();
+        let vault_unlocked = sidebar.read(cx).is_unlocked();
+        let sidebar_sub = cx.subscribe(&sidebar, |this, sb, ev: &SidebarEvent, cx| {
+            if matches!(ev, SidebarEvent::VaultChanged) {
+                this.vault_unlocked = sb.read(cx).is_unlocked();
+                if this.vault_unlocked {
+                    this.vault_error = None;
+                }
+                cx.notify();
+            }
+        });
         let custom_font_buf =
             TextFieldState::with_text(config.font_family.clone().unwrap_or_default());
         let sync_path_buf =
@@ -137,9 +163,13 @@ impl SettingsModal {
             mono_fonts,
             all_fonts,
             agent_status,
+            sidebar,
+            _sidebar_sub: sidebar_sub,
             vault_unlocked,
             custom_font_buf,
             sync_path_buf,
+            vault_passphrase_buf: TextFieldState::new(),
+            vault_error: None,
             default_user_buf,
             recording_keybinding: None,
             status_note: None,
@@ -180,7 +210,61 @@ impl SettingsModal {
         cx.notify();
     }
 
+    fn submit_vault_unlock(&mut self, cx: &mut Context<Self>) -> bool {
+        let expanded = expand_user_path(&self.sync_path_buf.text());
+        if expanded.as_os_str().is_empty() {
+            self.vault_error = Some("Enter or browse for a sync folder path".to_string());
+            self.active_field = ActiveField::SyncFolder;
+            cx.notify();
+            return false;
+        }
+        let pass = Zeroizing::new(self.vault_passphrase_buf.take_text());
+        if pass.is_empty() {
+            self.vault_error = Some("Enter your master passphrase".to_string());
+            self.active_field = ActiveField::VaultPassphrase;
+            cx.notify();
+            return false;
+        }
+
+        let remember = self.draft.remember_in_keychain;
+        let require_bio = self.draft.require_biometric_unlock;
+        let result = self.sidebar.update(cx, |sb, cx| {
+            sb.switch_and_unlock_vault(expanded.clone(), &pass, remember, require_bio, cx)
+        });
+        drop(pass);
+
+        match result {
+            Ok(existed) => {
+                self.draft.vault_dir = expanded.clone();
+                self.initial_vault_dir = expanded;
+                self.vault_unlocked = true;
+                self.vault_error = None;
+                self.active_field = ActiveField::None;
+                self.status_note = Some(if existed {
+                    "Unlocked existing encrypted vault".to_string()
+                } else {
+                    "Created new encrypted vault".to_string()
+                });
+                cx.emit(SettingsEvent::VaultDirUpdated(Box::new(self.draft.clone())));
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.vault_error = Some(err);
+                self.active_field = ActiveField::VaultPassphrase;
+                cx.notify();
+                false
+            }
+        }
+    }
+
     fn save_all(&mut self, cx: &mut Context<Self>) {
+        // If the user entered a passphrase for the selected sync folder, unlock/create first
+        // so wrong passphrases surface inline before closing Settings.
+        if !self.vault_passphrase_buf.is_empty() && !self.submit_vault_unlock(cx) {
+            return;
+        }
+
         let trimmed_font = self.custom_font_buf.text().trim().to_string();
         self.draft.font_family = if trimmed_font.is_empty() {
             None
@@ -227,6 +311,15 @@ impl SettingsModal {
                         entity.update(cx, |this, cx| {
                             this.sync_path_buf
                                 .set_text(chosen.to_string_lossy().into_owned());
+                            this.vault_passphrase_buf.zeroize();
+                            this.vault_error = None;
+                            // Immediately focus the passphrase prompt when pointing at a folder
+                            // containing an existing vault (or switching to a new vault directory).
+                            if chosen != this.initial_vault_dir
+                                || (!this.vault_unlocked && VaultStore::open(&chosen).exists())
+                            {
+                                this.active_field = ActiveField::VaultPassphrase;
+                            }
                             this.mark_dirty(cx);
                         });
                     }
@@ -236,12 +329,13 @@ impl SettingsModal {
         self._browse_task = Some(task);
     }
 
-    fn active_field_state(&self) -> Option<&TextFieldState> {
+    fn active_field_state(&self) -> Option<(&TextFieldState, bool)> {
         match self.active_field {
             ActiveField::None => None,
-            ActiveField::CustomFont => Some(&self.custom_font_buf),
-            ActiveField::SyncFolder => Some(&self.sync_path_buf),
-            ActiveField::DefaultSshUser => Some(&self.default_user_buf),
+            ActiveField::CustomFont => Some((&self.custom_font_buf, false)),
+            ActiveField::SyncFolder => Some((&self.sync_path_buf, false)),
+            ActiveField::VaultPassphrase => Some((&self.vault_passphrase_buf, true)),
+            ActiveField::DefaultSshUser => Some((&self.default_user_buf, false)),
         }
     }
 
@@ -288,16 +382,33 @@ impl SettingsModal {
         }
 
         if key == "escape" {
+            self.vault_passphrase_buf.zeroize();
             cx.emit(SettingsEvent::Close);
             cx.stop_propagation();
             return;
         }
 
-        if let Some(field) = self.active_field_state().cloned() {
-            let outcome = field.handle_key_down(event, false, cx);
+        if key == "enter" && self.active_field == ActiveField::VaultPassphrase {
+            self.submit_vault_unlock(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if let Some((field, masked)) = self.active_field_state() {
+            let field = field.clone();
+            let is_pass = self.active_field == ActiveField::VaultPassphrase;
+            let is_sync = self.active_field == ActiveField::SyncFolder;
+            let outcome = field.handle_key_down(event, masked, cx);
             if outcome.handled {
                 if outcome.text_changed {
-                    self.mark_dirty(cx);
+                    if is_pass || is_sync {
+                        self.vault_error = None;
+                    }
+                    if is_pass {
+                        cx.notify();
+                    } else {
+                        self.mark_dirty(cx);
+                    }
                 } else {
                     cx.notify();
                 }
@@ -2188,6 +2299,52 @@ impl SettingsModal {
         );
         let remember = self.draft.remember_in_keychain;
 
+        let target_dir = expand_user_path(&self.sync_path_buf.text());
+        let target_non_empty = !target_dir.as_os_str().is_empty();
+        let folder_changed = target_non_empty && target_dir != self.initial_vault_dir;
+        let target_vault_exists = target_non_empty && VaultStore::open(&target_dir).exists();
+        let show_unlock_prompt = folder_changed || (!self.vault_unlocked && target_vault_exists);
+        let can_bio = !folder_changed && !self.vault_unlocked && self.sidebar.read(cx).can_biometric_unlock();
+        let bio_verifying = self.sidebar.read(cx).biometric_verifying();
+        let bio_name = crate::security::biometric_unlock_label();
+        let pass_focused = self.active_field == ActiveField::VaultPassphrase;
+        let pass_weak = cx.entity().downgrade();
+        let pass_input = render_text_field(
+            "settings-vault-passphrase",
+            &self.vault_passphrase_buf,
+            if target_vault_exists {
+                "Enter master passphrase to unlock…"
+            } else {
+                "Choose a master passphrase (min 8 chars)…"
+            },
+            pass_focused,
+            TextFieldStyle {
+                font_family: self.ui_font_family.clone(),
+                font_size: px(12.0),
+                height: px(32.0),
+                padding_x: px(10.0),
+                radius: px(6.0),
+                bg: theme.chrome_bg,
+                border: theme.tab_border,
+                focused_border: theme.accent,
+                text_color: theme.text_primary,
+                placeholder_color: theme.text_muted,
+                caret_color: theme.accent,
+                selection_bg: theme.accent.opacity(0.32),
+                masked: true,
+            },
+            move |window, cx| {
+                if let Some(entity) = pass_weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.active_field = ActiveField::VaultPassphrase;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    });
+                }
+            },
+        );
+        let vault_err = self.vault_error.clone();
+
         div()
             .flex()
             .flex_col()
@@ -2208,7 +2365,7 @@ impl SettingsModal {
                             .w(px(7.0))
                             .h(px(7.0))
                             .rounded_full()
-                            .bg(if self.vault_unlocked {
+                            .bg(if self.vault_unlocked && !folder_changed {
                                 theme.status_active
                             } else {
                                 rgb(0xe5c07b).into()
@@ -2218,8 +2375,14 @@ impl SettingsModal {
                         div()
                             .text_size(px(12.0))
                             .text_color(theme.text_primary)
-                            .child(if self.vault_unlocked {
+                            .child(if folder_changed && target_vault_exists {
+                                "Existing encrypted vault found in selected folder — unlock below to switch"
+                            } else if folder_changed {
+                                "New sync folder selected — create a vault below or click Save"
+                            } else if self.vault_unlocked {
                                 "Encrypted Vault Unlocked (Argon2id + XChaCha20-Poly1305)"
+                            } else if target_vault_exists {
+                                "Existing encrypted vault is locked — enter your master passphrase below"
                             } else {
                                 "Vault is currently locked or not configured"
                             }),
@@ -2282,6 +2445,138 @@ impl SettingsModal {
                             ),
                     ),
             )
+            .when(show_unlock_prompt, |col| {
+                let heading = if target_vault_exists {
+                    if folder_changed {
+                        "Unlock Existing Vault & Switch Folder"
+                    } else {
+                        "Unlock Encrypted Vault"
+                    }
+                } else {
+                    "Create Encrypted Vault in Selected Folder"
+                };
+                let subtitle = if target_vault_exists {
+                    "An encrypted Fjord vault was detected in this folder. Enter its master passphrase to unlock your saved hosts and groups right away."
+                } else {
+                    "No vault files exist in this folder yet. Set a master passphrase to initialize a new encrypted vault here."
+                };
+                let action_label = if target_vault_exists {
+                    if folder_changed {
+                        "Unlock & Use Folder"
+                    } else {
+                        "Unlock"
+                    }
+                } else {
+                    "Create Vault"
+                };
+
+                col.child(
+                    div()
+                        .p(px(12.0))
+                        .rounded(px(8.0))
+                        .bg(theme.chrome_bg)
+                        .border_1()
+                        .border_color(if target_vault_exists {
+                            theme.accent
+                        } else {
+                            theme.chrome_border
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(theme.text_primary)
+                                        .child(heading),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child(subtitle),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .w_full()
+                                .child(div().flex_1().min_w_0().child(pass_input))
+                                .child(
+                                    div()
+                                        .id("settings-vault-unlock-btn")
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(32.0))
+                                        .px(px(12.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.accent)
+                                        .text_size(px(12.0))
+                                        .text_color(theme.accent_fg)
+                                        .cursor_pointer()
+                                        .hover(|h| h.opacity(0.9))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.submit_vault_unlock(cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(action_label),
+                                ),
+                        )
+                        .when(can_bio, |card| {
+                            card.child(
+                                div()
+                                    .id("settings-vault-bio-unlock-btn")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.pill_tab_active_bg())
+                                    .border_1()
+                                    .border_color(theme.pill_tab_active_border())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .hover(|h| h.bg(theme.button_hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.sidebar.update(cx, |sb, cx| {
+                                                sb.start_biometric_unlock(cx);
+                                            });
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(if bio_verifying {
+                                        format!("Verifying {bio_name}…")
+                                    } else {
+                                        format!("Unlock with {bio_name}")
+                                    }),
+                            )
+                        })
+                        .when_some(vault_err, |card, err| {
+                            card.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(0xe06c75))
+                                    .child(err),
+                            )
+                        }),
+                )
+            })
             .child(
                 div()
                     .id("settings-remember-keychain")
@@ -3145,7 +3440,7 @@ impl SettingsModal {
                         .child("Check Again"),
                 )
                 .into_any_element(),
-            UpdateState::Available(release) => {
+            UpdateState::Available { release, .. } => {
                 let rel_ver = release.display_version();
                 let rel_url = release.html_url.clone();
                 let can_install = can_self_install_release(release);
@@ -3222,8 +3517,10 @@ impl SettingsModal {
                                             .hover(|h| h.opacity(0.9))
                                             .on_mouse_down(
                                                 MouseButton::Left,
-                                                cx.listener(|_, _, _, cx| {
-                                                    cx.emit(SettingsEvent::InstallUpdate);
+                                                cx.listener(move |_, _, _, cx| {
+                                                    cx.emit(SettingsEvent::InstallUpdate(
+                                                        selected_channel,
+                                                    ));
                                                     cx.stop_propagation();
                                                 }),
                                             )

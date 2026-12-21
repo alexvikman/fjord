@@ -154,6 +154,70 @@ impl Render for TabTooltip {
     }
 }
 
+/// Compact hover tooltip for icon buttons and status indicators.
+struct ActionTooltip {
+    label: SharedString,
+    shortcut: Option<SharedString>,
+    theme: Theme,
+    ui_font_family: SharedString,
+}
+
+impl Render for ActionTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .font_family(self.ui_font_family.clone())
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(self.theme.tab_active_bg)
+            .border_1()
+            .border_color(self.theme.chrome_border)
+            .shadow_md()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(self.theme.text_primary)
+                    .whitespace_nowrap()
+                    .child(self.label.clone()),
+            )
+            .when_some(self.shortcut.clone(), |el, key| {
+                el.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(self.theme.text_muted)
+                        .whitespace_nowrap()
+                        .child(key),
+                )
+            })
+    }
+}
+
+fn action_tooltip(
+    label: impl Into<SharedString>,
+    shortcut: Option<impl Into<SharedString>>,
+    theme: Theme,
+    ui_font_family: SharedString,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    let label = label.into();
+    let shortcut = shortcut.map(Into::into);
+    move |_window, cx| {
+        let label = label.clone();
+        let shortcut = shortcut.clone();
+        let theme = theme.clone();
+        let ui_font_family = ui_font_family.clone();
+        cx.new(move |_| ActionTooltip {
+            label,
+            shortcut,
+            theme,
+            ui_font_family,
+        })
+        .into()
+    }
+}
+
 impl Tab {
     fn is_settings(&self) -> bool {
         self.settings.is_some()
@@ -1524,7 +1588,7 @@ impl Workspace {
         let sub = cx.subscribe_in(
             &modal,
             window,
-            |this, modal_entity, event: &ConnectionManagerEvent, window, cx| match event {
+            |this, _, event: &ConnectionManagerEvent, window, cx| match event {
                 ConnectionManagerEvent::Connect(profile) => {
                     let profile = profile.clone();
                     this.overlay = None;
@@ -1538,34 +1602,6 @@ impl Workspace {
                 ConnectionManagerEvent::OpenSftp(profile) => {
                     let config = this.ssh_config_for_host(profile, cx);
                     this.open_sftp_for_config(config, window, cx);
-                }
-                ConnectionManagerEvent::ImportSshConfig => {
-                    match this.import_ssh_config_into_vault(cx) {
-                        Ok(0) => {
-                            modal_entity.update(cx, |m, cx| {
-                                m.set_status(
-                                    "All ~/.ssh/config hosts are already imported".to_string(),
-                                    cx,
-                                );
-                            });
-                        }
-                        Ok(count) => {
-                            modal_entity.update(cx, |m, cx| {
-                                m.set_status(
-                                    format!(
-                                        "Imported {count} host{} from ~/.ssh/config",
-                                        if count == 1 { "" } else { "s" }
-                                    ),
-                                    cx,
-                                );
-                            });
-                        }
-                        Err(err) => {
-                            modal_entity.update(cx, |m, cx| {
-                                m.set_status(err, cx);
-                            });
-                        }
-                    }
                 }
                 ConnectionManagerEvent::Close => this.close_overlay(window, cx),
             },
@@ -1726,7 +1762,7 @@ impl Workspace {
         let schemes = self.schemes.clone();
         let mono_fonts = available_mono_fonts(window);
         let all_fonts = all_installed_fonts(window);
-        let vault_unlocked = self.sidebar.read(cx).is_unlocked();
+        let sidebar = self.sidebar.clone();
         let ui_font = self.ui_font_family.clone();
         let update_state = self.update_state.clone();
 
@@ -1736,7 +1772,7 @@ impl Workspace {
                 schemes,
                 mono_fonts,
                 all_fonts,
-                vault_unlocked,
+                sidebar,
                 ui_font,
                 section,
                 update_state,
@@ -1761,11 +1797,14 @@ impl Workspace {
                     this.config = (**config).clone();
                     bind_keys_with_overrides(cx, &this.config.keybindings);
                     this.apply_config_live(window, cx);
+                    let mut needs_vault_unlock = false;
                     if *sync_folder_changed {
                         let cfg = this.config.clone();
                         this.sidebar.update(cx, |sb, cx| {
                             sb.reload_from_config(cfg, cx);
                         });
+                        let sb = this.sidebar.read(cx);
+                        needs_vault_unlock = !sb.is_unlocked() && sb.vault_exists();
                     } else {
                         let remember = this.config.remember_in_keychain;
                         let require_bio = this.config.require_biometric_unlock;
@@ -1775,6 +1814,15 @@ impl Workspace {
                     }
                     this.close_settings_tab(false, window, cx);
                     this.schedule_persist_window_state(window, cx);
+                    if needs_vault_unlock {
+                        this.open_connection_manager(window, cx);
+                    }
+                }
+                SettingsEvent::VaultDirUpdated(cfg) => {
+                    this.config.vault_dir = cfg.vault_dir.clone();
+                    this.config.remember_in_keychain = cfg.remember_in_keychain;
+                    this.config.require_biometric_unlock = cfg.require_biometric_unlock;
+                    cx.notify();
                 }
                 SettingsEvent::SchemesReloaded(new_schemes) => {
                     this.schemes = new_schemes.clone();
@@ -1790,7 +1838,8 @@ impl Workspace {
                 SettingsEvent::CheckUpdates(channel) => {
                     this.start_update_check(*channel, false, window, cx);
                 }
-                SettingsEvent::InstallUpdate => {
+                SettingsEvent::InstallUpdate(channel) => {
+                    this.persist_update_channel(*channel);
                     this.start_update_install(window, cx);
                 }
                 SettingsEvent::Close => {
@@ -1872,7 +1921,13 @@ impl Workspace {
                         entity.update(cx, |this, cx| match result {
                             Ok(Some(release)) => {
                                 info!(version = %release.display_version(), "Fjord update available");
-                                this.set_update_state(UpdateState::Available(Box::new(release)), cx);
+                                this.set_update_state(
+                                    UpdateState::Available {
+                                        release: Box::new(release),
+                                        channel,
+                                    },
+                                    cx,
+                                );
                             }
                             Ok(None) => {
                                 if !silent_background {
@@ -1900,11 +1955,22 @@ impl Workspace {
         }));
     }
 
+    fn persist_update_channel(&mut self, channel: UpdateChannel) {
+        let target = channel.as_str();
+        if self.config.update_channel != target {
+            self.config.update_channel = target.to_string();
+            if let Err(err) = self.config.save() {
+                warn!("failed to persist update channel `{target}`: {err:#}");
+            }
+        }
+    }
+
     fn start_update_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let release = match &self.update_state {
-            UpdateState::Available(r) => (**r).clone(),
+        let (release, channel) = match &self.update_state {
+            UpdateState::Available { release, channel } => ((**release).clone(), *channel),
             _ => return,
         };
+        self.persist_update_channel(channel);
         if !can_self_install_release(&release) {
             open_release_url(&release.html_url, cx);
             return;
@@ -4507,6 +4573,16 @@ impl Workspace {
                         h.bg(theme.button_hover_bg)
                             .text_color(theme.text_primary)
                     })
+                    .tooltip(action_tooltip(
+                        "New Tab",
+                        Some(if cfg!(target_os = "macos") {
+                            "⌘T"
+                        } else {
+                            "Ctrl+Shift+T"
+                        }),
+                        theme.clone(),
+                        self.ui_font_family.clone(),
+                    ))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.add_local_tab(window, cx);
                     }))
@@ -4521,7 +4597,7 @@ impl Workspace {
             )
             .when_some(
                 match &self.update_state {
-                    UpdateState::Available(r) => Some(r.display_version()),
+                    UpdateState::Available { release, .. } => Some(release.display_version()),
                     _ => None,
                 },
                 |el, ver| {
@@ -4638,6 +4714,16 @@ impl Workspace {
                                     .text_color(theme.text_primary)
                             })
                     })
+                    .tooltip(action_tooltip(
+                        "Toggle Hosts Sidebar",
+                        Some(if cfg!(target_os = "macos") {
+                            "⌘B"
+                        } else {
+                            "Ctrl+Shift+B"
+                        }),
+                        theme.clone(),
+                        self.ui_font_family.clone(),
+                    ))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
@@ -4799,6 +4885,16 @@ impl Workspace {
                                                 h.bg(theme.button_hover_bg)
                                                     .text_color(theme.text_primary)
                                             })
+                                            .tooltip(action_tooltip(
+                                                "Split Right",
+                                                Some(if cfg!(target_os = "macos") {
+                                                    "⌘D"
+                                                } else {
+                                                    "Ctrl+Shift+D"
+                                                }),
+                                                theme.clone(),
+                                                self.ui_font_family.clone(),
+                                            ))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, window, cx| {
@@ -4828,6 +4924,16 @@ impl Workspace {
                                                 h.bg(theme.button_hover_bg)
                                                     .text_color(theme.text_primary)
                                             })
+                                            .tooltip(action_tooltip(
+                                                "Split Down",
+                                                Some(if cfg!(target_os = "macos") {
+                                                    "⌘⇧D"
+                                                } else {
+                                                    "Ctrl+Shift+E"
+                                                }),
+                                                theme.clone(),
+                                                self.ui_font_family.clone(),
+                                            ))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, window, cx| {
@@ -4858,6 +4964,12 @@ impl Workspace {
                                                     h.bg(theme.button_hover_bg)
                                                         .text_color(theme.text_primary)
                                                 })
+                                                .tooltip(action_tooltip(
+                                                    "Close Pane",
+                                                    None::<&'static str>,
+                                                    theme.clone(),
+                                                    self.ui_font_family.clone(),
+                                                ))
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _, window, cx| {
@@ -4871,33 +4983,55 @@ impl Workspace {
                                         )
                                     }),
                             )
-                            .child(if header_info.is_exited {
+                            .child(
                                 div()
+                                    .id(("pane-status-dot", pane_id.as_u128() as usize))
                                     .flex_none()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
-                                    .rounded_full()
-                                    .bg(theme.status_exited)
-                                    .into_any_element()
-                            } else if header_info.is_busy {
-                                div()
-                                    .flex_none()
-                                    .w(px(10.0))
-                                    .h(px(10.0))
-                                    .rounded_full()
-                                    .border_2()
-                                    .border_color(rgb(0x60a5fa))
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .flex_none()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
-                                    .rounded_full()
-                                    .bg(theme.status_active)
-                                    .when(!active_chrome, |d| d.opacity(0.6))
-                                    .into_any_element()
-                            }),
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(action_tooltip(
+                                        if header_info.is_exited {
+                                            "Session Exited"
+                                        } else if header_info.is_busy {
+                                            "Command Running"
+                                        } else {
+                                            "Ready (Idle)"
+                                        },
+                                        None::<&'static str>,
+                                        theme.clone(),
+                                        self.ui_font_family.clone(),
+                                    ))
+                                    .child(if header_info.is_exited {
+                                        div()
+                                            .flex_none()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded_full()
+                                            .bg(theme.status_exited)
+                                            .into_any_element()
+                                    } else if header_info.is_busy {
+                                        div()
+                                            .flex_none()
+                                            .w(px(10.0))
+                                            .h(px(10.0))
+                                            .rounded_full()
+                                            .border_2()
+                                            .border_color(rgb(0x60a5fa))
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex_none()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded_full()
+                                            .bg(theme.status_active)
+                                            .when(!active_chrome, |d| d.opacity(0.6))
+                                            .into_any_element()
+                                    }),
+                            ),
                     ),
             )
             .child(
@@ -5191,7 +5325,7 @@ impl Workspace {
                 .px(px(9.0))
                 .py(px(6.0))
                 .rounded(px(5.0))
-                .cursor_pointer()
+                .cursor_default()
                 .text_size(px(12.0))
                 .text_color(text_primary)
                 .hover(move |h| {
@@ -5217,6 +5351,7 @@ impl Workspace {
                 .id("tab-context-menu-backdrop")
                 .absolute()
                 .inset_0()
+                .cursor_default()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {

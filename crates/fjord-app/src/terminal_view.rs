@@ -1878,7 +1878,9 @@ impl Render for TerminalView {
             .size_full()
             .overflow_hidden()
             .bg(theme.terminal_bg)
-            .cursor(if hovered_url.is_some() {
+            .cursor(if context_menu.is_some() {
+                CursorStyle::Arrow
+            } else if hovered_url.is_some() {
                 CursorStyle::PointingHand
             } else if self.terminal.mouse_reporting_active() {
                 CursorStyle::Arrow
@@ -1909,206 +1911,236 @@ impl Render for TerminalView {
                 let menu_theme = theme.clone();
                 this.child(
                     div()
-                        .id("terminal-context-menu")
-                        .occlude()
+                        .id("terminal-context-menu-backdrop")
                         .absolute()
-                        .left(pos.x)
-                        .top(pos.y)
-                        .w(px(164.0))
-                        .p(px(4.0))
-                        .rounded(px(7.0))
-                        .bg(menu_theme.tab_active_bg)
-                        .border_1()
-                        .border_color(menu_theme.tab_border)
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .text_size(px(12.0))
+                        .inset_0()
                         .cursor_default()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                this.on_right_mouse_down(event, window, cx);
+                            }),
+                        )
                         .child(
                             div()
-                                .id("ctx-copy")
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(4.0))
-                                .text_color(if has_selection {
-                                    menu_theme.text_primary
-                                } else {
-                                    menu_theme.text_muted
+                                .id("terminal-context-menu")
+                                .occlude()
+                                .absolute()
+                                .left(pos.x)
+                                .top(pos.y)
+                                .w(px(164.0))
+                                .p(px(4.0))
+                                .rounded(px(7.0))
+                                .bg(menu_theme.tab_active_bg)
+                                .border_1()
+                                .border_color(menu_theme.tab_border)
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .text_size(px(12.0))
+                                .cursor_default()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
                                 })
-                                .cursor_pointer()
-                                .hover(|h| h.bg(menu_theme.button_hover_bg))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.context_menu = None;
-                                        this.copy(&Copy, window, cx);
-                                        cx.stop_propagation();
-                                    }),
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .id("ctx-copy")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .text_color(if has_selection {
+                                            menu_theme.text_primary
+                                        } else {
+                                            menu_theme.text_muted
+                                        })
+                                        .cursor_default()
+                                        .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.context_menu = None;
+                                                this.copy(&Copy, window, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Copy"),
                                 )
-                                .child("Copy"),
-                        )
-                        .child(
-                            div()
-                                .id("ctx-paste")
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(4.0))
-                                .text_color(menu_theme.text_primary)
-                                .cursor_pointer()
-                                .hover(|h| h.bg(menu_theme.button_hover_bg))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.context_menu = None;
-                                        this.paste(&Paste, window, cx);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child("Paste"),
-                        )
-                        .child(
-                            div()
-                                .id("ctx-clear")
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(4.0))
-                                .text_color(menu_theme.text_primary)
-                                .cursor_pointer()
-                                .hover(|h| h.bg(menu_theme.button_hover_bg))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.context_menu = None;
-                                        this.clear_terminal(&ClearTerminal, window, cx);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child("Clear Terminal"),
-                        )
-                        .child(
-                            div()
-                                .my(px(2.0))
-                                .h(px(1.0))
-                                .w_full()
-                                .bg(menu_theme.chrome_border),
-                        )
-                        .child(
-                            div()
-                                .id("ctx-split-right")
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(4.0))
-                                .text_color(menu_theme.text_primary)
-                                .cursor_pointer()
-                                .hover(|h| h.bg(menu_theme.button_hover_bg))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.context_menu = None;
-                                        cx.emit(TerminalViewEvent::SplitRight);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child("Split Right"),
-                        )
-                        .child(
-                            div()
-                                .id("ctx-split-down")
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(4.0))
-                                .text_color(menu_theme.text_primary)
-                                .cursor_pointer()
-                                .hover(|h| h.bg(menu_theme.button_hover_bg))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.context_menu = None;
-                                        cx.emit(TerminalViewEvent::SplitDown);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child("Split Down"),
-                        )
-                        .child(
-                            div()
-                                .id("ctx-close-pane")
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(4.0))
-                                .text_color(menu_theme.text_secondary)
-                                .cursor_pointer()
-                                .hover(|h| h.bg(menu_theme.button_hover_bg))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.context_menu = None;
-                                        cx.emit(TerminalViewEvent::RequestClose);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child("Close Pane"),
-                        )
-                        .child(
-                            div()
-                                .id("ctx-bottom")
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(4.0))
-                                .text_color(menu_theme.text_secondary)
-                                .cursor_pointer()
-                                .hover(|h| h.bg(menu_theme.button_hover_bg))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.context_menu = None;
-                                        this.scroll_to_bottom(&ScrollToBottom, window, cx);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child("Scroll to Bottom"),
-                        )
-                        .child(
-                            div()
-                                .id("ctx-reset-terminal")
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(4.0))
-                                .text_color(menu_theme.text_secondary)
-                                .cursor_pointer()
-                                .hover(|h| {
-                                    h.bg(menu_theme.button_hover_bg)
+                                .child(
+                                    div()
+                                        .id("ctx-paste")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
                                         .text_color(menu_theme.text_primary)
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.context_menu = None;
-                                        this.reset_terminal_state(cx);
-                                        cx.stop_propagation();
-                                    }),
+                                        .cursor_default()
+                                        .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.context_menu = None;
+                                                this.paste(&Paste, window, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Paste"),
                                 )
-                                .child("Reset Terminal"),
-                        )
-                        .child(
-                            div()
-                                .id("ctx-export-log")
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(4.0))
-                                .text_color(menu_theme.text_secondary)
-                                .cursor_pointer()
-                                .hover(|h| h.bg(menu_theme.button_hover_bg).text_color(menu_theme.text_primary))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.context_menu = None;
-                                        cx.emit(TerminalViewEvent::RequestExportScrollback);
-                                        cx.stop_propagation();
-                                    }),
+                                .child(
+                                    div()
+                                        .id("ctx-clear")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .text_color(menu_theme.text_primary)
+                                        .cursor_default()
+                                        .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.context_menu = None;
+                                                this.clear_terminal(&ClearTerminal, window, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Clear Terminal"),
                                 )
-                                .child("Export Scrollback…"),
+                                .child(
+                                    div()
+                                        .my(px(2.0))
+                                        .h(px(1.0))
+                                        .w_full()
+                                        .bg(menu_theme.chrome_border),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-split-right")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .text_color(menu_theme.text_primary)
+                                        .cursor_default()
+                                        .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.context_menu = None;
+                                                cx.emit(TerminalViewEvent::SplitRight);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Split Right"),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-split-down")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .text_color(menu_theme.text_primary)
+                                        .cursor_default()
+                                        .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.context_menu = None;
+                                                cx.emit(TerminalViewEvent::SplitDown);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Split Down"),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-close-pane")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .text_color(menu_theme.text_secondary)
+                                        .cursor_default()
+                                        .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.context_menu = None;
+                                                cx.emit(TerminalViewEvent::RequestClose);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Close Pane"),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-bottom")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .text_color(menu_theme.text_secondary)
+                                        .cursor_default()
+                                        .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.context_menu = None;
+                                                this.scroll_to_bottom(&ScrollToBottom, window, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Scroll to Bottom"),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-reset-terminal")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .text_color(menu_theme.text_secondary)
+                                        .cursor_default()
+                                        .hover(|h| {
+                                            h.bg(menu_theme.button_hover_bg)
+                                                .text_color(menu_theme.text_primary)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.context_menu = None;
+                                                this.reset_terminal_state(cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Reset Terminal"),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-export-log")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .text_color(menu_theme.text_secondary)
+                                        .cursor_default()
+                                        .hover(|h| {
+                                            h.bg(menu_theme.button_hover_bg)
+                                                .text_color(menu_theme.text_primary)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.context_menu = None;
+                                                cx.emit(TerminalViewEvent::RequestExportScrollback);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Export Scrollback…"),
+                                ),
                         ),
                 )
             })
@@ -2390,6 +2422,9 @@ impl Element for TerminalElement {
                 && cached.rows == rows
                 && cached.metrics_key == metrics_key
             {
+                if !defer_snapshot {
+                    view.terminal.acknowledge_wakeup(revision);
+                }
                 return FrameLookup::Hit(
                     Arc::clone(&cached.snapshot),
                     Arc::clone(&cached.shaped_rows),

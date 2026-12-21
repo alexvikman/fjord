@@ -335,6 +335,45 @@ impl VaultSidebar {
         Ok(())
     }
 
+    /// Atomically switch to `dir` and unlock an existing vault (or initialize a new one) with
+    /// `passphrase`. On authentication failure the previous vault remains untouched.
+    pub fn switch_and_unlock_vault(
+        &mut self,
+        dir: std::path::PathBuf,
+        passphrase: &str,
+        remember_in_keychain: bool,
+        require_biometric_unlock: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        let mut next_store = VaultStore::open(&dir);
+        let existed = next_store.exists();
+        if existed {
+            next_store
+                .unlock_with_passphrase(passphrase, remember_in_keychain)
+                .map_err(|e| e.to_string())?;
+        } else {
+            next_store
+                .initialize(passphrase, remember_in_keychain)
+                .map_err(|e| e.to_string())?;
+        }
+        self.clear_sensitive_inputs();
+        self._watcher = None;
+        self._watch_task = None;
+        self.store = next_store;
+        self.config.vault_dir = dir;
+        self.config.remember_in_keychain = remember_in_keychain;
+        self.config.require_biometric_unlock = require_biometric_unlock;
+        self.config.onboarding_completed = true;
+        let _ = self.config.save();
+        self.start_watcher(cx);
+        self.mode = SidebarMode::Browse;
+        self.active_input = ActiveInput::None;
+        self.error_message = None;
+        cx.emit(SidebarEvent::VaultChanged);
+        cx.notify();
+        Ok(existed)
+    }
+
     pub fn create_with_passphrase(
         &mut self,
         passphrase: &str,
