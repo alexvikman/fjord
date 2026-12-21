@@ -749,31 +749,6 @@ impl SettingsModal {
                                 }),
                             )
                             .child("Import ~/.ssh/config"),
-                    )
-                    .child(
-                        div()
-                            .id("settings-rerun-setup-btn")
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(theme.chrome_bg)
-                            .border_1()
-                            .border_color(theme.tab_border)
-                            .text_size(px(11.5))
-                            .text_color(theme.text_secondary)
-                            .cursor_pointer()
-                            .hover(|h| {
-                                h.bg(theme.button_hover_bg)
-                                    .text_color(theme.text_primary)
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|_, _, _, cx| {
-                                    cx.emit(SettingsEvent::OpenSetupScreen);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child("Open Welcome & Vault Setup"),
                     ),
             )
             .into_any_element()

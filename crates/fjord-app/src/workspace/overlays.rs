@@ -305,10 +305,6 @@ impl Workspace {
                 SettingsEvent::ImportSshConfig => {
                     this.import_ssh_config(window, cx);
                 }
-                SettingsEvent::OpenSetupScreen => {
-                    this.close_settings_tab(true, window, cx);
-                    this.show_setup_screen(window, cx);
-                }
                 SettingsEvent::CheckUpdates(channel) => {
                     this.start_update_check(*channel, false, window, cx);
                 }

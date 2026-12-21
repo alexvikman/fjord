@@ -56,7 +56,6 @@ pub enum SettingsEvent {
     VaultDirUpdated(Box<LocalAppConfig>),
     SchemesReloaded(Vec<ColorScheme>),
     ImportSshConfig,
-    OpenSetupScreen,
     CheckUpdates(UpdateChannel),
     InstallUpdate(UpdateChannel),
     RestoreDeviceSession(Uuid),
