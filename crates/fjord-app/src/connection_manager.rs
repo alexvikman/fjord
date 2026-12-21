@@ -958,17 +958,17 @@ impl ConnectionManagerModal {
                                         .text_color(theme.text_primary)
                                         .cursor_pointer()
                                         .hover(|h| h.bg(theme.button_hover_bg))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.error = None;
-                                                this.sidebar.update(cx, |sb, cx| {
-                                                    sb.start_biometric_unlock(cx);
-                                                });
-                                                cx.notify();
-                                                cx.stop_propagation();
-                                            }),
-                                        )
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.error = None;
+                                            this.sidebar.update(cx, |sb, cx| {
+                                                sb.start_biometric_unlock(cx);
+                                            });
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }))
                                         .child(if bio_verifying {
                                             format!("Verifying {bio_name}…")
                                         } else {

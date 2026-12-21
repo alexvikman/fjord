@@ -21,7 +21,8 @@ use crate::crypto::{
 };
 use crate::keychain;
 use crate::model::{
-    HostGroup, HostProfile, PortForwardRule, Snippet, VaultSettings, VaultSnapshot, now_millis,
+    DeviceProfile, HostGroup, HostProfile, OsProfile, PortForwardRule, Snippet, VaultSettings,
+    VaultSnapshot, current_os_id, now_millis,
 };
 
 const META_FILENAME: &str = "vault.meta.json";
@@ -34,6 +35,8 @@ const DIR_HOSTS: &str = "hosts";
 const DIR_GROUPS: &str = "groups";
 const DIR_SNIPPETS: &str = "snippets";
 const DIR_FORWARDS: &str = "forwards";
+const DIR_OS: &str = "os";
+const DIR_DEVICES: &str = "devices";
 
 /// Unencrypted vault header stored alongside encrypted object files in the sync folder.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -252,12 +255,33 @@ impl VaultStore {
         .unwrap_or_default();
         settings.sanitize();
 
+        let os_id = current_os_id();
+        let os_path = self.root.join(DIR_OS).join(format!("{os_id}.fjord"));
+        let mut os_profile = load_single::<OsProfile>(&os_path, &os_profile_aad(os_id), key)?;
+        if let Some(ref mut prof) = os_profile {
+            prof.sanitize();
+        }
+
+        let mut devices: Vec<DeviceProfile> = load_collection(
+            &self.root.join(DIR_DEVICES),
+            DIR_DEVICES,
+            key,
+            |d: &DeviceProfile| d.id,
+        )?;
+        devices.retain(|d| !d.deleted);
+        for d in &mut devices {
+            d.sanitize();
+        }
+        devices.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.name.cmp(&b.name)));
+
         self.snapshot = VaultSnapshot {
             hosts,
             groups,
             snippets,
             forwards,
             settings,
+            os_profile,
+            devices,
         };
         Ok(())
     }
@@ -431,6 +455,76 @@ impl VaultStore {
         Ok(())
     }
 
+    /// Persist an encrypted per-OS settings profile (`os/<os>.fjord`).
+    pub fn save_os_profile(&mut self, mut profile: OsProfile) -> Result<(), VaultError> {
+        let key = self.key.as_ref().ok_or(VaultError::Locked)?;
+        ensure_real_dir(&self.root.join(DIR_OS))?;
+        profile.sanitize();
+        profile.updated_at = now_millis();
+        let os_id = profile.os.clone();
+        let path = self.root.join(DIR_OS).join(format!("{os_id}.fjord"));
+        write_single(&path, &os_profile_aad(&os_id), &profile, key)?;
+        if os_id == current_os_id() {
+            self.snapshot.os_profile = Some(profile);
+        }
+        Ok(())
+    }
+
+    /// Persist this machine's encrypted device/session backup (`devices/<device-id>.fjord`).
+    pub fn save_device_profile(&mut self, mut profile: DeviceProfile) -> Result<(), VaultError> {
+        let key = self.key.as_ref().ok_or(VaultError::Locked)?;
+        ensure_real_dir(&self.root.join(DIR_DEVICES))?;
+        profile.sanitize();
+        profile.deleted = false;
+        profile.updated_at = now_millis();
+        write_object(
+            &self.root.join(DIR_DEVICES),
+            DIR_DEVICES,
+            profile.id,
+            &profile,
+            key,
+        )?;
+        if let Some(existing) = self
+            .snapshot
+            .devices
+            .iter_mut()
+            .find(|d| d.id == profile.id)
+        {
+            *existing = profile;
+        } else {
+            self.snapshot.devices.push(profile);
+        }
+        self.snapshot
+            .devices
+            .sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.name.cmp(&b.name)));
+        Ok(())
+    }
+
+    /// Scrub and tombstone an old device profile (`devices/<device-id>.fjord`).
+    pub fn delete_device_profile(&mut self, id: Uuid) -> Result<(), VaultError> {
+        let key = self.key.as_ref().ok_or(VaultError::Locked)?;
+        if let Some(pos) = self.snapshot.devices.iter().position(|d| d.id == id) {
+            let mut existing = self.snapshot.devices.remove(pos);
+            use zeroize::Zeroize as _;
+            existing.name.zeroize();
+            existing.os.zeroize();
+            if let Some(ref mut ws) = existing.window_state_json {
+                ws.zeroize();
+            }
+            existing.window_state_json = None;
+            existing.deleted = true;
+            existing.updated_at = now_millis();
+            write_object(
+                &self.root.join(DIR_DEVICES),
+                DIR_DEVICES,
+                existing.id,
+                &existing,
+                key,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Start watching the vault directory for external sync changes (Dropbox, iCloud, OneDrive, etc.).
     pub fn watch<F>(&self, on_change: F) -> Result<RecommendedWatcher, VaultError>
     where
@@ -451,8 +545,12 @@ impl VaultStore {
                     };
                     match (first, comps.next(), comps.next()) {
                         (META_FILENAME | SETTINGS_FILENAME, None, None) => true,
+                        (DIR_OS, Some(file_comp), None) => {
+                            let expected = format!("{}.fjord", current_os_id());
+                            file_comp.as_os_str().to_str() == Some(expected.as_str())
+                        }
                         (
-                            DIR_HOSTS | DIR_GROUPS | DIR_SNIPPETS | DIR_FORWARDS,
+                            DIR_HOSTS | DIR_GROUPS | DIR_SNIPPETS | DIR_FORWARDS | DIR_DEVICES,
                             Some(file_comp),
                             None,
                         ) => Path::new(file_comp.as_os_str())
@@ -548,10 +646,21 @@ fn ensure_real_dir(dir: &Path) -> Result<(), VaultError> {
 
 fn ensure_vault_dirs(root: &Path) -> Result<(), VaultError> {
     ensure_real_dir(root)?;
-    for sub in [DIR_HOSTS, DIR_GROUPS, DIR_SNIPPETS, DIR_FORWARDS] {
+    for sub in [
+        DIR_HOSTS,
+        DIR_GROUPS,
+        DIR_SNIPPETS,
+        DIR_FORWARDS,
+        DIR_OS,
+        DIR_DEVICES,
+    ] {
         ensure_real_dir(&root.join(sub))?;
     }
     Ok(())
+}
+
+fn os_profile_aad(os_id: &str) -> Vec<u8> {
+    format!("fjord:v1:{DIR_OS}:{os_id}").into_bytes()
 }
 
 fn object_aad(collection: &str, id: Uuid) -> Vec<u8> {
@@ -862,5 +971,86 @@ mod tests {
             symlink(&big, &link).unwrap();
             assert!(read_bounded_regular_file(&link, 1024).is_err());
         }
+    }
+
+    #[test]
+    fn roundtrips_os_profiles_and_device_backups_with_isolation() {
+        let dir = tempdir().unwrap();
+        let mut store = VaultStore::open(dir.path());
+        store
+            .initialize_with_params("three-layer-sync-pass", KdfParams::fast_for_tests(), false)
+            .unwrap();
+
+        // Save both macOS and Windows OS profiles; reload should load only the current OS profile.
+        let mut mac_prof = OsProfile::for_current_os();
+        mac_prof.os = "macos".to_string();
+        mac_prof.font_family = Some("SF Mono".to_string());
+        mac_prof
+            .keybindings
+            .insert("new_tab".to_string(), "cmd-t".to_string());
+        store.save_os_profile(mac_prof).unwrap();
+
+        let mut win_prof = OsProfile::for_current_os();
+        win_prof.os = "windows".to_string();
+        win_prof.font_family = Some("Cascadia Mono".to_string());
+        win_prof
+            .keybindings
+            .insert("new_tab".to_string(), "ctrl-t".to_string());
+        store.save_os_profile(win_prof).unwrap();
+
+        // Save two separate device session backups.
+        let dev_a = Uuid::new_v4();
+        let dev_b = Uuid::new_v4();
+        store
+            .save_device_profile(DeviceProfile {
+                id: dev_a,
+                name: "Work MacBook".to_string(),
+                os: "macos".to_string(),
+                window_state_json: Some("{\"windows\":[]}".to_string()),
+                updated_at: 0,
+                deleted: false,
+            })
+            .unwrap();
+        store
+            .save_device_profile(DeviceProfile {
+                id: dev_b,
+                name: "Desktop PC".to_string(),
+                os: "windows".to_string(),
+                window_state_json: Some("{\"windows\":[]}".to_string()),
+                updated_at: 0,
+                deleted: false,
+            })
+            .unwrap();
+
+        let mut store2 = VaultStore::open(dir.path());
+        store2
+            .unlock_with_passphrase("three-layer-sync-pass", false)
+            .unwrap();
+        let loaded_os = store2.snapshot().os_profile.as_ref().expect("os profile");
+        assert_eq!(loaded_os.os, current_os_id());
+        if current_os_id() == "macos" {
+            assert_eq!(loaded_os.font_family.as_deref(), Some("SF Mono"));
+            assert_eq!(loaded_os.keybindings.get("new_tab").map(String::as_str), Some("cmd-t"));
+        } else if current_os_id() == "windows" {
+            assert_eq!(loaded_os.font_family.as_deref(), Some("Cascadia Mono"));
+            assert_eq!(loaded_os.keybindings.get("new_tab").map(String::as_str), Some("ctrl-t"));
+        }
+        assert_eq!(store2.snapshot().devices.len(), 2);
+
+        // Deleting a device scrubs its tombstone and removes it from future reloads.
+        store2.delete_device_profile(dev_b).unwrap();
+        assert_eq!(store2.snapshot().devices.len(), 1);
+        assert_eq!(store2.snapshot().devices[0].id, dev_a);
+        let key = store2.key.as_ref().unwrap();
+        let tomb: DeviceProfile = load_single(
+            &dir.path().join(DIR_DEVICES).join(format!("{dev_b}.fjord")),
+            &object_aad(DIR_DEVICES, dev_b),
+            key,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(tomb.deleted);
+        assert!(tomb.name.is_empty());
+        assert!(tomb.window_state_json.is_none());
     }
 }

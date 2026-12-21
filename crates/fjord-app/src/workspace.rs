@@ -15,7 +15,8 @@ use fjord_ssh::ssh_config::{ImportedSshHost, load_default_ssh_config};
 use fjord_term::input::OptionAsAlt;
 use fjord_term::{ProgressState, TerminalNotification};
 use fjord_vault::{
-    ConfigLoadNotice, HostGroup, HostProfile, LocalAppConfig, VaultStore,
+    ConfigLoadNotice, DeviceProfile, HostGroup, HostProfile, LocalAppConfig, VaultStore,
+    current_os_id,
 };
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
@@ -47,8 +48,9 @@ use crate::pane_tree::{MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneNode, SplitAxis};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
 use crate::security::{set_secure_keyboard_entry, set_window_secure_keyboard_entry};
 use crate::session_state::{
-    SavedPaneNode, SavedTab, SavedWindowState, mark_app_quitting, record_live_window,
-    record_window_closing, resolve_saved_cwd, unregister_dropped_window,
+    SavedPaneNode, SavedTab, SavedWindowState, mark_app_quitting, parse_saved_app_state_json,
+    record_live_window, record_window_closing, resolve_saved_cwd, serialize_live_app_state_json,
+    unregister_dropped_window, write_app_state_snapshot,
 };
 use crate::settings_modal::{SettingsEvent, SettingsModal, SettingsSection};
 use crate::setup_screen::{SetupEvent, SetupScreen};
@@ -345,6 +347,7 @@ pub struct Workspace {
     last_valid_window_bounds: Option<WindowBounds>,
     last_display_uuid: Option<String>,
     _save_state_task: Option<Task<()>>,
+    last_device_backup_at: Option<Instant>,
 }
 
 impl Drop for Workspace {
@@ -603,6 +606,7 @@ impl Workspace {
             last_valid_window_bounds,
             last_display_uuid,
             _save_state_task: None,
+            last_device_backup_at: None,
         };
 
         let weak_self = cx.entity().downgrade();
@@ -743,7 +747,35 @@ impl Workspace {
         ))
     }
 
-    fn persist_live_window_state(&mut self, window: &Window, cx: &App) {
+    fn backup_device_profile(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !self.sidebar.read(cx).is_unlocked() {
+            return;
+        }
+        if !force
+            && self
+                .last_device_backup_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+        {
+            return;
+        }
+        let window_state_json = serialize_live_app_state_json();
+        let profile = DeviceProfile {
+            id: self.config.device_id,
+            name: self.config.device_name.clone(),
+            os: current_os_id().to_string(),
+            window_state_json,
+            updated_at: 0,
+            deleted: false,
+        };
+        let saved = self
+            .sidebar
+            .update(cx, |sb, cx| sb.save_device_profile(profile, cx));
+        if saved {
+            self.last_device_backup_at = Some(Instant::now());
+        }
+    }
+
+    fn persist_live_window_state(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.setup_screen.is_some() {
             return;
         }
@@ -751,10 +783,11 @@ impl Workspace {
         self.record_window_bounds(window, cx);
         if let Some(state) = self.capture_window_state(window, cx) {
             record_live_window(self.window_id, state);
+            self.backup_device_profile(false, cx);
         }
     }
 
-    fn persist_closing_window_state(&mut self, window: &Window, cx: &App) {
+    fn persist_closing_window_state(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.setup_screen.is_some() {
             return;
         }
@@ -762,6 +795,7 @@ impl Workspace {
         self.record_window_bounds(window, cx);
         let final_state = self.capture_window_state(window, cx);
         record_window_closing(self.window_id, final_state);
+        self.backup_device_profile(true, cx);
     }
 
     fn schedule_persist_window_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -962,34 +996,99 @@ impl Workspace {
     }
 
     fn push_vault_settings(&mut self, cx: &mut Context<Self>) {
-        let payload = self.config.to_vault_settings();
-        let saved_ts = self
-            .sidebar
-            .update(cx, |sb, cx| sb.save_vault_settings(payload, cx));
-        if let Some(ts) = saved_ts {
+        let global_payload = self.config.to_vault_settings();
+        let os_payload = self.config.to_os_profile();
+        let (saved_global, saved_os) = self.sidebar.update(cx, |sb, cx| {
+            let g = sb.save_vault_settings(global_payload, cx);
+            let o = sb.save_os_profile(os_payload, cx);
+            (g, o)
+        });
+        let mut changed = false;
+        if let Some(ts) = saved_global {
             self.config.last_synced_settings_at = ts;
+            changed = true;
+        }
+        if let Some(ts) = saved_os {
+            self.config.last_synced_os_at = ts;
+            changed = true;
+        }
+        if changed {
             let _ = self.config.save();
         }
     }
 
-    /// Pull newer synced preferences from `settings.fjord` (e.g. synced via Dropbox/iCloud from
-    /// another machine), or backfill per-surface themes once when upgrading a legacy `settings.fjord`.
+    /// Pull newer synced global (`settings.fjord`) and per-OS (`os/<os>.fjord`) preferences from
+    /// an unlocked vault, backfill missing OS/extended profiles once, and ensure this device is
+    /// registered under `devices/<device-id>.fjord`.
     fn sync_settings_from_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (unlocked, vs) = {
+        let (unlocked, vs, os_prof, has_own_device) = {
             let sb = self.sidebar.read(cx);
-            (sb.is_unlocked(), sb.snapshot().settings.clone())
+            let snap = sb.snapshot();
+            let own = snap.devices.iter().any(|d| d.id == self.config.device_id);
+            (
+                sb.is_unlocked(),
+                snap.settings.clone(),
+                snap.os_profile.clone(),
+                own,
+            )
         };
         if !unlocked {
             return;
         }
-        let needs_backfill = self.config.needs_sftp_prefs_backfill(&vs);
-        let pulled = self.config.merge_vault_settings(&vs);
-        if needs_backfill {
+        let needs_global_backfill = self.config.needs_sftp_prefs_backfill(&vs);
+        let needs_os_backfill = os_prof.is_none();
+        let pulled_global = self.config.merge_vault_settings(&vs);
+        let pulled_os = os_prof
+            .as_ref()
+            .is_some_and(|p| self.config.merge_os_profile(p));
+
+        if needs_global_backfill || needs_os_backfill {
             self.push_vault_settings(cx);
         }
-        if pulled {
+        if !has_own_device {
+            self.backup_device_profile(true, cx);
+        }
+        if pulled_global || pulled_os {
             let _ = self.config.save();
+            if pulled_os {
+                bind_keys_with_overrides(cx, &self.config.keybindings);
+            }
             self.apply_config_to_views(window, cx);
+        }
+    }
+
+    fn restore_device_session(&mut self, device_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let maybe_json = {
+            let sb = self.sidebar.read(cx);
+            sb.snapshot()
+                .devices
+                .iter()
+                .find(|d| d.id == device_id && d.os == current_os_id())
+                .and_then(|d| d.window_state_json.clone())
+        };
+        let Some(json) = maybe_json else {
+            return;
+        };
+        let Some(app_state) = parse_saved_app_state_json(&json) else {
+            return;
+        };
+        if app_state.windows.is_empty() {
+            return;
+        }
+        write_app_state_snapshot(app_state.clone());
+        let before_count = self.tabs.len();
+        let mut restored_any = false;
+        for saved_win in app_state.windows {
+            if self.restore_saved_session(saved_win, window, cx) {
+                restored_any = true;
+            }
+        }
+        if restored_any {
+            self.close_settings_tab(false, window, cx);
+            if before_count < self.tabs.len() {
+                self.select_tab(before_count, window, cx);
+            }
+            self.schedule_persist_window_state(window, cx);
         }
     }
 
@@ -1943,6 +2042,13 @@ impl Workspace {
                 SettingsEvent::InstallUpdate(channel) => {
                     this.persist_update_channel(*channel);
                     this.start_update_install(window, cx);
+                }
+                SettingsEvent::RestoreDeviceSession(device_id) => {
+                    this.restore_device_session(*device_id, window, cx);
+                }
+                SettingsEvent::DeleteDeviceBackup(device_id) => {
+                    this.sidebar
+                        .update(cx, |sb, cx| sb.delete_device_profile(*device_id, cx));
                 }
                 SettingsEvent::Close => {
                     this.close_settings_tab(true, window, cx);

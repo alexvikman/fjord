@@ -4,15 +4,20 @@
 use std::path::PathBuf;
 
 use fjord_ssh::agent::{AgentStatus, detect_agent_status};
-use fjord_vault::{LocalAppConfig, VaultStore, custom_themes_dir, expand_user_path};
+use fjord_vault::{
+    LocalAppConfig, VaultStore, current_os_id, custom_themes_dir, expand_user_path,
+};
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     KeyDownEvent, MouseButton, PathPromptOptions, ScrollHandle, SharedString, Subscription, Task,
     Window, div, prelude::*, px, rgb,
 };
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::actions::{KEYBINDING_SPECS, display_keystroke, format_recorded_keystroke};
+use crate::native_menu;
+use crate::session_state::summarize_saved_app_state_json;
 use crate::sidebar::{SidebarEvent, VaultSidebar};
 use crate::terminal_view::parse_font_weight;
 use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
@@ -45,6 +50,8 @@ pub enum SettingsEvent {
     OpenSetupScreen,
     CheckUpdates(UpdateChannel),
     InstallUpdate(UpdateChannel),
+    RestoreDeviceSession(Uuid),
+    DeleteDeviceBackup(Uuid),
     Close,
 }
 
@@ -3285,15 +3292,15 @@ impl SettingsModal {
                                     .text_color(theme.text_primary)
                                     .cursor_pointer()
                                     .hover(|h| h.bg(theme.button_hover_bg))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.sidebar.update(cx, |sb, cx| {
-                                                sb.start_biometric_unlock(cx);
-                                            });
-                                            cx.stop_propagation();
-                                        }),
-                                    )
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sidebar.update(cx, |sb, cx| {
+                                            sb.start_biometric_unlock(cx);
+                                        });
+                                        cx.stop_propagation();
+                                    }))
                                     .child(if bio_verifying {
                                         format!("Verifying {bio_name}…")
                                     } else {
@@ -3505,6 +3512,235 @@ impl SettingsModal {
                         row
                     }),
             )
+            // Synced Devices & 3-layer Vault Backup (global + per-OS + per-device sessions)
+            .when(self.vault_unlocked, |col| {
+                let devices = self.sidebar.read(cx).snapshot().devices.clone();
+                let this_device_id = self.draft.device_id;
+                let this_os = current_os_id();
+                let os_label = |os: &str| match os {
+                    "macos" => "macOS",
+                    "windows" => "Windows",
+                    _ => "Linux",
+                };
+                let fmt_updated = |ms: u64| -> String {
+                    if ms == 0 {
+                        return "Pending sync".to_string();
+                    }
+                    let (y, m, d, h, min) = native_menu::local_calendar_parts(ms / 1000);
+                    const MONS: [&str; 12] = [
+                        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+                        "Nov", "Dec",
+                    ];
+                    let mon = MONS.get(m.saturating_sub(1) as usize).copied().unwrap_or("Jan");
+                    format!("{d} {mon} {y:04} at {h:02}:{min:02}")
+                };
+
+                let mut device_rows = div().flex().flex_col().gap(px(6.0));
+                if devices.is_empty() {
+                    device_rows = device_rows.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_muted)
+                            .child("This machine will be backed up automatically when tabs or settings change."),
+                    );
+                } else {
+                    for (idx, dev) in devices.into_iter().enumerate() {
+                        let is_self = dev.id == this_device_id;
+                        let same_os = dev.os == this_os;
+                        let dev_id = dev.id;
+                        let session_summary = dev
+                            .window_state_json
+                            .as_deref()
+                            .and_then(summarize_saved_app_state_json)
+                            .map(|(w, t)| {
+                                format!(
+                                    "{w} {} · {t} {}",
+                                    if w == 1 { "window" } else { "windows" },
+                                    if t == 1 { "tab" } else { "tabs" }
+                                )
+                            })
+                            .unwrap_or_else(|| "No saved session yet".to_string());
+                        let can_restore = !is_self && same_os && dev.window_state_json.is_some();
+
+                        device_rows = device_rows.child(
+                            div()
+                                .id(("vault-device-row", idx))
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(theme.modal_card_bg())
+                                .border_1()
+                                .border_color(if is_self {
+                                    theme.accent.opacity(0.45)
+                                } else {
+                                    theme.modal_border()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.text_primary)
+                                                        .child(dev.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(theme.tab_hover_bg)
+                                                        .text_size(px(10.0))
+                                                        .text_color(theme.text_secondary)
+                                                        .child(os_label(&dev.os)),
+                                                )
+                                                .when(is_self, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(theme.accent.opacity(0.18))
+                                                            .text_size(px(10.0))
+                                                            .text_color(theme.accent)
+                                                            .child("This Device"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(theme.text_muted)
+                                                .child(format!(
+                                                    "{session_summary} · Updated {}",
+                                                    fmt_updated(dev.updated_at)
+                                                )),
+                                        ),
+                                )
+                                .when(!is_self, |row| {
+                                    row.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when(can_restore, |btns| {
+                                                btns.child(
+                                                    div()
+                                                        .id(("vault-dev-restore", idx))
+                                                        .px(px(9.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(5.0))
+                                                        .bg(theme.accent)
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.accent_fg)
+                                                        .cursor_pointer()
+                                                        .hover(|h| h.opacity(0.9))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.status_note = Some(
+                                                                    "Restoring saved tabs from device backup…"
+                                                                        .to_string(),
+                                                                );
+                                                                cx.emit(
+                                                                    SettingsEvent::RestoreDeviceSession(
+                                                                        dev_id,
+                                                                    ),
+                                                                );
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        )
+                                                        .child("Restore Tabs"),
+                                                )
+                                            })
+                                            .when(!same_os, |btns| {
+                                                btns.child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.text_muted)
+                                                        .child("Different OS"),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .id(("vault-dev-remove", idx))
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.tab_hover_bg)
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .cursor_pointer()
+                                                    .hover(|h| {
+                                                        h.bg(theme.button_hover_bg)
+                                                            .text_color(theme.text_primary)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |_, _, _, cx| {
+                                                            cx.emit(
+                                                                SettingsEvent::DeleteDeviceBackup(
+                                                                    dev_id,
+                                                                ),
+                                                            );
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child("Remove"),
+                                            ),
+                                    )
+                                }),
+                        );
+                    }
+                }
+
+                col.child(
+                    div()
+                        .pt(px(10.0))
+                        .border_t_1()
+                        .border_color(theme.chrome_border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text_primary)
+                                        .child("Synced Devices & OS Profiles"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_muted)
+                                        .child(format!(
+                                            "Global settings (settings.fjord) and {} preferences (os/{this_os}.fjord) sync automatically. Each computer backs up its own window & tab layout under devices/.",
+                                            os_label(this_os)
+                                        )),
+                                ),
+                        )
+                        .child(device_rows),
+                )
+            })
             .child(
                 div()
                     .pt(px(10.0))

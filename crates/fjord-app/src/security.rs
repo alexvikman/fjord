@@ -104,18 +104,133 @@ pub fn biometric_unlock_available() -> bool {
     }
 }
 
-/// Prompt the OS native biometric / device-owner verifier (Touch ID on macOS, Windows Hello on
-/// Windows). Must be invoked on a background thread so the GPUI event loop stays responsive.
-pub fn verify_biometric_owner(reason: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_verify_owner(reason)
+/// Active macOS `LAContext` session kept alive on the main thread until verification completes
+/// or is dropped (which cancels any pending sheet and restores Secure Keyboard Entry).
+#[cfg(target_os = "macos")]
+pub struct MacBiometricSession {
+    ctx: objc2::rc::Retained<objc2::runtime::AnyObject>,
+    restore_secure_input: bool,
+    completed: std::sync::Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacBiometricSession {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if !self.completed.load(Ordering::Acquire) {
+            // SAFETY: `LAContext::invalidate` is safe to call on an active `LAContext` to dismiss
+            // any pending authentication sheet if the caller cancels or times out.
+            unsafe {
+                let _: () = objc2::msg_send![&*self.ctx, invalidate];
+            }
+        }
+        if self.restore_secure_input {
+            apply_secure_keyboard_entry_state(true);
+        }
     }
+}
+
+/// Begin macOS Touch ID / system-password owner verification directly on the **main thread**
+/// (AppKit's required presentation thread for `LocalAuthentication`).
+///
+/// Running `evaluatePolicy:localizedReason:reply:` on the main thread after the click's `mouseUp`
+/// and temporarily suspending `EnableSecureEventInput` ensures macOS's password fallback dialog
+/// (e.g. in MacBook clamshell mode) receives keyboard focus automatically.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn start_macos_biometric_owner(
+    reason: &str,
+) -> Result<(MacBiometricSession, async_channel::Receiver<Result<(), String>>), String> {
+    use std::sync::Arc;
+
+    use block2::RcBlock;
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2_foundation::{NSError, NSString};
+
+    const LA_POLICY_DEVICE_OWNER_AUTH: isize = 2;
+
+    let Some(cls) = AnyClass::get(c"LAContext") else {
+        return Err("Touch ID is unavailable on this Mac.".to_string());
+    };
+    let ns_reason = NSString::from_str(reason);
+    let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
+    let completed = Arc::new(AtomicBool::new(false));
+
+    // Temporarily pause Secure Keyboard Entry while macOS presents its system auth dialog so
+    // SecurityAgent/CoreServicesUIAgent can focus its password field cleanly.
+    let was_secure = SECURE_INPUT_ACTIVE.load(Ordering::SeqCst);
+    if was_secure {
+        apply_secure_keyboard_entry_state(false);
+    }
+
+    // SAFETY: `LAContext` is invoked on the main thread; `reply` fires once asynchronously with
+    // `(BOOL success, NSError *error)` and sends the result into the bounded `async_channel`.
+    unsafe {
+        let raw: *mut AnyObject = msg_send![cls, alloc];
+        let raw: *mut AnyObject = msg_send![raw, init];
+        let Some(ctx) = Retained::from_raw(raw) else {
+            if was_secure {
+                apply_secure_keyboard_entry_state(true);
+            }
+            return Err("Could not initialize Touch ID context.".to_string());
+        };
+        let mut err: *mut NSError = std::ptr::null_mut();
+        let can_eval: Bool =
+            msg_send![&*ctx, canEvaluatePolicy: LA_POLICY_DEVICE_OWNER_AUTH, error: &mut err];
+        if !can_eval.as_bool() {
+            if was_secure {
+                apply_secure_keyboard_entry_state(true);
+            }
+            return Err("Touch ID / system authentication is not available.".to_string());
+        }
+
+        let done_flag = Arc::clone(&completed);
+        let block = RcBlock::new(move |success: Bool, error_ptr: *mut NSError| {
+            done_flag.store(true, Ordering::Release);
+            let outcome = if success.as_bool() {
+                Ok(())
+            } else if !error_ptr.is_null() {
+                let desc = (&*error_ptr).localizedDescription().to_string();
+                if desc.trim().is_empty() {
+                    Err("Touch ID authentication canceled.".to_string())
+                } else {
+                    Err(desc)
+                }
+            } else {
+                Err("Touch ID authentication canceled.".to_string())
+            };
+            let _ = tx.try_send(outcome);
+        });
+
+        let _: () = msg_send![
+            &*ctx,
+            evaluatePolicy: LA_POLICY_DEVICE_OWNER_AUTH,
+            localizedReason: &*ns_reason,
+            reply: &*block
+        ];
+
+        Ok((
+            MacBiometricSession {
+                ctx,
+                restore_secure_input: was_secure,
+                completed,
+            },
+            rx,
+        ))
+    }
+}
+
+/// Prompt the OS native biometric / device-owner verifier (Windows Hello on Windows).
+/// On macOS, callers use [`start_macos_biometric_owner`] on the main thread instead.
+#[cfg(not(target_os = "macos"))]
+pub fn verify_biometric_owner(reason: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         windows_verify_owner(reason)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(target_os = "windows"))]
     {
         let _ = reason;
         Err("Biometric unlock is not supported on this platform.".to_string())
@@ -152,81 +267,6 @@ fn macos_biometric_available() -> bool {
         let mut err: *mut NSError = std::ptr::null_mut();
         let ok: Bool = msg_send![&*ctx, canEvaluatePolicy: LA_POLICY_DEVICE_OWNER_AUTH, error: &mut err];
         ok.as_bool()
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-fn macos_verify_owner(reason: &str) -> Result<(), String> {
-    use std::sync::{Arc, mpsc};
-    use std::time::Duration;
-
-    use block2::RcBlock;
-    use objc2::msg_send;
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2_foundation::{NSError, NSString};
-
-    const LA_POLICY_DEVICE_OWNER_AUTH: isize = 2;
-
-    let Some(cls) = AnyClass::get(c"LAContext") else {
-        return Err("Touch ID is unavailable on this Mac.".to_string());
-    };
-    let ns_reason = NSString::from_str(reason);
-    let (tx, rx) = mpsc::channel::<Result<(), String>>();
-    let tx_slot = Arc::new(Mutex::new(Some(tx)));
-
-    // SAFETY: `LAContext` calls `reply` once asynchronously with `(BOOL success, NSError *error)`.
-    // We guard the channel sender with a `Mutex<Option<_>>` so it is consumed at most once and
-    // copy any error string synchronously before returning from the block.
-    unsafe {
-        let raw: *mut AnyObject = msg_send![cls, alloc];
-        let raw: *mut AnyObject = msg_send![raw, init];
-        let Some(ctx) = Retained::from_raw(raw) else {
-            return Err("Could not initialize Touch ID context.".to_string());
-        };
-        let mut err: *mut NSError = std::ptr::null_mut();
-        let can_eval: Bool =
-            msg_send![&*ctx, canEvaluatePolicy: LA_POLICY_DEVICE_OWNER_AUTH, error: &mut err];
-        if !can_eval.as_bool() {
-            return Err("Touch ID / system authentication is not available.".to_string());
-        }
-
-        let tx_block = Arc::clone(&tx_slot);
-        let block = RcBlock::new(move |success: Bool, error_ptr: *mut NSError| {
-            let outcome = if success.as_bool() {
-                Ok(())
-            } else if !error_ptr.is_null() {
-                let desc = (&*error_ptr).localizedDescription().to_string();
-                if desc.trim().is_empty() {
-                    Err("Touch ID authentication canceled.".to_string())
-                } else {
-                    Err(desc)
-                }
-            } else {
-                Err("Touch ID authentication canceled.".to_string())
-            };
-            if let Ok(mut guard) = tx_block.lock()
-                && let Some(sender) = guard.take()
-            {
-                let _ = sender.send(outcome);
-            }
-        });
-
-        let _: () = msg_send![
-            &*ctx,
-            evaluatePolicy: LA_POLICY_DEVICE_OWNER_AUTH,
-            localizedReason: &*ns_reason,
-            reply: &*block
-        ];
-
-        match rx.recv_timeout(Duration::from_secs(120)) {
-            Ok(res) => res,
-            Err(_) => {
-                let _: () = msg_send![&*ctx, invalidate];
-                Err("Touch ID verification timed out.".to_string())
-            }
-        }
     }
 }
 

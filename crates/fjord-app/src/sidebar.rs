@@ -289,6 +289,23 @@ impl VaultSidebar {
         let bio_name = crate::security::biometric_unlock_label();
         let reason = "Unlock your Fjord connection vault".to_string();
         let task = cx.spawn(async move |weak, cx| {
+            #[cfg(target_os = "macos")]
+            let auth_result = {
+                // Yield one tick so AppKit finishes delivering the click's mouseUp before
+                // LocalAuthentication presents its system dialog (prevents Fjord from reclaiming
+                // focus from the macOS password sheet in clamshell mode).
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                match crate::security::start_macos_biometric_owner(&reason) {
+                    Ok((_session, rx)) => rx
+                        .recv()
+                        .await
+                        .unwrap_or_else(|_| Err("Touch ID authentication canceled.".to_string())),
+                    Err(err) => Err(err),
+                }
+            };
+            #[cfg(not(target_os = "macos"))]
             let auth_result = cx
                 .background_executor()
                 .spawn(async move { crate::security::verify_biometric_owner(&reason) })
@@ -457,6 +474,45 @@ impl VaultSidebar {
             return Some(ts);
         }
         None
+    }
+
+    pub fn save_os_profile(
+        &mut self,
+        profile: fjord_vault::OsProfile,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        if self.store.is_unlocked() && self.store.save_os_profile(profile).is_ok() {
+            let ts = self
+                .store
+                .snapshot()
+                .os_profile
+                .as_ref()
+                .map(|p| p.updated_at)?;
+            cx.notify();
+            return Some(ts);
+        }
+        None
+    }
+
+    pub fn save_device_profile(
+        &mut self,
+        profile: fjord_vault::DeviceProfile,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.store.is_unlocked() && self.store.save_device_profile(profile).is_ok() {
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    pub fn delete_device_profile(&mut self, id: Uuid, cx: &mut Context<Self>) -> bool {
+        if self.store.is_unlocked() && self.store.delete_device_profile(id).is_ok() {
+            cx.emit(SidebarEvent::VaultChanged);
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     pub fn snapshot(&self) -> &VaultSnapshot {
@@ -948,13 +1004,13 @@ impl VaultSidebar {
                         .text_color(theme.text_primary)
                         .cursor_pointer()
                         .hover(|h| h.bg(theme.button_hover_bg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.start_biometric_unlock(cx);
-                                cx.stop_propagation();
-                            }),
-                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.start_biometric_unlock(cx);
+                            cx.stop_propagation();
+                        }))
                         .child(if verifying {
                             format!("Verifying {bio_name}…")
                         } else {

@@ -1,11 +1,23 @@
 //! Encrypted vault data models for hosts, groups, snippets, port forwards, and settings.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroize;
+
+/// Canonical OS identifier used for per-OS encrypted vault profiles (`os/<os>.fjord`).
+pub const fn current_os_id() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
 
 /// Current UTC Unix timestamp in milliseconds.
 pub fn now_millis() -> u64 {
@@ -397,6 +409,34 @@ pub struct VaultSettings {
     /// Set to `true` once written by a version that syncs per-surface themes & SFTP display prefs.
     #[serde(default)]
     pub sftp_prefs_synced: bool,
+    /// Cross-platform terminal, SSH, vault-lock, and update preferences.
+    #[serde(default = "default_true")]
+    pub open_new_tab_in_cwd: bool,
+    #[serde(default = "default_true")]
+    pub restore_session_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub highlight_tab_activity: bool,
+    #[serde(default = "default_true")]
+    pub confirm_before_quit: bool,
+    #[serde(default)]
+    pub confirm_quit_always: bool,
+    #[serde(default = "default_true")]
+    pub confirm_multiline_paste: bool,
+    #[serde(default)]
+    pub copy_on_select: bool,
+    #[serde(default = "default_host_key_policy")]
+    pub host_key_policy: String,
+    #[serde(default = "default_ssh_keepalive_secs")]
+    pub ssh_keepalive_secs: u16,
+    #[serde(default = "default_vault_auto_lock_mins")]
+    pub vault_auto_lock_mins: u16,
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// Set to `true` once written by a version that syncs the extended cross-platform prefs above.
+    #[serde(default)]
+    pub extended_prefs_synced: bool,
     #[serde(default = "default_cursor_style")]
     pub cursor_style: String,
     #[serde(default)]
@@ -409,6 +449,22 @@ fn default_true() -> bool {
 
 fn default_sftp_date_format() -> String {
     "readable".to_string()
+}
+
+fn default_host_key_policy() -> String {
+    "tofu".to_string()
+}
+
+fn default_ssh_keepalive_secs() -> u16 {
+    30
+}
+
+fn default_vault_auto_lock_mins() -> u16 {
+    30
+}
+
+fn default_update_channel() -> String {
+    "stable".to_string()
 }
 
 fn default_line_height() -> f32 {
@@ -455,6 +511,19 @@ impl Default for VaultSettings {
             sftp_col_kind: false,
             sftp_col_permissions: false,
             sftp_prefs_synced: false,
+            open_new_tab_in_cwd: true,
+            restore_session_on_startup: true,
+            highlight_tab_activity: true,
+            confirm_before_quit: true,
+            confirm_quit_always: false,
+            confirm_multiline_paste: true,
+            copy_on_select: false,
+            host_key_policy: default_host_key_policy(),
+            ssh_keepalive_secs: default_ssh_keepalive_secs(),
+            vault_auto_lock_mins: default_vault_auto_lock_mins(),
+            update_channel: default_update_channel(),
+            auto_check_updates: true,
+            extended_prefs_synced: false,
             cursor_style: default_cursor_style(),
             updated_at: 0,
         }
@@ -495,6 +564,15 @@ impl VaultSettings {
             "iso" => "iso".to_string(),
             _ => default_sftp_date_format(),
         };
+        self.host_key_policy = match self.host_key_policy.trim().to_ascii_lowercase().as_str() {
+            "strict" => "strict".to_string(),
+            "tofu" | "" => "tofu".to_string(),
+            _ => "strict".to_string(),
+        };
+        self.update_channel = match self.update_channel.trim().to_ascii_lowercase().as_str() {
+            "nightly" => "nightly".to_string(),
+            _ => "stable".to_string(),
+        };
         if let Some(ref mut user) = self.default_username {
             let clean: String = user
                 .chars()
@@ -527,12 +605,177 @@ impl Zeroize for VaultSettings {
         }
         self.settings_theme = None;
         self.sftp_date_format.zeroize();
+        self.host_key_policy.zeroize();
+        self.update_channel.zeroize();
         self.cursor_style.zeroize();
         self.font_weight.zeroize();
     }
 }
 
 impl Drop for VaultSettings {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+/// Per-OS encrypted settings profile (`os/macos.fjord`, `os/windows.fjord`, `os/linux.fjord`).
+///
+/// Keeps OS-specific preferences (keybindings, installed monospace font family, display-appropriate
+/// font size, macOS Option/Secure Keyboard flags, and OS biometric unlock preference) backed up and
+/// synced between machines on the same OS without ever colliding across different operating systems.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OsProfile {
+    pub os: String,
+    #[serde(default)]
+    pub font_family: Option<String>,
+    #[serde(default = "default_os_font_size")]
+    pub font_size: f32,
+    #[serde(default)]
+    pub keybindings: BTreeMap<String, String>,
+    #[serde(default = "default_os_option_as_alt")]
+    pub option_as_alt: String,
+    #[serde(default)]
+    pub secure_keyboard_entry: bool,
+    #[serde(default)]
+    pub require_biometric_unlock: bool,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+fn default_os_font_size() -> f32 {
+    12.5
+}
+
+fn default_os_option_as_alt() -> String {
+    "smart".to_string()
+}
+
+impl OsProfile {
+    pub fn for_current_os() -> Self {
+        Self {
+            os: current_os_id().to_string(),
+            font_family: None,
+            font_size: default_os_font_size(),
+            keybindings: BTreeMap::new(),
+            option_as_alt: default_os_option_as_alt(),
+            secure_keyboard_entry: false,
+            require_biometric_unlock: false,
+            updated_at: 0,
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.os = match self.os.trim().to_ascii_lowercase().as_str() {
+            "macos" => "macos".to_string(),
+            "windows" => "windows".to_string(),
+            _ => "linux".to_string(),
+        };
+        if !self.font_size.is_finite() {
+            self.font_size = default_os_font_size();
+        } else {
+            self.font_size = self.font_size.clamp(8.0, 48.0);
+        }
+        if let Some(ref mut fam) = self.font_family {
+            let clean: String = fam.chars().filter(|c| !c.is_control()).take(128).collect();
+            let trimmed = clean.trim().to_string();
+            if trimmed.is_empty() {
+                self.font_family = None;
+            } else {
+                *fam = trimmed;
+            }
+        }
+        self.option_as_alt = match self.option_as_alt.trim().to_ascii_lowercase().as_str() {
+            "always" => "always".to_string(),
+            "never" => "never".to_string(),
+            _ => default_os_option_as_alt(),
+        };
+        if self.keybindings.len() > 64 {
+            let keep: BTreeMap<String, String> = self
+                .keybindings
+                .iter()
+                .take(64)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            self.keybindings = keep;
+        }
+    }
+}
+
+impl Zeroize for OsProfile {
+    fn zeroize(&mut self) {
+        self.os.zeroize();
+        if let Some(ref mut f) = self.font_family {
+            f.zeroize();
+        }
+        self.font_family = None;
+        self.keybindings.clear();
+        self.option_as_alt.zeroize();
+    }
+}
+
+impl Drop for OsProfile {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+/// Per-device encrypted session backup (`devices/<device-id>.fjord`).
+///
+/// Each machine writes only to its own UUID file, avoiding cloud-sync conflicts while backing up
+/// window geometry, open tabs, split layouts, custom tab names, and working directories for easy
+/// recovery after reinstalling an OS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceProfile {
+    pub id: Uuid,
+    pub name: String,
+    pub os: String,
+    #[serde(default)]
+    pub window_state_json: Option<String>,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+impl DeviceProfile {
+    pub fn sanitize(&mut self) {
+        let clean_name: String = self
+            .name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
+        let trimmed = clean_name.trim().to_string();
+        self.name = if trimmed.is_empty() {
+            "Unnamed Device".to_string()
+        } else {
+            trimmed
+        };
+        self.os = match self.os.trim().to_ascii_lowercase().as_str() {
+            "macos" => "macos".to_string(),
+            "windows" => "windows".to_string(),
+            _ => "linux".to_string(),
+        };
+        if let Some(ref json) = self.window_state_json
+            && json.len() > 256 * 1024
+        {
+            self.window_state_json = None;
+        }
+    }
+}
+
+impl Zeroize for DeviceProfile {
+    fn zeroize(&mut self) {
+        self.name.zeroize();
+        self.os.zeroize();
+        if let Some(ref mut ws) = self.window_state_json {
+            ws.zeroize();
+        }
+        self.window_state_json = None;
+    }
+}
+
+impl Drop for DeviceProfile {
     fn drop(&mut self) {
         self.zeroize();
     }
@@ -546,6 +789,8 @@ pub struct VaultSnapshot {
     pub snippets: Vec<Snippet>,
     pub forwards: Vec<PortForwardRule>,
     pub settings: VaultSettings,
+    pub os_profile: Option<OsProfile>,
+    pub devices: Vec<DeviceProfile>,
 }
 
 impl fmt::Debug for VaultSnapshot {

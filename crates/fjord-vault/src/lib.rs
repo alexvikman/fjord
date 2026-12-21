@@ -21,8 +21,8 @@ pub use config::{
 };
 pub use crypto::KdfParams;
 pub use model::{
-    ForwardDirection, HostGroup, HostProfile, PortForwardRule, Snippet, VaultSettings,
-    VaultSnapshot,
+    DeviceProfile, ForwardDirection, HostGroup, HostProfile, OsProfile, PortForwardRule, Snippet,
+    VaultSettings, VaultSnapshot, current_os_id,
 };
 pub use notify::RecommendedWatcher as VaultWatcher;
 pub use store::VaultStore;

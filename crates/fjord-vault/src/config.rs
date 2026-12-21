@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{VaultError, VaultSettings};
+use crate::{OsProfile, VaultError, VaultSettings, current_os_id};
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
@@ -159,6 +159,15 @@ pub struct LocalAppConfig {
     /// Timestamp (`updated_at` millis) of the last encrypted `settings.fjord` synced to or from this machine.
     #[serde(default)]
     pub last_synced_settings_at: u64,
+    /// Stable per-machine UUID identifying this computer's encrypted backup in `devices/<id>.fjord`.
+    #[serde(default = "Uuid::new_v4")]
+    pub device_id: Uuid,
+    /// Human-readable label for this machine shown in Settings → Vault & Sync → Synced Devices.
+    #[serde(default = "default_device_name")]
+    pub device_name: String,
+    /// Timestamp (`updated_at` millis) of the last encrypted `os/<os>.fjord` synced to or from this machine.
+    #[serde(default)]
+    pub last_synced_os_at: u64,
 }
 
 /// Persisted display & sorting preferences for SFTP file panes.
@@ -189,6 +198,42 @@ impl Default for SftpViewPrefs {
 
 fn default_sftp_date_format() -> String {
     "readable".to_string()
+}
+
+fn default_device_name() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            && out.status.success()
+        {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            let clean: String = raw.chars().filter(|c| !c.is_control()).take(64).collect();
+            let trimmed = clean.trim().to_string();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    for var in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(raw) = std::env::var(var) {
+            let clean: String = raw
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect();
+            let trimmed = clean.trim().trim_end_matches(".local").to_string();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    match current_os_id() {
+        "macos" => "Mac".to_string(),
+        "windows" => "Windows PC".to_string(),
+        _ => "Linux Machine".to_string(),
+    }
 }
 
 fn default_config_version() -> u32 {
@@ -296,6 +341,9 @@ impl Default for LocalAppConfig {
             update_channel: default_update_channel(),
             auto_check_updates: true,
             last_synced_settings_at: 0,
+            device_id: Uuid::new_v4(),
+            device_name: default_device_name(),
+            last_synced_os_at: 0,
         }
     }
 }
@@ -326,7 +374,7 @@ impl LocalAppConfig {
         self.sftp_col_permissions = prefs.show_permissions;
     }
 
-    /// Build a synced `VaultSettings` payload from this machine's preferences.
+    /// Build a synced `VaultSettings` payload from this machine's cross-platform preferences.
     pub fn to_vault_settings(&self) -> VaultSettings {
         VaultSettings {
             font_size: self.font_size.clamp(8.0, 48.0),
@@ -346,23 +394,52 @@ impl LocalAppConfig {
             sftp_col_kind: self.sftp_col_kind,
             sftp_col_permissions: self.sftp_col_permissions,
             sftp_prefs_synced: true,
+            open_new_tab_in_cwd: self.open_new_tab_in_cwd,
+            restore_session_on_startup: self.restore_session_on_startup,
+            highlight_tab_activity: self.highlight_tab_activity,
+            confirm_before_quit: self.confirm_before_quit,
+            confirm_quit_always: self.confirm_quit_always,
+            confirm_multiline_paste: self.confirm_multiline_paste,
+            copy_on_select: self.copy_on_select,
+            host_key_policy: self.host_key_policy.clone(),
+            ssh_keepalive_secs: self.ssh_keepalive_secs,
+            vault_auto_lock_mins: self.vault_auto_lock_mins,
+            update_channel: self.update_channel.clone(),
+            auto_check_updates: self.auto_check_updates,
+            extended_prefs_synced: true,
             cursor_style: self.cursor_style.clone(),
             updated_at: 0,
         }
     }
 
-    /// Pull newer synced preferences from an unlocked vault's `settings.fjord`.
+    /// Build this OS's encrypted per-OS profile (`os/<os>.fjord`).
+    pub fn to_os_profile(&self) -> OsProfile {
+        OsProfile {
+            os: current_os_id().to_string(),
+            font_family: self.font_family.clone(),
+            font_size: self.font_size.clamp(8.0, 48.0),
+            keybindings: self.keybindings.clone(),
+            option_as_alt: self.option_as_alt.clone(),
+            secure_keyboard_entry: self.secure_keyboard_entry,
+            require_biometric_unlock: self.require_biometric_unlock,
+            updated_at: 0,
+        }
+    }
+
+    /// Pull newer synced global preferences from an unlocked vault's `settings.fjord`.
     ///
     /// Returns `true` if newer settings were applied (and `last_synced_settings_at` advanced).
-    /// When reading a legacy `settings.fjord` where `sftp_prefs_synced == false`, existing local
-    /// per-surface themes and SFTP column/sort choices are preserved rather than reset.
+    /// Note: `font_size` is now owned per-OS by `OsProfile` once `os/<os>.fjord` exists; it is
+    /// only pulled from global `settings.fjord` if this machine has not yet synced an `OsProfile`.
     pub fn merge_vault_settings(&mut self, vs: &VaultSettings) -> bool {
         if vs.updated_at == 0 || vs.updated_at <= self.last_synced_settings_at {
             return false;
         }
         self.ui_theme = vs.ui_theme.clone();
         self.color_scheme = vs.color_scheme.clone();
-        self.font_size = vs.font_size;
+        if self.last_synced_os_at == 0 {
+            self.font_size = vs.font_size;
+        }
         self.line_height = vs.line_height;
         self.font_weight = vs.font_weight.clone();
         self.font_ligatures = vs.font_ligatures;
@@ -379,15 +456,49 @@ impl LocalAppConfig {
             self.sftp_col_kind = vs.sftp_col_kind;
             self.sftp_col_permissions = vs.sftp_col_permissions;
         }
+        if vs.extended_prefs_synced {
+            self.open_new_tab_in_cwd = vs.open_new_tab_in_cwd;
+            self.restore_session_on_startup = vs.restore_session_on_startup;
+            self.highlight_tab_activity = vs.highlight_tab_activity;
+            self.confirm_before_quit = vs.confirm_before_quit;
+            self.confirm_quit_always = vs.confirm_quit_always;
+            self.confirm_multiline_paste = vs.confirm_multiline_paste;
+            self.copy_on_select = vs.copy_on_select;
+            self.host_key_policy = vs.host_key_policy.clone();
+            self.ssh_keepalive_secs = vs.ssh_keepalive_secs;
+            self.vault_auto_lock_mins = vs.vault_auto_lock_mins;
+            self.update_channel = vs.update_channel.clone();
+            self.auto_check_updates = vs.auto_check_updates;
+        }
         self.last_synced_settings_at = vs.updated_at;
         self.sanitize();
         true
     }
 
-    /// True if `settings.fjord` predates synced per-surface themes / SFTP prefs while this machine
-    /// already has customized local SFTP/Settings themes or column/sort prefs to backfill once.
+    /// Pull newer OS-specific settings (keybindings, font family/size, OS flags) from `os/<os>.fjord`.
+    /// Never applies a profile targeting a different OS.
+    pub fn merge_os_profile(&mut self, prof: &OsProfile) -> bool {
+        if prof.os != current_os_id()
+            || prof.updated_at == 0
+            || prof.updated_at <= self.last_synced_os_at
+        {
+            return false;
+        }
+        self.font_family = prof.font_family.clone();
+        self.font_size = prof.font_size;
+        self.keybindings = prof.keybindings.clone();
+        self.option_as_alt = prof.option_as_alt.clone();
+        self.secure_keyboard_entry = prof.secure_keyboard_entry;
+        self.require_biometric_unlock = prof.require_biometric_unlock;
+        self.last_synced_os_at = prof.updated_at;
+        self.sanitize();
+        true
+    }
+
+    /// True if `settings.fjord` predates synced per-surface themes / SFTP prefs / extended prefs
+    /// while this machine has customized local preferences to backfill once.
     pub fn needs_sftp_prefs_backfill(&self, vs: &VaultSettings) -> bool {
-        !vs.sftp_prefs_synced
+        (!vs.sftp_prefs_synced
             && (self.sftp_theme.is_some()
                 || self.settings_theme.is_some()
                 || self.sftp_date_format != "readable"
@@ -395,7 +506,8 @@ impl LocalAppConfig {
                 || !self.sftp_col_size
                 || !self.sftp_col_date
                 || self.sftp_col_kind
-                || self.sftp_col_permissions)
+                || self.sftp_col_permissions))
+            || !vs.extended_prefs_synced
     }
 
     /// Validate and clamp loaded configuration values so malformed or tampered `config.json`
@@ -1116,5 +1228,34 @@ mod tests {
         assert!(existing_mac.merge_vault_settings(&legacy_vs));
         assert_eq!(existing_mac.sftp_theme.as_deref(), Some("daylight"));
         assert_eq!(existing_mac.settings_theme.as_deref(), Some("paper"));
+
+        // Per-OS profile syncs keybindings and font only for the matching OS.
+        let mut os_prof = mac_cfg.to_os_profile();
+        os_prof.font_family = Some("JetBrains Mono".to_string());
+        os_prof.font_size = 13.5;
+        os_prof
+            .keybindings
+            .insert("new_tab".to_string(), "cmd-shift-t".to_string());
+        os_prof.updated_at = 1_700_000_001_000;
+
+        let mut fresh_same_os = LocalAppConfig::default();
+        assert!(fresh_same_os.merge_os_profile(&os_prof));
+        assert_eq!(fresh_same_os.font_family.as_deref(), Some("JetBrains Mono"));
+        assert!((fresh_same_os.font_size - 13.5).abs() < 0.01);
+        assert_eq!(
+            fresh_same_os.keybindings.get("new_tab").map(String::as_str),
+            Some("cmd-shift-t")
+        );
+        // Re-merging same timestamp is a no-op.
+        assert!(!fresh_same_os.merge_os_profile(&os_prof));
+
+        // A profile from a different OS is never merged.
+        os_prof.os = if current_os_id() == "macos" {
+            "windows".to_string()
+        } else {
+            "macos".to_string()
+        };
+        os_prof.updated_at = 1_700_000_002_000;
+        assert!(!fresh_same_os.merge_os_profile(&os_prof));
     }
 }

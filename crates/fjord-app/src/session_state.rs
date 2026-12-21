@@ -418,6 +418,42 @@ pub fn load_app_state() -> Option<SavedAppState> {
     parse_app_state_bytes(&bytes)
 }
 
+/// Snapshot the live multi-window state (or fall back to local disk) as a compact JSON string
+/// suitable for encrypted backup inside `devices/<device-id>.fjord`.
+pub fn serialize_live_app_state_json() -> Option<String> {
+    let state = registry()
+        .lock()
+        .ok()
+        .and_then(|reg| (!reg.windows.is_empty()).then(|| reg.snapshot()))
+        .or_else(load_app_state)?;
+    if state.windows.is_empty() {
+        return None;
+    }
+    let json = serde_json::to_string(&state).ok()?;
+    (json.len() as u64 <= MAX_STATE_BYTES).then_some(json)
+}
+
+/// Parse and sanitize a backed-up multi-window session JSON payload from a `DeviceProfile`.
+pub fn parse_saved_app_state_json(json: &str) -> Option<SavedAppState> {
+    if json.len() as u64 > MAX_STATE_BYTES {
+        return None;
+    }
+    parse_app_state_bytes(json.as_bytes())
+}
+
+/// Return `(window_count, total_tab_count)` for a backed-up `DeviceProfile` session payload.
+pub fn summarize_saved_app_state_json(json: &str) -> Option<(usize, usize)> {
+    let state = parse_saved_app_state_json(json)?;
+    let wins = state.windows.len();
+    let tabs: usize = state.windows.iter().map(|w| w.tabs.len()).sum();
+    Some((wins, tabs))
+}
+
+/// Persist a restored `SavedAppState` to the local `window_state.json`.
+pub fn write_app_state_snapshot(state: SavedAppState) {
+    write_app_state(state);
+}
+
 fn parse_app_state_bytes(bytes: &[u8]) -> Option<SavedAppState> {
     let mut state = match serde_json::from_slice::<SavedStateWire>(bytes) {
         Ok(SavedStateWire::Multi(multi)) => multi,
