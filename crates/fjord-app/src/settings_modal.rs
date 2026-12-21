@@ -1794,7 +1794,7 @@ impl SettingsModal {
                                         div()
                                             .text_size(px(12.5))
                                             .text_color(theme.text_primary)
-                                            .child("Settings View Theme"),
+                                            .child("Settings & Connection Manager Theme"),
                                     )
                                     .child(
                                         div()

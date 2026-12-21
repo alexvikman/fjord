@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::VaultError;
+use crate::{VaultError, VaultSettings};
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
@@ -156,6 +156,9 @@ pub struct LocalAppConfig {
     /// Automatically check GitHub Releases for updates in the background on startup.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Timestamp (`updated_at` millis) of the last encrypted `settings.fjord` synced to or from this machine.
+    #[serde(default)]
+    pub last_synced_settings_at: u64,
 }
 
 /// Persisted display & sorting preferences for SFTP file panes.
@@ -292,6 +295,7 @@ impl Default for LocalAppConfig {
             keybindings: BTreeMap::new(),
             update_channel: default_update_channel(),
             auto_check_updates: true,
+            last_synced_settings_at: 0,
         }
     }
 }
@@ -320,6 +324,78 @@ impl LocalAppConfig {
         self.sftp_col_date = prefs.show_date;
         self.sftp_col_kind = prefs.show_kind;
         self.sftp_col_permissions = prefs.show_permissions;
+    }
+
+    /// Build a synced `VaultSettings` payload from this machine's preferences.
+    pub fn to_vault_settings(&self) -> VaultSettings {
+        VaultSettings {
+            font_size: self.font_size.clamp(8.0, 48.0),
+            line_height: self.line_height.clamp(1.0, 1.8),
+            font_weight: self.font_weight.clone(),
+            font_ligatures: self.font_ligatures,
+            scrollback_lines: self.scrollback_lines.clamp(500, 100_000),
+            default_username: self.default_ssh_user.clone(),
+            ui_theme: self.ui_theme.clone(),
+            color_scheme: self.color_scheme.clone(),
+            sftp_theme: self.sftp_theme.clone(),
+            settings_theme: self.settings_theme.clone(),
+            sftp_date_format: self.sftp_date_format.clone(),
+            sftp_folders_first: self.sftp_folders_first,
+            sftp_col_size: self.sftp_col_size,
+            sftp_col_date: self.sftp_col_date,
+            sftp_col_kind: self.sftp_col_kind,
+            sftp_col_permissions: self.sftp_col_permissions,
+            sftp_prefs_synced: true,
+            cursor_style: self.cursor_style.clone(),
+            updated_at: 0,
+        }
+    }
+
+    /// Pull newer synced preferences from an unlocked vault's `settings.fjord`.
+    ///
+    /// Returns `true` if newer settings were applied (and `last_synced_settings_at` advanced).
+    /// When reading a legacy `settings.fjord` where `sftp_prefs_synced == false`, existing local
+    /// per-surface themes and SFTP column/sort choices are preserved rather than reset.
+    pub fn merge_vault_settings(&mut self, vs: &VaultSettings) -> bool {
+        if vs.updated_at == 0 || vs.updated_at <= self.last_synced_settings_at {
+            return false;
+        }
+        self.ui_theme = vs.ui_theme.clone();
+        self.color_scheme = vs.color_scheme.clone();
+        self.font_size = vs.font_size;
+        self.line_height = vs.line_height;
+        self.font_weight = vs.font_weight.clone();
+        self.font_ligatures = vs.font_ligatures;
+        self.scrollback_lines = vs.scrollback_lines;
+        self.cursor_style = vs.cursor_style.clone();
+        self.default_ssh_user = vs.default_username.clone();
+        if vs.sftp_prefs_synced {
+            self.sftp_theme = vs.sftp_theme.clone();
+            self.settings_theme = vs.settings_theme.clone();
+            self.sftp_date_format = vs.sftp_date_format.clone();
+            self.sftp_folders_first = vs.sftp_folders_first;
+            self.sftp_col_size = vs.sftp_col_size;
+            self.sftp_col_date = vs.sftp_col_date;
+            self.sftp_col_kind = vs.sftp_col_kind;
+            self.sftp_col_permissions = vs.sftp_col_permissions;
+        }
+        self.last_synced_settings_at = vs.updated_at;
+        self.sanitize();
+        true
+    }
+
+    /// True if `settings.fjord` predates synced per-surface themes / SFTP prefs while this machine
+    /// already has customized local SFTP/Settings themes or column/sort prefs to backfill once.
+    pub fn needs_sftp_prefs_backfill(&self, vs: &VaultSettings) -> bool {
+        !vs.sftp_prefs_synced
+            && (self.sftp_theme.is_some()
+                || self.settings_theme.is_some()
+                || self.sftp_date_format != "readable"
+                || self.sftp_folders_first
+                || !self.sftp_col_size
+                || !self.sftp_col_date
+                || self.sftp_col_kind
+                || self.sftp_col_permissions)
     }
 
     /// Validate and clamp loaded configuration values so malformed or tampered `config.json`
@@ -992,5 +1068,53 @@ mod tests {
         assert_eq!(fs::read(&bak).unwrap(), orig_bytes);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn syncs_surface_themes_and_sftp_prefs_through_vault_settings() {
+        // Machine A (macOS) configures light SFTP + Settings themes and custom SFTP columns.
+        let mac_cfg = LocalAppConfig {
+            ui_theme: "slate".to_string(),
+            sftp_theme: Some("daylight".to_string()),
+            settings_theme: Some("daylight".to_string()),
+            sftp_date_format: "iso".to_string(),
+            sftp_folders_first: true,
+            sftp_col_kind: true,
+            sftp_col_permissions: true,
+            ..LocalAppConfig::default()
+        };
+
+        let mut synced = mac_cfg.to_vault_settings();
+        synced.updated_at = 1_700_000_000_000;
+        assert!(synced.sftp_prefs_synced);
+
+        // Machine B (Windows) receives the synced settings.fjord and merges it.
+        let mut win_cfg = LocalAppConfig::default();
+        assert!(win_cfg.merge_vault_settings(&synced));
+        assert_eq!(win_cfg.sftp_theme.as_deref(), Some("daylight"));
+        assert_eq!(win_cfg.settings_theme.as_deref(), Some("daylight"));
+        assert_eq!(win_cfg.sftp_date_format, "iso");
+        assert!(win_cfg.sftp_folders_first);
+        assert!(win_cfg.sftp_col_kind);
+        assert!(win_cfg.sftp_col_permissions);
+        assert_eq!(win_cfg.last_synced_settings_at, 1_700_000_000_000);
+
+        // Re-merging the same or older timestamp is a no-op (prevents sync loops).
+        assert!(!win_cfg.merge_vault_settings(&synced));
+
+        // Legacy settings.fjord (sftp_prefs_synced == false) preserves local surface themes
+        // and signals backfill so existing macOS themes upload into the vault automatically.
+        let mut legacy_vs = VaultSettings::default();
+        legacy_vs.updated_at = 1_600_000_000_000;
+        legacy_vs.sftp_prefs_synced = false;
+        let mut existing_mac = LocalAppConfig {
+            sftp_theme: Some("daylight".to_string()),
+            settings_theme: Some("paper".to_string()),
+            ..LocalAppConfig::default()
+        };
+        assert!(existing_mac.needs_sftp_prefs_backfill(&legacy_vs));
+        assert!(existing_mac.merge_vault_settings(&legacy_vs));
+        assert_eq!(existing_mac.sftp_theme.as_deref(), Some("daylight"));
+        assert_eq!(existing_mac.settings_theme.as_deref(), Some("paper"));
     }
 }

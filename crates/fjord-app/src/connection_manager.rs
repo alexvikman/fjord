@@ -207,6 +207,11 @@ impl ConnectionManagerModal {
         modal
     }
 
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        cx.notify();
+    }
+
     fn refresh_agent_keys(&mut self, cx: &mut Context<Self>) {
         self.agent_keys_loading = true;
         self.agent_keys_error = None;
@@ -907,7 +912,7 @@ impl ConnectionManagerModal {
                                     .items_center()
                                     .justify_center()
                                     .text_size(px(10.0))
-                                    .text_color(rgb(0x0b0e14))
+                                    .text_color(theme.accent_fg)
                                     .child(if remember { "✓" } else { "" }),
                             )
                             .child(
@@ -2249,7 +2254,7 @@ impl ConnectionManagerModal {
                                     .flex()
                                     .items_center()
                                     .text_size(px(12.0))
-                                    .text_color(rgb(0x0b0e14))
+                                    .text_color(theme.accent_fg)
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -3102,7 +3107,7 @@ impl Render for ConnectionManagerModal {
                                                 .flex()
                                                 .items_center()
                                                 .text_size(px(11.0))
-                                                .text_color(rgb(0x0b0e14))
+                                                .text_color(theme.accent_fg)
                                                 .cursor_pointer()
                                                 .on_mouse_down(
                                                     MouseButton::Left,
@@ -3258,7 +3263,7 @@ impl Render for ConnectionManagerModal {
                                         .flex()
                                         .items_center()
                                         .text_size(px(12.0))
-                                        .text_color(rgb(0x0b0e14))
+                                        .text_color(theme.accent_fg)
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -3310,7 +3315,7 @@ impl Render for ConnectionManagerModal {
                                                 .flex()
                                                 .items_center()
                                                 .text_size(px(12.0))
-                                                .text_color(rgb(0x0b0e14))
+                                                .text_color(theme.accent_fg)
                                                 .cursor_pointer()
                                                 .on_mouse_down(
                                                     MouseButton::Left,

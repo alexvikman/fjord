@@ -378,10 +378,37 @@ pub struct VaultSettings {
     pub ui_theme: String,
     #[serde(default = "default_color_scheme")]
     pub color_scheme: String,
+    #[serde(default)]
+    pub sftp_theme: Option<String>,
+    #[serde(default)]
+    pub settings_theme: Option<String>,
+    #[serde(default = "default_sftp_date_format")]
+    pub sftp_date_format: String,
+    #[serde(default)]
+    pub sftp_folders_first: bool,
+    #[serde(default = "default_true")]
+    pub sftp_col_size: bool,
+    #[serde(default = "default_true")]
+    pub sftp_col_date: bool,
+    #[serde(default)]
+    pub sftp_col_kind: bool,
+    #[serde(default)]
+    pub sftp_col_permissions: bool,
+    /// Set to `true` once written by a version that syncs per-surface themes & SFTP display prefs.
+    #[serde(default)]
+    pub sftp_prefs_synced: bool,
     #[serde(default = "default_cursor_style")]
     pub cursor_style: String,
     #[serde(default)]
     pub updated_at: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_sftp_date_format() -> String {
+    "readable".to_string()
 }
 
 fn default_line_height() -> f32 {
@@ -419,6 +446,15 @@ impl Default for VaultSettings {
             default_username: None,
             ui_theme: default_ui_theme(),
             color_scheme: default_color_scheme(),
+            sftp_theme: None,
+            settings_theme: None,
+            sftp_date_format: default_sftp_date_format(),
+            sftp_folders_first: false,
+            sftp_col_size: true,
+            sftp_col_date: true,
+            sftp_col_kind: false,
+            sftp_col_permissions: false,
+            sftp_prefs_synced: false,
             cursor_style: default_cursor_style(),
             updated_at: 0,
         }
@@ -439,6 +475,26 @@ impl VaultSettings {
             self.line_height = self.line_height.clamp(0.8, 2.5);
         }
         self.scrollback_lines = self.scrollback_lines.clamp(100, 100_000);
+        if let Some(ref mut t) = self.sftp_theme {
+            let clean = t.trim().to_ascii_lowercase();
+            if clean.is_empty() || clean.len() > 32 {
+                self.sftp_theme = None;
+            } else {
+                *t = clean;
+            }
+        }
+        if let Some(ref mut t) = self.settings_theme {
+            let clean = t.trim().to_ascii_lowercase();
+            if clean.is_empty() || clean.len() > 32 {
+                self.settings_theme = None;
+            } else {
+                *t = clean;
+            }
+        }
+        self.sftp_date_format = match self.sftp_date_format.trim().to_ascii_lowercase().as_str() {
+            "iso" => "iso".to_string(),
+            _ => default_sftp_date_format(),
+        };
         if let Some(ref mut user) = self.default_username {
             let clean: String = user
                 .chars()
@@ -462,6 +518,15 @@ impl Zeroize for VaultSettings {
         self.default_username = None;
         self.ui_theme.zeroize();
         self.color_scheme.zeroize();
+        if let Some(ref mut t) = self.sftp_theme {
+            t.zeroize();
+        }
+        self.sftp_theme = None;
+        if let Some(ref mut t) = self.settings_theme {
+            t.zeroize();
+        }
+        self.settings_theme = None;
+        self.sftp_date_format.zeroize();
         self.cursor_style.zeroize();
         self.font_weight.zeroize();
     }

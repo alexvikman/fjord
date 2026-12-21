@@ -1309,7 +1309,7 @@ fn launch_windows_msi_upgrade(exe: &Path, staging_msi: &Path) -> Result<()> {
         if ($actual -ne $env:FJORD_UPDATE_SHA256) { exit 2 }; \
         $msiexec = Join-Path $env:SystemRoot 'System32\\msiexec.exe'; \
         $quotedMsi = '\"' + $env:FJORD_UPDATE_MSI + '\"'; \
-        $p = Start-Process -FilePath $msiexec -ArgumentList @('/i', $quotedMsi, '/passive', '/norestart') -Wait -PassThru; \
+        $p = Start-Process -FilePath $msiexec -ArgumentList @('/i', $quotedMsi, '/passive', '/norestart', 'INSTALLDESKTOPSHORTCUT=0') -Wait -PassThru; \
         if ($p -and $p.ExitCode -eq 0 -and (Test-Path -LiteralPath $env:FJORD_UPDATE_EXE)) { \
             Start-Process -FilePath $env:FJORD_UPDATE_EXE \
         }";

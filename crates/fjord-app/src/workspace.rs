@@ -15,7 +15,7 @@ use fjord_ssh::ssh_config::{ImportedSshHost, load_default_ssh_config};
 use fjord_term::input::OptionAsAlt;
 use fjord_term::{ProgressState, TerminalNotification};
 use fjord_vault::{
-    ConfigLoadNotice, HostGroup, HostProfile, LocalAppConfig, VaultSettings, VaultStore,
+    ConfigLoadNotice, HostGroup, HostProfile, LocalAppConfig, VaultStore,
 };
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
@@ -398,6 +398,7 @@ impl Workspace {
                         let snap = this.sidebar.read(cx).snapshot().clone();
                         view.update(cx, |tools, cx| tools.update_snapshot(snap, cx));
                     }
+                    this.sync_settings_from_vault(window, cx);
                     cx.notify();
                 }
             },
@@ -614,6 +615,7 @@ impl Workspace {
 
         sync_native_window_appearance(window, workspace.theme.is_ui_dark());
         workspace.sync_secure_keyboard_entry(window, cx);
+        workspace.sync_settings_from_vault(window, cx);
 
         if needs_setup {
             workspace.show_setup_screen(window, cx);
@@ -959,7 +961,44 @@ impl Workspace {
         }
     }
 
+    fn push_vault_settings(&mut self, cx: &mut Context<Self>) {
+        let payload = self.config.to_vault_settings();
+        let saved_ts = self
+            .sidebar
+            .update(cx, |sb, cx| sb.save_vault_settings(payload, cx));
+        if let Some(ts) = saved_ts {
+            self.config.last_synced_settings_at = ts;
+            let _ = self.config.save();
+        }
+    }
+
+    /// Pull newer synced preferences from `settings.fjord` (e.g. synced via Dropbox/iCloud from
+    /// another machine), or backfill per-surface themes once when upgrading a legacy `settings.fjord`.
+    fn sync_settings_from_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (unlocked, vs) = {
+            let sb = self.sidebar.read(cx);
+            (sb.is_unlocked(), sb.snapshot().settings.clone())
+        };
+        if !unlocked {
+            return;
+        }
+        let needs_backfill = self.config.needs_sftp_prefs_backfill(&vs);
+        let pulled = self.config.merge_vault_settings(&vs);
+        if needs_backfill {
+            self.push_vault_settings(cx);
+        }
+        if pulled {
+            let _ = self.config.save();
+            self.apply_config_to_views(window, cx);
+        }
+    }
+
     fn apply_config_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_config_to_views(window, cx);
+        self.push_vault_settings(cx);
+    }
+
+    fn apply_config_to_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.theme = Theme::compose(
             &self.config.ui_theme,
             &self.config.color_scheme,
@@ -972,27 +1011,11 @@ impl Workspace {
 
         let new_theme = self.theme.clone();
         let new_font_cfg = self.current_font_config();
-        let new_size = self.font_size;
         let cursor_style = self.config.cursor_style.clone();
         let scrollback_lines = self.config.scrollback_lines.clamp(500, 100_000);
 
         self.sidebar.update(cx, |sb, cx| {
             sb.set_theme(new_theme.clone(), cx);
-            sb.save_vault_settings(
-                VaultSettings {
-                    font_size: new_size,
-                    line_height: self.config.line_height.clamp(1.0, 1.8),
-                    font_weight: self.config.font_weight.clone(),
-                    font_ligatures: self.config.font_ligatures,
-                    scrollback_lines,
-                    default_username: self.config.default_ssh_user.clone(),
-                    ui_theme: self.config.ui_theme.clone(),
-                    color_scheme: self.config.color_scheme.clone(),
-                    cursor_style: cursor_style.clone(),
-                    updated_at: 0,
-                },
-                cx,
-            );
         });
 
         let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
@@ -1003,6 +1026,15 @@ impl Workspace {
             &self.config.color_scheme,
             &self.schemes,
         );
+        let settings_theme = Theme::resolve_surface(
+            self.config.settings_theme.as_deref(),
+            &self.config.ui_theme,
+            &self.config.color_scheme,
+            &self.schemes,
+        );
+        if let Some(ActiveOverlay::ConnectionManager { view, .. }) = &self.overlay {
+            view.update(cx, |modal, cx| modal.set_theme(settings_theme.clone(), cx));
+        }
         let sftp_prefs = self.config.sftp_view_prefs();
         for tab in &self.tabs {
             if let Some(sftp) = &tab.sftp {
@@ -1638,7 +1670,12 @@ impl Workspace {
             return;
         }
         let sidebar = self.sidebar.clone();
-        let theme = self.theme.clone();
+        let theme = Theme::resolve_surface(
+            self.config.settings_theme.as_deref(),
+            &self.config.ui_theme,
+            &self.config.color_scheme,
+            &self.schemes,
+        );
         let ui_font = self.ui_font_family.clone();
         let modal = cx.new(|cx| ConnectionManagerModal::new(sidebar, theme, ui_font, window, cx));
         let sub = cx.subscribe_in(
@@ -2218,6 +2255,7 @@ impl Workspace {
                 SftpViewEvent::PrefsChanged(prefs) => {
                     this.config.apply_sftp_view_prefs(prefs);
                     let _ = this.config.save();
+                    this.push_vault_settings(cx);
                     for tab in &this.tabs {
                         if let Some(sftp) = &tab.sftp
                             && sftp.view.entity_id() != sender.entity_id()

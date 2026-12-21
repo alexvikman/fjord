@@ -450,11 +450,13 @@ impl VaultSidebar {
         &mut self,
         settings: fjord_vault::VaultSettings,
         cx: &mut Context<Self>,
-    ) {
-        if self.store.is_unlocked() {
-            let _ = self.store.save_settings(settings);
+    ) -> Option<u64> {
+        if self.store.is_unlocked() && self.store.save_settings(settings).is_ok() {
+            let ts = self.store.snapshot().settings.updated_at;
             cx.notify();
+            return Some(ts);
         }
+        None
     }
 
     pub fn snapshot(&self) -> &VaultSnapshot {

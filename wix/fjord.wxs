@@ -19,6 +19,9 @@
     <Property Id="ARPPRODUCTICON" Value="FjordIcon.ico" />
     <Property Id="ARPHELPLINK" Value="https://github.com/alexvikman/fjord" />
     <Property Id="ARPNOREPAIR" Value="yes" Secure="yes" />
+    <!-- Follow Windows Installer best practices: do not drop a Desktop shortcut by default
+         or recreate one on updates. Users/admins can opt in via INSTALLDESKTOPSHORTCUT=1. -->
+    <Property Id="INSTALLDESKTOPSHORTCUT" Value="0" Secure="yes" />
 
     <!-- Offer "Launch Fjord" checkbox on the installer Finish screen. -->
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Fjord" />
@@ -107,7 +110,8 @@
 
     <Component Id="DesktopShortcutComponent"
                Directory="DesktopFolder"
-               Guid="7F528034-EB63-4DC5-B299-5E61A0CF4D55">
+               Guid="7F528034-EB63-4DC5-B299-5E61A0CF4D55"
+               Condition="INSTALLDESKTOPSHORTCUT = 1">
       <Shortcut Id="ApplicationDesktopShortcut"
                 Name="Fjord"
                 Description="Native GPU-rendered terminal emulator and SSH client"
