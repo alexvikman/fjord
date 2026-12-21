@@ -5447,6 +5447,7 @@ impl SftpBrowserView {
             Transfer,
             Open,
             OpenWith(PathBuf),
+            #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
             QuickLook,
             Rename,
             Chmod,

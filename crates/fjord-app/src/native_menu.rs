@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use gpui::{App, Pixels, Point, Task, Window};
 
 /// Declarative menu item for native OS popup menus.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub enum NativeMenuItem {
     Action {
