@@ -85,6 +85,7 @@ enum AppearanceTarget {
 enum ActiveField {
     None,
     CustomFont,
+    StartupDirectory,
     SyncFolder,
     VaultPassphrase,
     DefaultSshUser,
@@ -108,12 +109,14 @@ pub struct SettingsModal {
     schemes: Vec<ColorScheme>,
     mono_fonts: Vec<String>,
     all_fonts: Vec<String>,
+    available_shells: Vec<(String, String)>,
     agent_status: AgentStatus,
     sidebar: Entity<VaultSidebar>,
     _sidebar_sub: Subscription,
     vault_unlocked: bool,
 
     custom_font_buf: TextFieldState,
+    startup_dir_buf: TextFieldState,
     sync_path_buf: TextFieldState,
     vault_passphrase_buf: TextFieldState,
     vault_error: Option<String>,
@@ -173,10 +176,13 @@ impl SettingsModal {
         });
         let custom_font_buf =
             TextFieldState::with_text(config.font_family.clone().unwrap_or_default());
+        let startup_dir_buf =
+            TextFieldState::with_text(config.startup_directory.clone().unwrap_or_default());
         let sync_path_buf =
             TextFieldState::with_text(config.vault_dir.to_string_lossy().into_owned());
         let default_user_buf =
             TextFieldState::with_text(config.default_ssh_user.clone().unwrap_or_default());
+        let available_shells = fjord_ssh::pty::detect_available_shells();
         let agent_status = detect_agent_status();
 
         Self {
@@ -195,11 +201,13 @@ impl SettingsModal {
             schemes,
             mono_fonts,
             all_fonts,
+            available_shells,
             agent_status,
             sidebar,
             _sidebar_sub: sidebar_sub,
             vault_unlocked,
             custom_font_buf,
+            startup_dir_buf,
             sync_path_buf,
             vault_passphrase_buf: TextFieldState::new(),
             vault_error: None,
@@ -307,6 +315,13 @@ impl SettingsModal {
             Some(trimmed_font)
         };
 
+        let trimmed_dir = self.startup_dir_buf.text().trim().to_string();
+        self.draft.startup_directory = if trimmed_dir.is_empty() {
+            None
+        } else {
+            Some(trimmed_dir)
+        };
+
         let expanded = expand_user_path(&self.sync_path_buf.text());
         if !expanded.as_os_str().is_empty() {
             self.draft.vault_dir = expanded;
@@ -367,10 +382,38 @@ impl SettingsModal {
         self._browse_task = Some(task);
     }
 
+    fn browse_startup_directory(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Default Startup Directory".into()),
+        });
+
+        let task = cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(chosen) = paths.into_iter().next()
+            {
+                cx.update(|cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            let display = chosen.to_string_lossy().into_owned();
+                            this.startup_dir_buf.set_text(display.clone());
+                            this.draft.startup_directory = Some(display);
+                            this.mark_dirty(cx);
+                        });
+                    }
+                });
+            }
+        });
+        self._browse_task = Some(task);
+    }
+
     fn active_field_state(&self) -> Option<(&TextFieldState, bool)> {
         match self.active_field {
             ActiveField::None => None,
             ActiveField::CustomFont => Some((&self.custom_font_buf, false)),
+            ActiveField::StartupDirectory => Some((&self.startup_dir_buf, false)),
             ActiveField::SyncFolder => Some((&self.sync_path_buf, false)),
             ActiveField::VaultPassphrase => Some((&self.vault_passphrase_buf, true)),
             ActiveField::DefaultSshUser => Some((&self.default_user_buf, false)),

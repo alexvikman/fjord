@@ -429,6 +429,7 @@ impl TerminalView {
             mode,
             self.option_as_alt,
         ) {
+            self.reset_cursor_blink();
             self.terminal.write_bytes(&bytes);
             if self.broadcast_enabled {
                 cx.emit(TerminalViewEvent::BroadcastBytes(bytes));

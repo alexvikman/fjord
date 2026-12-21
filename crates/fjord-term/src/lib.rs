@@ -632,6 +632,20 @@ const CHUNKED_PASTE_THRESHOLD: usize = 4096;
 const CHUNKED_PASTE_SIZE: usize = 2048;
 const CHUNKED_PASTE_DELAY_MS: u64 = 2;
 
+/// Smart semantic selection delimiters: keep `-`, `_`, `.`, `/`, `~`, `:`, `@` part of words so
+/// double-clicking selects hostnames (`prod-eu-01`), paths (`src/main.rs`), and `user@host:port`.
+const SMART_SEMANTIC_ESCAPE_CHARS: &str = ",│`|\"' ()[]{}<>\t;=+*?!#$%^&\\";
+/// Standard semantic selection delimiters (alphanumeric + `_`).
+const STANDARD_SEMANTIC_ESCAPE_CHARS: &str = ",│`|:\"' ()[]{}<>\t;=+*?!#$%^&\\-./~@";
+
+fn semantic_escape_chars_for_mode(mode: &str) -> &'static str {
+    if mode.eq_ignore_ascii_case("standard") {
+        STANDARD_SEMANTIC_ESCAPE_CHARS
+    } else {
+        SMART_SEMANTIC_ESCAPE_CHARS
+    }
+}
+
 /// Active terminal emulator instance paired with a transport (local PTY or SSH).
 pub struct Terminal {
     term: Arc<Mutex<Term<EventProxy>>>,
@@ -641,6 +655,8 @@ pub struct Terminal {
     size: Arc<Mutex<SessionSize>>,
     scrollback_lines: Mutex<usize>,
     cursor_shape: Mutex<CursorShape>,
+    minimum_contrast: Mutex<f32>,
+    semantic_escape_chars: Mutex<String>,
     current_working_dir: Arc<Mutex<Option<PathBuf>>>,
     initial_working_dir: Option<PathBuf>,
     prompt_marks: Arc<Mutex<VecDeque<i32>>>,
@@ -728,15 +744,16 @@ impl Terminal {
             size: Arc::clone(&size),
         };
 
-        let term_config = TermConfig {
-            scrolling_history: 10_000,
-            ..TermConfig::default()
-        };
         let dims = TermDimensions {
             columns: initial_size.cols as usize,
             screen_lines: initial_size.rows as usize,
         };
 
+        let term_config = TermConfig {
+            scrolling_history: 10_000,
+            semantic_escape_chars: SMART_SEMANTIC_ESCAPE_CHARS.to_string(),
+            ..TermConfig::default()
+        };
         let term = Arc::new(Mutex::new(Term::new(term_config, &dims, proxy)));
         let exited = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicU64::new(1));
@@ -1033,6 +1050,8 @@ impl Terminal {
             size,
             scrollback_lines: Mutex::new(10_000),
             cursor_shape: Mutex::new(CursorShape::Block),
+            minimum_contrast: Mutex::new(3.0),
+            semantic_escape_chars: Mutex::new(SMART_SEMANTIC_ESCAPE_CHARS.to_string()),
             current_working_dir,
             initial_working_dir,
             prompt_marks,
@@ -1263,13 +1282,14 @@ impl Terminal {
         *self.size.lock()
     }
 
-    /// Update the default terminal cursor shape (Block, Beam, or Underline).
-    pub fn set_cursor_shape(&self, shape: CursorShape) {
-        *self.cursor_shape.lock() = shape;
+    fn apply_term_options(&self) {
+        let shape = *self.cursor_shape.lock();
         let history = *self.scrollback_lines.lock();
+        let semantic_escape_chars = self.semantic_escape_chars.lock().clone();
         let mut term = self.term.lock();
         let config = TermConfig {
             scrolling_history: history,
+            semantic_escape_chars,
             default_cursor_style: ansi::CursorStyle {
                 shape,
                 blinking: false,
@@ -1282,6 +1302,12 @@ impl Terminal {
         (self.on_event)(TerminalEvent::Wakeup);
     }
 
+    /// Update the default terminal cursor shape (Block, Beam, or Underline).
+    pub fn set_cursor_shape(&self, shape: CursorShape) {
+        *self.cursor_shape.lock() = shape;
+        self.apply_term_options();
+    }
+
     /// Update the maximum scrollback history size (lines kept in ring buffer).
     pub fn set_scrollback_lines(&self, lines: usize) {
         let clamped = lines.clamp(500, 100_000);
@@ -1292,18 +1318,36 @@ impl Terminal {
             }
             *cur = clamped;
         }
-        let shape = *self.cursor_shape.lock();
-        let mut term = self.term.lock();
-        let config = TermConfig {
-            scrolling_history: clamped,
-            default_cursor_style: ansi::CursorStyle {
-                shape,
-                blinking: false,
-            },
-            ..TermConfig::default()
+        self.apply_term_options();
+    }
+
+    /// Update double-click word selection mode (`"smart"` vs `"standard"`).
+    pub fn set_word_selection_mode(&self, mode: &str) {
+        let chars = semantic_escape_chars_for_mode(mode);
+        {
+            let mut cur = self.semantic_escape_chars.lock();
+            if cur.as_str() == chars {
+                return;
+            }
+            *cur = chars.to_string();
+        }
+        self.apply_term_options();
+    }
+
+    /// Update the minimum WCAG contrast ratio enforced for terminal text (`1.0` disables).
+    pub fn set_minimum_contrast(&self, ratio: f32) {
+        let clamped = if ratio.is_finite() {
+            ratio.clamp(1.0, 21.0)
+        } else {
+            1.0
         };
-        term.set_options(config);
-        drop(term);
+        {
+            let mut cur = self.minimum_contrast.lock();
+            if (*cur - clamped).abs() < 0.01 {
+                return;
+            }
+            *cur = clamped;
+        }
         self.bump_generation();
         (self.on_event)(TerminalEvent::Wakeup);
     }
@@ -1750,8 +1794,32 @@ impl Terminal {
         if self.deferred_until.lock().is_none() {
             self.deferred_wakeup_pending.store(false, Ordering::Release);
         }
+        let min_contrast = *self.minimum_contrast.lock();
         let term = self.term.lock();
-        build_render_snapshot_into(&term, palette, out);
+        build_render_snapshot_into(&term, palette, min_contrast, true, out);
+        let display_offset = out.display_offset;
+        let rows = out.rows;
+        drop(term);
+        self.graphics
+            .lock()
+            .visible_placements(display_offset, rows, &mut out.images);
+    }
+
+    /// Snapshot into `out` while controlling whether a focused blinking cursor is currently in its
+    /// visible phase (so an off-phase block cursor never leaves `cursor_text` inverted on dark bg).
+    pub fn snapshot_into_with_cursor_visible(
+        &self,
+        palette: &TerminalPalette,
+        cursor_visible: bool,
+        out: &mut RenderSnapshot,
+    ) {
+        let current_gen = self.generation.load(Ordering::Acquire);
+        if self.generation.load(Ordering::Acquire) == current_gen {
+            self.wakeup_pending.store(false, Ordering::Release);
+        }
+        let min_contrast = *self.minimum_contrast.lock();
+        let term = self.term.lock();
+        build_render_snapshot_into(&term, palette, min_contrast, cursor_visible, out);
         let display_offset = out.display_offset;
         let rows = out.rows;
         drop(term);
@@ -1788,13 +1856,95 @@ fn hash_cell(mut h: u64, cell: RenderCell) -> u64 {
 #[cfg(test)]
 fn build_render_snapshot<T: EventListener>(term: &Term<T>, palette: &TerminalPalette) -> RenderSnapshot {
     let mut out = RenderSnapshot::default();
-    build_render_snapshot_into(term, palette, &mut out);
+    build_render_snapshot_into(term, palette, 1.0, true, &mut out);
     out
+}
+
+/// Relative luminance per WCAG 2.1 (sRGB -> linear).
+#[inline]
+fn relative_luminance(c: RgbColor) -> f32 {
+    #[inline]
+    fn lin(channel: u8) -> f32 {
+        let v = channel as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+/// WCAG 2.1 contrast ratio in `[1.0, 21.0]`.
+#[inline]
+pub fn contrast_ratio(a: RgbColor, b: RgbColor) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[inline]
+fn lerp_rgb(from: RgbColor, to: RgbColor, t: f32) -> RgbColor {
+    let mix = |a: u8, b: u8| -> u8 {
+        ((a as f32) + ((b as f32) - (a as f32)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    RgbColor {
+        r: mix(from.r, to.r),
+        g: mix(from.g, to.g),
+        b: mix(from.b, to.b),
+    }
+}
+
+/// Adjust foreground color luminance minimally toward white or black when its WCAG contrast
+/// against `bg` falls below `min_ratio`, preserving hue as closely as possible.
+pub fn enforce_minimum_contrast(fg: RgbColor, bg: RgbColor, min_ratio: f32) -> RgbColor {
+    if min_ratio <= 1.05 || contrast_ratio(fg, bg) >= min_ratio {
+        return fg;
+    }
+    let white = RgbColor { r: 255, g: 255, b: 255 };
+    let black = RgbColor { r: 0, g: 0, b: 0 };
+    let bg_lum = relative_luminance(bg);
+    let (primary, fallback) = if bg_lum < 0.18 {
+        (white, black)
+    } else {
+        (black, white)
+    };
+    let target = if contrast_ratio(primary, bg) >= min_ratio {
+        primary
+    } else if contrast_ratio(fallback, bg) > contrast_ratio(primary, bg) {
+        fallback
+    } else {
+        primary
+    };
+    if contrast_ratio(target, bg) < min_ratio {
+        return target;
+    }
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    for _ in 0..8 {
+        let mid = 0.5 * (lo + hi);
+        if contrast_ratio(lerp_rgb(fg, target, mid), bg) >= min_ratio {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lerp_rgb(fg, target, hi)
+}
+
+#[inline]
+fn is_decorative_block_or_powerline(ch: char) -> bool {
+    matches!(ch, '\u{2500}'..='\u{259F}' | '\u{E0B0}'..='\u{E0D7}')
 }
 
 fn build_render_snapshot_into<T: EventListener>(
     term: &Term<T>,
     palette: &TerminalPalette,
+    minimum_contrast: f32,
+    cursor_blink_visible: bool,
     out: &mut RenderSnapshot,
 ) {
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
@@ -1821,7 +1971,7 @@ fn build_render_snapshot_into<T: EventListener>(
                 row: pt.line,
                 col: pt.column.0,
                 shape: cursor_state.shape,
-                visible: true,
+                visible: !is_focused || cursor_blink_visible,
                 focused: is_focused,
             })
     } else {
@@ -1829,7 +1979,7 @@ fn build_render_snapshot_into<T: EventListener>(
     };
 
     let focused_block_pos = cursor_viewport
-        .filter(|c| c.focused && c.shape == CursorShape::Block)
+        .filter(|c| c.focused && c.visible && c.shape == CursorShape::Block)
         .map(|c| (c.row, c.col));
     let has_selection = selection.is_some();
     let default_bg_override = colors[NamedColor::Background].is_some();
@@ -1937,6 +2087,12 @@ fn build_render_snapshot_into<T: EventListener>(
 
         if focused_block_pos == Some((row, col)) {
             fg = palette.cursor_text;
+        } else if minimum_contrast > 1.05
+            && !hidden
+            && cell.c != ' '
+            && !is_decorative_block_or_powerline(cell.c)
+        {
+            fg = enforce_minimum_contrast(fg, bg, minimum_contrast);
         }
 
         // Coalesce contiguous non-default background rectangles on the same row.
@@ -2763,7 +2919,7 @@ mod tests {
         for i in 0..scroll_frames {
             let delta = if i % 2 == 0 { 50 } else { -25 };
             term.scroll_display(Scroll::Delta(delta));
-            build_render_snapshot_into(&term, &palette, &mut reusable_snap);
+            build_render_snapshot_into(&term, &palette, 1.0, true, &mut reusable_snap);
             assert_eq!(reusable_snap.rows, 40);
         }
         let scroll_elapsed = t_scroll.elapsed();
@@ -3028,5 +3184,24 @@ mod tests {
             row0.contains("->") && row0.contains("git:(main)"),
             "expected prompt in row 0, got: {row0:?}"
         );
+    }
+
+    #[test]
+    fn minimum_contrast_rescues_low_contrast_colors_without_altering_readable_ones() {
+        let dark_bg = RgbColor { r: 16, g: 20, b: 28 };
+        let readable_fg = RgbColor { r: 226, g: 232, b: 240 };
+        assert_eq!(enforce_minimum_contrast(readable_fg, dark_bg, 4.5), readable_fg);
+
+        let dark_blue_on_dark = RgbColor { r: 24, g: 38, b: 96 };
+        assert!(contrast_ratio(dark_blue_on_dark, dark_bg) < 2.0);
+        let lifted = enforce_minimum_contrast(dark_blue_on_dark, dark_bg, 4.5);
+        assert!(contrast_ratio(lifted, dark_bg) >= 4.5);
+        assert!(lifted.b > lifted.r, "blue hue should be preserved");
+
+        let light_bg = RgbColor { r: 250, g: 250, b: 252 };
+        let pale_yellow = RgbColor { r: 245, g: 235, b: 140 };
+        assert!(contrast_ratio(pale_yellow, light_bg) < 1.5);
+        let darkened = enforce_minimum_contrast(pale_yellow, light_bg, 4.5);
+        assert!(contrast_ratio(darkened, light_bg) >= 4.5);
     }
 }

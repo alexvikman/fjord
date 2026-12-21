@@ -47,6 +47,34 @@ fn apply_secure_keyboard_entry_state(enabled: bool) {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {
+    fn NSBeep();
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn MessageBeep(u_type: u32) -> i32;
+}
+
+/// Play the OS alert beep sound when the user configures terminal bell mode to `"sound"`.
+pub fn play_system_beep() {
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
+    unsafe {
+        NSBeep();
+    }
+    #[cfg(target_os = "windows")]
+    #[allow(unsafe_code)]
+    unsafe {
+        let _ = MessageBeep(0);
+    }
+}
+
 /// Balance macOS `EnableSecureEventInput` / `DisableSecureEventInput` per window so an inactive
 /// or closing secondary window never disables Secure Keyboard Entry for another active window.
 pub fn set_window_secure_keyboard_entry(window_id: u64, enabled: bool) {

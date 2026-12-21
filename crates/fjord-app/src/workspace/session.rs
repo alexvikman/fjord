@@ -218,29 +218,25 @@ impl Workspace {
     ) -> Option<PaneNode<PaneEntry>> {
         match node {
             SavedPaneNode::Leaf { cwd } => {
-                let working_dir = resolve_saved_cwd(cwd.as_deref());
+                let working_dir = resolve_saved_cwd(cwd.as_deref())
+                    .or_else(|| self.resolve_startup_directory());
                 let font_config = self.current_font_config();
                 let theme = self.theme.clone();
                 let cursor_style = self.config.cursor_style.clone();
                 let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
+                let shell = self.config.default_shell.clone();
                 match TerminalView::spawn_local_entity(
                     font_config,
                     theme,
                     &cursor_style,
                     scrollback,
                     working_dir,
+                    shell,
                     cx,
                 ) {
                     Ok(created) => {
                         let pane_id = created.read(cx).id();
-                        let confirm_paste = self.config.confirm_multiline_paste;
-                        let copy_on_select = self.config.copy_on_select;
-                        let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
-                        created.update(cx, |v, _| {
-                            v.set_confirm_multiline_paste(confirm_paste);
-                            v.set_copy_on_select(copy_on_select);
-                            v.set_option_as_alt(option_as_alt);
-                        });
+                        self.configure_terminal_view(&created, cx);
                         let sub = self.subscribe_pane(tab_id, pane_id, &created, window, cx);
                         Some(PaneNode::new_leaf(
                             pane_id,
@@ -407,6 +403,9 @@ impl Workspace {
 
         let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
         let copy_on_select = self.config.copy_on_select;
+        let min_contrast = self.config.minimum_contrast;
+        let word_selection_mode = self.config.word_selection_mode.clone();
+        let cursor_blink = self.config.cursor_blink;
         let sftp_theme = Theme::resolve_surface(
             self.config.sftp_theme.as_deref(),
             &self.config.ui_theme,
@@ -439,6 +438,9 @@ impl Workspace {
                     view.set_confirm_multiline_paste(self.config.confirm_multiline_paste);
                     view.set_copy_on_select(copy_on_select);
                     view.set_option_as_alt(option_as_alt);
+                    view.set_minimum_contrast(min_contrast, cx);
+                    view.set_word_selection_mode(&word_selection_mode);
+                    view.set_cursor_blink(cursor_blink, cx);
                 });
             });
         }

@@ -148,6 +148,36 @@ pub struct LocalAppConfig {
     pub vault_auto_lock_mins: u16,
     #[serde(default = "default_cursor_style")]
     pub cursor_style: String,
+    /// Blink the terminal cursor while focused.
+    #[serde(default)]
+    pub cursor_blink: bool,
+    /// Minimum WCAG contrast ratio enforced for terminal text (`1.0` = off, `3.0` = subtle, `4.5` = AA, `7.0` = high).
+    #[serde(default = "default_minimum_contrast")]
+    pub minimum_contrast: f32,
+    /// Opt-in subtle dimming of unfocused split panes so the active pane stands out immediately.
+    #[serde(default)]
+    pub dim_inactive_panes: bool,
+    /// Tint pane borders/headers and show an environment badge on color-tagged SSH hosts (e.g. red = PROD).
+    #[serde(default = "default_true")]
+    pub highlight_colored_ssh_panes: bool,
+    /// Double-click word selection mode: `"smart"` (includes `-_./~:@`) or `"standard"` (alphanumeric + `_`).
+    #[serde(default = "default_word_selection_mode")]
+    pub word_selection_mode: String,
+    /// Terminal bell (`BEL`) handling: `"visual"` (default), `"sound"`, or `"silent"`.
+    #[serde(default = "default_bell_mode")]
+    pub bell_mode: String,
+    /// Send native desktop notifications when background tabs trigger bells, alerts, or long commands finish.
+    #[serde(default = "default_true")]
+    pub desktop_notifications: bool,
+    /// Minimum command duration (seconds) before sending a background completion notification (`0` disables).
+    #[serde(default = "default_notify_command_min_secs")]
+    pub notify_command_min_secs: u16,
+    /// Optional per-OS default shell override (`None` = OS default; e.g. `"zsh"`, `"fish"`, `"pwsh"`, `"wsl"`, `"git-bash"`, `"cmd"`).
+    #[serde(default)]
+    pub default_shell: Option<String>,
+    /// Optional per-OS default startup directory for new local tabs/windows when no active CWD applies.
+    #[serde(default)]
+    pub startup_directory: Option<String>,
     #[serde(default = "default_host_key_policy")]
     pub host_key_policy: String,
     #[serde(default)]
@@ -208,6 +238,22 @@ pub struct SyncedGlobalSettings {
     #[serde(default = "default_cursor_style")]
     pub cursor_style: String,
     #[serde(default)]
+    pub cursor_blink: bool,
+    #[serde(default = "default_minimum_contrast")]
+    pub minimum_contrast: f32,
+    #[serde(default)]
+    pub dim_inactive_panes: bool,
+    #[serde(default = "default_true")]
+    pub highlight_colored_ssh_panes: bool,
+    #[serde(default = "default_word_selection_mode")]
+    pub word_selection_mode: String,
+    #[serde(default = "default_bell_mode")]
+    pub bell_mode: String,
+    #[serde(default = "default_true")]
+    pub desktop_notifications: bool,
+    #[serde(default = "default_notify_command_min_secs")]
+    pub notify_command_min_secs: u16,
+    #[serde(default)]
     pub default_ssh_user: Option<String>,
     #[serde(default = "default_true")]
     pub open_new_tab_in_cwd: bool,
@@ -250,6 +296,10 @@ pub struct SyncedOsSettings {
     pub secure_keyboard_entry: bool,
     #[serde(default)]
     pub require_biometric_unlock: bool,
+    #[serde(default)]
+    pub default_shell: Option<String>,
+    #[serde(default)]
+    pub startup_directory: Option<String>,
 }
 
 /// Machine-local bootstrap file persisted to `<config_dir>/Fjord/config.json`.
@@ -371,6 +421,22 @@ fn default_cursor_style() -> String {
     "block".to_string()
 }
 
+fn default_minimum_contrast() -> f32 {
+    3.0
+}
+
+fn default_word_selection_mode() -> String {
+    "smart".to_string()
+}
+
+fn default_bell_mode() -> String {
+    "visual".to_string()
+}
+
+fn default_notify_command_min_secs() -> u16 {
+    10
+}
+
 fn default_option_as_alt() -> String {
     "smart".to_string()
 }
@@ -434,6 +500,16 @@ impl Default for LocalAppConfig {
             secure_keyboard_entry: false,
             vault_auto_lock_mins: default_vault_auto_lock_mins(),
             cursor_style: default_cursor_style(),
+            cursor_blink: false,
+            minimum_contrast: default_minimum_contrast(),
+            dim_inactive_panes: false,
+            highlight_colored_ssh_panes: true,
+            word_selection_mode: default_word_selection_mode(),
+            bell_mode: default_bell_mode(),
+            desktop_notifications: true,
+            notify_command_min_secs: default_notify_command_min_secs(),
+            default_shell: None,
+            startup_directory: None,
             host_key_policy: default_host_key_policy(),
             default_ssh_user: None,
             ssh_keepalive_secs: default_ssh_keepalive_secs(),
@@ -493,6 +569,14 @@ impl LocalAppConfig {
             font_ligatures: self.font_ligatures,
             scrollback_lines: self.scrollback_lines.clamp(500, 100_000),
             cursor_style: self.cursor_style.clone(),
+            cursor_blink: self.cursor_blink,
+            minimum_contrast: self.minimum_contrast.clamp(1.0, 21.0),
+            dim_inactive_panes: self.dim_inactive_panes,
+            highlight_colored_ssh_panes: self.highlight_colored_ssh_panes,
+            word_selection_mode: self.word_selection_mode.clone(),
+            bell_mode: self.bell_mode.clone(),
+            desktop_notifications: self.desktop_notifications,
+            notify_command_min_secs: self.notify_command_min_secs,
             default_ssh_user: self.default_ssh_user.clone(),
             open_new_tab_in_cwd: self.open_new_tab_in_cwd,
             restore_session_on_startup: self.restore_session_on_startup,
@@ -527,6 +611,14 @@ impl LocalAppConfig {
         self.font_ligatures = gs.font_ligatures;
         self.scrollback_lines = gs.scrollback_lines;
         self.cursor_style = gs.cursor_style;
+        self.cursor_blink = gs.cursor_blink;
+        self.minimum_contrast = gs.minimum_contrast;
+        self.dim_inactive_panes = gs.dim_inactive_panes;
+        self.highlight_colored_ssh_panes = gs.highlight_colored_ssh_panes;
+        self.word_selection_mode = gs.word_selection_mode;
+        self.bell_mode = gs.bell_mode;
+        self.desktop_notifications = gs.desktop_notifications;
+        self.notify_command_min_secs = gs.notify_command_min_secs;
         self.default_ssh_user = gs.default_ssh_user;
         self.open_new_tab_in_cwd = gs.open_new_tab_in_cwd;
         self.restore_session_on_startup = gs.restore_session_on_startup;
@@ -551,6 +643,8 @@ impl LocalAppConfig {
             option_as_alt: self.option_as_alt.clone(),
             secure_keyboard_entry: self.secure_keyboard_entry,
             require_biometric_unlock: self.require_biometric_unlock,
+            default_shell: self.default_shell.clone(),
+            startup_directory: self.startup_directory.clone(),
         }
     }
 
@@ -562,6 +656,8 @@ impl LocalAppConfig {
         self.option_as_alt = os.option_as_alt;
         self.secure_keyboard_entry = os.secure_keyboard_entry;
         self.require_biometric_unlock = os.require_biometric_unlock;
+        self.default_shell = os.default_shell;
+        self.startup_directory = os.startup_directory;
     }
 
     /// True if all cross-platform global settings (`settings.json`) match `other`.
@@ -743,6 +839,48 @@ impl LocalAppConfig {
             _ => default_sftp_date_format(),
         };
         self.sftp_max_concurrent = self.sftp_max_concurrent.clamp(1, 8);
+        if !self.minimum_contrast.is_finite() {
+            self.minimum_contrast = default_minimum_contrast();
+        } else {
+            self.minimum_contrast = self.minimum_contrast.clamp(1.0, 21.0);
+        }
+        let word_norm = self.word_selection_mode.trim().to_ascii_lowercase();
+        self.word_selection_mode = match word_norm.as_str() {
+            "standard" => "standard".to_string(),
+            _ => default_word_selection_mode(),
+        };
+        let bell_norm = self.bell_mode.trim().to_ascii_lowercase();
+        self.bell_mode = match bell_norm.as_str() {
+            "silent" | "sound" | "visual" => bell_norm,
+            _ => default_bell_mode(),
+        };
+        self.notify_command_min_secs = self.notify_command_min_secs.min(3600);
+        if let Some(ref mut sh) = self.default_shell {
+            let clean: String = sh
+                .chars()
+                .filter(|c| !c.is_control() && *c != '\0')
+                .take(256)
+                .collect();
+            let trimmed = clean.trim().to_string();
+            if trimmed.is_empty() {
+                self.default_shell = None;
+            } else {
+                *sh = trimmed;
+            }
+        }
+        if let Some(ref mut dir) = self.startup_directory {
+            let clean: String = dir
+                .chars()
+                .filter(|c| !c.is_control() && *c != '\0')
+                .take(512)
+                .collect();
+            let trimmed = clean.trim().to_string();
+            if trimmed.is_empty() {
+                self.startup_directory = None;
+            } else {
+                *dir = trimmed;
+            }
+        }
         if let Some(ref mut settings_t) = self.settings_theme {
             let clean = settings_t.trim().to_ascii_lowercase();
             if clean.is_empty() || clean.len() > 32 {

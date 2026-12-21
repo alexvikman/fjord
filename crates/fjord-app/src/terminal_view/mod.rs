@@ -137,6 +137,7 @@ struct CachedFrame {
     cols: u16,
     rows: u16,
     metrics_key: MetricsKey,
+    cursor_blink_visible: bool,
     snapshot: Arc<RenderSnapshot>,
     shaped_rows: Arc<Vec<CachedRow>>,
 }
@@ -185,6 +186,14 @@ pub struct TerminalView {
     broadcast_enabled: bool,
     confirm_multiline_paste: bool,
     copy_on_select: bool,
+    cursor_blink: bool,
+    cursor_blink_visible: bool,
+    last_input_at: Instant,
+    _cursor_blink_task: Option<Task<()>>,
+    bell_flash_active: bool,
+    _bell_flash_task: Option<Task<()>>,
+    host_color: Option<String>,
+    env_badge: Option<SharedString>,
     progress: ProgressState,
     cached_foreground_app: Option<String>,
     cached_cwd_display: Option<String>,
@@ -268,6 +277,7 @@ impl EntityInputHandler for TerminalView {
             return;
         }
         let bytes = new_text.as_bytes().to_vec();
+        self.reset_cursor_blink();
         self.terminal.write_bytes(&bytes);
         if self.broadcast_enabled {
             cx.emit(TerminalViewEvent::BroadcastBytes(bytes));
@@ -335,10 +345,12 @@ impl TerminalView {
         cursor_style: &str,
         scrollback_lines: usize,
         working_dir: Option<std::path::PathBuf>,
+        shell: Option<String>,
         cx: &mut App,
     ) -> anyhow::Result<Entity<Self>> {
         let (tx, rx) = async_channel::bounded::<TerminalEvent>(512);
         let pty_cfg = LocalPtyConfig {
+            program: shell,
             cwd: working_dir,
             ..LocalPtyConfig::default()
         };
@@ -676,6 +688,14 @@ impl TerminalView {
             broadcast_enabled: false,
             confirm_multiline_paste: true,
             copy_on_select: false,
+            cursor_blink: false,
+            cursor_blink_visible: true,
+            last_input_at: Instant::now() - Duration::from_secs(1),
+            _cursor_blink_task: None,
+            bell_flash_active: false,
+            _bell_flash_task: None,
+            host_color: None,
+            env_badge: None,
             progress: ProgressState::None,
             cached_foreground_app: None,
             cached_cwd_display: initial_cwd_display,
@@ -844,6 +864,112 @@ impl TerminalView {
         self.option_as_alt = mode;
     }
 
+    pub fn set_minimum_contrast(&mut self, ratio: f32, cx: &mut Context<Self>) {
+        self.terminal.set_minimum_contrast(ratio);
+        self.cached_frame = None;
+        cx.notify();
+    }
+
+    pub fn set_word_selection_mode(&mut self, mode: &str) {
+        self.terminal.set_word_selection_mode(mode);
+    }
+
+    pub fn set_cursor_blink(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.cursor_blink == enabled {
+            return;
+        }
+        self.cursor_blink = enabled;
+        self.cursor_blink_visible = true;
+        if !enabled {
+            self._cursor_blink_task = None;
+            self.cached_frame = None;
+            cx.notify();
+            return;
+        }
+        let task = cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let keep_running = cx.update(|cx| {
+                    let Some(view) = weak.upgrade() else {
+                        return false;
+                    };
+                    view.update(cx, |this, cx| {
+                        if !this.cursor_blink {
+                            return false;
+                        }
+                        if this.is_focused
+                            && this.exited.is_none()
+                            && this.last_input_at.elapsed() >= Duration::from_millis(450)
+                        {
+                            this.cursor_blink_visible = !this.cursor_blink_visible;
+                            cx.notify();
+                        } else if !this.cursor_blink_visible {
+                            this.cursor_blink_visible = true;
+                            cx.notify();
+                        }
+                        true
+                    })
+                });
+                if !keep_running {
+                    break;
+                }
+            }
+        });
+        self._cursor_blink_task = Some(task);
+        cx.notify();
+    }
+
+    pub(super) fn reset_cursor_blink(&mut self) {
+        self.last_input_at = Instant::now();
+        self.cursor_blink_visible = true;
+    }
+
+    pub fn trigger_visual_bell(&mut self, cx: &mut Context<Self>) {
+        self.bell_flash_active = true;
+        let task = cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(240))
+                .await;
+            cx.update(|cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.bell_flash_active = false;
+                        this._bell_flash_task = None;
+                        cx.notify();
+                    });
+                }
+            });
+        });
+        self._bell_flash_task = Some(task);
+        cx.notify();
+    }
+
+    pub fn is_bell_flash_active(&self) -> bool {
+        self.bell_flash_active
+    }
+
+    pub fn set_host_environment(
+        &mut self,
+        color: Option<String>,
+        tags: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let env_badge = derive_env_badge(color.as_deref(), tags);
+        self.host_color = color.filter(|c| !c.trim().is_empty());
+        self.env_badge = env_badge.map(SharedString::from);
+        cx.notify();
+    }
+
+    pub fn host_color(&self) -> Option<&str> {
+        self.host_color.as_deref()
+    }
+
+    pub fn env_badge(&self) -> Option<&SharedString> {
+        self.env_badge.as_ref()
+    }
+
     /// Immediately propagate OS window activation changes into `DEC 1004` focus reporting
     /// (`\x1b[I` / `\x1b[O`) without waiting for the next paint frame.
     pub fn sync_window_focus(
@@ -853,9 +979,13 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let focused = window_active && self.focus_handle.is_focused(window);
+        let focus_changed = self.is_focused != focused;
         self.is_focused = focused;
         self.terminal.set_focused(focused);
-        if !focused && self.ime_marked_text.take().is_some() {
+        if focus_changed {
+            self.cursor_blink_visible = true;
+        }
+        if (!focused && self.ime_marked_text.take().is_some()) || focus_changed {
             cx.notify();
         }
     }

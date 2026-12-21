@@ -946,7 +946,7 @@ impl Workspace {
     ) {
         let config = self.ssh_config_for_host(profile, cx);
         let color_tag = profile.color.clone();
-        self.add_ssh_tab_styled(config, None, color_tag, window, cx);
+        self.add_ssh_tab_with_env(config, None, color_tag, &profile.tags, window, cx);
     }
 
     pub(super) fn build_imported_ssh_config(

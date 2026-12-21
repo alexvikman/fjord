@@ -130,6 +130,7 @@ impl Element for TerminalElement {
             Hit(Arc<RenderSnapshot>, Arc<Vec<CachedRow>>),
             Miss {
                 revision: u64,
+                cursor_blink_visible: bool,
                 snapshot: Arc<RenderSnapshot>,
                 prev_rows: Option<Arc<Vec<CachedRow>>>,
             },
@@ -151,11 +152,13 @@ impl Element for TerminalElement {
 
             let revision = view.terminal.generation();
             let defer_snapshot = view.terminal.is_redraw_deferred();
+            let cursor_blink_visible = !view.cursor_blink || !focused || view.cursor_blink_visible;
             if let Some(cached) = &view.cached_frame
                 && (cached.generation == revision || defer_snapshot)
                 && cached.cols == cols
                 && cached.rows == rows
                 && cached.metrics_key == metrics_key
+                && cached.cursor_blink_visible == cursor_blink_visible
             {
                 if !defer_snapshot {
                     view.terminal.acknowledge_wakeup(revision);
@@ -181,11 +184,15 @@ impl Element for TerminalElement {
                 }
                 None => (None, RenderSnapshot::default()),
             };
-            view.terminal
-                .snapshot_into(&view.theme.terminal_palette, &mut snap_buf);
+            view.terminal.snapshot_into_with_cursor_visible(
+                &view.theme.terminal_palette,
+                cursor_blink_visible,
+                &mut snap_buf,
+            );
             view.display_offset = snap_buf.display_offset;
             FrameLookup::Miss {
                 revision,
+                cursor_blink_visible,
                 snapshot: Arc::new(snap_buf),
                 prev_rows,
             }
@@ -195,6 +202,7 @@ impl Element for TerminalElement {
             FrameLookup::Hit(snap, rows_cache) => (snap, rows_cache),
             FrameLookup::Miss {
                 revision,
+                cursor_blink_visible,
                 snapshot: snap,
                 prev_rows,
             } => {
@@ -254,6 +262,7 @@ impl Element for TerminalElement {
                         cols,
                         rows,
                         metrics_key,
+                        cursor_blink_visible,
                         snapshot: Arc::clone(&snap),
                         shaped_rows: Arc::clone(&next_rows),
                     });
@@ -433,14 +442,17 @@ impl Element for TerminalElement {
         // Paint cursor beneath text when filled block, or on top for beam/underline/hollow.
         let cursor = prepaint.snapshot.cursor;
         if let Some(cursor) = cursor
-            && cursor.focused && cursor.shape == TermCursorShape::Block {
-                let x = origin.x + cell_w * cursor.col as f32;
-                let y = origin.y + line_h * cursor.row as f32;
-                window.paint_quad(fill(
-                    Bounds::new(point(x, y), size(cell_w, line_h)),
-                    cursor_color,
-                ));
-            }
+            && cursor.focused
+            && cursor.visible
+            && cursor.shape == TermCursorShape::Block
+        {
+            let x = origin.x + cell_w * cursor.col as f32;
+            let y = origin.y + line_h * cursor.row as f32;
+            window.paint_quad(fill(
+                Bounds::new(point(x, y), size(cell_w, line_h)),
+                cursor_color,
+            ));
+        }
 
         // Paint inline terminal images with z_index < 0 behind text glyphs.
         for img in prepaint.images.iter().filter(|i| i.z_index < 0) {
@@ -535,19 +547,22 @@ impl Element for TerminalElement {
                         BorderStyle::default(),
                     ));
                 }
-                TermCursorShape::Beam => {
+                TermCursorShape::Beam if cursor.visible => {
                     window.paint_quad(fill(
                         Bounds::new(point(x, y), size(px(2.0), line_h)),
                         cursor_color,
                     ));
                 }
-                TermCursorShape::Underline => {
+                TermCursorShape::Underline if cursor.visible => {
                     window.paint_quad(fill(
                         Bounds::new(point(x, y + line_h - px(2.0)), size(cell_w, px(2.0))),
                         cursor_color,
                     ));
                 }
-                TermCursorShape::Block | TermCursorShape::Hidden => {}
+                TermCursorShape::Block
+                | TermCursorShape::Beam
+                | TermCursorShape::Underline
+                | TermCursorShape::Hidden => {}
             }
 
             // Inline underlined IME / dead-key composition preview right over the active cursor.

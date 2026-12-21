@@ -149,6 +149,32 @@ pub(super) fn app_badge_icon(app: &str, kind: SessionKind) -> &'static str {
     }
 }
 
+/// Derive a concise environment badge (`PROD`, `STAGING`, `DEV`, `QA`) from a saved host's tags
+/// or color preset so high-risk SSH panes stand out at a glance.
+pub(super) fn derive_env_badge(color: Option<&str>, tags: &[String]) -> Option<String> {
+    for tag in tags {
+        let lower = tag.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "prod" | "production" | "prd") {
+            return Some("PROD".to_string());
+        }
+        if matches!(lower.as_str(), "staging" | "stage" | "stg") {
+            return Some("STAGING".to_string());
+        }
+        if matches!(lower.as_str(), "dev" | "development") {
+            return Some("DEV".to_string());
+        }
+        if matches!(lower.as_str(), "qa" | "test" | "testing") {
+            return Some("QA".to_string());
+        }
+    }
+    match color.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
+        Some("red") => Some("PROD".to_string()),
+        Some("amber") => Some("STAGING".to_string()),
+        Some("green") => Some("DEV".to_string()),
+        _ => None,
+    }
+}
+
 /// Safely shell-escape dropped filesystem paths for insertion at a terminal prompt.
 pub(super) fn format_dropped_paths(paths: &[std::path::PathBuf], is_windows_local: bool) -> Option<String> {
     let mut parts = Vec::with_capacity(paths.len());

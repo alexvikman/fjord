@@ -284,6 +284,136 @@ impl SettingsModal {
             cx,
         );
 
+        let startup_dir_input = self.render_text_input(
+            "settings-startup-dir-input",
+            &self.startup_dir_buf,
+            "Home directory (leave empty for ~)",
+            ActiveField::StartupDirectory,
+            cx,
+        );
+
+        let mut shell_pills = Vec::new();
+        {
+            let selected = self
+                .draft
+                .default_shell
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+            let t = theme.clone();
+            shell_pills.push(
+                div()
+                    .id("set-shell-default")
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(if selected {
+                        t.button_hover_bg
+                    } else {
+                        t.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.tab_border })
+                    .text_size(px(11.5))
+                    .text_color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.default_shell = None;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("System Default"),
+            );
+        }
+        for (idx, (shell_id, shell_label)) in self.available_shells.iter().enumerate() {
+            let selected = self
+                .draft
+                .default_shell
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(shell_id));
+            let id_clone = shell_id.clone();
+            let t = theme.clone();
+            shell_pills.push(
+                div()
+                    .id(("set-shell-opt", idx))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(if selected {
+                        t.button_hover_bg
+                    } else {
+                        t.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.tab_border })
+                    .text_size(px(11.5))
+                    .text_color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.draft.default_shell = Some(id_clone.clone());
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(shell_label.clone()),
+            );
+        }
+
+        let contrast_presets: [(f32, &str); 4] = [
+            (1.0, "Off (1.0)"),
+            (3.0, "Subtle (3.0)"),
+            (4.5, "AA (4.5)"),
+            (7.0, "High (7.0)"),
+        ];
+        let mut contrast_pills = Vec::new();
+        for (idx, (val, label)) in contrast_presets.into_iter().enumerate() {
+            let selected = (self.draft.minimum_contrast - val).abs() < 0.15;
+            let t = theme.clone();
+            contrast_pills.push(
+                div()
+                    .id(("set-min-contrast", idx))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(if selected {
+                        t.button_hover_bg
+                    } else {
+                        t.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.tab_border })
+                    .text_size(px(11.5))
+                    .text_color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.draft.minimum_contrast = val;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(label),
+            );
+        }
+
         div()
             .flex()
             .flex_col()
@@ -641,7 +771,68 @@ impl SettingsModal {
                             ),
                     ),
             )
-            // Cursor Style
+            // Cursor Style & Blink
+            .child({
+                let cursor_blink = self.draft.cursor_blink;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Cursor Style"),
+                    )
+                    .child(div().flex().gap(px(8.0)).children(cursor_pills))
+                    .child(
+                        div()
+                            .id("settings-cursor-blink-toggle")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .pt(px(2.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.draft.cursor_blink = !this.draft.cursor_blink;
+                                    this.mark_dirty(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .rounded(px(3.5))
+                                    .border_1()
+                                    .border_color(if cursor_blink {
+                                        theme.accent
+                                    } else {
+                                        theme.tab_border
+                                    })
+                                    .bg(if cursor_blink {
+                                        theme.accent
+                                    } else {
+                                        theme.chrome_bg
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.accent_fg)
+                                    .when(cursor_blink, |el| el.child("✓")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .child("Blink cursor while focused (pauses while typing)"),
+                            ),
+                    )
+            })
+            // Default Shell & Startup Directory (Per OS)
             .child(
                 div()
                     .flex()
@@ -649,11 +840,103 @@ impl SettingsModal {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
-                            .text_color(theme.text_primary)
-                            .child("Cursor Style"),
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Default Shell"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child(format!("Per OS ({}) · applies to new tabs", current_os_id())),
+                            ),
                     )
-                    .child(div().flex().gap(px(8.0)).children(cursor_pills)),
+                    .child(div().flex().flex_wrap().gap(px(6.0)).children(shell_pills)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Default Startup Directory"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Used when starting a new session without an inherited CWD"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_1().min_w_0().child(startup_dir_input))
+                            .child(
+                                div()
+                                    .id("settings-browse-startup-dir")
+                                    .flex_none()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.chrome_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .hover(|h| h.bg(theme.button_hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.browse_startup_directory(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Browse…"),
+                            ),
+                    ),
+            )
+            // Minimum Text Contrast (WCAG)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Minimum Text Contrast"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Rescues dark-on-dark ANSI text while preserving color hues"),
+                            ),
+                    )
+                    .child(div().flex().flex_wrap().gap(px(6.0)).children(contrast_pills)),
             )
             // Scrollback History
             .child(
@@ -865,6 +1148,411 @@ impl SettingsModal {
                             })
                             .child(if highlight_activity { "On" } else { "Off" }),
                     )
+            })
+            // Dim inactive split panes (opt-in, Off by default)
+            .child({
+                let dim_inactive = self.draft.dim_inactive_panes;
+                div()
+                    .id("settings-dim-inactive-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .cursor_pointer()
+                    .hover(|h| h.border_color(theme.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.dim_inactive_panes = !this.draft.dim_inactive_panes;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Dim inactive split panes"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Subtly fade unfocused panes when a tab has multiple splits"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if dim_inactive {
+                                theme.accent
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if dim_inactive {
+                                theme.accent_fg
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(if dim_inactive { "On" } else { "Off" }),
+                    )
+            })
+            // Highlight color-tagged SSH host panes
+            .child({
+                let highlight_ssh = self.draft.highlight_colored_ssh_panes;
+                div()
+                    .id("settings-highlight-ssh-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .cursor_pointer()
+                    .hover(|h| h.border_color(theme.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.highlight_colored_ssh_panes =
+                                !this.draft.highlight_colored_ssh_panes;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Highlight color-tagged SSH panes"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Tint pane borders & headers and show environment badges (PROD, STAGING) for color-tagged hosts"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if highlight_ssh {
+                                theme.accent
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if highlight_ssh {
+                                theme.accent_fg
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(if highlight_ssh { "On" } else { "Off" }),
+                    )
+            })
+            // Double-click word selection mode
+            .child({
+                let word_modes = [
+                    ("smart", "Smart (-_./~:@)"),
+                    ("standard", "Standard"),
+                ];
+                let mut pills = Vec::new();
+                for (idx, (id, label)) in word_modes.into_iter().enumerate() {
+                    let selected = self.draft.word_selection_mode == id;
+                    let id_str = id.to_string();
+                    let t = theme.clone();
+                    pills.push(
+                        div()
+                            .id(("set-word-select", idx))
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(if selected {
+                                t.button_hover_bg
+                            } else {
+                                t.chrome_bg
+                            })
+                            .border_1()
+                            .border_color(if selected { t.accent } else { t.tab_border })
+                            .text_size(px(11.0))
+                            .text_color(if selected {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.draft.word_selection_mode = id_str.clone();
+                                    this.mark_dirty(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(label),
+                    );
+                }
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Double-click word selection"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Smart selects full paths, hostnames, and user@host tokens on double-click"),
+                            ),
+                    )
+                    .child(div().flex().items_center().gap(px(5.0)).children(pills))
+            })
+            // Terminal Bell & Notifications
+            .child({
+                let bell_modes = [
+                    ("visual", "Visual Flash"),
+                    ("sound", "Sound"),
+                    ("silent", "Silent"),
+                ];
+                let mut pills = Vec::new();
+                for (idx, (id, label)) in bell_modes.into_iter().enumerate() {
+                    let selected = self.draft.bell_mode == id;
+                    let id_str = id.to_string();
+                    let t = theme.clone();
+                    pills.push(
+                        div()
+                            .id(("set-bell-mode", idx))
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(if selected {
+                                t.button_hover_bg
+                            } else {
+                                t.chrome_bg
+                            })
+                            .border_1()
+                            .border_color(if selected { t.accent } else { t.tab_border })
+                            .text_size(px(11.0))
+                            .text_color(if selected {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.draft.bell_mode = id_str.clone();
+                                    this.mark_dirty(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(label),
+                    );
+                }
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Terminal bell"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("How Fjord responds when a shell or program emits BEL (0x07)"),
+                            ),
+                    )
+                    .child(div().flex().items_center().gap(px(5.0)).children(pills))
+            })
+            .child({
+                let desktop_notes = self.draft.desktop_notifications;
+                div()
+                    .id("settings-desktop-notifications-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .cursor_pointer()
+                    .hover(|h| h.border_color(theme.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.desktop_notifications =
+                                !this.draft.desktop_notifications;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Desktop notifications when unfocused"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Send OS notifications for terminal alerts, bells, and completed long commands while Fjord is in the background"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if desktop_notes {
+                                theme.accent
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if desktop_notes {
+                                theme.accent_fg
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(if desktop_notes { "On" } else { "Off" }),
+                    )
+            })
+            .child({
+                let thresholds: [(u16, &str); 5] = [
+                    (0, "Off"),
+                    (5, "5s"),
+                    (10, "10s"),
+                    (30, "30s"),
+                    (60, "60s"),
+                ];
+                let mut pills = Vec::new();
+                for (idx, (secs, label)) in thresholds.into_iter().enumerate() {
+                    let selected = self.draft.notify_command_min_secs == secs;
+                    let t = theme.clone();
+                    pills.push(
+                        div()
+                            .id(("set-notify-cmd-secs", idx))
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(if selected {
+                                t.button_hover_bg
+                            } else {
+                                t.chrome_bg
+                            })
+                            .border_1()
+                            .border_color(if selected { t.accent } else { t.tab_border })
+                            .text_size(px(11.0))
+                            .text_color(if selected {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.draft.notify_command_min_secs = secs;
+                                    this.mark_dirty(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(label),
+                    );
+                }
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Notify after long commands"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Send a background notification when a command runs at least this long"),
+                            ),
+                    )
+                    .child(div().flex().items_center().gap(px(5.0)).children(pills))
             })
             // Confirm before closing active sessions (Off / Smart / Always)
             .child({

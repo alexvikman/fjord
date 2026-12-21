@@ -16,15 +16,47 @@ impl Workspace {
     ) -> AnyElement {
         let theme = &self.theme;
         let active_chrome = !multi_pane || is_active;
-        let header_info = entry.view.read(cx).pane_header_info();
+        let (header_info, bell_flash, host_color_rgb, env_badge) = {
+            let v = entry.view.read(cx);
+            let hc = if self.config.highlight_colored_ssh_panes {
+                host_color_hex(v.host_color())
+            } else {
+                None
+            };
+            let badge = if self.config.highlight_colored_ssh_panes {
+                v.env_badge().cloned()
+            } else {
+                None
+            };
+            (v.pane_header_info(), v.is_bell_flash_active(), hc, badge)
+        };
 
-        let border_color = if broadcast_active {
+        let host_accent: Option<gpui::Hsla> = host_color_rgb.map(|hex| rgb(hex).into());
+        let border_color = if bell_flash {
+            theme.accent
+        } else if broadcast_active {
             rgb(0xf0a040).into()
+        } else if let Some(accent) = host_accent {
+            accent.opacity(if active_chrome { 0.82 } else { 0.48 })
         } else {
             theme.pane_border(multi_pane, is_active)
         };
-        let header_bg = theme.pane_header_bg(active_chrome);
-        let header_border = theme.pane_header_border(active_chrome);
+        let header_bg = if let Some(accent) = host_accent {
+            accent.opacity(if theme.is_ui_dark() {
+                if active_chrome { 0.16 } else { 0.10 }
+            } else if active_chrome {
+                0.13
+            } else {
+                0.08
+            })
+        } else {
+            theme.pane_header_bg(active_chrome)
+        };
+        let header_border = if let Some(accent) = host_accent {
+            accent.opacity(if active_chrome { 0.36 } else { 0.22 })
+        } else {
+            theme.pane_header_border(active_chrome)
+        };
         let title_color = if active_chrome {
             theme.text_primary
         } else {
@@ -32,6 +64,7 @@ impl Workspace {
         };
         let subtitle_color = theme.text_muted;
         let show_pane_tools = is_active;
+        let dim_inactive = multi_pane && !is_active && self.config.dim_inactive_panes;
 
         div()
             .id(("pane-leaf", pane_id.as_u128() as usize))
@@ -46,6 +79,7 @@ impl Workspace {
             .bg(theme.terminal_bg)
             .border_1()
             .border_color(border_color)
+            .when(dim_inactive, |d| d.opacity(0.72))
             .child(
                 div()
                     .id(("pane-header", pane_id.as_u128() as usize))
@@ -103,6 +137,23 @@ impl Workspace {
                                     .text_color(title_color)
                                     .child(header_info.app_name),
                             )
+                            .when_some(env_badge, |row, badge| {
+                                let badge_accent = host_accent.unwrap_or(theme.accent);
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(badge_accent.opacity(0.20))
+                                        .border_1()
+                                        .border_color(badge_accent.opacity(0.55))
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(badge_accent)
+                                        .child(badge),
+                                )
+                            })
                             .when_some(header_info.subtitle, |row, sub| {
                                 row.child(
                                     div()

@@ -63,9 +63,9 @@ impl LocalPtySession {
             .openpty(pty_size)
             .map_err(|err| SessionError::OpenPty(err.to_string()))?;
 
-        let (program, default_args) = match config.program {
-            Some(program) => (program, Vec::new()),
-            None => default_shell(),
+        let (program, default_args) = match config.program.as_deref() {
+            Some(spec) if !spec.trim().is_empty() => resolve_configured_shell(spec),
+            _ => default_shell(),
         };
         let user_supplied_args = config.args.is_some();
         #[cfg_attr(not(unix), allow(unused_mut))]
@@ -480,6 +480,95 @@ fn default_shell() -> (String, Vec<String>) {
 }
 
 #[cfg(unix)]
+fn resolve_configured_shell(spec: &str) -> (String, Vec<String>) {
+    let trimmed = spec.trim();
+    let candidate = match trimmed.to_ascii_lowercase().as_str() {
+        "zsh" => first_existing_path(&["/bin/zsh", "/usr/bin/zsh", "/opt/homebrew/bin/zsh"]),
+        "bash" => first_existing_path(&[
+            "/opt/homebrew/bin/bash",
+            "/usr/local/bin/bash",
+            "/bin/bash",
+            "/usr/bin/bash",
+        ]),
+        "fish" => first_existing_path(&[
+            "/opt/homebrew/bin/fish",
+            "/usr/local/bin/fish",
+            "/usr/bin/fish",
+        ]),
+        "nu" | "nushell" => first_existing_path(&[
+            "/opt/homebrew/bin/nu",
+            "/usr/local/bin/nu",
+            "/usr/bin/nu",
+        ]),
+        _ => {
+            let p = std::path::Path::new(trimmed);
+            if p.is_absolute() && p.is_file() {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        }
+    };
+    let Some(program) = candidate else {
+        return default_shell();
+    };
+    let args = if cfg!(target_os = "macos")
+        && (program.ends_with("/zsh") || program.ends_with("/bash") || program.ends_with("/fish"))
+    {
+        vec!["-l".to_string()]
+    } else {
+        Vec::new()
+    };
+    (program, args)
+}
+
+#[cfg(unix)]
+fn first_existing_path(candidates: &[&str]) -> Option<String> {
+    candidates
+        .iter()
+        .find(|p| std::path::Path::new(p).is_file())
+        .map(|p| (*p).to_string())
+}
+
+/// Detect installed local shells for the Settings → Terminal shell picker (`(id, display_label)`).
+#[cfg(unix)]
+pub fn detect_available_shells() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if first_existing_path(&["/bin/zsh", "/usr/bin/zsh", "/opt/homebrew/bin/zsh"]).is_some() {
+        out.push(("zsh".to_string(), "Zsh".to_string()));
+    }
+    if first_existing_path(&[
+        "/opt/homebrew/bin/bash",
+        "/usr/local/bin/bash",
+        "/bin/bash",
+        "/usr/bin/bash",
+    ])
+    .is_some()
+    {
+        out.push(("bash".to_string(), "Bash".to_string()));
+    }
+    if first_existing_path(&[
+        "/opt/homebrew/bin/fish",
+        "/usr/local/bin/fish",
+        "/usr/bin/fish",
+    ])
+    .is_some()
+    {
+        out.push(("fish".to_string(), "Fish".to_string()));
+    }
+    if first_existing_path(&[
+        "/opt/homebrew/bin/nu",
+        "/usr/local/bin/nu",
+        "/usr/bin/nu",
+    ])
+    .is_some()
+    {
+        out.push(("nu".to_string(), "Nushell".to_string()));
+    }
+    out
+}
+
+#[cfg(unix)]
 const ZSH_ENV_SHIM: &str = r#"# Fjord zsh shell integration shim (restores ZDOTDIR immediately).
 if [[ -n "${FJORD_ORIG_ZDOTDIR+x}" ]]; then
   ZDOTDIR="$FJORD_ORIG_ZDOTDIR"
@@ -842,6 +931,91 @@ fn default_shell() -> (String, Vec<String>) {
             Vec::new(),
         )
     }
+}
+
+#[cfg(windows)]
+fn resolve_configured_shell(spec: &str) -> (String, Vec<String>) {
+    let trimmed = spec.trim();
+    let encoded = encode_powershell_encoded_command(POWERSHELL_INTEGRATION_SCRIPT);
+    let ps_args = vec![
+        "-NoLogo".to_string(),
+        "-NoExit".to_string(),
+        "-EncodedCommand".to_string(),
+        encoded,
+    ];
+    match trimmed.to_ascii_lowercase().as_str() {
+        "pwsh" => {
+            if let Some(p) = find_in_path("pwsh.exe") {
+                return (p, ps_args);
+            }
+        }
+        "powershell" => {
+            if let Some(p) = find_in_path("powershell.exe") {
+                return (p, ps_args);
+            }
+        }
+        "wsl" => {
+            if let Some(p) = find_in_path("wsl.exe") {
+                return (p, Vec::new());
+            }
+        }
+        "git-bash" => {
+            if let Some(p) = find_git_bash() {
+                return (p, vec!["--login".to_string(), "-i".to_string()]);
+            }
+        }
+        "cmd" => {
+            let cmd = std::env::var("COMSPEC")
+                .ok()
+                .filter(|p| std::path::Path::new(p).is_absolute())
+                .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".to_string());
+            return (cmd, Vec::new());
+        }
+        _ => {
+            let p = std::path::Path::new(trimmed);
+            if p.is_absolute() && p.is_file() {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.ends_with("pwsh.exe") || lower.ends_with("powershell.exe") {
+                    return (trimmed.to_string(), ps_args);
+                }
+                return (trimmed.to_string(), Vec::new());
+            }
+        }
+    }
+    default_shell()
+}
+
+#[cfg(windows)]
+fn find_git_bash() -> Option<String> {
+    for candidate in [
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files (x86)\Git\bin\bash.exe",
+    ] {
+        if std::path::Path::new(candidate).is_file() {
+            return Some(candidate.to_string());
+        }
+    }
+    find_in_path("bash.exe")
+}
+
+/// Detect installed local shells for the Settings → Terminal shell picker (`(id, display_label)`).
+#[cfg(windows)]
+pub fn detect_available_shells() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if find_in_path("pwsh.exe").is_some() {
+        out.push(("pwsh".to_string(), "PowerShell 7".to_string()));
+    }
+    if find_in_path("powershell.exe").is_some() {
+        out.push(("powershell".to_string(), "Windows PowerShell".to_string()));
+    }
+    if find_in_path("wsl.exe").is_some() {
+        out.push(("wsl".to_string(), "WSL".to_string()));
+    }
+    if find_git_bash().is_some() {
+        out.push(("git-bash".to_string(), "Git Bash".to_string()));
+    }
+    out.push(("cmd".to_string(), "Command Prompt".to_string()));
+    out
 }
 
 #[cfg(windows)]

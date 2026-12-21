@@ -85,11 +85,46 @@ impl Workspace {
                     this.split_active_pane_local(SplitAxis::Horizontal, window, cx);
                 }
                 TerminalViewEvent::Bell => {
-                    if let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id)
-                        && tab_idx != this.active_tab
-                    {
-                        this.tabs[tab_idx].has_bell = true;
-                        cx.notify();
+                    match this.config.bell_mode.as_str() {
+                        "visual" => {
+                            if let Some(pane_view) = this
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == tab_id)
+                                .and_then(|t| t.root.as_ref())
+                                .and_then(|r| r.find(pane_id))
+                                .map(|entry| entry.view.clone())
+                            {
+                                pane_view.update(cx, |v, cx| v.trigger_visual_bell(cx));
+                            }
+                            cx.notify();
+                        }
+                        "sound" => {
+                            crate::security::play_system_beep();
+                        }
+                        _ => {}
+                    }
+                    if let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id) {
+                        if tab_idx != this.active_tab {
+                            this.tabs[tab_idx].has_bell = true;
+                            cx.notify();
+                        }
+                        if !window.is_window_active() && this.config.desktop_notifications {
+                            let title = this.tabs[tab_idx]
+                                .custom_title
+                                .clone()
+                                .or_else(|| {
+                                    this.tabs[tab_idx]
+                                        .active_view()
+                                        .map(|v| v.read(cx).default_tab_title().to_string())
+                                })
+                                .unwrap_or_else(|| "Fjord".to_string());
+                            let note = TerminalNotification {
+                                title: Some(title),
+                                body: "Terminal bell".to_string(),
+                            };
+                            this.handle_terminal_notification(&note, window);
+                        }
                     }
                 }
                 TerminalViewEvent::Activity => {
@@ -107,13 +142,43 @@ impl Workspace {
                     exit_code,
                     duration_secs,
                 } => {
-                    if let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id)
-                        && tab_idx != this.active_tab
-                        && (*duration_secs >= 3 || exit_code.is_some_and(|c| c != 0))
-                    {
-                        this.tabs[tab_idx].finished_command = Some(*exit_code);
-                        if this.config.highlight_tab_activity {
-                            cx.notify();
+                    if let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id) {
+                        if tab_idx != this.active_tab
+                            && (*duration_secs >= 3 || exit_code.is_some_and(|c| c != 0))
+                        {
+                            this.tabs[tab_idx].finished_command = Some(*exit_code);
+                            if this.config.highlight_tab_activity {
+                                cx.notify();
+                            }
+                        }
+                        let min_secs = u64::from(this.config.notify_command_min_secs);
+                        if this.config.desktop_notifications
+                            && min_secs > 0
+                            && *duration_secs >= min_secs
+                            && !window.is_window_active()
+                        {
+                            let title = this.tabs[tab_idx]
+                                .custom_title
+                                .clone()
+                                .or_else(|| {
+                                    this.tabs[tab_idx]
+                                        .active_view()
+                                        .map(|v| v.read(cx).default_tab_title().to_string())
+                                })
+                                .unwrap_or_else(|| "Fjord".to_string());
+                            let body = match exit_code {
+                                Some(0) | None => {
+                                    format!("Command finished in {}s", duration_secs)
+                                }
+                                Some(code) => {
+                                    format!("Command failed (exit {code}) after {}s", duration_secs)
+                                }
+                            };
+                            let note = TerminalNotification {
+                                title: Some(title),
+                                body,
+                            };
+                            this.handle_terminal_notification(&note, window);
                         }
                     }
                 }
@@ -142,6 +207,55 @@ impl Workspace {
         )
     }
 
+    pub(super) fn resolve_startup_directory(&self) -> Option<PathBuf> {
+        self.config
+            .startup_directory
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(fjord_vault::expand_user_path)
+            .filter(|p| p.is_dir())
+    }
+
+    pub(super) fn resolve_local_working_dir(
+        &self,
+        explicit_cwd: Option<PathBuf>,
+        cx: &App,
+    ) -> Option<PathBuf> {
+        explicit_cwd
+            .or_else(|| {
+                self.config
+                    .open_new_tab_in_cwd
+                    .then(|| {
+                        self.active_pane_view()
+                            .and_then(|v| v.read(cx).current_working_dir())
+                    })
+                    .flatten()
+            })
+            .or_else(|| self.resolve_startup_directory())
+    }
+
+    pub(super) fn configure_terminal_view(
+        &self,
+        view: &Entity<TerminalView>,
+        cx: &mut Context<Self>,
+    ) {
+        let confirm_paste = self.config.confirm_multiline_paste;
+        let copy_on_select = self.config.copy_on_select;
+        let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
+        let min_contrast = self.config.minimum_contrast;
+        let word_mode = self.config.word_selection_mode.clone();
+        let cursor_blink = self.config.cursor_blink;
+        view.update(cx, |v, cx| {
+            v.set_confirm_multiline_paste(confirm_paste);
+            v.set_copy_on_select(copy_on_select);
+            v.set_option_as_alt(option_as_alt);
+            v.set_minimum_contrast(min_contrast, cx);
+            v.set_word_selection_mode(&word_mode);
+            v.set_cursor_blink(cursor_blink, cx);
+        });
+    }
+
     pub(super) fn add_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.add_local_tab_in(None, window, cx);
     }
@@ -156,15 +270,8 @@ impl Workspace {
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
         let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
-        let working_dir = explicit_cwd.or_else(|| {
-            self.config
-                .open_new_tab_in_cwd
-                .then(|| {
-                    self.active_pane_view()
-                        .and_then(|v| v.read(cx).current_working_dir())
-                })
-                .flatten()
-        });
+        let working_dir = self.resolve_local_working_dir(explicit_cwd, cx);
+        let shell = self.config.default_shell.clone();
 
         match TerminalView::spawn_local_entity(
             font_config,
@@ -172,6 +279,7 @@ impl Workspace {
             &cursor_style,
             scrollback,
             working_dir,
+            shell,
             cx,
         ) {
             Ok(created) => self.register_tab(created, window, cx),
@@ -187,9 +295,21 @@ impl Workspace {
 
     pub(super) fn add_ssh_tab_styled(
         &mut self,
+        config: SshConfig,
+        custom_title: Option<String>,
+        color_tag: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_ssh_tab_with_env(config, custom_title, color_tag, &[], window, cx);
+    }
+
+    pub(super) fn add_ssh_tab_with_env(
+        &mut self,
         mut config: SshConfig,
         custom_title: Option<String>,
         color_tag: Option<String>,
+        tags: &[String],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -210,7 +330,13 @@ impl Workspace {
             scrollback,
             cx,
         ) {
-            Ok(created) => self.register_tab_styled(created, custom_title, color_tag, window, cx),
+            Ok(created) => {
+                if color_tag.is_some() || !tags.is_empty() {
+                    let host_color = color_tag.clone();
+                    created.update(cx, |v, cx| v.set_host_environment(host_color, tags, cx));
+                }
+                self.register_tab_styled(created, custom_title, color_tag, window, cx);
+            }
             Err(err) => {
                 error!("failed to spawn SSH terminal: {err}");
             }
@@ -236,14 +362,7 @@ impl Workspace {
     ) {
         let tab_id = Uuid::new_v4();
         let pane_id = created.read(cx).id();
-        let confirm_paste = self.config.confirm_multiline_paste;
-        let copy_on_select = self.config.copy_on_select;
-        let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
-        created.update(cx, |v, _| {
-            v.set_confirm_multiline_paste(confirm_paste);
-            v.set_copy_on_select(copy_on_select);
-            v.set_option_as_alt(option_as_alt);
-        });
+        self.configure_terminal_view(&created, cx);
         let subscription = self.subscribe_pane(tab_id, pane_id, &created, window, cx);
 
         self.tabs.push(Tab {
@@ -300,15 +419,8 @@ impl Workspace {
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
         let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
-        let working_dir = explicit_cwd.or_else(|| {
-            self.config
-                .open_new_tab_in_cwd
-                .then(|| {
-                    self.active_pane_view()
-                        .and_then(|v| v.read(cx).current_working_dir())
-                })
-                .flatten()
-        });
+        let working_dir = self.resolve_local_working_dir(explicit_cwd, cx);
+        let shell = self.config.default_shell.clone();
 
         match TerminalView::spawn_local_entity(
             font_config,
@@ -316,6 +428,7 @@ impl Workspace {
             &cursor_style,
             scrollback,
             working_dir,
+            shell,
             cx,
         ) {
             Ok(created) => self.attach_split_pane(axis, created, window, cx),
@@ -374,14 +487,7 @@ impl Workspace {
             return;
         };
         let new_pane_id = created.read(cx).id();
-        let confirm_paste = self.config.confirm_multiline_paste;
-        let copy_on_select = self.config.copy_on_select;
-        let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
-        created.update(cx, |v, _| {
-            v.set_confirm_multiline_paste(confirm_paste);
-            v.set_copy_on_select(copy_on_select);
-            v.set_option_as_alt(option_as_alt);
-        });
+        self.configure_terminal_view(&created, cx);
         let subscription = self.subscribe_pane(tab_id, new_pane_id, &created, window, cx);
 
         if let Some(tab) = self.tabs.get_mut(self.active_tab)
@@ -979,11 +1085,19 @@ impl Workspace {
         let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
-        let ssh_config = self.tabs[tab_idx]
+        let (ssh_config, prev_host_color, prev_env_badge) = self.tabs[tab_idx]
             .root
             .as_ref()
             .and_then(|r| r.find(pane_id))
-            .and_then(|entry| entry.view.read(cx).ssh_config().cloned());
+            .map(|entry| {
+                let v = entry.view.read(cx);
+                (
+                    v.ssh_config().cloned(),
+                    v.host_color().map(ToString::to_string),
+                    v.env_badge().map(|b| b.to_string()),
+                )
+            })
+            .unwrap_or((None, None, None));
         let Some(mut ssh_cfg) = ssh_config else {
             return;
         };
@@ -1012,7 +1126,14 @@ impl Workspace {
 
         let new_pane_id = created.read(cx).id();
         let broadcast = self.tabs[tab_idx].broadcast_input;
-        created.update(cx, |v, _| v.set_broadcast_enabled(broadcast));
+        self.configure_terminal_view(&created, cx);
+        let preserved_tags: Vec<String> = prev_env_badge.into_iter().collect();
+        created.update(cx, |v, cx| {
+            v.set_broadcast_enabled(broadcast);
+            if prev_host_color.is_some() || !preserved_tags.is_empty() {
+                v.set_host_environment(prev_host_color, &preserved_tags, cx);
+            }
+        });
         let sub = self.subscribe_pane(tab_id, new_pane_id, &created, window, cx);
 
         if let Some(root) = self.tabs[tab_idx].root.as_mut()
@@ -1098,7 +1219,7 @@ impl Workspace {
     }
 
     pub(super) fn handle_terminal_notification(&mut self, note: &TerminalNotification, window: &Window) {
-        if window.is_window_active() {
+        if !self.config.desktop_notifications || window.is_window_active() {
             return;
         }
         let now = Instant::now();
