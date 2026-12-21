@@ -75,9 +75,18 @@ fn bold_weight_for(base: FontWeight) -> FontWeight {
 
 /// Snap a logical coordinate or metric to the nearest physical device pixel boundary.
 #[inline]
-fn snap_px(value: Pixels, scale_factor: f32) -> Pixels {
+pub(super) fn snap_px(value: Pixels, scale_factor: f32) -> Pixels {
     let scale = scale_factor.max(1.0);
     px((f32::from(value) * scale).round() / scale)
+}
+
+/// Snap a logical metric upward to the next physical device pixel boundary (never shrinking
+/// below the natural glyph height while keeping every row on an exact physical pixel grid
+/// across 100%, 125%, 150%, 175%, and 200% displays).
+#[inline]
+pub(super) fn snap_px_ceil(value: Pixels, scale_factor: f32) -> Pixels {
+    let scale = scale_factor.max(1.0);
+    px((f32::from(value) * scale).ceil() / scale)
 }
 
 /// Events emitted by `TerminalView` up to the `Workspace`.
@@ -127,6 +136,25 @@ struct MetricsKey {
     font_size_bits: u32,
     line_height_bits: u32,
     scale_bits: u32,
+    font_config_hash: u64,
+}
+
+fn hash_font_identity(cfg: &TerminalFontConfig) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut h = FNV_OFFSET;
+    for b in cfg.family.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(FNV_PRIME);
+    for b in cfg.weight.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h ^= u64::from(cfg.ligatures);
+    h.wrapping_mul(FNV_PRIME)
 }
 
 struct CachedRow {
@@ -173,6 +201,9 @@ pub struct TerminalView {
     hovered_url: Option<UrlMatch>,
     scroll_pixel_remainder: f32,
     scroll_pixel_remainder_x: f32,
+    scroll_line_remainder: f32,
+    scroll_line_remainder_x: f32,
+    last_scroll_at: Option<Instant>,
     display_offset: usize,
     option_as_alt: OptionAsAlt,
     ime_marked_text: Option<String>,
@@ -678,6 +709,9 @@ impl TerminalView {
             hovered_url: None,
             scroll_pixel_remainder: 0.0,
             scroll_pixel_remainder_x: 0.0,
+            scroll_line_remainder: 0.0,
+            scroll_line_remainder_x: 0.0,
+            last_scroll_at: None,
             display_offset: 0,
             option_as_alt: OptionAsAlt::Smart,
             ime_marked_text: None,

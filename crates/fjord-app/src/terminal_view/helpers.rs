@@ -149,6 +149,22 @@ pub(super) fn app_badge_icon(app: &str, kind: SessionKind) -> &'static str {
     }
 }
 
+/// Accumulate sub-step scroll deltas (pixels or fractional lines) with immediate reset on
+/// direction reversal so changing scroll direction never has to burn through stale opposite-sign
+/// remainder.
+pub(super) fn accumulate_scroll_step(remainder: &mut f32, delta: f32, step_size: f32) -> i32 {
+    if !delta.is_finite() || delta == 0.0 || step_size <= 0.0 {
+        return 0;
+    }
+    if (*remainder > 0.0 && delta < 0.0) || (*remainder < 0.0 && delta > 0.0) {
+        *remainder = 0.0;
+    }
+    *remainder += delta;
+    let steps = (*remainder / step_size).trunc() as i32;
+    *remainder -= steps as f32 * step_size;
+    steps
+}
+
 /// Derive a concise environment badge (`PROD`, `STAGING`, `DEV`, `QA`) from a saved host's tags
 /// or color preset so high-risk SSH panes stand out at a glance.
 pub(super) fn derive_env_badge(color: Option<&str>, tags: &[String]) -> Option<String> {
@@ -291,5 +307,31 @@ mod pane_header_tests {
             format_dropped_paths(&evil, false).as_deref(),
             Some("'/tmp/foorm -rf /'")
         );
+    }
+
+    #[test]
+    fn scroll_accumulator_resets_immediately_on_direction_reversal_and_keeps_fractional_notches() {
+        let mut rem = 0.0f32;
+        // Three 0.4-line wheel notches accumulate to 1 line instead of all rounding to 0.
+        assert_eq!(accumulate_scroll_step(&mut rem, 0.4, 1.0), 0);
+        assert_eq!(accumulate_scroll_step(&mut rem, 0.4, 1.0), 0);
+        assert_eq!(accumulate_scroll_step(&mut rem, 0.4, 1.0), 1);
+
+        // Direction reversal clears opposite-sign remainder immediately (no deadzone).
+        let mut px_rem = 0.0f32;
+        assert_eq!(accumulate_scroll_step(&mut px_rem, -14.0, 18.0), 0);
+        assert_eq!(accumulate_scroll_step(&mut px_rem, 18.0, 18.0), 1);
+    }
+
+    #[test]
+    fn snap_px_ceil_aligns_fractional_hidpi_rows_to_exact_physical_pixels() {
+        // At 150% Windows DPI, 17.1 logical px = 25.65 physical px -> snaps upward to 26 physical px.
+        let snapped = f32::from(snap_px_ceil(px(17.1), 1.5));
+        assert!((snapped * 1.5 - 26.0).abs() < 1e-4);
+        assert!(snapped >= 17.1);
+
+        // At 200% Retina DPI, 17.1 logical px = 34.2 physical px -> snaps upward to 35 physical px (17.5 pt).
+        let retina = f32::from(snap_px_ceil(px(17.1), 2.0));
+        assert!((retina - 17.5).abs() < 1e-4);
     }
 }

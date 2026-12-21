@@ -64,12 +64,23 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let (font_size_f32, line_height_ratio, cached_metrics, fonts, palette_fg, pad_x, pad_y, focused) = {
+        let (
+            font_size_f32,
+            line_height_ratio,
+            font_config_hash,
+            cached_metrics,
+            fonts,
+            palette_fg,
+            pad_x,
+            pad_y,
+            focused,
+        ) = {
             let view = self.view.read(cx);
             let focused = view.focus_handle.is_focused(window);
             (
                 view.font_config.size,
                 view.font_config.line_height.clamp(1.0, 1.8),
+                hash_font_identity(&view.font_config),
                 view.cached_metrics,
                 view.cached_fonts.clone(),
                 view.theme.terminal_palette.foreground,
@@ -84,6 +95,7 @@ impl Element for TerminalElement {
             font_size_bits: font_size_f32.to_bits(),
             line_height_bits: line_height_ratio.to_bits(),
             scale_bits: scale.to_bits(),
+            font_config_hash,
         };
         let font_size = px(font_size_f32);
 
@@ -106,11 +118,12 @@ impl Element for TerminalElement {
                 // arbitrary fractional subpixels.
                 let cw = snap_px(shaped_m.width.max(px(4.0)), scale).max(px(4.0));
                 // Derive natural line height from the font's ascent + descent, scaled by the
-                // user's line_height multiplier and snapped to whole logical pixels for crisp rows.
+                // user's line_height multiplier and snapped upward to exact physical device pixels
+                // so fractional HiDPI scales (125%/150%/175%) have zero horizontal row seams.
                 let natural_h =
                     (f32::from(shaped_m.ascent) + f32::from(shaped_m.descent).abs())
                         .max(font_size_f32 * 1.15);
-                let lh = px((natural_h * line_height_ratio).ceil()).max(px(10.0));
+                let lh = snap_px_ceil(px(natural_h * line_height_ratio), scale).max(px(10.0));
                 (cw, lh)
             }
         };
@@ -125,6 +138,14 @@ impl Element for TerminalElement {
 
         let cols = ((inner_w / f32::from(cell_width)).floor() as u16).max(2);
         let rows = ((inner_h / f32::from(line_height)).floor() as u16).max(1);
+        // Report exact grid-cell physical pixel dimensions so 1px window-drag slack never triggers
+        // redundant SIGWINCH/reflow churn and Retina/HiDPI inline images compute true pixel cell sizes.
+        let grid_pixel_w = (cols as f32 * f32::from(cell_width) * scale)
+            .round()
+            .clamp(1.0, u16::MAX as f32) as u16;
+        let grid_pixel_h = (rows as f32 * f32::from(line_height) * scale)
+            .round()
+            .clamp(1.0, u16::MAX as f32) as u16;
 
         enum FrameLookup {
             Hit(Arc<RenderSnapshot>, Arc<Vec<CachedRow>>),
@@ -146,8 +167,8 @@ impl Element for TerminalElement {
             view.terminal.resize(SessionSize::with_pixels(
                 cols,
                 rows,
-                inner_w.round().clamp(0.0, u16::MAX as f32) as u16,
-                inner_h.round().clamp(0.0, u16::MAX as f32) as u16,
+                grid_pixel_w,
+                grid_pixel_h,
             ));
 
             let revision = view.terminal.generation();
@@ -400,9 +421,18 @@ impl Element for TerminalElement {
             ElementInputHandler::new(bounds, self.view.clone()),
             cx,
         );
+        let scale = window.scale_factor().max(1.0);
         let origin = prepaint.origin;
         let cell_w = prepaint.cell_width;
         let line_h = prepaint.line_height;
+        let grid_clip_bounds = Bounds::new(
+            origin,
+            size(
+                cell_w * prepaint.snapshot.cols as f32,
+                line_h * prepaint.snapshot.rows as f32,
+            ),
+        )
+        .intersect(&bounds);
 
         // Paint base terminal background.
         window.paint_quad(fill(bounds, rgb_to_hsla(prepaint.snapshot.background)));
@@ -476,7 +506,7 @@ impl Element for TerminalElement {
             ));
         }
 
-        // Paint inline terminal images with z_index < 0 behind text glyphs.
+        // Paint inline terminal images with z_index < 0 behind text glyphs (clipped to grid).
         for img in prepaint.images.iter().filter(|i| i.z_index < 0) {
             let x = origin.x + cell_w * img.col as f32;
             let y = origin.y + line_h * img.row as f32;
@@ -485,7 +515,7 @@ impl Element for TerminalElement {
                 size(cell_w * img.cols as f32, line_h * img.rows as f32),
             );
             let _ = window.paint_image(
-                bounds,
+                grid_clip_bounds,
                 img_bounds,
                 Corners::default(),
                 Arc::clone(&img.image),
@@ -507,10 +537,10 @@ impl Element for TerminalElement {
 
         // Paint styled underlines (single, double, curly undercurl, dotted, dashed + CSI 58 color).
         for span in &prepaint.snapshot.underline_spans {
-            paint_underline_span(span, origin, cell_w, line_h, window);
+            paint_underline_span(span, origin, cell_w, line_h, scale, window);
         }
 
-        // Paint inline terminal images with z_index >= 0 above text glyphs.
+        // Paint inline terminal images with z_index >= 0 above text glyphs (clipped to grid).
         for img in prepaint.images.iter().filter(|i| i.z_index >= 0) {
             let x = origin.x + cell_w * img.col as f32;
             let y = origin.y + line_h * img.row as f32;
@@ -519,7 +549,7 @@ impl Element for TerminalElement {
                 size(cell_w * img.cols as f32, line_h * img.rows as f32),
             );
             let _ = window.paint_image(
-                bounds,
+                grid_clip_bounds,
                 img_bounds,
                 Corners::default(),
                 Arc::clone(&img.image),
@@ -619,11 +649,13 @@ impl Element for TerminalElement {
                     .text_system()
                     .shape_line(SharedString::from(preedit.clone()), ime_font_size, &[run], None);
                 let pill_w = shaped.width.max(cell_w);
+                let max_x = (bounds.origin.x + bounds.size.width - pill_w - px(2.0)).max(origin.x);
+                let ime_x = snap_px(x.min(max_x), scale);
                 window.paint_quad(fill(
-                    Bounds::new(point(x, y), size(pill_w, line_h)),
+                    Bounds::new(point(ime_x, y), size(pill_w, line_h)),
                     bg_color,
                 ));
-                let _ = shaped.paint(point(x, y), line_h, TextAlign::Left, None, window, cx);
+                let _ = shaped.paint(point(ime_x, y), line_h, TextAlign::Left, None, window, cx);
             }
         }
     }
@@ -634,47 +666,58 @@ fn paint_underline_span(
     origin: Point<Pixels>,
     cell_w: Pixels,
     line_h: Pixels,
+    scale: f32,
     window: &mut Window,
 ) {
-    let x0 = f32::from(origin.x) + f32::from(cell_w) * span.start_col as f32;
-    let width = (f32::from(cell_w) * span.col_span as f32).max(1.0);
-    let y_bottom = f32::from(origin.y) + f32::from(line_h) * (span.row as f32 + 1.0);
+    let x0 = f32::from(snap_px(origin.x + cell_w * span.start_col as f32, scale));
+    let width = f32::from(snap_px(cell_w * span.col_span as f32, scale)).max(1.0);
+    let y_bottom = f32::from(snap_px(origin.y + line_h * (span.row as f32 + 1.0), scale));
+    let thickness = f32::from(snap_px(px(1.0), scale)).max(1.0 / scale.max(1.0));
     let color = rgb_to_hsla(span.color);
 
     match span.kind {
         UnderlineKind::Single => {
+            let y = snap_px(px(y_bottom - 2.0), scale);
             window.paint_quad(fill(
-                Bounds::new(point(px(x0), px(y_bottom - 2.0)), size(px(width), px(1.0))),
+                Bounds::new(point(px(x0), y), size(px(width), px(thickness))),
                 color,
             ));
         }
         UnderlineKind::Double => {
+            let y1 = snap_px(px(y_bottom - 3.5), scale);
+            let y2 = snap_px(px(y_bottom - 1.5), scale);
             window.paint_quad(fill(
-                Bounds::new(point(px(x0), px(y_bottom - 3.0)), size(px(width), px(1.0))),
+                Bounds::new(point(px(x0), y1), size(px(width), px(thickness))),
                 color,
             ));
             window.paint_quad(fill(
-                Bounds::new(point(px(x0), px(y_bottom - 1.0)), size(px(width), px(1.0))),
+                Bounds::new(point(px(x0), y2), size(px(width), px(thickness))),
                 color,
             ));
         }
         UnderlineKind::Dotted => {
-            let y = px(y_bottom - 2.0);
+            let y = snap_px(px(y_bottom - 2.0), scale);
             let mut x = x0;
             let x_end = x0 + width;
             while x < x_end {
                 let seg = (x_end - x).min(2.0);
-                window.paint_quad(fill(Bounds::new(point(px(x), y), size(px(seg), px(1.0))), color));
+                window.paint_quad(fill(
+                    Bounds::new(point(px(x), y), size(px(seg), px(thickness))),
+                    color,
+                ));
                 x += 4.0;
             }
         }
         UnderlineKind::Dashed => {
-            let y = px(y_bottom - 2.0);
+            let y = snap_px(px(y_bottom - 2.0), scale);
             let mut x = x0;
             let x_end = x0 + width;
             while x < x_end {
                 let seg = (x_end - x).min(4.0);
-                window.paint_quad(fill(Bounds::new(point(px(x), y), size(px(seg), px(1.0))), color));
+                window.paint_quad(fill(
+                    Bounds::new(point(px(x), y), size(px(seg), px(thickness))),
+                    color,
+                ));
                 x += 7.0;
             }
         }

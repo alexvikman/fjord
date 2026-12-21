@@ -855,25 +855,50 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let now = Instant::now();
+        // Reset stale sub-line scroll remainders after a gesture pause so the next scroll feels
+        // immediately responsive without carrying leftover momentum from an earlier gesture.
+        if self
+            .last_scroll_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) > Duration::from_millis(250))
+        {
+            self.scroll_pixel_remainder = 0.0;
+            self.scroll_pixel_remainder_x = 0.0;
+            self.scroll_line_remainder = 0.0;
+            self.scroll_line_remainder_x = 0.0;
+        }
+        self.last_scroll_at = Some(now);
+
+        let mouse_reporting = self.terminal.mouse_reporting_active() && !event.modifiers.shift;
         let (lines_x, lines_y) = match event.delta {
-            ScrollDelta::Lines(delta) => (delta.x.round() as i32, delta.y.round() as i32),
+            ScrollDelta::Lines(delta) => {
+                let step_x = accumulate_scroll_step(&mut self.scroll_line_remainder_x, delta.x, 1.0);
+                let step_y = accumulate_scroll_step(&mut self.scroll_line_remainder, delta.y, 1.0);
+                (step_x, step_y)
+            }
             ScrollDelta::Pixels(delta) => {
+                let dx = f32::from(delta.x);
+                let dy = f32::from(delta.y);
+                // Ignore unintended vertical jitter during horizontal-dominant Magic Mouse /
+                // trackpad swipes when scrolling normal terminal scrollback.
+                let effective_dy = if !mouse_reporting && dx.abs() > dy.abs() * 1.5 {
+                    0.0
+                } else {
+                    dy
+                };
                 let line_px = f32::from(self.line_height).max(1.0);
                 let col_px = (f32::from(self.cell_width) * 2.0).max(8.0);
-                self.scroll_pixel_remainder += f32::from(delta.y);
-                let step_y = (self.scroll_pixel_remainder / line_px).trunc() as i32;
-                self.scroll_pixel_remainder -= step_y as f32 * line_px;
-
-                self.scroll_pixel_remainder_x += f32::from(delta.x);
-                let step_x = (self.scroll_pixel_remainder_x / col_px).trunc() as i32;
-                self.scroll_pixel_remainder_x -= step_x as f32 * col_px;
+                let step_y =
+                    accumulate_scroll_step(&mut self.scroll_pixel_remainder, effective_dy, line_px);
+                let step_x =
+                    accumulate_scroll_step(&mut self.scroll_pixel_remainder_x, dx, col_px);
                 (step_x, step_y)
             }
         };
 
         if lines_y != 0 || lines_x != 0 {
             self.hovered_url = None;
-            if self.terminal.mouse_reporting_active() && !event.modifiers.shift {
+            if mouse_reporting {
                 let (col, row, _) = self.pixel_to_cell(event.position);
                 let mods = Self::gpui_modifiers_to_term(event.modifiers);
                 if lines_y != 0 {
@@ -990,7 +1015,8 @@ impl TerminalView {
 
     pub fn reset_terminal_state(&mut self, cx: &mut Context<Self>) {
         self.terminal.reset_terminal();
-        self.gpu_images.clear();
+        // Leave `self.gpu_images` intact so `TerminalElement::prepaint` releases cleared Metal /
+        // DirectX textures cleanly via `window.drop_image()` on the next frame without leaking VRAM.
         self.progress = ProgressState::None;
         self.ime_marked_text = None;
         self.mouse_reported_button = None;
