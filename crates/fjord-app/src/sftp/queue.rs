@@ -595,6 +595,8 @@ impl SftpBrowserView {
                         self.apply_conflict_decision(info.item_id, policy, false, cx);
                     } else if self.active_conflict.is_none() {
                         self.active_conflict = Some(info);
+                    } else {
+                        self.pending_conflicts.push_back(info);
                     }
                     need_pump = true;
                     state_changed = true;
@@ -718,16 +720,8 @@ impl SftpBrowserView {
             }
         }
 
-        if self.active_conflict.is_none()
-            && self.queue_counts.awaiting > 0
-            && let Some(policy) = self.default_conflict_policy
-            && let Some(next_id) = self
-                .queue
-                .iter()
-                .find(|i| i.status == TransferStatus::AwaitingConflict)
-                .map(|i| i.id)
-        {
-            self.apply_conflict_decision(next_id, policy, false, cx);
+        if self.active_conflict.is_none() {
+            self.advance_pending_conflict(cx);
         }
 
         if need_pump {
@@ -735,6 +729,10 @@ impl SftpBrowserView {
         }
 
         let all_idle = self.queue_counts.active() == 0;
+        if all_idle && self.active_conflict.is_none() && self.pending_conflicts.is_empty() {
+            // Reset batch-scoped "Apply to all" once the batch finishes so future transfers ask again.
+            self.default_conflict_policy = None;
+        }
 
         // Flush periodic or final batch-summary log line.
         if let Some(mut batch) = self.batch_log.take() {
@@ -777,6 +775,37 @@ impl SftpBrowserView {
         cx.notify();
     }
 
+    pub(super) fn advance_pending_conflict(&mut self, cx: &mut Context<Self>) {
+        if self.active_conflict.is_some() {
+            return;
+        }
+        if let Some(policy) = self.default_conflict_policy {
+            let drained: Vec<ConflictInfo> = self.pending_conflicts.drain(..).collect();
+            for info in drained {
+                if self
+                    .queue_index
+                    .get(&info.item_id)
+                    .and_then(|&idx| self.queue.get(idx))
+                    .is_some_and(|i| i.status == TransferStatus::AwaitingConflict)
+                {
+                    self.apply_conflict_decision(info.item_id, policy, false, cx);
+                }
+            }
+            return;
+        }
+        while let Some(next) = self.pending_conflicts.pop_front() {
+            if self
+                .queue_index
+                .get(&next.item_id)
+                .and_then(|&idx| self.queue.get(idx))
+                .is_some_and(|i| i.status == TransferStatus::AwaitingConflict)
+            {
+                self.active_conflict = Some(next);
+                break;
+            }
+        }
+    }
+
     pub(super) fn apply_conflict_decision(
         &mut self,
         item_id: Uuid,
@@ -786,6 +815,7 @@ impl SftpBrowserView {
     ) {
         if apply_all {
             self.default_conflict_policy = Some(policy);
+            self.pending_conflicts.clear();
         }
         if self
             .active_conflict
@@ -816,6 +846,7 @@ impl SftpBrowserView {
             }
         }
         self.conflict_apply_all = false;
+        self.advance_pending_conflict(cx);
         self.pump_queue(cx);
         cx.notify();
     }

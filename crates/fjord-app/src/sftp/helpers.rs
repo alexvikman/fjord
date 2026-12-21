@@ -890,6 +890,31 @@ pub(super) fn log_word_bounds_at(s: &str, byte_idx: usize) -> (usize, usize) {
     (start, end)
 }
 
+pub(super) fn is_sftp_connection_error(err: &str) -> bool {
+    err.starts_with("SFTP write failed")
+        || err.starts_with("SFTP write timed out")
+        || err.starts_with("SFTP read failed")
+        || err.starts_with("SFTP read timed out")
+        || err.starts_with("SFTP flush failed")
+        || err.starts_with("SFTP flush timed out")
+        || err.starts_with("SFTP body read failed")
+        || err.starts_with("SFTP transport error")
+        || err.starts_with("Mismatched SFTP")
+        || err.starts_with("Unexpected SFTP")
+        || err.starts_with("Invalid SFTP packet")
+        || err.starts_with("Truncated SFTP")
+        || err.starts_with("Timed out")
+        || err.starts_with("Connection failed")
+        || err.starts_with("Connection timed out")
+        || err.starts_with("Authentication failed")
+        || err.starts_with("Failed to start SFTP")
+        || err.starts_with("Failed to open SSH")
+        || err.contains("Broken pipe")
+        || err.contains("Connection reset")
+        || err.contains("unexpected end of file")
+        || err.contains("channel closed")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1129,5 +1154,22 @@ mod tests {
         assert!(dirs.contains(&vec!["project".to_string(), "nested".to_string(), "deep".to_string()]));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn distinguishes_sftp_connection_errors_from_filesystem_status_errors() {
+        assert!(!is_sftp_connection_error("SFTP error (3): Permission denied"));
+        assert!(!is_sftp_connection_error("SFTP error (2): No such file"));
+        assert!(!is_sftp_connection_error("SFTP readdir error (3): Permission denied"));
+        assert!(!is_sftp_connection_error("SFTP read error (3): Permission denied"));
+        assert!(!is_sftp_connection_error("SFTP write error (4): Failure"));
+        assert!(!is_sftp_connection_error("Permission denied"));
+
+        assert!(is_sftp_connection_error("SFTP read failed: unexpected end of file"));
+        assert!(is_sftp_connection_error("SFTP write timed out"));
+        assert!(is_sftp_connection_error("Truncated SFTP packet"));
+        assert!(is_sftp_connection_error("Connection failed: Connection refused"));
+        assert!(is_sftp_connection_error("Authentication failed: invalid password"));
+        assert!(is_sftp_connection_error("Failed to start SFTP subsystem: channel closed"));
     }
 }

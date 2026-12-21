@@ -445,15 +445,24 @@ impl SftpSession {
         }
     }
 
+    /// Drop the cached SFTP client and evict its underlying SSH handle from both the shared
+    /// tab transport and the global SSH pool so subsequent operations open a fresh transport.
+    async fn drop_broken_client(&self, slot: &mut Option<SftpClient>) {
+        if let Some(old) = slot.take() {
+            old.acquired.mark_broken();
+            self.inner
+                .shared
+                .invalidate_handle(&old.acquired.handle)
+                .await;
+        }
+    }
+
     /// Explicitly drop the cached SFTP channel so the next operation establishes a fresh one.
     pub fn reset_connection_blocking(&self) {
         let this = self.clone();
         runtime().block_on(async move {
             let mut slot = this.inner.client.lock().await;
-            if let Some(old) = slot.take() {
-                old.acquired.mark_broken();
-                this.inner.shared.invalidate_handle(&old.acquired.handle).await;
-            }
+            this.drop_broken_client(&mut slot).await;
         });
     }
 
@@ -461,12 +470,8 @@ impl SftpSession {
         &self,
         slot: &'a mut Option<SftpClient>,
     ) -> Result<&'a mut SftpClient, String> {
-        let stale = slot.as_ref().is_some_and(|c| c.is_closed());
-        if stale
-            && let Some(old) = slot.take()
-        {
-            old.acquired.mark_broken();
-            self.inner.shared.invalidate_handle(&old.acquired.handle).await;
+        if slot.as_ref().is_some_and(|c| c.is_closed()) {
+            self.drop_broken_client(slot).await;
         }
         if slot.is_none() {
             let shared_handle = self.inner.shared.live_handle().await;
@@ -494,17 +499,19 @@ impl SftpSession {
             match list_directory_with_client(client, &remote_path).await {
                 Ok(listing) => Ok(listing),
                 Err(err) if had_existing && is_transport_error(&err) => {
-                    if let Some(old) = slot.take()
-                        && old.is_closed()
-                    {
-                        old.acquired.mark_broken();
-                    }
+                    this.drop_broken_client(&mut slot).await;
                     let fresh = this.ensure_client(&mut slot).await?;
-                    list_directory_with_client(fresh, &remote_path).await
+                    let res = list_directory_with_client(fresh, &remote_path).await;
+                    if let Err(ref retry_err) = res
+                        && is_transport_error(retry_err)
+                    {
+                        this.drop_broken_client(&mut slot).await;
+                    }
+                    res
                 }
                 Err(err) => {
                     if is_transport_error(&err) {
-                        slot.take();
+                        this.drop_broken_client(&mut slot).await;
                     }
                     Err(err)
                 }
@@ -525,7 +532,7 @@ impl SftpSession {
             if let Err(ref err) = res
                 && is_transport_error(err)
             {
-                slot.take();
+                this.drop_broken_client(&mut slot).await;
             }
             res
         })
@@ -544,7 +551,7 @@ impl SftpSession {
             for (local_path, remote_path) in files {
                 if let Err(err) = upload_file_with_client(client, &local_path, &remote_path).await {
                     if is_transport_error(&err) {
-                        slot.take();
+                        this.drop_broken_client(&mut slot).await;
                     }
                     return Err(err);
                 }
@@ -554,7 +561,7 @@ impl SftpSession {
                 Ok(l) => l,
                 Err(err) => {
                     if is_transport_error(&err) {
-                        slot.take();
+                        this.drop_broken_client(&mut slot).await;
                     }
                     return Err(err);
                 }
@@ -574,7 +581,7 @@ impl SftpSession {
             let client = this.ensure_client(&mut slot).await?;
             if let Err(err) = client.mkdir(&target_dir).await {
                 if is_transport_error(&err) {
-                    slot.take();
+                    this.drop_broken_client(&mut slot).await;
                 }
                 return Err(err);
             }
@@ -582,7 +589,7 @@ impl SftpSession {
             if let Err(ref err) = res
                 && is_transport_error(err)
             {
-                slot.take();
+                this.drop_broken_client(&mut slot).await;
             }
             res
         })
@@ -606,7 +613,7 @@ impl SftpSession {
                 }
                 Err(err) => {
                     if is_transport_error(&err) {
-                        slot.take();
+                        this.drop_broken_client(&mut slot).await;
                     }
                     return Err(err);
                 }
@@ -615,7 +622,7 @@ impl SftpSession {
             if let Err(ref err) = res
                 && is_transport_error(err)
             {
-                slot.take();
+                this.drop_broken_client(&mut slot).await;
             }
             res
         })
@@ -633,7 +640,7 @@ impl SftpSession {
             let client = this.ensure_client(&mut slot).await?;
             if let Err(err) = client.rename(&old_path, &new_path).await {
                 if is_transport_error(&err) {
-                    slot.take();
+                    this.drop_broken_client(&mut slot).await;
                 }
                 return Err(err);
             }
@@ -641,7 +648,7 @@ impl SftpSession {
             if let Err(ref err) = res
                 && is_transport_error(err)
             {
-                slot.take();
+                this.drop_broken_client(&mut slot).await;
             }
             res
         })
@@ -674,7 +681,7 @@ impl SftpSession {
                 let mut count = 0usize;
                 if let Err(err) = delete_dir_recursive_with_client(client, &target, 0, &mut count).await {
                     if is_transport_error(&err) {
-                        slot.take();
+                        this.drop_broken_client(&mut slot).await;
                     }
                     return Err(err);
                 }
@@ -682,7 +689,7 @@ impl SftpSession {
             } else {
                 if let Err(err) = client.remove(&target).await {
                     if is_transport_error(&err) {
-                        slot.take();
+                        this.drop_broken_client(&mut slot).await;
                     }
                     return Err(err);
                 }
@@ -692,7 +699,7 @@ impl SftpSession {
                 Ok(l) => l,
                 Err(err) => {
                     if is_transport_error(&err) {
-                        slot.take();
+                        this.drop_broken_client(&mut slot).await;
                     }
                     return Err(err);
                 }
@@ -711,13 +718,19 @@ impl SftpSession {
             match client.stat_optional(&remote_path).await {
                 Ok(st) => Ok(st),
                 Err(err) if had_existing && is_transport_error(&err) => {
-                    slot.take();
+                    this.drop_broken_client(&mut slot).await;
                     let fresh = this.ensure_client(&mut slot).await?;
-                    fresh.stat_optional(&remote_path).await
+                    let res = fresh.stat_optional(&remote_path).await;
+                    if let Err(ref retry_err) = res
+                        && is_transport_error(retry_err)
+                    {
+                        this.drop_broken_client(&mut slot).await;
+                    }
+                    res
                 }
                 Err(err) => {
                     if is_transport_error(&err) {
-                        slot.take();
+                        this.drop_broken_client(&mut slot).await;
                     }
                     Err(err)
                 }
@@ -738,7 +751,7 @@ impl SftpSession {
             let client = this.ensure_client(&mut slot).await?;
             if let Err(err) = client.setstat_permissions(&remote_path, permissions & 0o7777).await {
                 if is_transport_error(&err) {
-                    slot.take();
+                    this.drop_broken_client(&mut slot).await;
                 }
                 return Err(err);
             }
@@ -746,7 +759,7 @@ impl SftpSession {
             if let Err(ref err) = res
                 && is_transport_error(err)
             {
-                slot.take();
+                this.drop_broken_client(&mut slot).await;
             }
             res
         })
@@ -767,7 +780,7 @@ impl SftpSession {
             if let Err(ref err) = res
                 && is_transport_error(err)
             {
-                slot.take();
+                this.drop_broken_client(&mut slot).await;
             }
             res?;
             Ok(out)
@@ -793,7 +806,12 @@ impl SftpSession {
                 if client.known_remote_dirs.contains(normalized) {
                     continue;
                 }
-                ensure_remote_parent_dirs(client, normalized).await;
+                if let Err(err) = ensure_remote_parent_dirs(client, normalized).await {
+                    if is_transport_error(&err) {
+                        this.drop_broken_client(&mut slot).await;
+                    }
+                    return Err(err);
+                }
                 match client.stat_optional(normalized).await {
                     Ok(Some(_)) => {
                         client.remember_remote_dir(normalized);
@@ -801,12 +819,19 @@ impl SftpSession {
                     Ok(None) => {
                         if let Err(err) = client.mkdir(normalized).await {
                             if is_transport_error(&err) {
-                                slot.take();
+                                this.drop_broken_client(&mut slot).await;
                                 return Err(err);
                             }
                             // Ignore AlreadyExists races across concurrent workers.
-                            if client.stat_optional(normalized).await.ok().flatten().is_none() {
-                                return Err(err);
+                            match client.stat_optional(normalized).await {
+                                Ok(Some(_)) => {}
+                                Ok(None) => return Err(err),
+                                Err(stat_err) => {
+                                    if is_transport_error(&stat_err) {
+                                        this.drop_broken_client(&mut slot).await;
+                                    }
+                                    return Err(stat_err);
+                                }
                             }
                         } else {
                             created += 1;
@@ -815,7 +840,7 @@ impl SftpSession {
                     }
                     Err(err) => {
                         if is_transport_error(&err) {
-                            slot.take();
+                            this.drop_broken_client(&mut slot).await;
                         }
                         return Err(err);
                     }
@@ -851,6 +876,10 @@ impl SftpSession {
             let mut attempt: u8 = 0;
 
             loop {
+                if cancel.load(Ordering::Acquire) {
+                    staging.cleanup_on_abort().await;
+                    return Err("Transfer cancelled".to_string());
+                }
                 let client = match this.ensure_client(&mut slot).await {
                     Ok(c) => c,
                     Err(err) => {
@@ -889,11 +918,17 @@ impl SftpSession {
                     Err(err) => {
                         let transport_err = is_transport_error(&err);
                         let cancelled = cancel.load(Ordering::Acquire);
-                        if (transport_err || cancelled)
+                        if transport_err {
+                            this.drop_broken_client(&mut slot).await;
+                        } else if cancelled
                             && let Some(old) = slot.take()
                             && old.is_closed()
                         {
                             old.acquired.mark_broken();
+                            this.inner
+                                .shared
+                                .invalidate_handle(&old.acquired.handle)
+                                .await;
                         }
                         if transport_err && !cancelled && attempt < MAX_TRANSFER_RETRIES {
                             attempt += 1;
@@ -932,6 +967,9 @@ impl SftpSession {
             let mut attempt: u8 = 0;
 
             loop {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("Transfer cancelled".to_string());
+                }
                 let client = match this.ensure_client(&mut slot).await {
                     Ok(c) => c,
                     Err(err) => {
@@ -966,18 +1004,25 @@ impl SftpSession {
                     Err(err) => {
                         let transport_err = is_transport_error(&err);
                         let cancelled = cancel.load(Ordering::Acquire);
-                        if (transport_err || cancelled)
+                        if transport_err {
+                            this.drop_broken_client(&mut slot).await;
+                        } else if cancelled
                             && let Some(old) = slot.take()
                             && old.is_closed()
                         {
                             old.acquired.mark_broken();
+                            this.inner
+                                .shared
+                                .invalidate_handle(&old.acquired.handle)
+                                .await;
                         }
                         if transport_err && !cancelled && attempt < MAX_TRANSFER_RETRIES {
                             attempt += 1;
                             if !wait_retry_backoff(attempt, &cancel).await {
-                                // Best-effort remote `.part` cleanup after user cancel.
+                                // Only clean up `.part` if a live, synchronized channel exists;
+                                // never open a new connection or prompt for credentials on cancel.
                                 if let Some(part) = staging.remote_part_path.take()
-                                    && let Ok(c) = this.ensure_client(&mut slot).await
+                                    && let Some(c) = slot.as_mut().filter(|c| !c.is_closed())
                                 {
                                     let _ = c.remove(&part).await;
                                 }
@@ -985,9 +1030,10 @@ impl SftpSession {
                             }
                             continue;
                         }
-                        // Clean up any leftover remote staging file on permanent failure or cancel.
+                        // Best-effort remote staging cleanup on permanent failure using only an
+                        // already-live, synchronized SFTP channel (never reconnect on abort).
                         if let Some(part) = staging.remote_part_path.take()
-                            && let Ok(c) = this.ensure_client(&mut slot).await
+                            && let Some(c) = slot.as_mut().filter(|c| !c.is_closed())
                         {
                             let _ = c.remove(&part).await;
                         }
@@ -1043,13 +1089,18 @@ struct UploadStaging {
 }
 
 fn is_transport_error(err: &str) -> bool {
-    err.starts_with("SFTP write")
-        || err.starts_with("SFTP read")
-        || err.starts_with("SFTP flush")
-        || err.starts_with("SFTP body read")
+    err.starts_with("SFTP write failed")
+        || err.starts_with("SFTP write timed out")
+        || err.starts_with("SFTP read failed")
+        || err.starts_with("SFTP read timed out")
+        || err.starts_with("SFTP flush failed")
+        || err.starts_with("SFTP flush timed out")
+        || err.starts_with("SFTP body read failed")
+        || err.starts_with("SFTP transport error")
         || err.starts_with("Mismatched SFTP")
         || err.starts_with("Unexpected SFTP")
         || err.starts_with("Invalid SFTP packet")
+        || err.starts_with("Truncated SFTP")
         || err.starts_with("Timed out")
         || err.contains("Broken pipe")
         || err.contains("Connection reset")
@@ -1347,11 +1398,16 @@ async fn list_directory_with_client(
         if entry.is_symlink && resolved_symlinks < MAX_SYMLINK_STATS_PER_DIR {
             resolved_symlinks += 1;
             let full = join_remote_path(&canonical, &entry.name);
-            if let Ok(Some(target)) = client.stat_optional(&full).await {
-                entry.is_dir = target.is_dir;
-                if !target.is_dir && entry.size == 0 {
-                    entry.size = target.size;
+            match client.stat_optional(&full).await {
+                Ok(Some(target)) => {
+                    entry.is_dir = target.is_dir;
+                    if !target.is_dir && entry.size == 0 {
+                        entry.size = target.size;
+                    }
                 }
+                Ok(None) => {}
+                Err(err) if is_transport_error(&err) => return Err(err),
+                Err(_) => {}
             }
         }
     }
@@ -1490,17 +1546,25 @@ async fn collect_remote_tree_with_client(
 
 const MAX_KNOWN_REMOTE_DIRS: usize = 4096;
 
-async fn ensure_remote_parent_dirs(client: &mut SftpClient, remote_path: &str) {
+async fn ensure_remote_parent_dirs(
+    client: &mut SftpClient,
+    remote_path: &str,
+) -> Result<(), String> {
     let parent = parent_remote_path(remote_path);
     if parent.is_empty() || parent == "." || parent == "/" {
-        return;
+        return Ok(());
     }
     if client.known_remote_dirs.contains(&parent) {
-        return;
+        return Ok(());
     }
-    if client.stat_optional(&parent).await.ok().flatten().is_some() {
-        client.remember_remote_dir(&parent);
-        return;
+    match client.stat_optional(&parent).await {
+        Ok(Some(_)) => {
+            client.remember_remote_dir(&parent);
+            return Ok(());
+        }
+        Ok(None) => {}
+        Err(err) if is_transport_error(&err) => return Err(err),
+        Err(_) => {}
     }
     let mut acc = if parent.starts_with('/') {
         String::from("/")
@@ -1515,11 +1579,25 @@ async fn ensure_remote_parent_dirs(client: &mut SftpClient, remote_path: &str) {
         if client.known_remote_dirs.contains(&acc) {
             continue;
         }
-        if client.stat_optional(&acc).await.ok().flatten().is_none() {
-            let _ = client.mkdir(&acc).await;
+        match client.stat_optional(&acc).await {
+            Ok(Some(_)) => {
+                client.remember_remote_dir(&acc);
+            }
+            Ok(None) => match client.mkdir(&acc).await {
+                Ok(()) => client.remember_remote_dir(&acc),
+                Err(err) if is_transport_error(&err) => return Err(err),
+                Err(_) => {
+                    // May have raced with another parallel transfer worker creating the same dir.
+                    if let Ok(Some(_)) = client.stat_optional(&acc).await {
+                        client.remember_remote_dir(&acc);
+                    }
+                }
+            },
+            Err(err) if is_transport_error(&err) => return Err(err),
+            Err(_) => {}
         }
-        client.remember_remote_dir(&acc);
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1911,7 +1989,7 @@ where
     #[cfg(not(unix))]
     let local_mode: Option<u32> = None;
 
-    ensure_remote_parent_dirs(client, remote_path).await;
+    ensure_remote_parent_dirs(client, remote_path).await?;
 
     let mut target_remote = staging
         .target_remote
@@ -2050,7 +2128,7 @@ where
                 // Retry once if cached parent dir disappeared; otherwise fall back to direct target.
                 let parent = parent_remote_path(&target_remote);
                 if client.known_remote_dirs.remove(&parent) {
-                    ensure_remote_parent_dirs(client, &target_remote).await;
+                    ensure_remote_parent_dirs(client, &target_remote).await?;
                     if let Ok(h) = client
                         .open_file_with_mode(&part_remote, open_flags, local_mode)
                         .await
@@ -2082,7 +2160,7 @@ where
             Err(err) if !is_transport_error(&err) => {
                 let parent = parent_remote_path(&target_remote);
                 if client.known_remote_dirs.remove(&parent) {
-                    ensure_remote_parent_dirs(client, &target_remote).await;
+                    ensure_remote_parent_dirs(client, &target_remote).await?;
                     client
                         .open_file_with_mode(&target_remote, open_flags, local_mode)
                         .await?
@@ -2228,10 +2306,11 @@ where
     }
     transfer_res?;
 
-    // Atomically commit the staged `.fjord.part` file onto the target path via `posix-rename`.
+    // Atomically commit the staged `.fjord.part` file onto the target path via `posix-rename`
+    // (falling back cleanly to SFTP v3 remove+rename if the server rejects overwrite renames).
     if using_part {
         client
-            .rename_file_same_dir(&write_remote, &target_remote)
+            .commit_staged_overwrite(&write_remote, &target_remote)
             .await?;
         staging.remote_part_path = None;
     }
@@ -3024,6 +3103,35 @@ impl SftpClient {
         self.expect_ok_status(id, "rename").await
     }
 
+    /// Commit a staged `.fjord.part` file onto `target_path`.
+    /// Uses `posix-rename@openssh.com` when advertised; if a server rejects the extended
+    /// overwrite rename (status 4/8) or lacks `posix-rename`, falls back to SFTP v3 remove+rename.
+    async fn commit_staged_overwrite(
+        &mut self,
+        part_path: &str,
+        target_path: &str,
+    ) -> Result<(), String> {
+        match self.rename_file_same_dir(part_path, target_path).await {
+            Ok(()) => Ok(()),
+            Err(err)
+                if !is_transport_error(&err)
+                    && (!self.supports_posix_rename
+                        || err.contains("(8)")
+                        || err.contains("(4)")) =>
+            {
+                if err.contains("(8)") {
+                    self.supports_posix_rename = false;
+                    if self.rename_file_same_dir(part_path, target_path).await.is_ok() {
+                        return Ok(());
+                    }
+                }
+                let _ = self.remove(target_path).await;
+                self.rename_file_same_dir(part_path, target_path).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     async fn remove(&mut self, path: &str) -> Result<(), String> {
         let id = self.take_id();
         let mut pkt = Vec::new();
@@ -3055,8 +3163,7 @@ impl SftpClient {
         pkt.extend_from_slice(&id.to_be_bytes());
         put_bytes(&mut pkt, handle);
         self.write_packet(&pkt).await?;
-        let _ = self.read_packet().await;
-        Ok(())
+        self.recv_status_ignoring_app_err(id, "close").await
     }
 }
 
@@ -3336,5 +3443,22 @@ mod tests {
         crate::ssh::clear_pooled_sessions();
         let after_lock = worker.inner.shared.effective_config(&cfg);
         assert!(matches!(after_lock.auth, SshAuth::Agent));
+    }
+
+    #[test]
+    fn classifies_sftp_transport_vs_application_errors() {
+        assert!(is_transport_error("SFTP read timed out"));
+        assert!(is_transport_error("SFTP write failed: Broken pipe"));
+        assert!(is_transport_error("Truncated SFTP packet"));
+        assert!(is_transport_error("Mismatched SFTP response ID"));
+        assert!(is_transport_error("Timed out starting SFTP subsystem"));
+
+        assert!(!is_transport_error("SFTP error (3): Permission denied"));
+        assert!(!is_transport_error("SFTP error (2): No such file"));
+        assert!(!is_transport_error("SFTP readdir error (3): Permission denied"));
+        assert!(!is_transport_error("SFTP read error (3): Permission denied"));
+        assert!(!is_transport_error("SFTP write error (4): Failure"));
+        assert!(!is_transport_error("Transfer cancelled"));
+        assert!(!is_transport_error("Refusing unsafe remote filename"));
     }
 }

@@ -531,6 +531,7 @@ pub struct SftpBrowserView {
     default_conflict_policy: Option<TransferConflictPolicy>,
     conflict_apply_all: bool,
     active_conflict: Option<ConflictInfo>,
+    pending_conflicts: VecDeque<ConflictInfo>,
     worker_tx: async_channel::Sender<WorkerEvent>,
     _worker_rx_task: Task<()>,
 
@@ -720,6 +721,7 @@ impl SftpBrowserView {
             default_conflict_policy: None,
             conflict_apply_all: false,
             active_conflict: None,
+            pending_conflicts: VecDeque::new(),
             worker_tx,
             _worker_rx_task: worker_rx_task,
             pending_local_refresh: false,
@@ -1512,7 +1514,11 @@ impl SftpBrowserView {
                                 }
                             }
                             Err(err) => {
-                                this.conn_status = ConnectionStatus::Error;
+                                let is_conn_err = this.conn_status != ConnectionStatus::Connected
+                                    || is_sftp_connection_error(&err);
+                                if is_conn_err {
+                                    this.conn_status = ConnectionStatus::Error;
+                                }
                                 this.remote_error = Some(err.clone());
                                 this.push_log(
                                     LogLevel::Error,

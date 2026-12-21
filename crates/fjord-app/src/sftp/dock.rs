@@ -485,6 +485,8 @@ impl SftpBrowserView {
                                                                             );
                                                                     }
                                                                 }
+                                                                this.pending_conflicts
+                                                                    .retain(|c| c.item_id != item_id);
                                                                 if this
                                                                     .active_conflict
                                                                     .as_ref()
@@ -493,6 +495,7 @@ impl SftpBrowserView {
                                                                     })
                                                                 {
                                                                     this.active_conflict = None;
+                                                                    this.advance_pending_conflict(cx);
                                                                 }
                                                                 cx.emit(SftpViewEvent::StateChanged);
                                                                 cx.notify();
