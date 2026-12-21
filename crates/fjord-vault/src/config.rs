@@ -16,9 +16,48 @@ use crate::VaultError;
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
+/// Current local `config.json` schema version.
+///
+/// Bump this only when an existing field changes shape in a way that requires a dedicated
+/// transformation step in `migrate_config_value`. Purely additive fields with `#[serde(default)]`
+/// do not require a version bump and remain forward- and backward-compatible across Stable/Nightly.
+pub const CURRENT_CONFIG_VERSION: u32 = 1;
+
+/// Non-fatal outcome reported when loading `config.json` required migration or recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigLoadNotice {
+    /// Config was automatically migrated from an older schema version (backup preserved).
+    Migrated {
+        from_version: u32,
+        to_version: u32,
+        backup_path: Option<PathBuf>,
+    },
+    /// Config was written by a newer Fjord release; a backup was preserved before continuing.
+    NewerVersion {
+        file_version: u32,
+        supported_version: u32,
+        backup_path: Option<PathBuf>,
+    },
+    /// Config could not be parsed; a backup was preserved and safe defaults were loaded.
+    RecoveredCorrupt {
+        backup_path: Option<PathBuf>,
+        reason: String,
+    },
+}
+
+/// Loaded `LocalAppConfig` paired with an optional migration or recovery notice.
+#[derive(Debug, Clone)]
+pub struct ConfigLoadResult {
+    pub config: LocalAppConfig,
+    pub notice: Option<ConfigLoadNotice>,
+}
+
 /// Local non-synced configuration stored under the OS config directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalAppConfig {
+    /// Schema version for local `config.json` migrations.
+    #[serde(default = "default_config_version")]
+    pub config_version: u32,
     pub vault_dir: PathBuf,
     #[serde(default = "default_true")]
     pub remember_in_keychain: bool,
@@ -94,6 +133,10 @@ pub struct LocalAppConfig {
     pub auto_check_updates: bool,
 }
 
+fn default_config_version() -> u32 {
+    CURRENT_CONFIG_VERSION
+}
+
 fn default_true() -> bool {
     true
 }
@@ -156,6 +199,7 @@ fn default_update_channel() -> String {
 impl Default for LocalAppConfig {
     fn default() -> Self {
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
             vault_dir: default_vault_dir(),
             remember_in_keychain: true,
             require_biometric_unlock: false,
@@ -275,23 +319,182 @@ impl LocalAppConfig {
 
     /// Load local config from disk, returning defaults if none exists yet.
     pub fn load() -> Self {
+        Self::load_with_report().config
+    }
+
+    /// Load local config from disk along with any migration or recovery notice.
+    pub fn load_with_report() -> ConfigLoadResult {
         let path = config_file_path();
-        let bytes = match read_bounded_regular_file(&path, MAX_CONFIG_BYTES) {
+        Self::load_from_path_with_report(&path)
+    }
+
+    /// Load local config from an explicit path, running schema migrations and preserving a
+    /// private (`0o600`) backup before any upgrade, downgrade, or corrupt-file recovery.
+    pub fn load_from_path_with_report(path: &Path) -> ConfigLoadResult {
+        Self::load_from_path_for_version(path, CURRENT_CONFIG_VERSION)
+    }
+
+    fn load_from_path_for_version(path: &Path, target_version: u32) -> ConfigLoadResult {
+        let bytes = match read_bounded_regular_file(path, MAX_CONFIG_BYTES) {
             Ok(b) => b,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Self::default(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return ConfigLoadResult {
+                    config: Self::default(),
+                    notice: None,
+                };
+            }
             Err(err) => {
-                tracing::warn!(?path, "failed to read config.json ({err}); falling back to defaults");
-                return Self::default();
+                tracing::warn!(
+                    ?path,
+                    "failed to read config.json ({err}); falling back to defaults"
+                );
+                return ConfigLoadResult {
+                    config: Self::default(),
+                    notice: Some(ConfigLoadNotice::RecoveredCorrupt {
+                        backup_path: None,
+                        reason: err.to_string(),
+                    }),
+                };
             }
         };
-        match serde_json::from_slice::<Self>(&bytes) {
-            Ok(mut cfg) => {
-                cfg.sanitize();
-                cfg
+
+        let raw = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => {
+                let backup_path = write_config_backup(path, "corrupt", &bytes);
+                tracing::warn!(
+                    ?path,
+                    ?backup_path,
+                    "config.json root is not a JSON object; backed up and falling back to defaults"
+                );
+                return ConfigLoadResult {
+                    config: Self::default(),
+                    notice: Some(ConfigLoadNotice::RecoveredCorrupt {
+                        backup_path,
+                        reason: "config.json root must be a JSON object".to_string(),
+                    }),
+                };
             }
             Err(err) => {
-                tracing::warn!(?path, "failed to parse config.json ({err}); falling back to defaults");
-                Self::default()
+                let backup_path = write_config_backup(path, "corrupt", &bytes);
+                tracing::warn!(
+                    ?path,
+                    ?backup_path,
+                    "failed to parse config.json ({err}); backed up and falling back to defaults"
+                );
+                return ConfigLoadResult {
+                    config: Self::default(),
+                    notice: Some(ConfigLoadNotice::RecoveredCorrupt {
+                        backup_path,
+                        reason: err.to_string(),
+                    }),
+                };
+            }
+        };
+
+        // Legacy files written before `config_version` existed are schema v1.
+        let file_version = raw
+            .get("config_version")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(1);
+
+        if file_version > target_version {
+            let backup_path = write_config_backup(path, &format!("v{file_version}"), &bytes);
+            tracing::warn!(
+                ?path,
+                file_version,
+                supported_version = target_version,
+                ?backup_path,
+                "config.json was written by a newer Fjord schema; preserving backup and loading best-effort"
+            );
+            let mut cfg = serde_json::from_value::<Self>(raw).unwrap_or_default();
+            cfg.config_version = target_version;
+            cfg.sanitize();
+            return ConfigLoadResult {
+                config: cfg,
+                notice: Some(ConfigLoadNotice::NewerVersion {
+                    file_version,
+                    supported_version: target_version,
+                    backup_path,
+                }),
+            };
+        }
+
+        if file_version < target_version {
+            let backup_path = write_config_backup(path, &format!("v{file_version}"), &bytes);
+            match migrate_config_value(raw, file_version, target_version)
+                .and_then(|migrated| {
+                    serde_json::from_value::<Self>(migrated).map_err(|e| e.to_string())
+                }) {
+                Ok(mut cfg) => {
+                    cfg.config_version = target_version;
+                    cfg.sanitize();
+                    if let Err(err) = cfg.save_to_path(path) {
+                        tracing::warn!(
+                            ?path,
+                            "migrated config.json in memory, but failed to persist: {err}"
+                        );
+                    } else {
+                        tracing::info!(
+                            ?path,
+                            from_version = file_version,
+                            to_version = target_version,
+                            ?backup_path,
+                            "migrated config.json to latest schema"
+                        );
+                    }
+                    return ConfigLoadResult {
+                        config: cfg,
+                        notice: Some(ConfigLoadNotice::Migrated {
+                            from_version: file_version,
+                            to_version: target_version,
+                            backup_path,
+                        }),
+                    };
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        ?path,
+                        file_version,
+                        ?backup_path,
+                        "failed to migrate config.json ({reason}); falling back to defaults"
+                    );
+                    return ConfigLoadResult {
+                        config: Self::default(),
+                        notice: Some(ConfigLoadNotice::RecoveredCorrupt {
+                            backup_path,
+                            reason,
+                        }),
+                    };
+                }
+            }
+        }
+
+        match serde_json::from_value::<Self>(raw) {
+            Ok(mut cfg) => {
+                cfg.config_version = target_version;
+                cfg.sanitize();
+                ConfigLoadResult {
+                    config: cfg,
+                    notice: None,
+                }
+            }
+            Err(err) => {
+                let backup_path = write_config_backup(path, "corrupt", &bytes);
+                tracing::warn!(
+                    ?path,
+                    ?backup_path,
+                    "failed to deserialize config.json ({err}); backed up and falling back to defaults"
+                );
+                ConfigLoadResult {
+                    config: Self::default(),
+                    notice: Some(ConfigLoadNotice::RecoveredCorrupt {
+                        backup_path,
+                        reason: err.to_string(),
+                    }),
+                }
             }
         }
     }
@@ -299,10 +502,59 @@ impl LocalAppConfig {
     /// Persist local config atomically with private (`0o600`) permissions to the OS config directory.
     pub fn save(&self) -> Result<(), VaultError> {
         let path = config_file_path();
-        let json = serde_json::to_vec_pretty(self)
-            .map_err(|err| VaultError::Serialization(err.to_string()))?;
-        atomic_write_private(&path, &json)
+        self.save_to_path(&path)
     }
+
+    /// Persist local config atomically with private (`0o600`) permissions to `path`.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), VaultError> {
+        let mut to_save = self.clone();
+        to_save.config_version = CURRENT_CONFIG_VERSION;
+        let json = serde_json::to_vec_pretty(&to_save)
+            .map_err(|err| VaultError::Serialization(err.to_string()))?;
+        atomic_write_private(path, &json)
+    }
+}
+
+/// Apply ordered, deterministic schema migrations to a raw JSON `config.json` object.
+///
+/// Each future breaking schema change adds a step (`v -> v + 1`) here so users jumping
+/// across multiple releases upgrade cleanly in one pass.
+fn migrate_config_value(
+    mut raw: serde_json::Value,
+    from_version: u32,
+    target_version: u32,
+) -> Result<serde_json::Value, String> {
+    let mut version = from_version;
+    while version < target_version {
+        // Future breaking schema steps go here (e.g. `if version == 1 { migrate_v1_to_v2(&mut raw)?; version = 2; continue; }`).
+        version = target_version;
+    }
+    if let Some(obj) = raw.as_object_mut() {
+        obj.insert(
+            "config_version".to_string(),
+            serde_json::Value::from(target_version),
+        );
+    }
+    Ok(raw)
+}
+
+/// Write a private (`0o600`) backup copy alongside `config_path` (e.g. `config.v1.bak`).
+///
+/// Skips writing if the backup already exists with identical bytes so repeated launches don't
+/// churn backups or clobber an earlier snapshot.
+fn write_config_backup(config_path: &Path, label: &str, raw_bytes: &[u8]) -> Option<PathBuf> {
+    let parent = config_path.parent()?;
+    let stem = config_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let backup = parent.join(format!("{stem}.{label}.bak"));
+    if let Ok(existing) = read_bounded_regular_file(&backup, MAX_CONFIG_BYTES)
+        && existing == raw_bytes
+    {
+        return Some(backup);
+    }
+    atomic_write_private(&backup, raw_bytes).ok().map(|()| backup)
 }
 
 /// Safely read a regular file with an upper byte limit while refusing symlinks and special files.
@@ -523,3 +775,112 @@ pub(crate) fn set_dir_permissions(path: &Path) {
 
 #[cfg(not(unix))]
 pub(crate) fn set_dir_permissions(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_config_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fjord-cfg-test-{}-{}", name, Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp config dir");
+        dir.join("config.json")
+    }
+
+    #[test]
+    fn loads_legacy_config_without_schema_version_cleanly() {
+        let path = temp_config_path("legacy");
+        let raw = serde_json::json!({
+            "vault_dir": path.parent().unwrap().join("vault"),
+            "ui_theme": "midnight",
+            "font_size": 14.0,
+            "unknown_future_flag": true
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+        let res = LocalAppConfig::load_from_path_with_report(&path);
+        assert!(res.notice.is_none());
+        assert_eq!(res.config.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(res.config.ui_theme, "midnight");
+        assert!((res.config.font_size - 14.0).abs() < 0.01);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn backs_up_and_recovers_corrupt_config_without_data_loss() {
+        let path = temp_config_path("corrupt");
+        let broken = b"{ not valid json !!!";
+        fs::write(&path, broken).unwrap();
+
+        let res = LocalAppConfig::load_from_path_with_report(&path);
+        let Some(ConfigLoadNotice::RecoveredCorrupt { backup_path, .. }) = res.notice else {
+            panic!("expected RecoveredCorrupt notice, got {:?}", res.notice);
+        };
+        let bak = backup_path.expect("backup path created");
+        assert_eq!(fs::read(&bak).unwrap(), broken);
+        assert_eq!(res.config.config_version, CURRENT_CONFIG_VERSION);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn backs_up_newer_schema_version_and_loads_compatible_fields() {
+        let path = temp_config_path("newer");
+        let raw = serde_json::json!({
+            "config_version": 99,
+            "vault_dir": path.parent().unwrap().join("vault"),
+            "ui_theme": "graphite",
+            "future_only_setting": { "nested": 42 }
+        });
+        let bytes = serde_json::to_vec_pretty(&raw).unwrap();
+        fs::write(&path, &bytes).unwrap();
+
+        let res = LocalAppConfig::load_from_path_with_report(&path);
+        let Some(ConfigLoadNotice::NewerVersion {
+            file_version,
+            supported_version,
+            backup_path,
+        }) = res.notice
+        else {
+            panic!("expected NewerVersion notice, got {:?}", res.notice);
+        };
+        assert_eq!(file_version, 99);
+        assert_eq!(supported_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(res.config.ui_theme, "graphite");
+        let bak = backup_path.expect("backup path created");
+        assert!(bak.file_name().unwrap().to_string_lossy().contains("v99"));
+        assert_eq!(fs::read(&bak).unwrap(), bytes);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn migrates_older_schema_version_and_preserves_backup() {
+        let path = temp_config_path("migrate");
+        let raw = serde_json::json!({
+            "config_version": 1,
+            "vault_dir": path.parent().unwrap().join("vault"),
+            "ui_theme": "slate",
+            "font_size": 13.5
+        });
+        let orig_bytes = serde_json::to_vec_pretty(&raw).unwrap();
+        fs::write(&path, &orig_bytes).unwrap();
+
+        let res = LocalAppConfig::load_from_path_for_version(&path, 2);
+        let Some(ConfigLoadNotice::Migrated {
+            from_version,
+            to_version,
+            backup_path,
+        }) = res.notice
+        else {
+            panic!("expected Migrated notice, got {:?}", res.notice);
+        };
+        assert_eq!(from_version, 1);
+        assert_eq!(to_version, 2);
+        assert!((res.config.font_size - 13.5).abs() < 0.01);
+        let bak = backup_path.expect("backup path created");
+        assert_eq!(fs::read(&bak).unwrap(), orig_bytes);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}

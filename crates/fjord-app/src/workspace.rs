@@ -14,7 +14,9 @@ use fjord_ssh::ssh::{
 use fjord_ssh::ssh_config::{ImportedSshHost, load_default_ssh_config};
 use fjord_term::input::OptionAsAlt;
 use fjord_term::{ProgressState, TerminalNotification};
-use fjord_vault::{HostGroup, HostProfile, LocalAppConfig, VaultSettings, VaultStore};
+use fjord_vault::{
+    ConfigLoadNotice, HostGroup, HostProfile, LocalAppConfig, VaultSettings, VaultStore,
+};
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
     KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, PromptButton,
@@ -286,6 +288,7 @@ enum ActiveOverlay {
 /// Main window view hosting the first-run setup screen, tab bar, vault sidebar, terminals, and modals.
 pub struct Workspace {
     config: LocalAppConfig,
+    config_notice: Option<ConfigLoadNotice>,
     schemes: Vec<ColorScheme>,
     theme: Theme,
     mono_font_family: SharedString,
@@ -347,7 +350,12 @@ impl Workspace {
         saved_session: Option<SavedWindowState>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let config = LocalAppConfig::load();
+        let load_res = LocalAppConfig::load_with_report();
+        let config = load_res.config;
+        let config_notice = match load_res.notice {
+            Some(ConfigLoadNotice::Migrated { .. }) => None,
+            other => other,
+        };
         let schemes = load_all_color_schemes();
         let theme = Theme::compose(&config.ui_theme, &config.color_scheme, &schemes);
         // Avoid enumerating all ~500 OS fonts at startup; Settings scans installed fonts lazily.
@@ -532,6 +540,7 @@ impl Workspace {
 
         let mut workspace = Self {
             config,
+            config_notice,
             schemes,
             theme,
             mono_font_family,
@@ -5923,6 +5932,92 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))
             .child(self.render_tab_bar(window, cx))
+            .when_some(self.config_notice.clone(), |root, notice| {
+                let msg = match notice {
+                    ConfigLoadNotice::NewerVersion {
+                        file_version,
+                        backup_path,
+                        ..
+                    } => {
+                        let bak = backup_path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned());
+                        match bak {
+                            Some(name) => format!(
+                                "config.json was saved by a newer Fjord schema (v{file_version}). A backup was saved to {name}."
+                            ),
+                            None => format!(
+                                "config.json was saved by a newer Fjord schema (v{file_version}). Loaded compatible settings."
+                            ),
+                        }
+                    }
+                    ConfigLoadNotice::RecoveredCorrupt { backup_path, .. } => {
+                        let bak = backup_path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned());
+                        match bak {
+                            Some(name) => format!(
+                                "Could not parse config.json — loaded default settings and saved a backup to {name}."
+                            ),
+                            None => {
+                                "Could not parse config.json — loaded default settings.".to_string()
+                            }
+                        }
+                    }
+                    ConfigLoadNotice::Migrated { .. } => String::new(),
+                };
+                if msg.is_empty() {
+                    return root;
+                }
+                let theme = self.theme.clone();
+                root.child(
+                    div()
+                        .id("config-notice-banner")
+                        .flex_none()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(6.0))
+                        .bg(theme.badge_bg)
+                        .border_b_1()
+                        .border_color(theme.chrome_border)
+                        .font_family(self.ui_font_family.clone())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_primary)
+                                .child(msg),
+                        )
+                        .child(
+                            div()
+                                .id("config-notice-dismiss")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .hover(move |h| {
+                                    h.bg(theme.button_hover_bg)
+                                        .text_color(theme.text_primary)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config_notice = None;
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Dismiss"),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex_1()
