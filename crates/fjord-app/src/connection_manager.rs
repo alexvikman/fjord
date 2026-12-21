@@ -2177,17 +2177,11 @@ impl ConnectionManagerModal {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .justify_end()
                     .px(px(18.0))
                     .py(px(12.0))
                     .border_t_1()
                     .border_color(theme.modal_border())
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_muted)
-                            .child("Tab next field · Enter save · Cmd+Enter save & connect"),
-                    )
                     .child(
                         div()
                             .flex()
@@ -3256,33 +3250,27 @@ impl Render for ConnectionManagerModal {
                                 .children(rows)
                                 .into_any_element()
                         })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px(px(14.0))
-                                .py(px(8.0))
-                                .border_t_1()
-                                .border_color(theme.modal_border())
-                                .text_size(px(11.0))
-                                .child(
+                        .when_some(
+                            self.error.clone().or_else(|| self.status.clone()),
+                            |el, msg| {
+                                let is_err = self.error.is_some();
+                                el.child(
                                     div()
-                                        .text_color(if self.error.is_some() {
+                                        .flex()
+                                        .items_center()
+                                        .px(px(14.0))
+                                        .py(px(8.0))
+                                        .border_t_1()
+                                        .border_color(theme.modal_border())
+                                        .text_size(px(11.0))
+                                        .text_color(if is_err {
                                             Hsla::from(rgb(0xe06c75))
                                         } else {
                                             theme.text_muted
                                         })
-                                        .child(
-                                            self.error
-                                                .clone()
-                                                .or_else(|| self.status.clone())
-                                                .unwrap_or_else(|| {
-                                                    "↑↓ select · / search · Enter connect · Right-click for actions"
-                                                        .to_string()
-                                                }),
-                                        ),
-                                ),
+                                        .child(msg),
+                                )
+                            },
                         )
                         .into_any_element()
                 }
