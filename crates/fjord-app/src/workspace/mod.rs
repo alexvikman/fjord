@@ -1,0 +1,1083 @@
+//! Top-level Fjord window workspace: first-run setup screen, integrated titlebar, tab strip,
+//! vault sidebar, active terminal, Settings view, and overlays.
+
+mod actions_ipc;
+mod chrome;
+mod overlays;
+mod panes_ui;
+mod session;
+mod tabs;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fjord_ssh::forward::PortForwardManager;
+use fjord_ssh::ssh::{
+    HostKeyPolicy, HostKeyPrompt, KeyboardInteractivePrompt, SshAuth, SshConfig,
+    set_host_key_prompt_handler, set_keyboard_interactive_handler,
+};
+use fjord_ssh::ssh_config::{ImportedSshHost, load_default_ssh_config};
+use fjord_term::input::OptionAsAlt;
+use fjord_term::{ProgressState, TerminalNotification};
+use fjord_vault::{
+    ConfigLoadNotice, DeviceProfile, HostGroup, HostProfile, LocalAppConfig, VaultStore,
+    current_os_id,
+};
+use gpui::{
+    AnyElement, App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PathBuilder,
+    Pixels, PromptButton, PromptLevel, SharedString, Subscription, Task, Window, WindowBounds,
+    WindowControlArea, canvas, div, point, prelude::*, px, relative, rgb, rgba,
+};
+use tracing::{error, info, warn};
+use uuid::Uuid;
+
+use crate::actions::{
+    CheckForUpdates, ClosePane, CloseTab, CloseWindow, EqualizeSplits, ExportScrollback, Find,
+    FocusNextPane, FocusPrevPane, ImportSshConfig, MoveTabLeft, MoveTabRight, NewTab, NewWindow,
+    NextTab, OpenCommandPalette, OpenConnectionManager, OpenSettings, OpenSftp, OpenTools, PrevTab,
+    QuickConnect, Quit, RenameTab, ReopenClosedTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
+    SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight,
+    SplitRightSsh, ToggleBroadcastInput, TogglePaneZoom, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
+    bind_keys_with_overrides,
+};
+use crate::command_palette::{CommandPalette, PaletteCommand, PaletteEvent};
+use crate::connection_manager::{ConnectionManagerEvent, ConnectionManagerModal};
+use crate::ipc::{
+    CommandOrigin, DispatchedCommand, IpcCommand, IpcServerHandle, SplitDirection,
+    resolve_existing_cwd,
+};
+use crate::mfa_modal::{MfaModal, MfaModalEvent};
+use crate::native_menu::{self, NativeMenuItem};
+use crate::pane_tree::{MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneNode, SplitAxis};
+use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
+use crate::security::{set_secure_keyboard_entry, set_window_secure_keyboard_entry};
+use crate::session_state::{
+    SavedPaneNode, SavedTab, SavedWindowState, mark_app_quitting, parse_saved_app_state_json,
+    record_live_window, record_window_closing, resolve_saved_cwd, serialize_live_app_state_json,
+    unregister_dropped_window, write_app_state_snapshot,
+};
+use crate::settings::{SettingsEvent, SettingsModal, SettingsSection};
+use crate::setup_screen::{SetupEvent, SetupScreen};
+use crate::sftp::{SftpBrowserView, SftpViewEvent};
+use crate::sidebar::{SidebarEvent, VaultSidebar};
+use crate::terminal_view::{SessionKind, TerminalFontConfig, TerminalView, TerminalViewEvent};
+use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
+use crate::theme::{
+    ColorScheme, Theme, all_installed_fonts, available_mono_fonts, host_color_hex,
+    load_all_color_schemes, resolve_mono_font_family, resolve_startup_mono_font_family,
+    resolve_ui_font_family, sync_native_window_appearance,
+};
+use crate::tools_modal::{ToolsModal, ToolsModalEvent};
+use crate::updater::{
+    InstallTarget, UpdateChannel, UpdateState, can_self_install_release, check_for_update,
+    download_and_install, open_release_url,
+};
+
+const DEFAULT_FONT_SIZE: f32 = 12.5;
+const MIN_FONT_SIZE: f32 = 8.0;
+const MAX_FONT_SIZE: f32 = 32.0;
+const SIDEBAR_WIDTH_PX: f32 = 260.0;
+const SPLITTER_THICKNESS_PX: f32 = 9.0;
+const PANE_CANVAS_PAD_PX: f32 = 9.0;
+const PANE_HEADER_HEIGHT_PX: f32 = 33.0;
+
+struct PaneEntry {
+    view: Entity<TerminalView>,
+    _subscription: Subscription,
+}
+
+struct SettingsTabEntry {
+    view: Entity<SettingsModal>,
+    _sub: Subscription,
+}
+
+struct SftpTabEntry {
+    view: Entity<SftpBrowserView>,
+    _sub: Subscription,
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppMenuSubmenu {
+    File,
+    Connections,
+    Terminal,
+}
+
+struct Tab {
+    id: Uuid,
+    root: Option<PaneNode<PaneEntry>>,
+    settings: Option<SettingsTabEntry>,
+    sftp: Option<SftpTabEntry>,
+    active_pane: Uuid,
+    custom_title: Option<String>,
+    color_tag: Option<String>,
+    zoomed_pane: Option<Uuid>,
+    broadcast_input: bool,
+    has_bell: bool,
+    has_activity: bool,
+    finished_command: Option<Option<i32>>,
+    progress: ProgressState,
+}
+
+/// Hover tooltip rendered when resting the pointer over a tab in the titlebar.
+struct TabTooltip {
+    title: String,
+    cwd: Option<String>,
+    status: Option<String>,
+    theme: Theme,
+    ui_font_family: SharedString,
+}
+
+impl Render for TabTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .font_family(self.ui_font_family.clone())
+            .max_w(px(480.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .bg(self.theme.tab_active_bg)
+            .border_1()
+            .border_color(self.theme.chrome_border)
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(self.theme.text_primary)
+                    .child(self.title.clone()),
+            )
+            .when_some(self.cwd.clone(), |el, cwd| {
+                el.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(self.theme.text_muted)
+                        .child(cwd),
+                )
+            })
+            .when_some(self.status.clone(), |el, status| {
+                el.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(self.theme.accent)
+                        .child(status),
+                )
+            })
+    }
+}
+
+/// Compact hover tooltip for icon buttons and status indicators.
+struct ActionTooltip {
+    label: SharedString,
+    shortcut: Option<SharedString>,
+    theme: Theme,
+    ui_font_family: SharedString,
+}
+
+impl Render for ActionTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .font_family(self.ui_font_family.clone())
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(self.theme.tab_active_bg)
+            .border_1()
+            .border_color(self.theme.chrome_border)
+            .shadow_md()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(self.theme.text_primary)
+                    .whitespace_nowrap()
+                    .child(self.label.clone()),
+            )
+            .when_some(self.shortcut.clone(), |el, key| {
+                el.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(self.theme.text_muted)
+                        .whitespace_nowrap()
+                        .child(key),
+                )
+            })
+    }
+}
+
+fn action_tooltip(
+    label: impl Into<SharedString>,
+    shortcut: Option<impl Into<SharedString>>,
+    theme: Theme,
+    ui_font_family: SharedString,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    let label = label.into();
+    let shortcut = shortcut.map(Into::into);
+    move |_window, cx| {
+        let label = label.clone();
+        let shortcut = shortcut.clone();
+        let theme = theme.clone();
+        let ui_font_family = ui_font_family.clone();
+        cx.new(move |_| ActionTooltip {
+            label,
+            shortcut,
+            theme,
+            ui_font_family,
+        })
+        .into()
+    }
+}
+
+impl Tab {
+    fn is_settings(&self) -> bool {
+        self.settings.is_some()
+    }
+
+    fn is_sftp(&self) -> bool {
+        self.sftp.is_some()
+    }
+
+    fn is_special(&self) -> bool {
+        self.is_settings() || self.is_sftp()
+    }
+
+    fn active_view(&self) -> Option<&Entity<TerminalView>> {
+        let root = self.root.as_ref()?;
+        root.find(self.active_pane)
+            .map(|p| &p.view)
+            .or_else(|| root.find(root.first_leaf_id()).map(|p| &p.view))
+    }
+
+    fn pane_count(&self) -> usize {
+        self.root.as_ref().map_or(0, PaneNode::pane_count)
+    }
+
+    fn for_each_view(&self, f: &mut impl FnMut(&Entity<TerminalView>)) {
+        if let Some(root) = &self.root {
+            root.for_each_leaf(&mut |_, entry| f(&entry.view));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SplitDrag {
+    split_id: Uuid,
+    axis: SplitAxis,
+    start_pos: f32,
+    start_ratio: f32,
+    extent: f32,
+}
+
+struct ActiveSetup {
+    view: Entity<SetupScreen>,
+    _sub: Subscription,
+}
+
+struct ActiveMfa {
+    view: Entity<MfaModal>,
+    _sub: Subscription,
+}
+
+enum ActiveOverlay {
+    ConnectionManager {
+        view: Entity<ConnectionManagerModal>,
+        _sub: Subscription,
+    },
+    QuickConnect {
+        view: Entity<QuickConnectModal>,
+        _sub: Subscription,
+    },
+    CommandPalette {
+        view: Entity<CommandPalette>,
+        _sub: Subscription,
+    },
+    Tools {
+        view: Entity<ToolsModal>,
+        _sub: Subscription,
+    },
+}
+
+/// Main window view hosting the first-run setup screen, tab bar, vault sidebar, terminals, and modals.
+pub struct Workspace {
+    config: LocalAppConfig,
+    config_notice: Option<ConfigLoadNotice>,
+    schemes: Vec<ColorScheme>,
+    theme: Theme,
+    mono_font_family: SharedString,
+    ui_font_family: SharedString,
+    font_size: f32,
+    tabs: Vec<Tab>,
+    closed_local_tabs: Vec<SavedTab>,
+    active_tab: usize,
+    show_tab_numbers: bool,
+    sidebar: Entity<VaultSidebar>,
+    _sidebar_subscription: Subscription,
+    sidebar_open: bool,
+    forwards: Arc<PortForwardManager>,
+    setup_screen: Option<ActiveSetup>,
+    overlay: Option<ActiveOverlay>,
+    mfa_modal: Option<ActiveMfa>,
+    app_menu_open: bool,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    app_menu_submenu: Option<AppMenuSubmenu>,
+    tab_context_menu: Option<(Uuid, gpui::Point<Pixels>)>,
+    _tab_menu_task: Option<Task<()>>,
+    split_drag: Option<SplitDrag>,
+    quick_connect_split: Option<SplitAxis>,
+    quit_prompt_open: bool,
+    confirmed_close: bool,
+    renaming_tab: Option<(Uuid, TextFieldState)>,
+    rename_focus_handle: FocusHandle,
+    dragging_tab: Option<Uuid>,
+    last_notification_at: Option<Instant>,
+    last_activity: Instant,
+    update_state: UpdateState,
+    _update_task: Option<Task<()>>,
+    _export_task: Option<Task<()>>,
+    _ipc_server: Option<IpcServerHandle>,
+    _ipc_task: Task<()>,
+    _host_key_task: Task<()>,
+    _mfa_task: Task<()>,
+    _auto_lock_task: Task<()>,
+    window_id: Uuid,
+    window_secure_id: u64,
+    _activation_subscription: Subscription,
+    _bounds_subscription: Subscription,
+    last_valid_window_bounds: Option<WindowBounds>,
+    last_display_uuid: Option<String>,
+    _save_state_task: Option<Task<()>>,
+    last_device_backup_at: Option<Instant>,
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        set_window_secure_keyboard_entry(self.window_secure_id, false);
+        unregister_dropped_window(self.window_id);
+    }
+}
+
+impl Workspace {
+    pub fn new(
+        window: &mut Window,
+        initial_command: Option<DispatchedCommand>,
+        ipc_rx: async_channel::Receiver<DispatchedCommand>,
+        ipc_server: Option<IpcServerHandle>,
+        saved_session: Option<SavedWindowState>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let load_res = LocalAppConfig::load_with_report();
+        let config = load_res.config;
+        let config_notice = match load_res.notice {
+            Some(ConfigLoadNotice::Migrated { .. }) => None,
+            other => other,
+        };
+        let schemes = load_all_color_schemes();
+        let theme = Theme::compose(&config.ui_theme, &config.color_scheme, &schemes);
+        // Avoid enumerating all ~500 OS fonts at startup; Settings scans installed fonts lazily.
+        let mono_font_family: SharedString =
+            resolve_startup_mono_font_family(config.font_family.as_deref()).into();
+        let ui_font_family: SharedString = resolve_ui_font_family().into();
+        let font_size = config.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+
+        let needs_setup = !config.onboarding_completed && !VaultStore::open(&config.vault_dir).exists();
+
+        let sidebar_theme = theme.clone();
+        let sidebar_font = ui_font_family.clone();
+        let sidebar = cx.new(|cx| VaultSidebar::new(sidebar_theme, sidebar_font, cx));
+
+        let sidebar_subscription = cx.subscribe_in(
+            &sidebar,
+            window,
+            |this, _, event: &SidebarEvent, window, cx| match event {
+                SidebarEvent::ConnectHost(profile) => {
+                    this.connect_saved_host(profile, window, cx);
+                }
+                SidebarEvent::RunSnippet(snippet) => {
+                    this.run_snippet_text(&snippet.command, window, cx);
+                }
+                SidebarEvent::VaultChanged => {
+                    if let Some(ActiveOverlay::Tools { view, .. }) = &this.overlay {
+                        let snap = this.sidebar.read(cx).snapshot().clone();
+                        view.update(cx, |tools, cx| tools.update_snapshot(snap, cx));
+                    }
+                    this.sync_settings_from_vault(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+
+        let weak_ipc = cx.entity().downgrade();
+        let ipc_task = window.spawn(cx, async move |cx| {
+            while let Ok(cmd) = ipc_rx.recv().await {
+                let keep_running = cx
+                    .update(|window, cx| {
+                        let Some(entity) = weak_ipc.upgrade() else {
+                            return false;
+                        };
+                        entity.update(cx, |this, cx| {
+                            this.handle_ipc_command(cmd, window, cx);
+                        });
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        });
+
+        // Interactive SSH host-key verification prompt channel (replaces silent TOFU).
+        let (hk_tx, hk_rx) = async_channel::bounded::<HostKeyPrompt>(8);
+        set_host_key_prompt_handler(Some(Arc::new(move |prompt| {
+            if hk_tx.try_send(prompt).is_err() {
+                warn!("SSH host key prompt queue full; rejecting connection");
+            }
+        })));
+        let host_key_task = window.spawn(cx, async move |cx| {
+            while let Ok(prompt) = hk_rx.recv().await {
+                let target = if prompt.port == 22 {
+                    prompt.host.clone()
+                } else {
+                    format!("{}:{}", prompt.host, prompt.port)
+                };
+                let detail = format!(
+                    "The authenticity of host `{target}` cannot be established.\n\n\
+                     Key type: {}\n\
+                     Fingerprint: {}\n\n\
+                     Trust this host key and add it to ~/.ssh/known_hosts?",
+                    prompt.algorithm, prompt.fingerprint
+                );
+                let answer_rx = cx
+                    .update(|window, cx| {
+                        cx.activate(true);
+                        window.activate_window();
+                        window.prompt(
+                            PromptLevel::Warning,
+                            "Trust new SSH host key?",
+                            Some(&detail),
+                            &[
+                                PromptButton::ok("Trust & Save"),
+                                PromptButton::cancel("Reject"),
+                            ],
+                            cx,
+                        )
+                    })
+                    .ok();
+                let accepted = match answer_rx {
+                    Some(rx) => matches!(rx.await, Ok(0)),
+                    None => false,
+                };
+                prompt.respond(accepted);
+            }
+        });
+
+        // Interactive SSH MFA / PAM (`keyboard-interactive`, RFC 4256) challenge channel.
+        let (mfa_tx, mfa_rx) = async_channel::bounded::<KeyboardInteractivePrompt>(8);
+        set_keyboard_interactive_handler(Some(Arc::new(move |prompt| {
+            if mfa_tx.try_send(prompt).is_err() {
+                warn!("SSH keyboard-interactive prompt queue full; rejecting challenge");
+            }
+        })));
+        let weak_mfa = cx.entity().downgrade();
+        let mfa_task = window.spawn(cx, async move |cx| {
+            while let Ok(prompt) = mfa_rx.recv().await {
+                let opened = cx
+                    .update(|window, cx| {
+                        let Some(entity) = weak_mfa.upgrade() else {
+                            return false;
+                        };
+                        cx.activate(true);
+                        window.activate_window();
+                        entity.update(cx, |this, cx| {
+                            this.show_mfa_prompt(prompt, window, cx);
+                        });
+                        true
+                    })
+                    .unwrap_or(false);
+                if !opened {
+                    break;
+                }
+            }
+        });
+
+        // Idle auto-lock background check every 30s.
+        let weak_lock = cx.entity().downgrade();
+        let auto_lock_task = cx.spawn(async move |_weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+                let keep = cx
+                    .update(|cx| {
+                        let Some(entity) = weak_lock.upgrade() else {
+                            return false;
+                        };
+                        entity.update(cx, |this, cx| {
+                            this.check_vault_auto_lock(cx);
+                        });
+                        true
+                    });
+                if !keep {
+                    break;
+                }
+            }
+        });
+
+        let activation_subscription =
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.sync_secure_keyboard_entry(window, cx);
+                let active = window.is_window_active();
+                if !active && this.show_tab_numbers {
+                    this.show_tab_numbers = false;
+                    cx.notify();
+                }
+                if let Some(tab) = this.tabs.get_mut(this.active_tab) {
+                    if active
+                        && (tab.has_bell || tab.has_activity || tab.finished_command.is_some())
+                    {
+                        tab.has_bell = false;
+                        tab.has_activity = false;
+                        tab.finished_command = None;
+                        cx.notify();
+                    }
+                    tab.for_each_view(&mut |view| {
+                        view.update(cx, |v, cx| v.sync_window_focus(active, window, cx));
+                    });
+                }
+            });
+
+        let bounds_subscription = cx.observe_window_bounds(window, |this, window, cx| {
+            this.record_window_bounds(window, cx);
+            this.schedule_persist_window_state(window, cx);
+        });
+
+        let initial_wb = window.window_bounds();
+        let last_valid_window_bounds = window_bounds_are_sane(initial_wb).then_some(initial_wb);
+        let last_display_uuid = window
+            .display(cx)
+            .and_then(|d| d.uuid().ok())
+            .map(|u| u.to_string());
+
+        let mut workspace = Self {
+            config,
+            config_notice,
+            schemes,
+            theme,
+            mono_font_family,
+            ui_font_family,
+            font_size,
+            tabs: Vec::new(),
+            closed_local_tabs: Vec::new(),
+            active_tab: 0,
+            show_tab_numbers: false,
+            sidebar,
+            _sidebar_subscription: sidebar_subscription,
+            sidebar_open: false,
+            forwards: Arc::new(PortForwardManager::new()),
+            setup_screen: None,
+            overlay: None,
+            mfa_modal: None,
+            app_menu_open: false,
+            app_menu_submenu: None,
+            tab_context_menu: None,
+            _tab_menu_task: None,
+            split_drag: None,
+            quick_connect_split: None,
+            quit_prompt_open: false,
+            confirmed_close: false,
+            renaming_tab: None,
+            rename_focus_handle: cx.focus_handle(),
+            dragging_tab: None,
+            last_notification_at: None,
+            last_activity: Instant::now(),
+            update_state: UpdateState::Idle,
+            _update_task: None,
+            _export_task: None,
+            _ipc_server: ipc_server,
+            _ipc_task: ipc_task,
+            _host_key_task: host_key_task,
+            _mfa_task: mfa_task,
+            _auto_lock_task: auto_lock_task,
+            window_id: Uuid::new_v4(),
+            window_secure_id: Uuid::new_v4().as_u128() as u64,
+            _activation_subscription: activation_subscription,
+            _bounds_subscription: bounds_subscription,
+            last_valid_window_bounds,
+            last_display_uuid,
+            _save_state_task: None,
+            last_device_backup_at: None,
+        };
+
+        let weak_self = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(entity) = weak_self.upgrade() else {
+                return true;
+            };
+            entity.update(cx, |this, cx| this.handle_window_should_close(window, cx))
+        });
+
+        sync_native_window_appearance(window, workspace.theme.is_ui_dark());
+        workspace.sync_secure_keyboard_entry(window, cx);
+        workspace.sync_settings_from_vault(window, cx);
+
+        if needs_setup {
+            workspace.show_setup_screen(window, cx);
+        } else if let Some(cmd) = initial_command {
+            if workspace.config.restore_session_on_startup
+                && let Some(saved) = saved_session
+                && !saved.tabs.is_empty()
+            {
+                workspace.restore_saved_session(saved, window, cx);
+            }
+            let opens_primary_tab = cmd.origin == CommandOrigin::Cli
+                && matches!(
+                    cmd.command,
+                    IpcCommand::NewTab { .. } | IpcCommand::Ssh { split: None, .. }
+                );
+            if workspace.tabs.is_empty() && !opens_primary_tab {
+                workspace.add_local_tab(window, cx);
+            }
+            workspace.handle_ipc_command(cmd, window, cx);
+            if workspace.tabs.is_empty() {
+                workspace.add_local_tab(window, cx);
+            }
+        } else {
+            let restored = if workspace.config.restore_session_on_startup
+                && let Some(saved) = saved_session
+                && !saved.tabs.is_empty()
+            {
+                workspace.restore_saved_session(saved, window, cx)
+            } else {
+                false
+            };
+            if !restored {
+                workspace.add_local_tab(window, cx);
+            }
+        }
+
+        if !needs_setup {
+            workspace.persist_live_window_state(window, cx);
+        }
+
+        if workspace.config.auto_check_updates {
+            let channel = UpdateChannel::from_name(&workspace.config.update_channel);
+            workspace.start_update_check(channel, true, window, cx);
+        }
+
+        workspace
+    }
+
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_fullscreen = window.is_fullscreen();
+        // On macOS, WindowServer draws the native 1px continuous-corner window rim automatically
+        // via `sync_native_window_appearance`; draw a clean 1px fallback border on other OSes.
+        let draw_manual_border = !cfg!(target_os = "macos") && !is_fullscreen;
+        let window_border = self.theme.window_border();
+
+        self.sync_secure_keyboard_entry(window, cx);
+
+        if let Some(setup) = &self.setup_screen {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(self.theme.chrome_bg)
+                .when(draw_manual_border, |el| {
+                    el.border_1().border_color(window_border).overflow_hidden()
+                })
+                .on_action(cx.listener(Self::on_close_window))
+                .on_action(cx.listener(Self::on_quit))
+                .child(self.render_setup_titlebar(window))
+                .child(div().flex_1().w_full().overflow_hidden().child(setup.view.clone()))
+                .into_any_element();
+        }
+
+        let viewport = window.viewport_size();
+        let sidebar_w = if self.sidebar_open {
+            SIDEBAR_WIDTH_PX
+        } else {
+            0.0
+        };
+        let border_inset = if draw_manual_border { 2.0 } else { 0.0 };
+        let is_settings_active = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(Tab::is_special);
+        let canvas_inset = if is_settings_active {
+            0.0
+        } else {
+            PANE_CANVAS_PAD_PX * 2.0
+        };
+        let pane_avail_w =
+            (f32::from(viewport.width) - sidebar_w - border_inset - canvas_inset).max(200.0);
+        let pane_avail_h = (f32::from(viewport.height)
+            - self.theme.titlebar_height
+            - border_inset
+            - canvas_inset)
+            .max(120.0);
+
+        self.sync_secure_keyboard_entry(window, cx);
+        let active_pane_tree = self.tabs.get(self.active_tab).and_then(|tab| {
+            if let Some(settings) = &tab.settings {
+                return Some(settings.view.clone().into_any_element());
+            }
+            if let Some(sftp) = &tab.sftp {
+                return Some(sftp.view.clone().into_any_element());
+            }
+            tab.root.as_ref().map(|root| {
+                if let Some(zoomed_id) = tab.zoomed_pane
+                    && let Some(entry) = root.find(zoomed_id)
+                {
+                    return self.render_pane_card(
+                        tab.id,
+                        zoomed_id,
+                        entry,
+                        true,
+                        false,
+                        tab.broadcast_input,
+                        cx,
+                    );
+                }
+                self.render_pane_node(
+                    tab.id,
+                    root,
+                    tab.active_pane,
+                    tab.pane_count() > 1,
+                    tab.broadcast_input,
+                    pane_avail_w,
+                    pane_avail_h,
+                    cx,
+                )
+            })
+        });
+        let overlay = self.render_overlay();
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(self.theme.pane_canvas_bg())
+            .when(draw_manual_border, |el| {
+                el.border_1().border_color(window_border).overflow_hidden()
+            })
+            .on_mouse_move(cx.listener(|this, event, window, cx| {
+                this.last_activity = Instant::now();
+                this.on_split_mouse_move(event, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.last_activity = Instant::now();
+                    if this.tab_context_menu.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
+                let m = &event.modifiers;
+                let should_show = if !window.is_window_active() {
+                    false
+                } else if cfg!(target_os = "macos") {
+                    m.platform && !m.control && !m.alt && !m.shift
+                } else {
+                    m.alt && !m.control && !m.platform && !m.shift
+                };
+                if this.show_tab_numbers != should_show {
+                    this.show_tab_numbers = should_show;
+                    cx.notify();
+                }
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                this.last_activity = Instant::now();
+                if event.keystroke.key == "escape" {
+                    if this.tab_context_menu.take().is_some() {
+                        cx.notify();
+                        cx.stop_propagation();
+                    } else if this.app_menu_open {
+                        this.app_menu_open = false;
+                        this.app_menu_submenu = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_split_mouse_up))
+            .on_action(cx.listener(Self::on_new_tab))
+            .on_action(cx.listener(Self::on_open_connection_manager))
+            .on_action(cx.listener(Self::on_quick_connect))
+            .on_action(cx.listener(Self::on_split_right))
+            .on_action(cx.listener(Self::on_split_down))
+            .on_action(cx.listener(Self::on_split_right_ssh))
+            .on_action(cx.listener(Self::on_equalize_splits))
+            .on_action(cx.listener(Self::on_reopen_closed_tab))
+            .on_action(cx.listener(Self::on_toggle_pane_zoom))
+            .on_action(cx.listener(Self::on_toggle_broadcast_input))
+            .on_action(cx.listener(Self::on_focus_next_pane))
+            .on_action(cx.listener(Self::on_focus_prev_pane))
+            .on_action(cx.listener(Self::on_close_pane))
+            .on_action(cx.listener(Self::on_rename_tab))
+            .on_action(cx.listener(Self::on_move_tab_left))
+            .on_action(cx.listener(Self::on_move_tab_right))
+            .on_action(cx.listener(Self::on_export_scrollback))
+            .on_action(cx.listener(Self::on_find))
+            .on_action(cx.listener(Self::on_open_palette))
+            .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_check_for_updates))
+            .on_action(cx.listener(Self::on_open_sftp))
+            .on_action(cx.listener(Self::on_open_tools))
+            .on_action(cx.listener(Self::on_import_ssh_config))
+            .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_close_tab))
+            .on_action(cx.listener(Self::on_close_window))
+            .on_action(cx.listener(Self::on_quit))
+            .on_action(cx.listener(Self::on_next_tab))
+            .on_action(cx.listener(Self::on_prev_tab))
+            .on_action(cx.listener(|this, _: &SelectTab1, w, cx| this.select_tab(0, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab2, w, cx| this.select_tab(1, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab3, w, cx| this.select_tab(2, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab4, w, cx| this.select_tab(3, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab5, w, cx| this.select_tab(4, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab6, w, cx| this.select_tab(5, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab7, w, cx| this.select_tab(6, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab8, w, cx| this.select_tab(7, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab9, w, cx| {
+                if !this.tabs.is_empty() {
+                    this.select_tab(this.tabs.len() - 1, w, cx);
+                }
+            }))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_zoom_reset))
+            .child(self.render_tab_bar(window, cx))
+            .when_some(self.config_notice.clone(), |root, notice| {
+                let msg = match notice {
+                    ConfigLoadNotice::NewerVersion {
+                        file_version,
+                        backup_path,
+                        ..
+                    } => {
+                        let bak = backup_path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned());
+                        match bak {
+                            Some(name) => format!(
+                                "config.json was saved by a newer Fjord schema (v{file_version}). A backup was saved to {name}."
+                            ),
+                            None => format!(
+                                "config.json was saved by a newer Fjord schema (v{file_version}). Loaded compatible settings."
+                            ),
+                        }
+                    }
+                    ConfigLoadNotice::RecoveredCorrupt { backup_path, .. } => {
+                        let bak = backup_path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned());
+                        match bak {
+                            Some(name) => format!(
+                                "Could not parse config.json — loaded default settings and saved a backup to {name}."
+                            ),
+                            None => {
+                                "Could not parse config.json — loaded default settings.".to_string()
+                            }
+                        }
+                    }
+                    ConfigLoadNotice::Migrated { .. } => String::new(),
+                };
+                if msg.is_empty() {
+                    return root;
+                }
+                let theme = self.theme.clone();
+                root.child(
+                    div()
+                        .id("config-notice-banner")
+                        .flex_none()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(6.0))
+                        .bg(theme.badge_bg)
+                        .border_b_1()
+                        .border_color(theme.chrome_border)
+                        .font_family(self.ui_font_family.clone())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_primary)
+                                .child(msg),
+                        )
+                        .child(
+                            div()
+                                .id("config-notice-dismiss")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .hover(move |h| {
+                                    h.bg(theme.button_hover_bg)
+                                        .text_color(theme.text_primary)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config_notice = None;
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Dismiss"),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .when(self.sidebar_open, |row| row.child(self.sidebar.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .when(!is_settings_active, |el| {
+                                el.bg(self.theme.pane_canvas_bg()).p(px(PANE_CANVAS_PAD_PX))
+                            })
+                            .when_some(active_pane_tree, |container, tree| container.child(tree)),
+                    ),
+            )
+            .when_some(overlay, |root, ov| root.child(ov))
+            .when_some(
+                self.mfa_modal.as_ref().map(|m| m.view.clone()),
+                |root, modal| root.child(modal),
+            )
+            .when(self.app_menu_open, |root| {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    root.child(self.render_app_menu_dropdown(cx))
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    root
+                }
+            })
+            .when_some(
+                self.tab_context_menu
+                    .and_then(|(id, pos)| self.render_tab_context_menu(id, pos, window, cx)),
+                |root, menu| root.child(menu),
+            )
+            .when_some(self.render_rename_tab_modal(cx), |root, modal| {
+                root.child(modal)
+            })
+            .into_any_element()
+    }
+}
+
+/// Guard against degenerate bounds reported when a window is minimized (e.g. Windows `-32000`).
+fn window_bounds_are_sane(wb: WindowBounds) -> bool {
+    let b = match wb {
+        WindowBounds::Windowed(b) | WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => b,
+    };
+    let x = f32::from(b.origin.x);
+    let y = f32::from(b.origin.y);
+    let w = f32::from(b.size.width);
+    let h = f32::from(b.size.height);
+    x.is_finite()
+        && y.is_finite()
+        && w.is_finite()
+        && h.is_finite()
+        && x > -16_000.0
+        && y > -16_000.0
+        && w >= 300.0
+        && h >= 200.0
+}
+
+/// Serialize a live split-pane tree into a `SavedPaneNode`, retaining only local terminal panes
+/// (never writing SSH hosts, usernames, or credentials into plaintext window state).
+fn capture_pane_node(
+    node: &PaneNode<PaneEntry>,
+    active_pane: Uuid,
+    zoomed_pane: Option<Uuid>,
+    leaf_counter: &mut usize,
+    active_leaf_idx: &mut Option<usize>,
+    zoomed_leaf_idx: &mut Option<usize>,
+    cx: &App,
+) -> Option<SavedPaneNode> {
+    match node {
+        PaneNode::Leaf { id, value } => {
+            let view = value.view.read(cx);
+            if view.kind() != SessionKind::Local {
+                return None;
+            }
+            let idx = *leaf_counter;
+            *leaf_counter += 1;
+            if *id == active_pane {
+                *active_leaf_idx = Some(idx);
+            }
+            if zoomed_pane == Some(*id) {
+                *zoomed_leaf_idx = Some(idx);
+            }
+            let cwd = view
+                .current_working_dir()
+                .map(|p| p.to_string_lossy().into_owned());
+            Some(SavedPaneNode::Leaf { cwd })
+        }
+        PaneNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+            ..
+        } => {
+            let f = capture_pane_node(
+                first,
+                active_pane,
+                zoomed_pane,
+                leaf_counter,
+                active_leaf_idx,
+                zoomed_leaf_idx,
+                cx,
+            );
+            let s = capture_pane_node(
+                second,
+                active_pane,
+                zoomed_pane,
+                leaf_counter,
+                active_leaf_idx,
+                zoomed_leaf_idx,
+                cx,
+            );
+            match (f, s) {
+                (Some(first_node), Some(second_node)) => Some(SavedPaneNode::Split {
+                    axis: (*axis).into(),
+                    ratio: *ratio,
+                    first: Box::new(first_node),
+                    second: Box::new(second_node),
+                }),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            }
+        }
+    }
+}

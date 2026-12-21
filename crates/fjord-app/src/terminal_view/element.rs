@@ -1,0 +1,796 @@
+//! Custom GPUI `Element` for batched GPU text shaping, underlines, cursors, and inline images.
+
+use super::*;
+
+pub(super) struct TerminalElement {
+    pub(super) view: Entity<TerminalView>,
+}
+
+pub(super) struct ShapedChunk {
+    row: usize,
+    start_col: usize,
+    line: ShapedLine,
+}
+
+struct PaintedImage {
+    image: Arc<RenderImage>,
+    row: i32,
+    col: usize,
+    cols: usize,
+    rows: usize,
+    z_index: i32,
+}
+
+pub(super) struct TerminalPrepaint {
+    origin: Point<Pixels>,
+    cell_width: Pixels,
+    line_height: Pixels,
+    snapshot: Arc<RenderSnapshot>,
+    shaped_rows: Arc<Vec<CachedRow>>,
+    images: Vec<PaintedImage>,
+}
+
+impl Element for TerminalElement {
+    type RequestLayoutState = ();
+    type PrepaintState = TerminalPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = relative(1.0).into();
+        style.size.height = relative(1.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let (font_size_f32, line_height_ratio, cached_metrics, fonts, palette_fg, pad_x, pad_y, focused) = {
+            let view = self.view.read(cx);
+            let focused = view.focus_handle.is_focused(window);
+            (
+                view.font_config.size,
+                view.font_config.line_height.clamp(1.0, 1.8),
+                view.cached_metrics,
+                view.cached_fonts.clone(),
+                view.theme.terminal_palette.foreground,
+                view.theme.terminal_pad_x,
+                view.theme.terminal_pad_y,
+                focused,
+            )
+        };
+
+        let scale = window.scale_factor().max(1.0);
+        let metrics_key = MetricsKey {
+            font_size_bits: font_size_f32.to_bits(),
+            line_height_bits: line_height_ratio.to_bits(),
+            scale_bits: scale.to_bits(),
+        };
+        let font_size = px(font_size_f32);
+
+        let (cell_width, line_height) = match cached_metrics {
+            Some((key, cw, lh)) if key == metrics_key => (cw, lh),
+            _ => {
+                let measure_run = TextRun {
+                    len: 1,
+                    font: fonts[0].clone(),
+                    color: rgb_to_hsla(palette_fg),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped_m =
+                    window
+                        .text_system()
+                        .shape_line("M".into(), font_size, &[measure_run], None);
+                // Snap cell width to physical device pixels so grid columns never drift onto
+                // arbitrary fractional subpixels.
+                let cw = snap_px(shaped_m.width.max(px(4.0)), scale).max(px(4.0));
+                // Derive natural line height from the font's ascent + descent, scaled by the
+                // user's line_height multiplier and snapped to whole logical pixels for crisp rows.
+                let natural_h =
+                    (f32::from(shaped_m.ascent) + f32::from(shaped_m.descent).abs())
+                        .max(font_size_f32 * 1.15);
+                let lh = px((natural_h * line_height_ratio).ceil()).max(px(10.0));
+                (cw, lh)
+            }
+        };
+
+        // Snap terminal grid origin to physical device pixels for razor-sharp glyph alignment.
+        let origin = point(
+            snap_px(bounds.origin.x + px(pad_x), scale),
+            snap_px(bounds.origin.y + px(pad_y), scale),
+        );
+        let inner_w = (f32::from(bounds.size.width) - pad_x * 2.0).max(0.0);
+        let inner_h = (f32::from(bounds.size.height) - pad_y * 2.0).max(0.0);
+
+        let cols = ((inner_w / f32::from(cell_width)).floor() as u16).max(2);
+        let rows = ((inner_h / f32::from(line_height)).floor() as u16).max(1);
+
+        enum FrameLookup {
+            Hit(Arc<RenderSnapshot>, Arc<Vec<CachedRow>>),
+            Miss {
+                revision: u64,
+                snapshot: Arc<RenderSnapshot>,
+                prev_rows: Option<Arc<Vec<CachedRow>>>,
+            },
+        }
+
+        let lookup = self.view.update(cx, |view, _| {
+            view.cached_metrics = Some((metrics_key, cell_width, line_height));
+            view.cell_width = cell_width;
+            view.line_height = line_height;
+            view.view_origin = bounds.origin;
+            view.grid_origin = origin;
+            view.terminal.set_focused(focused);
+            view.terminal.resize(SessionSize::with_pixels(
+                cols,
+                rows,
+                inner_w.round().clamp(0.0, u16::MAX as f32) as u16,
+                inner_h.round().clamp(0.0, u16::MAX as f32) as u16,
+            ));
+
+            let revision = view.terminal.generation();
+            let defer_snapshot = view.terminal.is_redraw_deferred();
+            if let Some(cached) = &view.cached_frame
+                && (cached.generation == revision || defer_snapshot)
+                && cached.cols == cols
+                && cached.rows == rows
+                && cached.metrics_key == metrics_key
+            {
+                if !defer_snapshot {
+                    view.terminal.acknowledge_wakeup(revision);
+                }
+                return FrameLookup::Hit(
+                    Arc::clone(&cached.snapshot),
+                    Arc::clone(&cached.shaped_rows),
+                );
+            }
+
+            let prev_frame = view.cached_frame.take();
+            let (prev_rows, mut snap_buf) = match prev_frame {
+                Some(prev) => {
+                    let keep_rows = if prev.metrics_key == metrics_key && prev.cols == cols {
+                        Some(prev.shaped_rows)
+                    } else {
+                        None
+                    };
+                    // Reuse the previous frame's snapshot Vec capacities when uniquely owned
+                    // (the common case once the prior frame's paint finished) for zero heap allocs.
+                    let reused = Arc::try_unwrap(prev.snapshot).unwrap_or_default();
+                    (keep_rows, reused)
+                }
+                None => (None, RenderSnapshot::default()),
+            };
+            view.terminal
+                .snapshot_into(&view.theme.terminal_palette, &mut snap_buf);
+            view.display_offset = snap_buf.display_offset;
+            FrameLookup::Miss {
+                revision,
+                snapshot: Arc::new(snap_buf),
+                prev_rows,
+            }
+        });
+
+        let (snapshot, shaped_rows) = match lookup {
+            FrameLookup::Hit(snap, rows_cache) => (snap, rows_cache),
+            FrameLookup::Miss {
+                revision,
+                snapshot: snap,
+                prev_rows,
+            } => {
+                // Dirty-row GPU text shaping: reuse cached ShapedLines for unchanged rows in O(1),
+                // and only invoke CoreText/DirectWrite shaping on rows whose content hash changed.
+                let empty_chunks = Arc::new(Vec::new());
+                let mut next_rows = Vec::with_capacity(snap.rows);
+                let mut scratch_text = String::with_capacity(snap.cols);
+                let mut scratch_runs = Vec::with_capacity(16);
+
+                for row_idx in 0..snap.rows {
+                    let row_hash = snap.row_hash(row_idx);
+                    if let Some(prev) = prev_rows.as_ref().and_then(|r| r.get(row_idx))
+                        && prev.hash == row_hash
+                    {
+                        next_rows.push(CachedRow {
+                            hash: row_hash,
+                            chunks: Arc::clone(&prev.chunks),
+                        });
+                        continue;
+                    }
+
+                    let row_cells = snap.row_cells(row_idx);
+                    if row_cells.is_empty() {
+                        next_rows.push(CachedRow {
+                            hash: row_hash,
+                            chunks: Arc::clone(&empty_chunks),
+                        });
+                        continue;
+                    }
+
+                    let mut row_chunks = Vec::with_capacity(4);
+                    shape_row_chunks(
+                        row_idx,
+                        row_cells,
+                        font_size,
+                        cell_width,
+                        &fonts[0],
+                        &fonts[1],
+                        &fonts[2],
+                        &fonts[3],
+                        window,
+                        &mut scratch_text,
+                        &mut scratch_runs,
+                        &mut row_chunks,
+                    );
+                    next_rows.push(CachedRow {
+                        hash: row_hash,
+                        chunks: Arc::new(row_chunks),
+                    });
+                }
+
+                let next_rows = Arc::new(next_rows);
+                self.view.update(cx, |view, _| {
+                    view.cached_frame = Some(CachedFrame {
+                        generation: revision,
+                        cols,
+                        rows,
+                        metrics_key,
+                        snapshot: Arc::clone(&snap),
+                        shaped_rows: Arc::clone(&next_rows),
+                    });
+                });
+                (snap, next_rows)
+            }
+        };
+
+        let painted_images = self.view.update(cx, |view, _| {
+            if snapshot.images.is_empty() && view.gpu_images.is_empty() {
+                return Vec::new();
+            }
+
+            // Release VRAM textures for images evicted or deleted from the terminal store.
+            if !view.gpu_images.is_empty() {
+                let live_ids: HashSet<u32> = view.terminal.live_image_ids().into_iter().collect();
+                let stale_ids: Vec<u32> = view
+                    .gpu_images
+                    .keys()
+                    .copied()
+                    .filter(|id| !live_ids.contains(id))
+                    .collect();
+                for stale_id in stale_ids {
+                    if let Some(stale_img) = view.gpu_images.remove(&stale_id) {
+                        let _ = window.drop_image(stale_img);
+                    }
+                }
+            }
+
+            let mut out = Vec::with_capacity(snapshot.images.len());
+            for pl in &snapshot.images {
+                let gpu_img = view
+                    .gpu_images
+                    .entry(pl.image.id)
+                    .or_insert_with(|| {
+                        let raw = (*pl.image.bgra).clone();
+                        let buf = image::RgbaImage::from_raw(pl.image.width, pl.image.height, raw)
+                            .unwrap_or_else(|| image::RgbaImage::new(1, 1));
+                        Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
+                    })
+                    .clone();
+                out.push(PaintedImage {
+                    image: gpu_img,
+                    row: pl.row,
+                    col: pl.col,
+                    cols: pl.cols,
+                    rows: pl.rows,
+                    z_index: pl.z_index,
+                });
+            }
+            out
+        });
+
+        TerminalPrepaint {
+            origin,
+            cell_width,
+            line_height,
+            snapshot,
+            shaped_rows,
+            images: painted_images,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (
+            cursor_color,
+            accent_color,
+            fg_color,
+            bg_color,
+            hovered_url,
+            search_highlights,
+            focus_handle,
+            ime_marked_text,
+            ime_font,
+            ime_font_size,
+        ) = {
+            let view = self.view.read(cx);
+            let cursor_color = rgb_to_hsla(view.theme.terminal_palette.cursor);
+            let accent_color = view.theme.accent;
+            let fg_color = rgb_to_hsla(view.theme.terminal_palette.foreground);
+            let bg_color = rgb_to_hsla(view.theme.terminal_palette.background);
+            let hovered_url = view.hovered_url.clone();
+            let focus_handle = view.focus_handle.clone();
+            let ime_marked_text = view.ime_marked_text.clone();
+            let ime_font = view.cached_fonts[0].clone();
+            let ime_font_size = px(view.font_config.size);
+            let highlights = if view.search_open && !view.search_matches.is_empty() {
+                let offset = prepaint.snapshot.display_offset as i32;
+                let rows = prepaint.snapshot.rows as i32;
+                let active_idx = view.search_active_idx;
+                let min_line = -offset;
+                let max_line = rows - offset;
+                // Binary search into sorted matches for O(log M + visible) highlight painting.
+                let start_idx = view.search_matches.partition_point(|m| m.line < min_line);
+                let mut out = Vec::new();
+                for (idx, m) in view.search_matches.iter().enumerate().skip(start_idx) {
+                    if m.line >= max_line {
+                        break;
+                    }
+                    let vp_row = (m.line + offset) as usize;
+                    out.push((vp_row, m.start_col, m.end_col, idx == active_idx));
+                }
+                out
+            } else {
+                Vec::new()
+            };
+            (
+                cursor_color,
+                accent_color,
+                fg_color,
+                bg_color,
+                hovered_url,
+                highlights,
+                focus_handle,
+                ime_marked_text,
+                ime_font,
+                ime_font_size,
+            )
+        };
+
+        // Register IME / dead-key input handler for the focused terminal.
+        window.handle_input(
+            &focus_handle,
+            ElementInputHandler::new(bounds, self.view.clone()),
+            cx,
+        );
+        let origin = prepaint.origin;
+        let cell_w = prepaint.cell_width;
+        let line_h = prepaint.line_height;
+
+        // Paint base terminal background.
+        window.paint_quad(fill(bounds, rgb_to_hsla(prepaint.snapshot.background)));
+
+        // Paint coalesced cell background rectangles (ANSI backgrounds & selection).
+        for rect in &prepaint.snapshot.bg_rects {
+            let x = origin.x + cell_w * rect.start_col as f32;
+            let y = origin.y + line_h * rect.row as f32;
+            let width = cell_w * rect.col_span as f32;
+            window.paint_quad(fill(
+                Bounds::new(point(x, y), size(width, line_h)),
+                rgb_to_hsla(rect.color),
+            ));
+        }
+
+        // Paint scrollback search highlights behind text glyphs.
+        for (row, start_col, end_col, is_active) in search_highlights {
+            let x = origin.x + cell_w * start_col as f32;
+            let y = origin.y + line_h * row as f32;
+            let width = cell_w * end_col.saturating_sub(start_col).max(1) as f32;
+            let bg: gpui::Hsla = if is_active {
+                rgba(0xfacc1599).into()
+            } else {
+                rgba(0xe0d56144).into()
+            };
+            window.paint_quad(fill(Bounds::new(point(x, y), size(width, line_h)), bg));
+            if is_active {
+                window.paint_quad(quad(
+                    Bounds::new(point(x, y), size(width, line_h)),
+                    Corners::default(),
+                    transparent_black(),
+                    Edges::all(px(1.0)),
+                    gpui::Hsla::from(rgb(0xfacc15)),
+                    BorderStyle::default(),
+                ));
+            }
+        }
+
+        // Paint cursor beneath text when filled block, or on top for beam/underline/hollow.
+        let cursor = prepaint.snapshot.cursor;
+        if let Some(cursor) = cursor
+            && cursor.focused && cursor.shape == TermCursorShape::Block {
+                let x = origin.x + cell_w * cursor.col as f32;
+                let y = origin.y + line_h * cursor.row as f32;
+                window.paint_quad(fill(
+                    Bounds::new(point(x, y), size(cell_w, line_h)),
+                    cursor_color,
+                ));
+            }
+
+        // Paint inline terminal images with z_index < 0 behind text glyphs.
+        for img in prepaint.images.iter().filter(|i| i.z_index < 0) {
+            let x = origin.x + cell_w * img.col as f32;
+            let y = origin.y + line_h * img.row as f32;
+            let img_bounds = Bounds::new(
+                point(x, y),
+                size(cell_w * img.cols as f32, line_h * img.rows as f32),
+            );
+            let _ = window.paint_image(
+                bounds,
+                img_bounds,
+                Corners::default(),
+                Arc::clone(&img.image),
+                0,
+                false,
+            );
+        }
+
+        // Paint shaped text runs from per-row cache.
+        for cached_row in prepaint.shaped_rows.iter() {
+            for chunk in cached_row.chunks.iter() {
+                let x = origin.x + cell_w * chunk.start_col as f32;
+                let y = origin.y + line_h * chunk.row as f32;
+                let _ = chunk
+                    .line
+                    .paint(point(x, y), line_h, TextAlign::Left, None, window, cx);
+            }
+        }
+
+        // Paint styled underlines (single, double, curly undercurl, dotted, dashed + CSI 58 color).
+        for span in &prepaint.snapshot.underline_spans {
+            paint_underline_span(span, origin, cell_w, line_h, window);
+        }
+
+        // Paint inline terminal images with z_index >= 0 above text glyphs.
+        for img in prepaint.images.iter().filter(|i| i.z_index >= 0) {
+            let x = origin.x + cell_w * img.col as f32;
+            let y = origin.y + line_h * img.row as f32;
+            let img_bounds = Bounds::new(
+                point(x, y),
+                size(cell_w * img.cols as f32, line_h * img.rows as f32),
+            );
+            let _ = window.paint_image(
+                bounds,
+                img_bounds,
+                Corners::default(),
+                Arc::clone(&img.image),
+                0,
+                false,
+            );
+        }
+
+        // Paint accent underline beneath a Cmd/Ctrl-hovered URL.
+        if let Some(link) = hovered_url {
+            let x = origin.x + cell_w * link.start_col as f32;
+            let y = origin.y + line_h * (link.row as f32 + 1.0) - px(2.0);
+            let width = cell_w * link.end_col.saturating_sub(link.start_col).max(1) as f32;
+            window.paint_quad(fill(
+                Bounds::new(point(x, y), size(width, px(1.5))),
+                accent_color,
+            ));
+        }
+
+        // Paint non-block or unfocused cursor overlay, update IME anchor bounds, and paint IME preedit.
+        if let Some(cursor) = cursor {
+            let x = origin.x + cell_w * cursor.col as f32;
+            let y = origin.y + line_h * cursor.row as f32;
+            let cursor_bounds = Bounds::new(point(x, y), size(cell_w, line_h));
+            self.view.update(cx, |view, _| {
+                view.last_cursor_bounds = cursor_bounds;
+            });
+
+            match cursor.shape {
+                TermCursorShape::Block if !cursor.focused => {
+                    window.paint_quad(quad(
+                        cursor_bounds,
+                        Corners::default(),
+                        transparent_black(),
+                        Edges::all(px(1.0)),
+                        cursor_color,
+                        BorderStyle::default(),
+                    ));
+                }
+                TermCursorShape::HollowBlock => {
+                    window.paint_quad(quad(
+                        cursor_bounds,
+                        Corners::default(),
+                        transparent_black(),
+                        Edges::all(px(1.0)),
+                        cursor_color,
+                        BorderStyle::default(),
+                    ));
+                }
+                TermCursorShape::Beam => {
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, y), size(px(2.0), line_h)),
+                        cursor_color,
+                    ));
+                }
+                TermCursorShape::Underline => {
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, y + line_h - px(2.0)), size(cell_w, px(2.0))),
+                        cursor_color,
+                    ));
+                }
+                TermCursorShape::Block | TermCursorShape::Hidden => {}
+            }
+
+            // Inline underlined IME / dead-key composition preview right over the active cursor.
+            if let Some(ref preedit) = ime_marked_text
+                && !preedit.is_empty()
+            {
+                let run = TextRun {
+                    len: preedit.len(),
+                    font: ime_font,
+                    color: fg_color,
+                    background_color: Some(bg_color),
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.5),
+                        color: Some(accent_color),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                };
+                let shaped = window
+                    .text_system()
+                    .shape_line(SharedString::from(preedit.clone()), ime_font_size, &[run], None);
+                let pill_w = shaped.width.max(cell_w);
+                window.paint_quad(fill(
+                    Bounds::new(point(x, y), size(pill_w, line_h)),
+                    bg_color,
+                ));
+                let _ = shaped.paint(point(x, y), line_h, TextAlign::Left, None, window, cx);
+            }
+        }
+    }
+}
+
+fn paint_underline_span(
+    span: &UnderlineSpan,
+    origin: Point<Pixels>,
+    cell_w: Pixels,
+    line_h: Pixels,
+    window: &mut Window,
+) {
+    let x0 = f32::from(origin.x) + f32::from(cell_w) * span.start_col as f32;
+    let width = (f32::from(cell_w) * span.col_span as f32).max(1.0);
+    let y_bottom = f32::from(origin.y) + f32::from(line_h) * (span.row as f32 + 1.0);
+    let color = rgb_to_hsla(span.color);
+
+    match span.kind {
+        UnderlineKind::Single => {
+            window.paint_quad(fill(
+                Bounds::new(point(px(x0), px(y_bottom - 2.0)), size(px(width), px(1.0))),
+                color,
+            ));
+        }
+        UnderlineKind::Double => {
+            window.paint_quad(fill(
+                Bounds::new(point(px(x0), px(y_bottom - 3.0)), size(px(width), px(1.0))),
+                color,
+            ));
+            window.paint_quad(fill(
+                Bounds::new(point(px(x0), px(y_bottom - 1.0)), size(px(width), px(1.0))),
+                color,
+            ));
+        }
+        UnderlineKind::Dotted => {
+            let y = px(y_bottom - 2.0);
+            let mut x = x0;
+            let x_end = x0 + width;
+            while x < x_end {
+                let seg = (x_end - x).min(2.0);
+                window.paint_quad(fill(Bounds::new(point(px(x), y), size(px(seg), px(1.0))), color));
+                x += 4.0;
+            }
+        }
+        UnderlineKind::Dashed => {
+            let y = px(y_bottom - 2.0);
+            let mut x = x0;
+            let x_end = x0 + width;
+            while x < x_end {
+                let seg = (x_end - x).min(4.0);
+                window.paint_quad(fill(Bounds::new(point(px(x), y), size(px(seg), px(1.0))), color));
+                x += 7.0;
+            }
+        }
+        UnderlineKind::Curly => {
+            let y_mid = y_bottom - 2.0;
+            let amp = 1.4f32;
+            let half_wave = 3.0f32;
+            let x_end = x0 + width;
+            let mut builder = PathBuilder::stroke(px(1.2));
+            builder.move_to(point(px(x0), px(y_mid)));
+            let mut x = x0;
+            let mut up = true;
+            while x < x_end {
+                let next_x = (x + half_wave).min(x_end);
+                let mid_x = (x + next_x) * 0.5;
+                let peak_y = if up { y_mid - amp } else { y_mid + amp };
+                builder.line_to(point(px(mid_x), px(peak_y)));
+                builder.line_to(point(px(next_x), px(y_mid)));
+                x = next_x;
+                up = !up;
+            }
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
+        }
+    }
+}
+
+pub(super) fn build_font_variants(cfg: &TerminalFontConfig) -> [Font; 4] {
+    let base_weight = parse_font_weight(&cfg.weight);
+    let bold_weight = bold_weight_for(base_weight);
+    let features = if cfg.ligatures {
+        FontFeatures::default()
+    } else {
+        FontFeatures::disable_ligatures()
+    };
+    [
+        make_font(&cfg.family, base_weight, false, features.clone()),
+        make_font(&cfg.family, bold_weight, false, features.clone()),
+        make_font(&cfg.family, base_weight, true, features.clone()),
+        make_font(&cfg.family, bold_weight, true, features),
+    ]
+}
+
+fn make_font(
+    family: &SharedString,
+    weight: FontWeight,
+    italic: bool,
+    features: FontFeatures,
+) -> Font {
+    Font {
+        family: family.clone(),
+        features,
+        fallbacks: None,
+        weight,
+        style: if italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shape_row_chunks(
+    row_idx: usize,
+    cells: &[RenderCell],
+    font_size: Pixels,
+    cell_width: Pixels,
+    regular_font: &Font,
+    bold_font: &Font,
+    italic_font: &Font,
+    bold_italic_font: &Font,
+    window: &mut Window,
+    text: &mut String,
+    runs: &mut Vec<TextRun>,
+    out: &mut Vec<ShapedChunk>,
+) {
+    let mut i = 0;
+    while i < cells.len() {
+        let start_col = cells[i].col_usize();
+        let mut expected_col = start_col;
+        text.clear();
+        runs.clear();
+        let mut is_wide_chunk = false;
+
+        while i < cells.len() {
+            let cell = cells[i];
+            let cell_col = cell.col_usize();
+            let cell_wide = cell.wide();
+            // Break into a new grid-aligned chunk when there is a column gap or wide glyph boundary.
+            if cell_col != expected_col {
+                break;
+            }
+            if cell_wide && !text.is_empty() {
+                break;
+            }
+
+            let ch_len = cell.ch.len_utf8();
+            text.push(cell.ch);
+
+            let fg = rgb_to_hsla(cell.fg);
+            let font = match (cell.bold(), cell.italic()) {
+                (false, false) => regular_font,
+                (true, false) => bold_font,
+                (false, true) => italic_font,
+                (true, true) => bold_italic_font,
+            };
+            let strikethrough = cell.strikethrough().then_some(StrikethroughStyle {
+                color: Some(fg),
+                thickness: px(1.0),
+            });
+
+            if let Some(last) = runs.last_mut() {
+                if last.color == fg
+                    && last.font.weight == font.weight
+                    && last.font.style == font.style
+                    && last.strikethrough == strikethrough
+                {
+                    last.len += ch_len;
+                } else {
+                    runs.push(TextRun {
+                        len: ch_len,
+                        font: font.clone(),
+                        color: fg,
+                        background_color: None,
+                        underline: None,
+                        strikethrough,
+                    });
+                }
+            } else {
+                runs.push(TextRun {
+                    len: ch_len,
+                    font: font.clone(),
+                    color: fg,
+                    background_color: None,
+                    underline: None,
+                    strikethrough,
+                });
+            }
+
+            expected_col = cell_col + if cell_wide { 2 } else { 1 };
+            i += 1;
+
+            // Isolate wide characters so the next column starts at an exact grid coordinate.
+            if cell_wide {
+                is_wide_chunk = true;
+                break;
+            }
+        }
+
+        if !text.is_empty() {
+            // Lock single-width runs to exact pixel-snapped cell widths so every glyph aligns
+            // crisply to the monospace grid without horizontal drift.
+            let force_width = if is_wide_chunk { None } else { Some(cell_width) };
+            let shaped =
+                window
+                    .text_system()
+                    .shape_line(text.clone().into(), font_size, runs, force_width);
+            out.push(ShapedChunk {
+                row: row_idx,
+                start_col,
+                line: shaped,
+            });
+        }
+    }
+}
+

@@ -1,0 +1,1071 @@
+//! Pure SFTP view helpers: breadcrumbs, file-type icons, sorting, type-ahead matching, date formatting, and log text selection.
+
+use super::*;
+
+
+pub(super) type CrumbList<T> = Vec<(String, T)>;
+
+/// Build `(visible_breadcrumbs, full_ancestors_leaf_first)` for a POSIX remote path.
+/// When inside `home` (e.g. `/home/forge/app/storage` with home `/home/forge`), the visible
+/// breadcrumb bar starts cleanly at the home folder (`forge › app › storage`) while
+/// `full_ancestors` preserves the entire chain all the way up to `/` for the dropdown menu.
+pub(super) fn build_remote_breadcrumbs(
+    path: &str,
+    home: Option<&str>,
+) -> (CrumbList<String>, CrumbList<String>) {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        let label = home
+            .and_then(|h| h.rsplit('/').find(|s| !s.is_empty()))
+            .unwrap_or("~")
+            .to_string();
+        let target = home.unwrap_or(".").to_string();
+        return (vec![(label.clone(), target.clone())], vec![(label, target)]);
+    }
+    let normalized = if trimmed == "/" {
+        "/".to_string()
+    } else {
+        trimmed.trim_end_matches('/').to_string()
+    };
+
+    let mut full: Vec<(String, String)> = Vec::new();
+    if normalized.starts_with('/') {
+        full.push(("/".to_string(), "/".to_string()));
+        let mut acc = String::new();
+        for seg in normalized.split('/').filter(|s| !s.is_empty()) {
+            acc.push('/');
+            acc.push_str(seg);
+            full.push((seg.to_string(), acc.clone()));
+        }
+    } else {
+        let mut acc = String::new();
+        for seg in normalized.split('/').filter(|s| !s.is_empty()) {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(seg);
+            full.push((seg.to_string(), acc.clone()));
+        }
+    }
+
+    let visible = if let Some(home_raw) = home {
+        let home_norm = home_raw.trim_end_matches('/');
+        if !home_norm.is_empty()
+            && let Some(home_idx) = full.iter().position(|(_, p)| p == home_norm)
+        {
+            full[home_idx..].to_vec()
+        } else {
+            full.clone()
+        }
+    } else {
+        full.clone()
+    };
+
+    let mut ancestors = full;
+    ancestors.reverse();
+    (visible, ancestors)
+}
+
+/// Build `(visible_breadcrumbs, full_ancestors_leaf_first)` for a local filesystem path.
+pub(super) fn build_local_breadcrumbs(
+    path: &Path,
+    home: Option<&Path>,
+) -> (CrumbList<PathBuf>, CrumbList<PathBuf>) {
+    let mut full: Vec<(String, PathBuf)> = Vec::new();
+    let mut acc = PathBuf::new();
+    for comp in path.components() {
+        acc.push(comp.as_os_str());
+        let label = match comp {
+            std::path::Component::RootDir => "/".to_string(),
+            std::path::Component::Prefix(p) => p.as_os_str().to_string_lossy().into_owned(),
+            std::path::Component::Normal(n) => n.to_string_lossy().into_owned(),
+            std::path::Component::CurDir => ".".to_string(),
+            std::path::Component::ParentDir => "..".to_string(),
+        };
+        // On Windows, merge `C:` + `\` into a single `C:\` root segment.
+        if label == "/"
+            && let Some((prev_label, prev_path)) = full.last_mut()
+            && prev_label.ends_with(':')
+        {
+            prev_label.push('\\');
+            *prev_path = acc.clone();
+            continue;
+        }
+        full.push((label, acc.clone()));
+    }
+    if full.is_empty() {
+        full.push((".".to_string(), path.to_path_buf()));
+    }
+
+    let visible = if let Some(home_path) = home {
+        if let Some(home_idx) = full.iter().position(|(_, p)| p == home_path) {
+            full[home_idx..].to_vec()
+        } else {
+            full.clone()
+        }
+    } else {
+        full.clone()
+    };
+
+    let mut ancestors = full;
+    ancestors.reverse();
+    (visible, ancestors)
+}
+
+pub(super) fn current_hms() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    let rem = secs % 86_400;
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    let s = rem % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+pub(super) fn collect_local_tree(
+    dir: &Path,
+    rel_prefix: &[String],
+    depth: usize,
+    out: &mut Vec<(PathBuf, Vec<String>, u64)>,
+) {
+    if depth > MAX_LOCAL_WALK_DEPTH || out.len() >= MAX_LOCAL_WALK_ENTRIES {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        if out.len() >= MAX_LOCAL_WALK_ENTRIES {
+            break;
+        }
+        let path = entry.path();
+        let Ok(lmeta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if lmeta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Ok(safe) = validate_remote_entry_name(name) else {
+            continue;
+        };
+        let mut rel = rel_prefix.to_vec();
+        rel.push(safe);
+        if lmeta.is_dir() {
+            collect_local_tree(&path, &rel, depth + 1, out);
+        } else if lmeta.is_file() {
+            out.push((path, rel, lmeta.len()));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileIconKind {
+    Spreadsheet,
+    Code,
+    Config,
+    Shell,
+    Pdf,
+    Archive,
+    Image,
+    Document,
+    Generic,
+}
+
+pub(super) fn classify_file_icon(name: &str) -> FileIconKind {
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env"
+        || lower.starts_with(".env.")
+        || matches!(
+            lower.as_str(),
+            ".gitignore" | ".gitattributes" | ".htaccess" | ".bashrc" | ".zshrc" | ".profile"
+                | ".npmrc" | ".editorconfig" | "dockerfile" | "makefile"
+        )
+    {
+        return FileIconKind::Config;
+    }
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    match ext {
+        "csv" | "tsv" | "xlsx" | "xls" | "ods" | "numbers" => FileIconKind::Spreadsheet,
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "php" | "py" | "go" | "rb"
+        | "java" | "c" | "cpp" | "cc" | "h" | "hpp" | "swift" | "kt" | "vue" | "svelte"
+        | "html" | "htm" | "css" | "scss" | "sass" | "less" | "sql" | "graphql" => {
+            FileIconKind::Code
+        }
+        "json" | "toml" | "yaml" | "yml" | "xml" | "ini" | "conf" | "cfg" | "env" | "lock"
+        | "properties" | "plist" => FileIconKind::Config,
+        "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" => FileIconKind::Shell,
+        "pdf" => FileIconKind::Pdf,
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "dmg" | "pkg" | "deb"
+        | "rpm" | "iso" => FileIconKind::Archive,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "heic" | "avif"
+        | "tif" | "tiff" => FileIconKind::Image,
+        "md" | "markdown" | "txt" | "log" | "rtf" | "doc" | "docx" => FileIconKind::Document,
+        _ => FileIconKind::Generic,
+    }
+}
+
+/// Crisp 16x16 vector-style folder and file-type icons for SFTP file lists.
+pub(super) fn render_entry_icon(
+    name: &str,
+    is_dir: bool,
+    is_symlink: bool,
+    is_dark: bool,
+    on_accent_bg: bool,
+) -> AnyElement {
+    let symlink_badge = || {
+        div()
+            .absolute()
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .w(px(7.0))
+            .h(px(7.0))
+            .rounded(px(2.0))
+            .bg(if is_dark { rgb(0x1f2937) } else { rgb(0xffffff) })
+            .border_1()
+            .border_color(if is_dark { rgb(0x64748b) } else { rgb(0x9ca3af) })
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(6.5))
+            .text_color(if is_dark { rgb(0xe2e8f0) } else { rgb(0x111827) })
+            .child("↗")
+    };
+
+    if is_dir {
+        let tab_bg = if on_accent_bg {
+            rgb(0xdbeafe)
+        } else if is_dark {
+            rgb(0x3b82f6)
+        } else {
+            rgb(0x4ba3ee)
+        };
+        let body_bg = if on_accent_bg {
+            rgb(0x93c5fd)
+        } else if is_dark {
+            rgb(0x60a5fa)
+        } else {
+            rgb(0x69bdf9)
+        };
+        let body_border = if on_accent_bg {
+            rgb(0xeff6ff)
+        } else if is_dark {
+            rgb(0x3b82f6)
+        } else {
+            rgb(0x479ae4)
+        };
+
+        return div()
+            .flex_none()
+            .relative()
+            .w(px(16.0))
+            .h(px(15.0))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(6.5))
+                    .h(px(2.5))
+                    .ml(px(1.0))
+                    .rounded_t(px(1.5))
+                    .bg(tab_bg),
+            )
+            .child(
+                div()
+                    .w(px(14.5))
+                    .h(px(10.0))
+                    .ml(px(0.5))
+                    .rounded(px(2.0))
+                    .bg(body_bg)
+                    .border_1()
+                    .border_color(body_border),
+            )
+            .when(is_symlink, |el| el.child(symlink_badge()))
+            .into_any_element();
+    }
+
+    let kind = classify_file_icon(name);
+    let page_bg: Hsla = if is_dark {
+        rgb(0x232834).into()
+    } else {
+        rgb(0xffffff).into()
+    };
+    let page_border: Hsla = if on_accent_bg {
+        rgba(0xffffffaa).into()
+    } else if is_dark {
+        rgb(0x475569).into()
+    } else {
+        rgb(0xcbd5e1).into()
+    };
+    let muted_line: Hsla = if is_dark {
+        rgb(0x64748b).into()
+    } else {
+        rgb(0x94a3b8).into()
+    };
+
+    let (accent_bar, body_graphic): (Hsla, AnyElement) = match kind {
+        FileIconKind::Spreadsheet => {
+            let green: Hsla = if is_dark {
+                rgb(0x22c55e).into()
+            } else {
+                rgb(0x16a34a).into()
+            };
+            let grid = div()
+                .flex()
+                .flex_col()
+                .gap(px(1.5))
+                .px(px(2.0))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(1.5))
+                        .child(div().w(px(3.5)).h(px(2.0)).bg(green))
+                        .child(div().w(px(3.5)).h(px(2.0)).bg(green.opacity(0.55))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(1.5))
+                        .child(div().w(px(3.5)).h(px(2.0)).bg(green.opacity(0.75)))
+                        .child(div().w(px(3.5)).h(px(2.0)).bg(green.opacity(0.4))),
+                )
+                .into_any_element();
+            (green, grid)
+        }
+        FileIconKind::Code => {
+            let blue: Hsla = if is_dark {
+                rgb(0x60a5fa).into()
+            } else {
+                rgb(0x2563eb).into()
+            };
+            let lines = div()
+                .flex()
+                .flex_col()
+                .gap(px(1.5))
+                .px(px(2.0))
+                .child(div().w(px(6.0)).h(px(1.5)).bg(blue))
+                .child(div().ml(px(2.0)).w(px(5.5)).h(px(1.5)).bg(muted_line))
+                .child(div().w(px(4.5)).h(px(1.5)).bg(blue.opacity(0.75)))
+                .into_any_element();
+            (blue, lines)
+        }
+        FileIconKind::Config => {
+            let amber: Hsla = if is_dark {
+                rgb(0xf59e0b).into()
+            } else {
+                rgb(0xd97706).into()
+            };
+            let lines = div()
+                .flex()
+                .flex_col()
+                .gap(px(1.5))
+                .px(px(2.0))
+                .child(div().w(px(7.5)).h(px(1.5)).bg(amber))
+                .child(div().w(px(5.5)).h(px(1.5)).bg(muted_line))
+                .child(div().w(px(6.5)).h(px(1.5)).bg(muted_line))
+                .into_any_element();
+            (amber, lines)
+        }
+        FileIconKind::Shell => {
+            let emerald: Hsla = rgb(0x10b981).into();
+            return div()
+                .flex_none()
+                .relative()
+                .w(px(16.0))
+                .h(px(15.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(13.5))
+                        .h(px(12.5))
+                        .rounded(px(2.5))
+                        .bg(rgb(0x1e2430))
+                        .border_1()
+                        .border_color(if on_accent_bg {
+                            rgba(0xffffff99).into()
+                        } else {
+                            Hsla::from(rgb(0x334155))
+                        })
+                        .px(px(2.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(1.5))
+                        .child(div().w(px(3.5)).h(px(2.0)).bg(emerald))
+                        .child(div().w(px(4.0)).h(px(1.5)).bg(rgb(0xe2e8f0))),
+                )
+                .when(is_symlink, |el| el.child(symlink_badge()))
+                .into_any_element();
+        }
+        FileIconKind::Pdf => {
+            let red: Hsla = if is_dark {
+                rgb(0xf87171).into()
+            } else {
+                rgb(0xdc2626).into()
+            };
+            let lines = div()
+                .flex()
+                .flex_col()
+                .gap(px(1.5))
+                .px(px(2.0))
+                .child(div().w(px(7.5)).h(px(1.5)).bg(red))
+                .child(div().w(px(6.0)).h(px(1.5)).bg(muted_line))
+                .child(div().w(px(5.0)).h(px(1.5)).bg(muted_line))
+                .into_any_element();
+            (red, lines)
+        }
+        FileIconKind::Archive => {
+            let bronze: Hsla = if is_dark {
+                rgb(0xd97706).into()
+            } else {
+                rgb(0xb45309).into()
+            };
+            let zip = div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(2.5))
+                        .h(px(7.0))
+                        .rounded(px(1.0))
+                        .bg(bronze.opacity(0.85)),
+                )
+                .into_any_element();
+            (bronze, zip)
+        }
+        FileIconKind::Image => {
+            let purple: Hsla = if is_dark {
+                rgb(0xc084fc).into()
+            } else {
+                rgb(0x9333ea).into()
+            };
+            let frame = div()
+                .flex()
+                .flex_col()
+                .gap(px(1.5))
+                .px(px(2.0))
+                .child(div().w(px(3.0)).h(px(3.0)).rounded_full().bg(purple))
+                .child(div().w(px(7.5)).h(px(2.5)).rounded(px(1.0)).bg(purple.opacity(0.55)))
+                .into_any_element();
+            (purple, frame)
+        }
+        FileIconKind::Document | FileIconKind::Generic => {
+            let slate: Hsla = if kind == FileIconKind::Document {
+                if is_dark {
+                    rgb(0x94a3b8).into()
+                } else {
+                    rgb(0x64748b).into()
+                }
+            } else if is_dark {
+                rgb(0x475569).into()
+            } else {
+                rgb(0xcbd5e1).into()
+            };
+            let lines = div()
+                .flex()
+                .flex_col()
+                .gap(px(1.5))
+                .px(px(2.0))
+                .child(div().w(px(7.5)).h(px(1.5)).bg(muted_line))
+                .child(div().w(px(7.5)).h(px(1.5)).bg(muted_line))
+                .child(div().w(px(5.0)).h(px(1.5)).bg(muted_line.opacity(0.75)))
+                .into_any_element();
+            (slate, lines)
+        }
+    };
+
+    div()
+        .flex_none()
+        .relative()
+        .w(px(16.0))
+        .h(px(15.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(px(12.5))
+                .h(px(14.5))
+                .rounded(px(2.0))
+                .overflow_hidden()
+                .bg(page_bg)
+                .border_1()
+                .border_color(page_border)
+                .flex()
+                .flex_col()
+                .gap(px(1.5))
+                .child(div().w_full().h(px(2.5)).bg(accent_bar))
+                .child(body_graphic),
+        )
+        .when(is_symlink, |el| el.child(symlink_badge()))
+        .into_any_element()
+}
+
+pub(super) fn truncate_menu_name(raw: &str, max_chars: usize) -> String {
+    let clean = sanitize_terminal_text(raw);
+    let count = clean.chars().count();
+    if count <= max_chars {
+        clean
+    } else {
+        let mut out: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+pub(super) fn find_type_ahead_match(names: &[&str], query: &str, current_idx: Option<usize>) -> Option<usize> {
+    if names.is_empty() || query.is_empty() {
+        return None;
+    }
+
+    // Standard case-insensitive prefix search (e.g. "de" -> "Desktop", "spä" -> "Spärrlista...").
+    if let Some(idx) = names
+        .iter()
+        .position(|name| name.to_lowercase().starts_with(query))
+    {
+        return Some(idx);
+    }
+
+    // Repeated identical character (e.g. "d", "dd", "ddd") cycles through entries starting with it
+    // when no entry literally begins with the repeated prefix.
+    let mut chars = query.chars();
+    if let Some(first) = chars.next()
+        && query.chars().count() > 1
+        && chars.all(|c| c == first)
+    {
+        let prefix = first.to_string();
+        let start = current_idx.map_or(0, |i| (i + 1) % names.len());
+        for offset in 0..names.len() {
+            let idx = (start + offset) % names.len();
+            if names[idx].to_lowercase().starts_with(&prefix) {
+                return Some(idx);
+            }
+        }
+    }
+
+    // Convenience fallback: allow jumping to hidden dotfiles (e.g. "env" -> ".env") when no
+    // regular entry matched from index 0.
+    if !query.starts_with('.') {
+        return names.iter().position(|name| {
+            name.strip_prefix('.')
+                .is_some_and(|rest| rest.to_lowercase().starts_with(query))
+        });
+    }
+
+    None
+}
+
+pub(super) fn reveal_in_os_file_manager(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = path.parent().unwrap_or(path);
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+pub(super) const SHORT_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+pub(super) fn format_sftp_calendar_parts(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    date_format: &str,
+) -> String {
+    if date_format == "iso" {
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+    } else {
+        let mon = SHORT_MONTHS
+            .get(month.saturating_sub(1) as usize)
+            .copied()
+            .unwrap_or("Jan");
+        format!("{day} {mon} {year:04} at {hour:02}:{minute:02}")
+    }
+}
+
+pub(super) fn format_sftp_mtime(mtime: Option<u64>, date_format: &str) -> String {
+    let Some(secs) = mtime else {
+        return "—".to_string();
+    };
+    let (year, month, day, hour, minute) = native_menu::local_calendar_parts(secs);
+    format_sftp_calendar_parts(year, month, day, hour, minute, date_format)
+}
+
+pub(super) fn entry_kind_label(name: &str, is_dir: bool, is_symlink: bool) -> &'static str {
+    if is_symlink {
+        return if is_dir { "Folder Alias" } else { "Alias" };
+    }
+    if is_dir {
+        return "Folder";
+    }
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    match ext {
+        "csv" | "tsv" => "CSV File",
+        "xlsx" | "xls" | "ods" | "numbers" => "Spreadsheet",
+        _ => match classify_file_icon(name) {
+            FileIconKind::Spreadsheet => "Spreadsheet",
+            FileIconKind::Code => "Source Code",
+            FileIconKind::Config => "Configuration",
+            FileIconKind::Shell => "Shell Script",
+            FileIconKind::Pdf => "PDF Document",
+            FileIconKind::Archive => "Archive",
+            FileIconKind::Image => "Image",
+            FileIconKind::Document => "Document",
+            FileIconKind::Generic => "File",
+        },
+    }
+}
+
+pub(super) fn sort_remote_entries(
+    entries: &[SftpEntry],
+    show_hidden: bool,
+    filter_text: &str,
+    col: SortColumn,
+    asc: bool,
+    folders_first: bool,
+) -> Vec<SftpEntry> {
+    let query = filter_text.trim().to_ascii_lowercase();
+    let mut keyed: Vec<(bool, String, &'static str, SftpEntry)> = entries
+        .iter()
+        .filter(|e| show_hidden || !e.name.starts_with('.'))
+        .filter(|e| query.is_empty() || e.name.to_ascii_lowercase().contains(&query))
+        .map(|e| {
+            (
+                !e.is_dir,
+                e.name.to_lowercase(),
+                entry_kind_label(&e.name, e.is_dir, e.is_symlink),
+                e.clone(),
+            )
+        })
+        .collect();
+    keyed.sort_by(|a, b| {
+        if folders_first {
+            let dir_ord = a.0.cmp(&b.0);
+            if dir_ord != std::cmp::Ordering::Equal {
+                return dir_ord;
+            }
+        }
+        let ord = match col {
+            SortColumn::Name => a.1.cmp(&b.1),
+            SortColumn::Size => a.3.size.cmp(&b.3.size),
+            SortColumn::Modified => a.3.mtime.unwrap_or(0).cmp(&b.3.mtime.unwrap_or(0)),
+            SortColumn::Kind => a.2.cmp(b.2),
+        };
+        let ord = if asc { ord } else { ord.reverse() };
+        ord.then_with(|| a.1.cmp(&b.1))
+    });
+    keyed.into_iter().map(|(_, _, _, e)| e).collect()
+}
+
+pub(super) fn sort_local_entries(
+    entries: &[LocalEntry],
+    show_hidden: bool,
+    filter_text: &str,
+    col: SortColumn,
+    asc: bool,
+    folders_first: bool,
+) -> Vec<LocalEntry> {
+    let query = filter_text.trim().to_ascii_lowercase();
+    let mut keyed: Vec<(bool, String, &'static str, LocalEntry)> = entries
+        .iter()
+        .filter(|e| show_hidden || !e.name.starts_with('.'))
+        .filter(|e| query.is_empty() || e.name.to_ascii_lowercase().contains(&query))
+        .map(|e| {
+            (
+                !e.is_dir,
+                e.name.to_lowercase(),
+                entry_kind_label(&e.name, e.is_dir, e.is_symlink),
+                e.clone(),
+            )
+        })
+        .collect();
+    keyed.sort_by(|a, b| {
+        if folders_first {
+            let dir_ord = a.0.cmp(&b.0);
+            if dir_ord != std::cmp::Ordering::Equal {
+                return dir_ord;
+            }
+        }
+        let ord = match col {
+            SortColumn::Name => a.1.cmp(&b.1),
+            SortColumn::Size => a.3.size.cmp(&b.3.size),
+            SortColumn::Modified => a.3.mtime.unwrap_or(0).cmp(&b.3.mtime.unwrap_or(0)),
+            SortColumn::Kind => a.2.cmp(b.2),
+        };
+        let ord = if asc { ord } else { ord.reverse() };
+        ord.then_with(|| a.1.cmp(&b.1))
+    });
+    keyed.into_iter().map(|(_, _, _, e)| e).collect()
+}
+
+/// Return a normalized `(start, end)` pair in visual top-to-bottom, left-to-right order,
+/// or `None` if there is no non-empty selection.
+pub(super) fn normalized_log_selection(
+    sel: Option<(LogTextPos, LogTextPos)>,
+) -> Option<(LogTextPos, LogTextPos)> {
+    let (a, b) = sel?;
+    match a.cmp_visual(&b) {
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Less => Some((a, b)),
+        std::cmp::Ordering::Greater => Some((b, a)),
+    }
+}
+
+/// Compute `(start_byte, end_byte, extends_to_next_line)` for a single Activity Log row.
+pub(super) fn log_row_selection_range(
+    sel: Option<(LogTextPos, LogTextPos)>,
+    row_seq: u64,
+    line_len: usize,
+) -> Option<(usize, usize, bool)> {
+    let (start, end) = normalized_log_selection(sel)?;
+    // Visual order has highest `seq` at the top, so selected rows satisfy `end.seq <= row_seq <= start.seq`.
+    if row_seq > start.seq || row_seq < end.seq {
+        return None;
+    }
+    let s = if row_seq == start.seq {
+        start.byte_idx.min(line_len)
+    } else {
+        0
+    };
+    let e = if row_seq == end.seq {
+        end.byte_idx.min(line_len)
+    } else {
+        line_len
+    };
+    let extends_to_next = row_seq > end.seq;
+    if s < e || extends_to_next {
+        Some((s, e, extends_to_next))
+    } else {
+        None
+    }
+}
+
+/// Extract the selected Activity Log text in visual top-to-bottom order.
+pub(super) fn extract_selected_log_text(
+    entries: &VecDeque<ActivityLogEntry>,
+    sel: Option<(LogTextPos, LogTextPos)>,
+) -> Option<String> {
+    let (start, end) = normalized_log_selection(sel)?;
+    let mut lines = Vec::new();
+    for entry in entries.iter().rev() {
+        if entry.seq > start.seq {
+            continue;
+        }
+        if entry.seq < end.seq {
+            break;
+        }
+        let full = entry.full_line();
+        let len = full.len();
+        let mut s = if entry.seq == start.seq {
+            start.byte_idx.min(len)
+        } else {
+            0
+        };
+        let mut e = if entry.seq == end.seq {
+            end.byte_idx.min(len)
+        } else {
+            len
+        };
+        while s > 0 && !full.is_char_boundary(s) {
+            s -= 1;
+        }
+        while e < len && !full.is_char_boundary(e) {
+            e += 1;
+        }
+        if s <= e {
+            lines.push(full[s..e].to_string());
+        }
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+/// Find `(start_byte, end_byte)` of the word/token at `byte_idx` for double-click selection.
+pub(super) fn log_word_bounds_at(s: &str, byte_idx: usize) -> (usize, usize) {
+    if s.is_empty() {
+        return (0, 0);
+    }
+    let mut cur = byte_idx.min(s.len());
+    while cur > 0 && !s.is_char_boundary(cur) {
+        cur -= 1;
+    }
+    let target_pos = if cur < s.len() {
+        cur
+    } else {
+        s.char_indices().next_back().map_or(0, |(i, _)| i)
+    };
+    let classify = |c: char| -> u8 {
+        if c.is_whitespace() {
+            0
+        } else if c.is_alphanumeric() || c == '_' {
+            1
+        } else {
+            2
+        }
+    };
+    let Some(ch) = s[target_pos..].chars().next() else {
+        return (cur, cur);
+    };
+    let cls = classify(ch);
+    let mut start = target_pos;
+    for (i, c) in s[..target_pos].char_indices().rev() {
+        if classify(c) == cls {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    let scan = target_pos + ch.len_utf8();
+    let mut end = scan;
+    for (rel_i, c) in s[scan..].char_indices() {
+        if classify(c) == cls {
+            end = scan + rel_i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start, end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_counts_track_thousands_of_transitions_in_o1() {
+        let mut counts = QueueCounts::default();
+        for _ in 0..5_000 {
+            counts.inc(&TransferStatus::Queued);
+        }
+        assert_eq!(counts.active(), 5_000);
+        assert_eq!(counts.done(), 0);
+
+        for i in 0..5_000 {
+            counts.dec(&TransferStatus::Queued);
+            counts.inc(&TransferStatus::Running);
+            counts.dec(&TransferStatus::Running);
+            match i % 10 {
+                0 => counts.inc(&TransferStatus::Skipped),
+                1 => counts.inc(&TransferStatus::Failed("err".to_string())),
+                _ => counts.inc(&TransferStatus::Completed),
+            }
+        }
+        assert_eq!(counts.active(), 0);
+        assert_eq!(counts.failed, 500);
+        assert_eq!(counts.skipped, 500);
+        assert_eq!(counts.completed, 4_000);
+        assert_eq!(counts.done(), 4_500);
+    }
+
+    #[test]
+    fn batch_log_summary_coalesces_many_small_files() {
+        let mut batch = BatchLogSummary::new();
+        for _ in 0..2_500 {
+            batch.record_transfer(TransferDirection::Upload, 1_024);
+        }
+        for _ in 0..50 {
+            batch.record_skip();
+        }
+        let mid = batch.format_progress_line().expect("progress summary");
+        assert!(mid.contains("2500 uploaded"));
+        assert!(mid.contains("50 skipped"));
+        assert_eq!(batch.pending_events(), 0);
+
+        for _ in 0..500 {
+            batch.record_transfer(TransferDirection::Upload, 2_048);
+        }
+        let final_line = batch.format_final_line().expect("final summary");
+        assert!(final_line.contains("3000 uploaded"));
+        assert!(final_line.contains("50 skipped"));
+    }
+
+    #[test]
+    fn type_ahead_jumps_by_prefix_and_cycles_repeated_letters() {
+        let names = [
+            "Applications",
+            "Coding",
+            "Desktop",
+            "Docker",
+            "Documents",
+            "Spärrlista till merinfo jan-27.csv",
+            ".env",
+        ];
+        // Multi-char prefix jump
+        assert_eq!(find_type_ahead_match(&names, "de", None), Some(2));
+        assert_eq!(find_type_ahead_match(&names, "doc", None), Some(3));
+        assert_eq!(find_type_ahead_match(&names, "docu", None), Some(4));
+        // Unicode / Swedish characters
+        assert_eq!(find_type_ahead_match(&names, "spä", None), Some(5));
+        // Repeated single letter cycles Desktop -> Docker -> Documents -> Desktop
+        assert_eq!(find_type_ahead_match(&names, "dd", Some(2)), Some(3));
+        assert_eq!(find_type_ahead_match(&names, "ddd", Some(3)), Some(4));
+        assert_eq!(find_type_ahead_match(&names, "dddd", Some(4)), Some(2));
+        // Dotfile fallback when no regular name matches
+        assert_eq!(find_type_ahead_match(&names, "env", None), Some(6));
+    }
+
+    #[test]
+    fn classifies_common_file_icons() {
+        assert_eq!(
+            classify_file_icon("Spärrlista.csv"),
+            FileIconKind::Spreadsheet
+        );
+        assert_eq!(classify_file_icon("Export.XLSX"), FileIconKind::Spreadsheet);
+        assert_eq!(classify_file_icon(".env.production"), FileIconKind::Config);
+        assert_eq!(classify_file_icon("deploy.sh"), FileIconKind::Shell);
+        assert_eq!(classify_file_icon("backup.tar.gz"), FileIconKind::Archive);
+        assert_eq!(classify_file_icon("main.rs"), FileIconKind::Code);
+        assert_eq!(classify_file_icon("report.pdf"), FileIconKind::Pdf);
+        assert_eq!(classify_file_icon("logo.png"), FileIconKind::Image);
+        assert_eq!(classify_file_icon("README.md"), FileIconKind::Document);
+        assert_eq!(classify_file_icon("mystery.bin"), FileIconKind::Generic);
+    }
+
+    #[test]
+    fn builds_remote_and_local_breadcrumbs_anchored_at_home() {
+        let (vis, anc) =
+            build_remote_breadcrumbs("/home/forge/ifg-general-worker/storage", Some("/home/forge"));
+        let vis_labels: Vec<&str> = vis.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(vis_labels, vec!["forge", "ifg-general-worker", "storage"]);
+        assert_eq!(vis[0].1, "/home/forge");
+        assert_eq!(vis[1].1, "/home/forge/ifg-general-worker");
+        assert_eq!(anc.first().unwrap().0, "storage");
+        assert_eq!(anc.last().unwrap().0, "/");
+
+        let (outside_vis, _) = build_remote_breadcrumbs("/var/www/app", Some("/home/forge"));
+        let outside_labels: Vec<&str> = outside_vis.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(outside_labels, vec!["/", "var", "www", "app"]);
+
+        let home = PathBuf::from("/Users/alex");
+        let p = PathBuf::from("/Users/alex/Repositories/fjord");
+        let (lvis, lanc) = build_local_breadcrumbs(&p, Some(&home));
+        let lvis_labels: Vec<&str> = lvis.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(lvis_labels, vec!["alex", "Repositories", "fjord"]);
+        assert_eq!(lvis[0].1, home);
+        assert_eq!(lanc.last().unwrap().0, "/");
+    }
+
+    #[test]
+    fn activity_log_selection_extracts_single_and_multi_line_and_words() {
+        let mut entries = VecDeque::new();
+        entries.push_back(ActivityLogEntry {
+            seq: 1,
+            timestamp: "13:06:38".to_string(),
+            level: LogLevel::Info,
+            message: "Connecting SFTP session".to_string(),
+        });
+        entries.push_back(ActivityLogEntry {
+            seq: 2,
+            timestamp: "13:06:41".to_string(),
+            level: LogLevel::Success,
+            message: "Connected to host-01".to_string(),
+        });
+        entries.push_back(ActivityLogEntry {
+            seq: 3,
+            timestamp: "13:08:16".to_string(),
+            level: LogLevel::Success,
+            message: "DOWNLOAD Spärrlista.csv".to_string(),
+        });
+
+        // Visual order is newest first: seq 3 -> seq 2 -> seq 1.
+        // Reverse drag from seq 1 up to seq 3 should still normalize top-to-bottom.
+        let sel = Some((
+            LogTextPos { seq: 1, byte_idx: 20 },
+            LogTextPos { seq: 3, byte_idx: 10 },
+        ));
+        let extracted = extract_selected_log_text(&entries, sel).expect("selected text");
+        assert_eq!(
+            extracted,
+            "DOWNLOAD Spärrlista.csv\n13:06:41  Connected to host-01\n13:06:38  Connecting"
+        );
+
+        // Single-line word selection (including Swedish UTF-8).
+        let line = entries[2].full_line();
+        let idx = line.find("Spärrlista").unwrap() + 3;
+        let (ws, we) = log_word_bounds_at(&line, idx);
+        assert_eq!(&line[ws..we], "Spärrlista");
+    }
+
+    #[test]
+    fn formats_readable_and_iso_dates_and_sorts_mixed_vs_folders_first() {
+        assert_eq!(
+            format_sftp_calendar_parts(2026, 12, 21, 14, 1, "readable"),
+            "21 Dec 2026 at 14:01"
+        );
+        assert_eq!(
+            format_sftp_calendar_parts(2026, 12, 2, 8, 5, "readable"),
+            "2 Dec 2026 at 08:05"
+        );
+        assert_eq!(
+            format_sftp_calendar_parts(2026, 12, 21, 14, 1, "iso"),
+            "2026-12-21 14:01"
+        );
+
+        let entries = vec![
+            SftpEntry {
+                name: "older-folder".to_string(),
+                is_dir: true,
+                is_symlink: false,
+                size: 0,
+                permissions: 0o755,
+                mtime: Some(100),
+            },
+            SftpEntry {
+                name: "newest.csv".to_string(),
+                is_dir: false,
+                is_symlink: false,
+                size: 4096,
+                permissions: 0o644,
+                mtime: Some(300),
+            },
+            SftpEntry {
+                name: "mid-folder".to_string(),
+                is_dir: true,
+                is_symlink: false,
+                size: 0,
+                permissions: 0o755,
+                mtime: Some(200),
+            },
+        ];
+
+        // Mixed sorting by date descending puts newest file first, then mid-folder, then older-folder.
+        let mixed = sort_remote_entries(&entries, true, "", SortColumn::Modified, false, false);
+        let mixed_names: Vec<&str> = mixed.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(mixed_names, vec!["newest.csv", "mid-folder", "older-folder"]);
+
+        // Folders-first keeps both folders above the file even when sorting by date descending.
+        let grouped = sort_remote_entries(&entries, true, "", SortColumn::Modified, false, true);
+        let grouped_names: Vec<&str> = grouped.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            grouped_names,
+            vec!["mid-folder", "older-folder", "newest.csv"]
+        );
+    }
+}

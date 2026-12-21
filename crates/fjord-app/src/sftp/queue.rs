@@ -1,0 +1,721 @@
+//! Concurrent SFTP transfer queue, 4-worker pump, recursive directory staging, and conflict resolution.
+
+use super::*;
+
+impl SftpBrowserView {
+    pub(super) fn enqueue_local_paths_for_upload(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let remote_base = self.remote_path.clone();
+        let mut added = 0usize;
+        let mut dirs_to_walk: Vec<(PathBuf, String)> = Vec::new();
+        for path in paths {
+            let Ok(lmeta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if lmeta.file_type().is_symlink() {
+                self.push_log(
+                    LogLevel::Warn,
+                    format!("Skipped symlink during upload: {}", path.display()),
+                );
+                continue;
+            }
+            let Some(root_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Ok(safe_root) = validate_remote_entry_name(root_name) else {
+                self.push_log(
+                    LogLevel::Warn,
+                    format!("Skipped unsafe filename: {root_name}"),
+                );
+                continue;
+            };
+            if lmeta.is_file() {
+                let remote_dest = join_remote_path(&remote_base, &safe_root);
+                self.push_transfer(
+                    TransferDirection::Upload,
+                    path,
+                    remote_dest,
+                    safe_root,
+                    Some(lmeta.len()),
+                    None,
+                );
+                added += 1;
+            } else if lmeta.is_dir() {
+                dirs_to_walk.push((path, safe_root));
+            }
+        }
+        if added > 0 {
+            self.dock_open = true;
+            self.dock_tab = DockTab::Queue;
+            self.push_log(
+                LogLevel::Info,
+                format!(
+                    "Queued {added} file{} for upload to {}",
+                    if added == 1 { "" } else { "s" },
+                    remote_base
+                ),
+            );
+            self.pump_queue(cx);
+            cx.emit(SftpViewEvent::StateChanged);
+            cx.notify();
+        }
+        if !dirs_to_walk.is_empty() {
+            let dir_count = dirs_to_walk.len();
+            self.dock_open = true;
+            self.dock_tab = DockTab::Queue;
+            self.push_log(
+                LogLevel::Info,
+                format!(
+                    "Scanning {dir_count} local folder{} for upload…",
+                    if dir_count == 1 { "" } else { "s" }
+                ),
+            );
+            cx.notify();
+
+            let task = cx.spawn(async move |weak, cx| {
+                let collected = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut out = Vec::new();
+                        for (dir_path, safe_root) in dirs_to_walk {
+                            collect_local_tree(&dir_path, &[safe_root], 0, &mut out);
+                        }
+                        out
+                    })
+                    .await;
+                cx.update(|cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            let count = collected.len();
+                            this.queue.reserve(count);
+                            this.queue_index.reserve(count);
+                            for (local_file, rel_segs, size) in collected {
+                                let mut remote_dest = remote_base.clone();
+                                for seg in &rel_segs {
+                                    remote_dest = join_remote_path(&remote_dest, seg);
+                                }
+                                let label = rel_segs.join("/");
+                                this.push_transfer(
+                                    TransferDirection::Upload,
+                                    local_file,
+                                    remote_dest,
+                                    label,
+                                    Some(size),
+                                    None,
+                                );
+                            }
+                            if count > 0 {
+                                this.push_log(
+                                    LogLevel::Info,
+                                    format!(
+                                        "Queued {count} file{} from local folder(s) for upload to {remote_base}",
+                                        if count == 1 { "" } else { "s" }
+                                    ),
+                                );
+                                this.pump_queue(cx);
+                            } else {
+                                this.push_log(
+                                    LogLevel::Info,
+                                    "No regular files found in selected local folder(s)".to_string(),
+                                );
+                            }
+                            cx.emit(SftpViewEvent::StateChanged);
+                            cx.notify();
+                        });
+                    }
+                });
+            });
+            self._local_walk_task = Some(task);
+        }
+    }
+
+    pub(super) fn enqueue_remote_entries_for_download(
+        &mut self,
+        entries: Vec<SftpEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let remote_base = self.remote_path.clone();
+        let local_base = self.local_path.clone();
+        let mut dirs_to_walk = Vec::new();
+        let mut added = 0usize;
+
+        for entry in entries {
+            if entry.is_dir && !entry.is_symlink {
+                dirs_to_walk.push(entry.name);
+            } else if !entry.is_dir {
+                let Ok(safe_name) = sanitize_download_name(&entry.name) else {
+                    self.push_log(
+                        LogLevel::Warn,
+                        format!("Skipped unsafe remote filename: {}", entry.display_name()),
+                    );
+                    continue;
+                };
+                let remote_src = join_remote_path(&remote_base, &entry.name);
+                let local_dest = local_base.join(&safe_name);
+                self.push_transfer(
+                    TransferDirection::Download,
+                    local_dest,
+                    remote_src,
+                    safe_name,
+                    Some(entry.size),
+                    entry.mtime,
+                );
+                added += 1;
+            }
+        }
+
+        if added > 0 {
+            self.dock_open = true;
+            self.dock_tab = DockTab::Queue;
+            self.push_log(
+                LogLevel::Info,
+                format!(
+                    "Queued {added} file{} for download to {}",
+                    if added == 1 { "" } else { "s" },
+                    local_base.display()
+                ),
+            );
+            self.pump_queue(cx);
+            cx.emit(SftpViewEvent::StateChanged);
+            cx.notify();
+        }
+
+        if !dirs_to_walk.is_empty() {
+            let session = self.browse_session.clone_for_worker();
+            self.dock_open = true;
+            self.dock_tab = DockTab::Queue;
+            self.push_log(
+                LogLevel::Info,
+                format!(
+                    "Scanning {} remote folder{} for recursive download…",
+                    dirs_to_walk.len(),
+                    if dirs_to_walk.len() == 1 { "" } else { "s" }
+                ),
+            );
+            cx.notify();
+
+            let task = cx.spawn(async move |weak, cx| {
+                let walked = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut files = Vec::new();
+                        for dir_name in dirs_to_walk {
+                            let Ok(safe_root) = sanitize_download_name(&dir_name) else {
+                                continue;
+                            };
+                            let remote_dir = join_remote_path(&remote_base, &dir_name);
+                            let tree = session.collect_remote_tree_blocking(remote_dir)?;
+                            for node in tree {
+                                if !node.is_dir {
+                                    let mut local_dest = local_base.join(&safe_root);
+                                    for seg in &node.rel_components {
+                                        local_dest.push(seg);
+                                    }
+                                    let label = format!(
+                                        "{safe_root}/{}",
+                                        node.rel_components.join("/")
+                                    );
+                                    files.push((
+                                        local_dest,
+                                        node.remote_path,
+                                        label,
+                                        node.size,
+                                        node.mtime,
+                                    ));
+                                }
+                            }
+                        }
+                        Ok::<_, String>(files)
+                    })
+                    .await;
+
+                cx.update(|cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            match walked {
+                                Ok(files) => {
+                                    let count = files.len();
+                                    for (local_dest, remote_src, label, size, mtime) in files {
+                                        this.push_transfer(
+                                            TransferDirection::Download,
+                                            local_dest,
+                                            remote_src,
+                                            label,
+                                            Some(size),
+                                            mtime,
+                                        );
+                                    }
+                                    this.push_log(
+                                        LogLevel::Info,
+                                        format!(
+                                            "Queued {count} file{} from remote folder(s)",
+                                            if count == 1 { "" } else { "s" }
+                                        ),
+                                    );
+                                    this.pump_queue(cx);
+                                }
+                                Err(err) => {
+                                    this.push_log(
+                                        LogLevel::Error,
+                                        format!("Recursive remote scan failed: {err}"),
+                                    );
+                                }
+                            }
+                            cx.emit(SftpViewEvent::StateChanged);
+                            cx.notify();
+                        });
+                    }
+                });
+            });
+            self._tree_task = Some(task);
+        }
+    }
+
+    pub(super) fn push_transfer(
+        &mut self,
+        direction: TransferDirection,
+        local_path: PathBuf,
+        remote_path: String,
+        display_name: String,
+        total: Option<u64>,
+        source_mtime: Option<u64>,
+    ) {
+        let id = Uuid::new_v4();
+        let idx = self.queue.len();
+        self.queue.push(TransferItem {
+            id,
+            direction,
+            local_path,
+            remote_path,
+            display_name,
+            status: TransferStatus::Queued,
+            transferred: 0,
+            total,
+            source_mtime,
+            started_at: None,
+            speed_bps: 0.0,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            conflict_override: None,
+            detail: None,
+        });
+        self.queue_index.insert(id, idx);
+        self.queue_counts.inc(&TransferStatus::Queued);
+    }
+
+    pub(super) fn pump_queue(&mut self, cx: &mut Context<Self>) {
+        if self.queue_paused {
+            return;
+        }
+        while let Some(worker_slot) = self.worker_busy.iter().position(|busy| !*busy) {
+            // Advance O(1) amortized cursor to the next Queued item.
+            while self.next_queued_cursor < self.queue.len()
+                && self.queue[self.next_queued_cursor].status != TransferStatus::Queued
+            {
+                self.next_queued_cursor += 1;
+            }
+            if self.next_queued_cursor >= self.queue.len() {
+                break;
+            }
+            let idx = self.next_queued_cursor;
+            self.next_queued_cursor += 1;
+
+            self.set_item_status(idx, TransferStatus::Running);
+            let item = &mut self.queue[idx];
+            item.started_at = Some(Instant::now());
+            item.speed_bps = 0.0;
+            item.detail = None;
+            item.cancel_flag = Arc::new(AtomicBool::new(false));
+
+            let id = item.id;
+            let direction = item.direction;
+            let local_path = item.local_path.clone();
+            let remote_path = item.remote_path.clone();
+            let display_name = item.display_name.clone();
+            let source_size = item.total;
+            let source_mtime = item.source_mtime;
+            let cancel = Arc::clone(&item.cancel_flag);
+            let policy = item.conflict_override.or(self.default_conflict_policy);
+            // Reuse this worker slot's persistent SFTP session (zero extra SSH channel opens!).
+            let session = self.worker_sessions[worker_slot].clone();
+            let tx = self.worker_tx.clone();
+            self.worker_busy[worker_slot] = true;
+
+            cx.background_executor()
+                .spawn(async move {
+                    // Pre-flight conflict check when no conflict policy has been chosen yet.
+                    let resolved_policy = match policy {
+                        Some(p) => p,
+                        None => match direction {
+                            TransferDirection::Download => {
+                                if let Ok(meta) = std::fs::symlink_metadata(&local_path) {
+                                    let dest_size = Some(meta.len());
+                                    let can_resume = meta.is_file()
+                                        && source_size.is_some_and(|s| meta.len() < s);
+                                    let _ = tx
+                                        .send(WorkerEvent::Conflict {
+                                            worker_slot,
+                                            info: ConflictInfo {
+                                                item_id: id,
+                                                direction,
+                                                file_name: display_name,
+                                                source_size,
+                                                dest_size,
+                                                can_resume,
+                                            },
+                                        })
+                                        .await;
+                                    return;
+                                }
+                                TransferConflictPolicy::Overwrite
+                            }
+                            TransferDirection::Upload => {
+                                match session.stat_blocking(remote_path.clone()) {
+                                    Ok(Some(stat)) if !stat.is_dir => {
+                                        let can_resume =
+                                            source_size.is_some_and(|s| stat.size < s);
+                                        let _ = tx
+                                            .send(WorkerEvent::Conflict {
+                                                worker_slot,
+                                                info: ConflictInfo {
+                                                    item_id: id,
+                                                    direction,
+                                                    file_name: display_name,
+                                                    source_size,
+                                                    dest_size: Some(stat.size),
+                                                    can_resume,
+                                                },
+                                            })
+                                            .await;
+                                        return;
+                                    }
+                                    Ok(_) => TransferConflictPolicy::Overwrite,
+                                    Err(err) => {
+                                        let _ = tx
+                                            .send(WorkerEvent::Failed {
+                                                worker_slot,
+                                                id,
+                                                error: err,
+                                                cancelled: false,
+                                            })
+                                            .await;
+                                        return;
+                                    }
+                                }
+                            }
+                        },
+                    };
+
+                    let progress_tx = tx.clone();
+                    let result = match direction {
+                        TransferDirection::Download => {
+                            let dest_dir = local_path
+                                .parent()
+                                .unwrap_or_else(|| Path::new("."))
+                                .to_path_buf();
+                            session.download_file_streaming(
+                                remote_path,
+                                dest_dir,
+                                resolved_policy,
+                                source_size,
+                                source_mtime,
+                                Arc::clone(&cancel),
+                                |progress| {
+                                    let _ = progress_tx
+                                        .try_send(WorkerEvent::Progress { id, progress });
+                                },
+                            )
+                        }
+                        TransferDirection::Upload => session.upload_file_streaming(
+                            local_path,
+                            remote_path,
+                            resolved_policy,
+                            Arc::clone(&cancel),
+                            |progress| {
+                                let _ =
+                                    progress_tx.try_send(WorkerEvent::Progress { id, progress });
+                            },
+                        ),
+                    };
+
+                    // Always await delivery of terminal events so a full channel can never leak a worker slot!
+                    match result {
+                        Ok(outcome) => {
+                            let _ = tx
+                                .send(WorkerEvent::Completed {
+                                    worker_slot,
+                                    id,
+                                    outcome,
+                                })
+                                .await;
+                        }
+                        Err(error) => {
+                            let cancelled = cancel.load(Ordering::Acquire)
+                                || error.eq_ignore_ascii_case("Transfer cancelled");
+                            let _ = tx
+                                .send(WorkerEvent::Failed {
+                                    worker_slot,
+                                    id,
+                                    error,
+                                    cancelled,
+                                })
+                                .await;
+                        }
+                    }
+                })
+                .detach();
+        }
+    }
+
+    pub(super) fn handle_worker_events(&mut self, events: Vec<WorkerEvent>, cx: &mut Context<Self>) {
+        let mut need_pump = false;
+        let mut state_changed = false;
+
+        // Enter batch-summary logging mode whenever a large transfer batch is in flight so
+        // thousands of tiny files don't spam/evict the activity log with per-file lines.
+        if self.batch_log.is_none() && self.queue_counts.active() > BATCH_LOG_THRESHOLD {
+            self.batch_log = Some(BatchLogSummary::new());
+        }
+
+        for ev in events {
+            match ev {
+                WorkerEvent::Progress { id, progress } => {
+                    if let Some(&idx) = self.queue_index.get(&id)
+                        && let Some(item) = self.queue.get_mut(idx)
+                    {
+                        item.transferred = progress.transferred;
+                        if progress.total.is_some() {
+                            item.total = progress.total;
+                        }
+                        if let Some(started) = item.started_at {
+                            let secs = started.elapsed().as_secs_f64();
+                            if secs > 0.05 {
+                                item.speed_bps = item.transferred as f64 / secs;
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::Conflict { worker_slot, info } => {
+                    if let Some(slot) = self.worker_busy.get_mut(worker_slot) {
+                        *slot = false;
+                    }
+                    if let Some(&idx) = self.queue_index.get(&info.item_id) {
+                        self.set_item_status(idx, TransferStatus::AwaitingConflict);
+                    }
+                    if let Some(policy) = self.default_conflict_policy {
+                        self.apply_conflict_decision(info.item_id, policy, false, cx);
+                    } else if self.active_conflict.is_none() {
+                        self.active_conflict = Some(info);
+                    }
+                    need_pump = true;
+                    state_changed = true;
+                }
+                WorkerEvent::Completed {
+                    worker_slot,
+                    id,
+                    outcome,
+                } => {
+                    if let Some(slot) = self.worker_busy.get_mut(worker_slot) {
+                        *slot = false;
+                    }
+                    need_pump = true;
+                    state_changed = true;
+                    if let Some(&idx) = self.queue_index.get(&id)
+                        && idx < self.queue.len()
+                    {
+                        let dir = self.queue[idx].direction;
+                        let name = self.queue[idx].display_name.clone();
+                        let elapsed = self.queue[idx]
+                            .started_at
+                            .map(|t| t.elapsed().as_secs_f64())
+                            .unwrap_or(0.0);
+                        if outcome.skipped {
+                            self.set_item_status(idx, TransferStatus::Skipped);
+                            self.queue[idx].detail = Some("Skipped (already exists)".to_string());
+                            if let Some(batch) = self.batch_log.as_mut() {
+                                batch.record_skip();
+                            } else {
+                                self.push_log(
+                                    LogLevel::Warn,
+                                    format!("SKIP {name} (already exists)"),
+                                );
+                            }
+                        } else {
+                            self.set_item_status(idx, TransferStatus::Completed);
+                            if let Some(total) = self.queue[idx].total {
+                                self.queue[idx].transferred = total;
+                            } else {
+                                self.queue[idx].transferred =
+                                    outcome.bytes_transferred + outcome.resumed_from;
+                            }
+                            let resumed = if outcome.resumed_from > 0 {
+                                format!(" (resumed from {})", format_bytes(outcome.resumed_from))
+                            } else {
+                                String::new()
+                            };
+                            self.queue[idx].detail = Some(format!(
+                                "{} in {:.1}s{resumed}",
+                                format_bytes(outcome.bytes_transferred),
+                                elapsed.max(0.1)
+                            ));
+                            if let Some(batch) = self.batch_log.as_mut() {
+                                batch.record_transfer(dir, outcome.bytes_transferred);
+                            } else {
+                                let verb = match dir {
+                                    TransferDirection::Upload => "UPLOAD",
+                                    TransferDirection::Download => "DOWNLOAD",
+                                };
+                                self.push_log(
+                                    LogLevel::Success,
+                                    format!(
+                                        "{verb} {name} -> {} ({} in {:.1}s){resumed}",
+                                        outcome.dest_path,
+                                        format_bytes(outcome.bytes_transferred),
+                                        elapsed.max(0.1)
+                                    ),
+                                );
+                            }
+                            match dir {
+                                TransferDirection::Download => self.pending_local_refresh = true,
+                                TransferDirection::Upload => self.pending_remote_refresh = true,
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::Failed {
+                    worker_slot,
+                    id,
+                    error,
+                    cancelled,
+                } => {
+                    if let Some(slot) = self.worker_busy.get_mut(worker_slot) {
+                        *slot = false;
+                    }
+                    need_pump = true;
+                    state_changed = true;
+                    if let Some(&idx) = self.queue_index.get(&id)
+                        && idx < self.queue.len()
+                    {
+                        let name = self.queue[idx].display_name.clone();
+                        if cancelled {
+                            self.set_item_status(idx, TransferStatus::Cancelled);
+                            self.queue[idx].detail = Some("Cancelled".to_string());
+                            self.push_log(LogLevel::Warn, format!("CANCELLED {name}"));
+                        } else {
+                            self.set_item_status(idx, TransferStatus::Failed(error.clone()));
+                            self.queue[idx].detail = Some(error.clone());
+                            // Always log individual failures immediately even in batch mode.
+                            self.push_log(LogLevel::Error, format!("FAILED {name}: {error}"));
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.active_conflict.is_none()
+            && self.queue_counts.awaiting > 0
+            && let Some(policy) = self.default_conflict_policy
+            && let Some(next_id) = self
+                .queue
+                .iter()
+                .find(|i| i.status == TransferStatus::AwaitingConflict)
+                .map(|i| i.id)
+        {
+            self.apply_conflict_decision(next_id, policy, false, cx);
+        }
+
+        if need_pump {
+            self.pump_queue(cx);
+        }
+
+        let all_idle = self.queue_counts.active() == 0;
+
+        // Flush periodic or final batch-summary log line.
+        if let Some(mut batch) = self.batch_log.take() {
+            if all_idle {
+                if let Some(line) = batch.format_final_line() {
+                    self.push_log(LogLevel::Success, line);
+                }
+            } else {
+                if batch.pending_events() > 0
+                    && batch.last_flushed.elapsed() >= BATCH_LOG_FLUSH_INTERVAL
+                    && let Some(line) = batch.format_progress_line()
+                {
+                    self.push_log(LogLevel::Info, line);
+                }
+                self.batch_log = Some(batch);
+            }
+        }
+
+        // Debounce directory refreshes so uploading/downloading 1,000 tiny files triggers
+        // 1–2 refreshes instead of 1,000 `READDIR` RPCs.
+        let should_refresh =
+            all_idle || self.last_auto_refresh.elapsed() >= AUTO_REFRESH_INTERVAL;
+        if should_refresh && (self.pending_local_refresh || self.pending_remote_refresh) {
+            self.last_auto_refresh = Instant::now();
+            if self.pending_local_refresh {
+                self.pending_local_refresh = false;
+                self.refresh_local();
+            }
+            if self.pending_remote_refresh && !self.remote_loading {
+                self.pending_remote_refresh = false;
+                let path = self.remote_path.clone();
+                self.navigate_remote(path, cx);
+            }
+        }
+
+        if state_changed && (all_idle || self.last_state_emit.elapsed() >= STATE_EMIT_INTERVAL) {
+            self.last_state_emit = Instant::now();
+            cx.emit(SftpViewEvent::StateChanged);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn apply_conflict_decision(
+        &mut self,
+        item_id: Uuid,
+        policy: TransferConflictPolicy,
+        apply_all: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if apply_all {
+            self.default_conflict_policy = Some(policy);
+        }
+        if self
+            .active_conflict
+            .as_ref()
+            .is_some_and(|c| c.item_id == item_id)
+        {
+            self.active_conflict = None;
+        }
+        if apply_all {
+            for idx in 0..self.queue.len() {
+                if self.queue[idx].id == item_id
+                    || self.queue[idx].status == TransferStatus::AwaitingConflict
+                {
+                    self.queue[idx].conflict_override = Some(policy);
+                    if self.queue[idx].status == TransferStatus::AwaitingConflict {
+                        self.set_item_status(idx, TransferStatus::Queued);
+                        self.next_queued_cursor = self.next_queued_cursor.min(idx);
+                    }
+                }
+            }
+        } else if let Some(&idx) = self.queue_index.get(&item_id)
+            && idx < self.queue.len()
+        {
+            self.queue[idx].conflict_override = Some(policy);
+            if self.queue[idx].status == TransferStatus::AwaitingConflict {
+                self.set_item_status(idx, TransferStatus::Queued);
+                self.next_queued_cursor = self.next_queued_cursor.min(idx);
+            }
+        }
+        self.conflict_apply_all = false;
+        self.pump_queue(cx);
+        cx.notify();
+    }
+
+}

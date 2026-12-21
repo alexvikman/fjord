@@ -1,0 +1,1041 @@
+//! Modals, Settings/SFTP tabs, SSH connection builders, SSH config import, and auto-updater.
+
+use super::*;
+
+impl Workspace {
+    pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = None;
+        self.focus_active_terminal(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_connection_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        let sidebar = self.sidebar.clone();
+        let theme = Theme::resolve_surface(
+            self.config.settings_theme.as_deref(),
+            &self.config.ui_theme,
+            &self.config.color_scheme,
+            &self.schemes,
+        );
+        let ui_font = self.ui_font_family.clone();
+        let modal = cx.new(|cx| ConnectionManagerModal::new(sidebar, theme, ui_font, window, cx));
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _, event: &ConnectionManagerEvent, window, cx| match event {
+                ConnectionManagerEvent::Connect(profile) => {
+                    let profile = profile.clone();
+                    this.overlay = None;
+                    this.connect_saved_host(&profile, window, cx);
+                }
+                ConnectionManagerEvent::SplitRight(profile) => {
+                    let config = this.ssh_config_for_host(profile, cx);
+                    this.overlay = None;
+                    this.split_active_pane_ssh(SplitAxis::Vertical, config, window, cx);
+                }
+                ConnectionManagerEvent::OpenSftp(profile) => {
+                    let config = this.ssh_config_for_host(profile, cx);
+                    let label = Some(profile.name.clone());
+                    this.open_sftp_for_config(config, label, window, cx);
+                }
+                ConnectionManagerEvent::Close => this.close_overlay(window, cx),
+            },
+        );
+        self.overlay = Some(ActiveOverlay::ConnectionManager {
+            view: modal,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn open_quick_connect(
+        &mut self,
+        split_axis: Option<SplitAxis>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        self.quick_connect_split = split_axis;
+        let can_save = self.sidebar.read(cx).is_unlocked();
+        let theme = self.theme.clone();
+        let ui_font = self.ui_font_family.clone();
+        let modal = cx.new(|cx| QuickConnectModal::new(can_save, theme, ui_font, window, cx));
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _, event: &QuickConnectEvent, window, cx| match event {
+                QuickConnectEvent::Connect { config, save_as } => {
+                    let config = config.clone();
+                    if let Some(name) = save_as {
+                        let profile = HostProfile::new(
+                            name.clone(),
+                            config.host.clone(),
+                            config.port,
+                            Some(config.username.clone()),
+                            None,
+                        );
+                        let _ = this.sidebar.update(cx, |sb, cx| sb.save_host(profile, cx));
+                    }
+                    let target_split = this.quick_connect_split.take();
+                    this.overlay = None;
+                    match target_split {
+                        Some(axis) => this.split_active_pane_ssh(axis, config, window, cx),
+                        None => this.add_ssh_tab(config, window, cx),
+                    }
+                }
+                QuickConnectEvent::OpenConnectionManager => {
+                    this.quick_connect_split = None;
+                    this.open_connection_manager(window, cx);
+                }
+                QuickConnectEvent::Cancel => {
+                    this.quick_connect_split = None;
+                    this.close_overlay(window, cx);
+                }
+            },
+        );
+        self.overlay = Some(ActiveOverlay::QuickConnect {
+            view: modal,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        let theme = self.theme.clone();
+        let ui_font = self.ui_font_family.clone();
+        let has_ssh = self.active_ssh_config(cx).is_some();
+        let vault_snap = {
+            let sb = self.sidebar.read(cx);
+            sb.is_unlocked().then(|| sb.snapshot().clone())
+        };
+
+        let palette = cx.new(|cx| {
+            CommandPalette::new(theme, ui_font, vault_snap.as_ref(), has_ssh, window, cx)
+        });
+        let sub = cx.subscribe_in(
+            &palette,
+            window,
+            |this, _, event: &PaletteEvent, window, cx| match event {
+                PaletteEvent::Cancel => this.close_overlay(window, cx),
+                PaletteEvent::Execute(cmd) => {
+                    let cmd = cmd.clone();
+                    this.overlay = None;
+                    this.execute_palette_command(cmd, window, cx);
+                }
+            },
+        );
+        self.overlay = Some(ActiveOverlay::CommandPalette {
+            view: palette,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn find_settings_tab_index(&self) -> Option<usize> {
+        self.tabs.iter().position(Tab::is_settings)
+    }
+
+    pub(super) fn close_settings_tab(
+        &mut self,
+        revert_preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if revert_preview {
+            let saved_ui = self.config.ui_theme.clone();
+            let saved_scheme = self.config.color_scheme.clone();
+            let saved_sftp = self.config.sftp_theme.clone();
+            self.apply_theme_preview(&saved_ui, &saved_scheme, saved_sftp.as_deref(), window, cx);
+        }
+        if let Some(idx) = self.find_settings_tab_index() {
+            self.tabs.remove(idx);
+            if self.tabs.is_empty() {
+                self.add_local_tab(window, cx);
+                return;
+            }
+            if self.active_tab >= self.tabs.len() {
+                self.active_tab = self.tabs.len() - 1;
+            } else if idx < self.active_tab {
+                self.active_tab -= 1;
+            }
+            self.focus_active_terminal(window, cx);
+            self.sync_window_title(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_at(SettingsSection::Appearance, window, cx);
+    }
+
+    pub(super) fn open_settings_at(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        self.overlay = None;
+        if let Some(idx) = self.find_settings_tab_index() {
+            if let Some(settings) = self.tabs[idx].settings.as_ref() {
+                let state = self.update_state.clone();
+                settings.view.update(cx, |modal, cx| {
+                    modal.set_section(section, cx);
+                    modal.set_update_state(state, cx);
+                });
+            }
+            self.select_tab(idx, window, cx);
+            return;
+        }
+        let config = self.config.clone();
+        let schemes = self.schemes.clone();
+        let mono_fonts = available_mono_fonts(window);
+        let all_fonts = all_installed_fonts(window);
+        let sidebar = self.sidebar.clone();
+        let ui_font = self.ui_font_family.clone();
+        let update_state = self.update_state.clone();
+
+        let modal = cx.new(|cx| {
+            SettingsModal::new(
+                config,
+                schemes,
+                mono_fonts,
+                all_fonts,
+                sidebar,
+                ui_font,
+                section,
+                update_state,
+                window,
+                cx,
+            )
+        });
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _, event: &SettingsEvent, window, cx| match event {
+                SettingsEvent::PreviewTheme {
+                    ui_theme_id,
+                    color_scheme_id,
+                    sftp_theme_id,
+                } => {
+                    this.apply_theme_preview(
+                        ui_theme_id,
+                        color_scheme_id,
+                        sftp_theme_id.as_deref(),
+                        window,
+                        cx,
+                    );
+                }
+                SettingsEvent::Save {
+                    config,
+                    sync_folder_changed,
+                } => {
+                    this.config = (**config).clone();
+                    bind_keys_with_overrides(cx, &this.config.keybindings);
+                    this.apply_config_live(window, cx);
+                    let mut needs_vault_unlock = false;
+                    if *sync_folder_changed {
+                        let cfg = this.config.clone();
+                        this.sidebar.update(cx, |sb, cx| {
+                            sb.reload_from_config(cfg, cx);
+                        });
+                        let sb = this.sidebar.read(cx);
+                        needs_vault_unlock = !sb.is_unlocked() && sb.vault_exists();
+                    } else {
+                        let remember = this.config.remember_in_keychain;
+                        let require_bio = this.config.require_biometric_unlock;
+                        this.sidebar.update(cx, |sb, cx| {
+                            sb.sync_config_flags(remember, require_bio, cx);
+                        });
+                    }
+                    this.close_settings_tab(false, window, cx);
+                    this.schedule_persist_window_state(window, cx);
+                    if needs_vault_unlock {
+                        this.open_connection_manager(window, cx);
+                    }
+                }
+                SettingsEvent::VaultDirUpdated(cfg) => {
+                    this.config.vault_dir = cfg.vault_dir.clone();
+                    this.config.remember_in_keychain = cfg.remember_in_keychain;
+                    this.config.require_biometric_unlock = cfg.require_biometric_unlock;
+                    cx.notify();
+                }
+                SettingsEvent::SchemesReloaded(new_schemes) => {
+                    this.schemes = new_schemes.clone();
+                    cx.notify();
+                }
+                SettingsEvent::ImportSshConfig => {
+                    this.import_ssh_config(window, cx);
+                }
+                SettingsEvent::OpenSetupScreen => {
+                    this.close_settings_tab(true, window, cx);
+                    this.show_setup_screen(window, cx);
+                }
+                SettingsEvent::CheckUpdates(channel) => {
+                    this.start_update_check(*channel, false, window, cx);
+                }
+                SettingsEvent::InstallUpdate(channel) => {
+                    this.persist_update_channel(*channel);
+                    this.start_update_install(window, cx);
+                }
+                SettingsEvent::RestoreDeviceSession(device_id) => {
+                    this.restore_device_session(*device_id, window, cx);
+                }
+                SettingsEvent::DeleteDeviceBackup(device_id) => {
+                    this.sidebar
+                        .update(cx, |sb, cx| sb.delete_device_profile(*device_id, cx));
+                }
+                SettingsEvent::Close => {
+                    this.close_settings_tab(true, window, cx);
+                }
+            },
+        );
+        let tab_id = Uuid::new_v4();
+        let tab = Tab {
+            id: tab_id,
+            root: None,
+            settings: Some(SettingsTabEntry {
+                view: modal,
+                _sub: sub,
+            }),
+            sftp: None,
+            active_pane: Uuid::nil(),
+            custom_title: None,
+            color_tag: None,
+            zoomed_pane: None,
+            broadcast_input: false,
+            has_bell: false,
+            has_activity: false,
+            finished_command: None,
+            progress: ProgressState::None,
+        };
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.focus_active_terminal(window, cx);
+        self.sync_window_title(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_update_state(&mut self, state: UpdateState, cx: &mut Context<Self>) {
+        self.update_state = state.clone();
+        if let Some(idx) = self.find_settings_tab_index()
+            && let Some(settings) = self.tabs[idx].settings.as_ref()
+        {
+            settings
+                .view
+                .update(cx, |modal, cx| modal.set_update_state(state, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn start_update_check(
+        &mut self,
+        channel: UpdateChannel,
+        silent_background: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::ReadyToRestart(_)
+        ) {
+            return;
+        }
+        if !silent_background {
+            self.set_update_state(UpdateState::Checking, cx);
+        }
+
+        let (tx, rx) = async_channel::bounded::<anyhow::Result<Option<crate::updater::ReleaseInfo>>>(1);
+        std::thread::Builder::new()
+            .name("fjord-update-check".into())
+            .spawn(move || {
+                if silent_background {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                let result = check_for_update(channel);
+                let _ = tx.send_blocking(result);
+            })
+            .ok();
+
+        let weak = cx.entity().downgrade();
+        self._update_task = Some(window.spawn(cx, async move |cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = cx.update(|_, cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| match result {
+                            Ok(Some(release)) => {
+                                info!(version = %release.display_version(), "Fjord update available");
+                                this.set_update_state(
+                                    UpdateState::Available {
+                                        release: Box::new(release),
+                                        channel,
+                                    },
+                                    cx,
+                                );
+                            }
+                            Ok(None) => {
+                                if !silent_background {
+                                    this.set_update_state(
+                                        UpdateState::UpToDate {
+                                            checked_channel: channel,
+                                        },
+                                        cx,
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                warn!("update check failed: {err:#}");
+                                if !silent_background {
+                                    this.set_update_state(
+                                        UpdateState::Failed(format!("Update check failed: {err}")),
+                                        cx,
+                                    );
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+        }));
+    }
+
+    pub(super) fn persist_update_channel(&mut self, channel: UpdateChannel) {
+        let target = channel.as_str();
+        if self.config.update_channel != target {
+            self.config.update_channel = target.to_string();
+            if let Err(err) = self.config.save() {
+                warn!("failed to persist update channel `{target}`: {err:#}");
+            }
+        }
+    }
+
+    pub(super) fn start_update_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (release, channel) = match &self.update_state {
+            UpdateState::Available { release, channel } => ((**release).clone(), *channel),
+            _ => return,
+        };
+        self.persist_update_channel(channel);
+        if !can_self_install_release(&release) {
+            open_release_url(&release.html_url, cx);
+            return;
+        }
+        let Some(target) = InstallTarget::detect() else {
+            open_release_url(&release.html_url, cx);
+            return;
+        };
+
+        self.set_update_state(
+            UpdateState::Downloading {
+                release: Box::new(release.clone()),
+                progress: 0.01,
+            },
+            cx,
+        );
+
+        enum Msg {
+            Progress(f32),
+            Done(anyhow::Result<()>),
+        }
+
+        let (tx, rx) = async_channel::bounded::<Msg>(32);
+        let rel_for_thread = release.clone();
+        let target_for_thread = target.clone();
+        if std::thread::Builder::new()
+            .name("fjord-update-install".into())
+            .spawn(move || {
+                let res = download_and_install(&rel_for_thread, &target_for_thread, |p| {
+                    let _ = tx.try_send(Msg::Progress(p));
+                });
+                let _ = tx.send_blocking(Msg::Done(res));
+            })
+            .is_err()
+        {
+            self.set_update_state(
+                UpdateState::Failed("Failed to start update thread".to_string()),
+                cx,
+            );
+            return;
+        }
+
+        let weak = cx.entity().downgrade();
+        self._update_task = Some(window.spawn(cx, async move |cx| {
+            while let Ok(msg) = rx.recv().await {
+                match msg {
+                    Msg::Progress(progress) => {
+                        let rel = release.clone();
+                        let _ = cx.update(|_, cx| {
+                            if let Some(entity) = weak.upgrade() {
+                                entity.update(cx, |this, cx| {
+                                    this.set_update_state(
+                                        UpdateState::Downloading {
+                                            release: Box::new(rel),
+                                            progress,
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }
+                        });
+                    }
+                    Msg::Done(Ok(())) => {
+                        let rel = release.clone();
+                        let target_launch = target.clone();
+                        let _ = cx.update(|window, cx| {
+                            if let Some(entity) = weak.upgrade() {
+                                entity.update(cx, |this, cx| {
+                                    this.set_update_state(
+                                        UpdateState::ReadyToRestart(Box::new(rel)),
+                                        cx,
+                                    );
+                                    mark_app_quitting();
+                                    this.persist_closing_window_state(window, cx);
+                                    if let Err(err) = target_launch.launch_updated() {
+                                        this.set_update_state(
+                                            UpdateState::Failed(format!(
+                                                "Installed, but restart failed: {err}"
+                                            )),
+                                            cx,
+                                        );
+                                    } else {
+                                        this.confirmed_close = true;
+                                        set_secure_keyboard_entry(false);
+                                        cx.quit();
+                                    }
+                                });
+                            }
+                        });
+                        break;
+                    }
+                    Msg::Done(Err(err)) => {
+                        let _ = cx.update(|_, cx| {
+                            if let Some(entity) = weak.upgrade() {
+                                entity.update(cx, |this, cx| {
+                                    this.set_update_state(
+                                        UpdateState::Failed(format!("Update failed: {err}")),
+                                        cx,
+                                    );
+                                });
+                            }
+                        });
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+
+    pub(super) fn on_check_for_updates(
+        &mut self,
+        _: &CheckForUpdates,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let channel = UpdateChannel::from_name(&self.config.update_channel);
+        self.open_settings_at(SettingsSection::Updates, window, cx);
+        self.start_update_check(channel, false, window, cx);
+    }
+
+    pub(super) fn open_sftp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        if let Some(ssh_cfg) = self.active_ssh_config(cx) {
+            self.open_sftp_for_config(ssh_cfg, None, window, cx);
+        } else {
+            // Not on an SSH terminal tab: open Connection Manager so the user can launch
+            // a standalone SFTP tab for any saved host.
+            self.open_connection_manager(window, cx);
+        }
+    }
+
+    pub(super) fn open_sftp_for_config(
+        &mut self,
+        ssh_cfg: SshConfig,
+        display_label: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlay = None;
+        let target_key = format!("{}@{}:{}", ssh_cfg.username, ssh_cfg.host, ssh_cfg.port);
+        if let Some(existing_idx) = self.tabs.iter().position(|t| {
+            t.sftp
+                .as_ref()
+                .is_some_and(|s| s.view.read(cx).ssh_target_key() == target_key)
+        }) {
+            self.select_tab(existing_idx, window, cx);
+            return;
+        }
+
+        let theme = Theme::resolve_surface(
+            self.config.sftp_theme.as_deref(),
+            &self.config.ui_theme,
+            &self.config.color_scheme,
+            &self.schemes,
+        );
+        let sftp_prefs = self.config.sftp_view_prefs();
+        let ui_font = self.ui_font_family.clone();
+        let mono_font = self.mono_font_family.clone();
+        let tab_id = Uuid::new_v4();
+        let view = cx.new(|cx| {
+            SftpBrowserView::new(
+                ssh_cfg,
+                display_label,
+                theme,
+                sftp_prefs,
+                ui_font,
+                mono_font,
+                window,
+                cx,
+            )
+        });
+        let sub = cx.subscribe_in(
+            &view,
+            window,
+            move |this, sender, event: &SftpViewEvent, _, cx| match event {
+                SftpViewEvent::StateChanged => cx.notify(),
+                SftpViewEvent::PrefsChanged(prefs) => {
+                    this.config.apply_sftp_view_prefs(prefs);
+                    let _ = this.config.save();
+                    this.push_vault_settings(cx);
+                    for tab in &this.tabs {
+                        if let Some(sftp) = &tab.sftp
+                            && sftp.view.entity_id() != sender.entity_id()
+                        {
+                            sftp.view
+                                .update(cx, |v, cx| v.set_prefs(prefs.clone(), cx));
+                        }
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        let tab = Tab {
+            id: tab_id,
+            root: None,
+            settings: None,
+            sftp: Some(SftpTabEntry { view, _sub: sub }),
+            active_pane: Uuid::nil(),
+            custom_title: None,
+            color_tag: None,
+            zoomed_pane: None,
+            broadcast_input: false,
+            has_bell: false,
+            has_activity: false,
+            finished_command: None,
+            progress: ProgressState::None,
+        };
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.focus_active_terminal(window, cx);
+        self.sync_window_title(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        if !self.sidebar.read(cx).is_unlocked() {
+            self.open_connection_manager(window, cx);
+            return;
+        }
+        let theme = self.theme.clone();
+        let ui_font = self.ui_font_family.clone();
+        let snapshot = self.sidebar.read(cx).snapshot().clone();
+        let active_ssh = self.active_ssh_config(cx);
+        let forwards = Arc::clone(&self.forwards);
+
+        let modal = cx.new(|cx| {
+            ToolsModal::new(theme, ui_font, snapshot, active_ssh, forwards, window, cx)
+        });
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _, event: &ToolsModalEvent, window, cx| match event {
+                ToolsModalEvent::SaveSnippet(snippet) => {
+                    let s = snippet.clone();
+                    this.sidebar.update(cx, |sb, cx| {
+                        let _ = sb.save_snippet(s, cx);
+                    });
+                }
+                ToolsModalEvent::DeleteSnippet(id) => {
+                    let id = *id;
+                    this.sidebar.update(cx, |sb, cx| {
+                        let _ = sb.delete_snippet(id, cx);
+                    });
+                }
+                ToolsModalEvent::RunSnippet(snippet) => {
+                    let cmd = snippet.command.clone();
+                    this.overlay = None;
+                    this.run_snippet_text(&cmd, window, cx);
+                    cx.notify();
+                }
+                ToolsModalEvent::SaveForward(rule) => {
+                    let r = rule.clone();
+                    this.sidebar.update(cx, |sb, cx| {
+                        let _ = sb.save_forward(r, cx);
+                    });
+                }
+                ToolsModalEvent::DeleteForward(id) => {
+                    let id = *id;
+                    this.sidebar.update(cx, |sb, cx| {
+                        let _ = sb.delete_forward(id, cx);
+                    });
+                }
+                ToolsModalEvent::Close => this.close_overlay(window, cx),
+            },
+        );
+        self.overlay = Some(ActiveOverlay::Tools {
+            view: modal,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn import_ssh_config_into_vault(&mut self, cx: &mut Context<Self>) -> Result<usize, String> {
+        if !self.sidebar.read(cx).is_unlocked() {
+            return Err("Unlock the vault first to import ~/.ssh/config".to_string());
+        }
+        let entries = load_default_ssh_config()?;
+        if entries.is_empty() {
+            return Ok(0);
+        }
+
+        let imported = self.sidebar.update(cx, |sb, cx| {
+            let existing_keys: HashSet<String> = sb
+                .snapshot()
+                .hosts
+                .iter()
+                .map(|h| {
+                    format!(
+                        "{}:{}:{}",
+                        h.hostname.to_lowercase(),
+                        h.port,
+                        h.name.to_lowercase()
+                    )
+                })
+                .collect();
+
+            let group_id = if let Some(existing) = sb
+                .snapshot()
+                .groups
+                .iter()
+                .find(|g| g.name.eq_ignore_ascii_case("SSH Config"))
+            {
+                existing.id
+            } else {
+                let group = HostGroup::new("SSH Config", None);
+                let id = group.id;
+                let _ = sb.save_group(group, cx);
+                id
+            };
+
+            let mut imported = 0usize;
+            for entry in entries {
+                let key = format!(
+                    "{}:{}:{}",
+                    entry.hostname.to_lowercase(),
+                    entry.port,
+                    entry.alias.to_lowercase()
+                );
+                if existing_keys.contains(&key) {
+                    continue;
+                }
+                let profile = HostProfile::new(
+                    entry.alias,
+                    entry.hostname,
+                    entry.port,
+                    entry.username,
+                    Some(group_id),
+                );
+                if sb.save_host(profile, cx).is_ok() {
+                    imported += 1;
+                }
+            }
+            info!(
+                imported,
+                "imported hosts from ~/.ssh/config into encrypted vault"
+            );
+            imported
+        });
+        Ok(imported)
+    }
+
+    pub(super) fn import_ssh_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sidebar.read(cx).is_unlocked() {
+            self.open_connection_manager(window, cx);
+            return;
+        }
+        match self.import_ssh_config_into_vault(cx) {
+            Ok(_) => {
+                self.open_connection_manager(window, cx);
+            }
+            Err(err) => {
+                warn!("~/.ssh/config import skipped: {err}");
+            }
+        }
+    }
+
+    pub(super) fn execute_palette_command(
+        &mut self,
+        cmd: PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            PaletteCommand::NewLocalTab => self.add_local_tab(window, cx),
+            PaletteCommand::ReopenClosedTab => self.reopen_closed_tab(window, cx),
+            PaletteCommand::NewWindow => {
+                window.dispatch_action(Box::new(NewWindow), cx);
+            }
+            PaletteCommand::OpenConnectionManager => self.open_connection_manager(window, cx),
+            PaletteCommand::QuickConnectSsh => self.open_quick_connect(None, window, cx),
+            PaletteCommand::SplitRight => {
+                self.split_active_pane_local(SplitAxis::Vertical, window, cx);
+            }
+            PaletteCommand::SplitDown => {
+                self.split_active_pane_local(SplitAxis::Horizontal, window, cx);
+            }
+            PaletteCommand::SplitRightSsh => {
+                self.open_quick_connect(Some(SplitAxis::Vertical), window, cx);
+            }
+            PaletteCommand::EqualizeSplits => self.equalize_active_splits(window, cx),
+            PaletteCommand::TogglePaneZoom => self.toggle_pane_zoom(window, cx),
+            PaletteCommand::ToggleBroadcastInput => self.toggle_broadcast_input(cx),
+            PaletteCommand::FocusNextPane => self.cycle_pane(true, window, cx),
+            PaletteCommand::FocusPrevPane => self.cycle_pane(false, window, cx),
+            PaletteCommand::ClosePane => self.close_active_pane(window, cx),
+            PaletteCommand::RenameTab => self.start_rename_active_tab(window, cx),
+            PaletteCommand::OpenSettings => self.open_settings(window, cx),
+            PaletteCommand::OpenSftp => self.open_sftp(window, cx),
+            PaletteCommand::OpenSnippetsAndForwards => self.open_tools(window, cx),
+            PaletteCommand::ImportSshConfig => self.import_ssh_config(window, cx),
+            PaletteCommand::ToggleSidebar => {
+                self.on_toggle_sidebar(&ToggleSidebar, window, cx);
+            }
+            PaletteCommand::FindInTerminal => {
+                if let Some(view) = self.active_pane_view() {
+                    view.update(cx, |v, cx| v.open_search(window, cx));
+                }
+            }
+            PaletteCommand::ClearTerminal => {
+                if let Some(view) = self.active_pane_view() {
+                    view.update(cx, |v, cx| {
+                        v.clear_terminal_and_scrollback(cx);
+                        v.focus(window, cx);
+                    });
+                }
+            }
+            PaletteCommand::ResetTerminal => {
+                if let Some(view) = self.active_pane_view() {
+                    view.update(cx, |v, cx| {
+                        v.reset_terminal_state(cx);
+                        v.focus(window, cx);
+                    });
+                }
+            }
+            PaletteCommand::ExportScrollback => self.export_active_scrollback(window, cx),
+            PaletteCommand::ZoomIn => self.update_font_size(self.font_size + 1.0, cx),
+            PaletteCommand::ZoomOut => self.update_font_size(self.font_size - 1.0, cx),
+            PaletteCommand::ZoomReset => self.update_font_size(DEFAULT_FONT_SIZE, cx),
+            PaletteCommand::ConnectHost(profile) => self.connect_saved_host(&profile, window, cx),
+            PaletteCommand::RunSnippet(snippet) => {
+                self.run_snippet_text(&snippet.command, window, cx);
+            }
+        }
+    }
+
+
+    pub(super) fn ssh_config_for_host(&self, profile: &HostProfile, cx: &App) -> SshConfig {
+        let hosts = &self.sidebar.read(cx).snapshot().hosts;
+        let mut visited = HashSet::new();
+        self.build_ssh_config_for_host(profile, hosts, &mut visited, 0)
+    }
+
+    pub(super) fn build_ssh_config_for_host(
+        &self,
+        profile: &HostProfile,
+        all_hosts: &[HostProfile],
+        visited: &mut HashSet<Uuid>,
+        depth: usize,
+    ) -> SshConfig {
+        visited.insert(profile.id);
+        let username = profile
+            .username
+            .clone()
+            .filter(|u| !u.is_empty())
+            .or_else(|| self.config.default_ssh_user.clone())
+            .unwrap_or_else(|| {
+                std::env::var("USER")
+                    .or_else(|_| std::env::var("USERNAME"))
+                    .unwrap_or_else(|_| "root".to_string())
+            });
+        let jump_host = if depth < 4 {
+            profile
+                .jump_host_id
+                .filter(|jid| !visited.contains(jid))
+                .and_then(|jid| all_hosts.iter().find(|h| h.id == jid))
+                .map(|jump_profile| {
+                    Box::new(self.build_ssh_config_for_host(
+                        jump_profile,
+                        all_hosts,
+                        visited,
+                        depth + 1,
+                    ))
+                })
+        } else {
+            None
+        };
+        SshConfig {
+            host: profile.hostname.clone(),
+            port: profile.port,
+            username,
+            auth: SshAuth::Agent,
+            host_key_policy: if self.config.host_key_policy == "strict" {
+                HostKeyPolicy::Strict
+            } else {
+                HostKeyPolicy::TrustOnFirstUse
+            },
+            term: "xterm-256color".to_string(),
+            size: Default::default(),
+            keepalive_interval_secs: self.config.ssh_keepalive_secs,
+            forward_agent: profile.forward_agent,
+            preferred_key_fingerprint: profile.ssh_key_fingerprint.clone(),
+            jump_host,
+        }
+    }
+
+    pub(super) fn connect_saved_host(
+        &mut self,
+        profile: &HostProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let config = self.ssh_config_for_host(profile, cx);
+        let color_tag = profile.color.clone();
+        self.add_ssh_tab_styled(config, None, color_tag, window, cx);
+    }
+
+    pub(super) fn build_imported_ssh_config(
+        &self,
+        entry: &ImportedSshHost,
+        all_entries: &[ImportedSshHost],
+        depth: usize,
+    ) -> Result<SshConfig, String> {
+        let default_user = self
+            .config
+            .default_ssh_user
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let username = entry
+            .username
+            .clone()
+            .or_else(|| default_user.map(ToString::to_string))
+            .or_else(|| {
+                std::env::var("USER")
+                    .or_else(|_| std::env::var("USERNAME"))
+                    .ok()
+            })
+            .unwrap_or_else(|| "root".to_string());
+
+        let jump_host = if depth < 4 {
+            entry.proxy_jump.as_deref().and_then(|pj| {
+                let first_hop = pj.split(',').next()?.trim();
+                if let Some(hop_entry) = all_entries
+                    .iter()
+                    .find(|e| e.alias.eq_ignore_ascii_case(first_hop))
+                {
+                    self.build_imported_ssh_config(hop_entry, all_entries, depth + 1)
+                        .ok()
+                        .map(Box::new)
+                } else {
+                    let mut parsed = SshConfig::parse_target(first_hop).ok()?;
+                    parsed.keepalive_interval_secs = self.config.ssh_keepalive_secs;
+                    if self.config.host_key_policy == "strict" {
+                        parsed.host_key_policy = HostKeyPolicy::Strict;
+                    }
+                    Some(Box::new(parsed))
+                }
+            })
+        } else {
+            None
+        };
+
+        let cfg = SshConfig {
+            host: entry.hostname.clone(),
+            port: entry.port,
+            username,
+            auth: SshAuth::Agent,
+            host_key_policy: if self.config.host_key_policy == "strict" {
+                HostKeyPolicy::Strict
+            } else {
+                HostKeyPolicy::TrustOnFirstUse
+            },
+            term: "xterm-256color".to_string(),
+            size: Default::default(),
+            keepalive_interval_secs: self.config.ssh_keepalive_secs,
+            forward_agent: entry.forward_agent,
+            preferred_key_fingerprint: None,
+            jump_host,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub(super) fn resolve_ipc_ssh_config(&self, target: &str, cx: &Context<Self>) -> Result<SshConfig, String> {
+        let query = target.trim();
+        let snap = self.sidebar.read(cx).snapshot();
+
+        // 1. Match a saved Vault host by name, UUID, `user@hostname`, or hostname.
+        if let Some(profile) = snap.hosts.iter().find(|h| {
+            h.name.eq_ignore_ascii_case(query)
+                || h.id.to_string().eq_ignore_ascii_case(query)
+                || h.username
+                    .as_deref()
+                    .is_some_and(|u| format!("{u}@{}", h.hostname).eq_ignore_ascii_case(query))
+                || h.hostname.eq_ignore_ascii_case(query)
+        }) {
+            return Ok(self.ssh_config_for_host(profile, cx));
+        }
+
+        let default_user = self
+            .config
+            .default_ssh_user
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // 2. Fall back to `~/.ssh/config` aliases (including `ProxyJump` chains).
+        if let Ok(entries) = load_default_ssh_config()
+            && let Some(entry) = entries.iter().find(|e| e.alias.eq_ignore_ascii_case(query))
+        {
+            return self.build_imported_ssh_config(entry, &entries, 0);
+        }
+
+        // 3. Direct `user@host[:port]` or hostname target (authenticates via SSH Agent).
+        let mut cfg = SshConfig::parse_target(query)?;
+        cfg.keepalive_interval_secs = self.config.ssh_keepalive_secs;
+        if !query.contains('@')
+            && let Some(user) = default_user
+        {
+            cfg.username = user.to_string();
+            cfg.validate()?;
+        }
+        if self.config.host_key_policy == "strict" {
+            cfg.host_key_policy = HostKeyPolicy::Strict;
+        }
+        Ok(cfg)
+    }
+
+}

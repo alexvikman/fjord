@@ -1,0 +1,438 @@
+//! Local IPC command dispatch and GPUI keyboard action handlers.
+
+use super::*;
+
+impl Workspace {
+    pub(super) fn handle_ipc_command(
+        &mut self,
+        dispatched: DispatchedCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.activate(true);
+        window.activate_window();
+
+        if self.setup_screen.is_some() {
+            warn!("Ignoring IPC command while first-run setup screen is active");
+            return;
+        }
+
+        // Untrusted external `fjord://` URLs must be explicitly confirmed before initiating SSH/SFTP
+        // connections or opening shells in arbitrary directories.
+        if dispatched.origin == CommandOrigin::ExternalUrl {
+            let confirmation_detail = match &dispatched.command {
+                IpcCommand::Ssh { target, .. } => {
+                    let safe = fjord_ssh::sanitize_terminal_text(target);
+                    let agent_note = self
+                        .resolve_ipc_ssh_config(target, cx)
+                        .ok()
+                        .filter(|cfg| cfg.forward_agent)
+                        .map(|_| "\n\nWarning: SSH Agent Forwarding (ForwardAgent) is enabled for this host.")
+                        .unwrap_or("");
+                    Some(format!(
+                        "An external link requested an SSH connection to:\n\n{safe}{agent_note}"
+                    ))
+                }
+                IpcCommand::Sftp { target } => {
+                    let safe = fjord_ssh::sanitize_terminal_text(target);
+                    Some(format!(
+                        "An external link requested an SFTP connection to:\n\n{safe}"
+                    ))
+                }
+                IpcCommand::NewTab { cwd: Some(dir) } | IpcCommand::Split { cwd: Some(dir), .. } => {
+                    let safe = fjord_ssh::sanitize_terminal_text(dir);
+                    Some(format!(
+                        "An external link requested opening a local shell in:\n\n{safe}"
+                    ))
+                }
+                IpcCommand::Focus | IpcCommand::NewTab { cwd: None } | IpcCommand::Split { cwd: None, .. } => {
+                    None
+                }
+            };
+
+            if let Some(detail) = confirmation_detail {
+                let cmd = dispatched.command;
+                let prompt = window.prompt(
+                    PromptLevel::Warning,
+                    "Allow external fjord:// request?",
+                    Some(&detail),
+                    &[PromptButton::ok("Allow"), PromptButton::cancel("Cancel")],
+                    cx,
+                );
+                cx.spawn_in(window, async move |weak, cx| {
+                    if matches!(prompt.await, Ok(0)) {
+                        let _ = weak.update_in(cx, |this, window, cx| {
+                            this.execute_ipc_command(cmd, window, cx);
+                        });
+                    }
+                })
+                .detach();
+                return;
+            }
+        }
+
+        self.execute_ipc_command(dispatched.command, window, cx);
+    }
+
+    pub(super) fn execute_ipc_command(
+        &mut self,
+        cmd: IpcCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            IpcCommand::Focus => {}
+            IpcCommand::NewTab { cwd } => {
+                self.overlay = None;
+                let dir = cwd.as_deref().and_then(resolve_existing_cwd);
+                if cwd.is_some() && dir.is_none() {
+                    warn!("IPC `tab` ignored non-existent or invalid working directory");
+                }
+                self.add_local_tab_in(dir, window, cx);
+            }
+            IpcCommand::Split { direction, cwd } => {
+                self.overlay = None;
+                let axis = match direction {
+                    SplitDirection::Right => SplitAxis::Vertical,
+                    SplitDirection::Down => SplitAxis::Horizontal,
+                };
+                let dir = cwd.as_deref().and_then(resolve_existing_cwd);
+                if cwd.is_some() && dir.is_none() {
+                    warn!("IPC `split` ignored non-existent or invalid working directory");
+                }
+                self.split_active_pane_local_in(axis, dir, window, cx);
+            }
+            IpcCommand::Ssh { target, split } => {
+                self.overlay = None;
+                match self.resolve_ipc_ssh_config(&target, cx) {
+                    Ok(ssh_cfg) => match split {
+                        Some(SplitDirection::Right) => {
+                            self.split_active_pane_ssh(SplitAxis::Vertical, ssh_cfg, window, cx);
+                        }
+                        Some(SplitDirection::Down) => {
+                            self.split_active_pane_ssh(SplitAxis::Horizontal, ssh_cfg, window, cx);
+                        }
+                        None => self.add_ssh_tab(ssh_cfg, window, cx),
+                    },
+                    Err(err) => {
+                        warn!(target = %target, "IPC SSH command failed to resolve target: {err}");
+                    }
+                }
+            }
+            IpcCommand::Sftp { target } => match self.resolve_ipc_ssh_config(&target, cx) {
+                Ok(ssh_cfg) => self.open_sftp_for_config(ssh_cfg, None, window, cx),
+                Err(err) => {
+                    warn!(target = %target, "IPC SFTP command failed to resolve target: {err}");
+                }
+            },
+        }
+    }
+
+    pub(super) fn on_open_connection_manager(
+        &mut self,
+        _: &OpenConnectionManager,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.overlay, Some(ActiveOverlay::ConnectionManager { .. })) {
+            self.close_overlay(window, cx);
+        } else {
+            self.open_connection_manager(window, cx);
+        }
+    }
+
+    pub(super) fn on_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_none() {
+            self.add_local_tab(window, cx);
+        }
+    }
+
+    pub(super) fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        self.sidebar_open = !self.sidebar_open;
+        if self.sidebar_open {
+            self.sidebar.update(cx, |sb, cx| sb.focus_search(window, cx));
+        } else {
+            self.sidebar.update(cx, |sb, _| sb.clear_sensitive_inputs());
+            self.focus_active_terminal(window, cx);
+        }
+        self.sync_secure_keyboard_entry(window, cx);
+        self.schedule_persist_window_state(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn on_quick_connect(&mut self, _: &QuickConnect, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.overlay, Some(ActiveOverlay::QuickConnect { .. })) {
+            self.close_overlay(window, cx);
+        } else {
+            self.open_quick_connect(None, window, cx);
+        }
+    }
+
+    pub(super) fn on_split_right(&mut self, _: &SplitRight, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.split_active_pane_local(SplitAxis::Vertical, window, cx);
+        }
+    }
+
+    pub(super) fn on_split_down(&mut self, _: &SplitDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.split_active_pane_local(SplitAxis::Horizontal, window, cx);
+        }
+    }
+
+    pub(super) fn on_split_right_ssh(
+        &mut self,
+        _: &SplitRightSsh,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.setup_screen.is_none() {
+            self.open_quick_connect(Some(SplitAxis::Vertical), window, cx);
+        }
+    }
+
+    pub(super) fn on_focus_next_pane(
+        &mut self,
+        _: &FocusNextPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.cycle_pane(true, window, cx);
+        }
+    }
+
+    pub(super) fn on_focus_prev_pane(
+        &mut self,
+        _: &FocusPrevPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.cycle_pane(false, window, cx);
+        }
+    }
+
+    pub(super) fn on_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_none()
+            && self.overlay.is_none()
+            && let Some(view) = self.active_pane_view()
+        {
+            view.update(cx, |v, cx| v.open_search(window, cx));
+        }
+    }
+
+    pub(super) fn on_close_pane(&mut self, _: &ClosePane, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_none() {
+            self.close_active_pane(window, cx);
+        }
+    }
+
+    pub(super) fn on_toggle_pane_zoom(
+        &mut self,
+        _: &TogglePaneZoom,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_pane_zoom(window, cx);
+    }
+
+    pub(super) fn on_equalize_splits(
+        &mut self,
+        _: &EqualizeSplits,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.equalize_active_splits(window, cx);
+    }
+
+    pub(super) fn on_reopen_closed_tab(
+        &mut self,
+        _: &ReopenClosedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reopen_closed_tab(window, cx);
+    }
+
+    pub(super) fn on_toggle_broadcast_input(
+        &mut self,
+        _: &ToggleBroadcastInput,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_broadcast_input(cx);
+    }
+
+    pub(super) fn on_rename_tab(&mut self, _: &RenameTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.start_rename_active_tab(window, cx);
+        }
+    }
+
+    pub(super) fn on_move_tab_left(&mut self, _: &MoveTabLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.move_tab_by(-1, cx);
+            self.schedule_persist_window_state(window, cx);
+        }
+    }
+
+    pub(super) fn on_move_tab_right(&mut self, _: &MoveTabRight, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.move_tab_by(1, cx);
+            self.schedule_persist_window_state(window, cx);
+        }
+    }
+
+    pub(super) fn on_export_scrollback(
+        &mut self,
+        _: &ExportScrollback,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.export_active_scrollback(window, cx);
+        }
+    }
+
+    pub(super) fn on_open_palette(
+        &mut self,
+        _: &OpenCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.overlay, Some(ActiveOverlay::CommandPalette { .. })) {
+            self.close_overlay(window, cx);
+        } else {
+            self.open_command_palette(window, cx);
+        }
+    }
+
+    pub(super) fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(Tab::is_settings)
+        {
+            self.close_settings_tab(true, window, cx);
+        } else {
+            self.open_settings(window, cx);
+        }
+    }
+
+    pub(super) fn on_open_sftp(&mut self, _: &OpenSftp, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_sftp(window, cx);
+    }
+
+    pub(super) fn on_open_tools(&mut self, _: &OpenTools, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.overlay, Some(ActiveOverlay::Tools { .. })) {
+            self.close_overlay(window, cx);
+        } else {
+            self.open_tools(window, cx);
+        }
+    }
+
+    pub(super) fn on_import_ssh_config(
+        &mut self,
+        _: &ImportSshConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.import_ssh_config(window, cx);
+    }
+
+    pub(super) fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_none() {
+            // If the active tab has multiple split panes, Cmd+W closes the active pane first.
+            if self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|t| t.pane_count() > 1)
+            {
+                self.close_active_pane(window, cx);
+            } else {
+                self.close_tab_at(self.active_tab, true, window, cx);
+            }
+        }
+    }
+
+    pub(super) fn on_split_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.split_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.split_drag = None;
+            return;
+        }
+        let current_pos = match drag.axis {
+            SplitAxis::Vertical => f32::from(event.position.x),
+            SplitAxis::Horizontal => f32::from(event.position.y),
+        };
+        let delta = current_pos - drag.start_pos;
+        let new_ratio = drag.start_ratio + delta / drag.extent.max(100.0);
+        if let Some(tab) = self.tabs.get_mut(self.active_tab)
+            && let Some(root) = tab.root.as_mut()
+            && root.set_ratio(drag.split_id, new_ratio)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_split_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if self.split_drag.take().is_some() {
+            changed = true;
+        }
+        if self.dragging_tab.take().is_some() {
+            changed = true;
+        }
+        if changed {
+            self.schedule_persist_window_state(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() > 1 {
+            let next = (self.active_tab + 1) % self.tabs.len();
+            self.select_tab(next, window, cx);
+        }
+    }
+
+    pub(super) fn on_prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() > 1 {
+            let prev = if self.active_tab == 0 {
+                self.tabs.len() - 1
+            } else {
+                self.active_tab - 1
+            };
+            self.select_tab(prev, window, cx);
+        }
+    }
+
+    pub(super) fn on_zoom_in(&mut self, _: &ZoomIn, _window: &mut Window, cx: &mut Context<Self>) {
+        self.update_font_size(self.font_size + 1.0, cx);
+    }
+
+    pub(super) fn on_zoom_out(&mut self, _: &ZoomOut, _window: &mut Window, cx: &mut Context<Self>) {
+        self.update_font_size(self.font_size - 1.0, cx);
+    }
+
+    pub(super) fn on_zoom_reset(&mut self, _: &ZoomReset, _window: &mut Window, cx: &mut Context<Self>) {
+        self.update_font_size(DEFAULT_FONT_SIZE, cx);
+    }
+
+}

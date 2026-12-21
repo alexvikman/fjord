@@ -1,0 +1,1208 @@
+//! Terminal section: font, scrollback, cursor style, behavior, and security toggles.
+
+use super::*;
+
+impl SettingsModal {
+    pub(super) fn render_terminal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let font_size = self.draft.font_size;
+        let line_height = self.draft.line_height.clamp(1.0, 1.8);
+        let ligatures = self.draft.font_ligatures;
+
+        let custom_font_raw = self.custom_font_buf.text();
+        let active_font_name = custom_font_raw.trim();
+        let preview_font: SharedString = if !active_font_name.is_empty()
+            && self.all_fonts.iter().any(|f| f == active_font_name)
+        {
+            active_font_name.to_string().into()
+        } else if let Some(first) = self.mono_fonts.first() {
+            first.clone().into()
+        } else {
+            "Menlo".into()
+        };
+        let custom_font_installed = active_font_name.is_empty()
+            || self.all_fonts.iter().any(|f| f == active_font_name);
+
+        let preview_palette = self
+            .schemes
+            .iter()
+            .find(|s| s.id == self.draft.color_scheme)
+            .or_else(|| self.schemes.first())
+            .map(|s| s.palette.clone())
+            .unwrap_or_else(fjord_term::TerminalPalette::slate_dark);
+        let preview_weight = parse_font_weight(&self.draft.font_weight);
+        let preview_line_h = px((font_size * 1.2 * line_height).ceil());
+
+        let mut font_pills = Vec::new();
+        for (idx, font_name) in self.mono_fonts.iter().enumerate() {
+            let selected = if active_font_name.is_empty() {
+                idx == 0
+            } else {
+                active_font_name == font_name
+            };
+            let name_clone = font_name.clone();
+            let t = theme.clone();
+            font_pills.push(
+                div()
+                    .id(("set-font", idx))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(if selected {
+                        t.button_hover_bg
+                    } else {
+                        t.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.tab_border })
+                    .text_size(px(11.5))
+                    .text_color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.custom_font_buf.set_text(name_clone.clone());
+                            this.draft.font_family = Some(name_clone.clone());
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(font_name.clone()),
+            );
+        }
+
+        let size_presets: [f32; 6] = [11.0, 12.0, 13.0, 14.0, 15.0, 16.0];
+        let mut size_preset_pills = Vec::new();
+        for (idx, preset) in size_presets.into_iter().enumerate() {
+            let selected = (font_size - preset).abs() < 0.05;
+            let t = theme.clone();
+            size_preset_pills.push(
+                div()
+                    .id(("set-size-preset", idx))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(if selected {
+                        t.button_hover_bg
+                    } else {
+                        t.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.tab_border })
+                    .text_size(px(11.0))
+                    .text_color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.draft.font_size = preset;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(format!("{}", preset as u32)),
+            );
+        }
+
+        let lh_presets = [(1.00f32, "Tight 1.0"), (1.25f32, "Crisp 1.25"), (1.40f32, "Relaxed 1.4")];
+        let mut lh_preset_pills = Vec::new();
+        for (idx, (val, label)) in lh_presets.into_iter().enumerate() {
+            let selected = (line_height - val).abs() < 0.02;
+            let t = theme.clone();
+            lh_preset_pills.push(
+                div()
+                    .id(("set-lh-preset", idx))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(if selected {
+                        t.button_hover_bg
+                    } else {
+                        t.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.tab_border })
+                    .text_size(px(11.0))
+                    .text_color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.draft.line_height = val;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(label),
+            );
+        }
+
+        let weights = [
+            ("light", "Light"),
+            ("normal", "Regular"),
+            ("medium", "Medium"),
+            ("semibold", "Semibold"),
+        ];
+        let mut weight_pills = Vec::new();
+        for (idx, (id, label)) in weights.into_iter().enumerate() {
+            let selected = self.draft.font_weight == id;
+            let id_str = id.to_string();
+            let t = theme.clone();
+            weight_pills.push(
+                div()
+                    .id(("set-weight", idx))
+                    .px(px(11.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(if selected {
+                        t.button_hover_bg
+                    } else {
+                        t.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.tab_border })
+                    .text_size(px(11.5))
+                    .text_color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.draft.font_weight = id_str.clone();
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(label),
+            );
+        }
+
+        let scrollback_presets: [(usize, &str); 4] = [
+            (2_000, "2,000"),
+            (10_000, "10,000"),
+            (25_000, "25,000"),
+            (50_000, "50,000"),
+        ];
+        let mut scrollback_pills = Vec::new();
+        for (idx, (lines, label)) in scrollback_presets.into_iter().enumerate() {
+            let selected = self.draft.scrollback_lines == lines;
+            let t = theme.clone();
+            scrollback_pills.push(
+                div()
+                    .id(("set-scrollback", idx))
+                    .px(px(11.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(if selected {
+                        t.button_hover_bg
+                    } else {
+                        t.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.tab_border })
+                    .text_size(px(11.5))
+                    .text_color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.draft.scrollback_lines = lines;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(label),
+            );
+        }
+
+        let cursors = [
+            ("block", "Block"),
+            ("beam", "Beam"),
+            ("underline", "Underline"),
+        ];
+        let mut cursor_pills = Vec::new();
+        for (idx, (id, label)) in cursors.into_iter().enumerate() {
+            let selected = self.draft.cursor_style == id;
+            let id_str = id.to_string();
+            let t = theme.clone();
+            cursor_pills.push(
+                div()
+                    .id(("set-cursor", idx))
+                    .px(px(12.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(if selected {
+                        t.button_hover_bg
+                    } else {
+                        t.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.tab_border })
+                    .text_size(px(11.5))
+                    .text_color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.draft.cursor_style = id_str.clone();
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(label),
+            );
+        }
+
+        let custom_font_input = self.render_text_input(
+            "settings-custom-font-input",
+            &self.custom_font_buf,
+            "Type any installed system font (e.g. SF Mono, Cascadia Mono, Menlo, JetBrains Mono)",
+            ActiveField::CustomFont,
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .pb(px(16.0))
+            // Live font & color preview card
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Live Preview"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child(format!(
+                                        "{} · {:.1} px · {:.2}× line height",
+                                        preview_font, font_size, line_height
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(rgb(preview_palette.background.to_hex()))
+                            .border_1()
+                            .border_color(theme.tab_border)
+                            .font_family(preview_font)
+                            .font_weight(preview_weight)
+                            .text_size(px(font_size))
+                            .line_height(preview_line_h)
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.ansi[2].to_hex()))
+                                            .child("➜"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.ansi[6].to_hex()))
+                                            .child("fjord"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.ansi[4].to_hex()))
+                                            .child("git:("),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.ansi[1].to_hex()))
+                                            .child("main"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.ansi[4].to_hex()))
+                                            .child(")"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.ansi[3].to_hex()))
+                                            .child("✗"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.foreground.to_hex()))
+                                            .child("cargo run -p fjord-app"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.ansi[2].to_hex()))
+                                            .child("  Finished"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(preview_palette.foreground.to_hex()))
+                                            .child("`dev` profile [optimized + debuginfo] in 0.19s"),
+                                    ),
+                            ),
+                    ),
+            )
+            // Monospace Font Family
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Font Family"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(if custom_font_installed {
+                                        theme.status_active
+                                    } else {
+                                        rgb(0xe5c07b).into()
+                                    })
+                                    .child(if active_font_name.is_empty() {
+                                        "Auto-selected"
+                                    } else if custom_font_installed {
+                                        "Installed"
+                                    } else {
+                                        "Not found (will use fallback)"
+                                    }),
+                            ),
+                    )
+                    .child(div().flex().flex_wrap().gap(px(6.0)).children(font_pills))
+                    .child(custom_font_input),
+            )
+            // Font Size
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Font Size (integer sizes are sharpest)"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("font-dec-btn")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.chrome_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.draft.font_size =
+                                                (this.draft.font_size - 0.5).clamp(8.0, 32.0);
+                                            this.mark_dirty(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("−"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(54.0))
+                                    .flex()
+                                    .justify_center()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .child(format!("{font_size:.1} px")),
+                            )
+                            .child(
+                                div()
+                                    .id("font-inc-btn")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.chrome_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.draft.font_size =
+                                                (this.draft.font_size + 0.5).clamp(8.0, 32.0);
+                                            this.mark_dirty(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("+"),
+                            )
+                            .children(size_preset_pills),
+                    ),
+            )
+            // Line Height
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Line Height"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("lh-dec-btn")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.chrome_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            let next = ((this.draft.line_height - 0.05) * 20.0)
+                                                .round()
+                                                / 20.0;
+                                            this.draft.line_height = next.clamp(1.0, 1.8);
+                                            this.mark_dirty(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("−"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(48.0))
+                                    .flex()
+                                    .justify_center()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .child(format!("{line_height:.2}×")),
+                            )
+                            .child(
+                                div()
+                                    .id("lh-inc-btn")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.chrome_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            let next = ((this.draft.line_height + 0.05) * 20.0)
+                                                .round()
+                                                / 20.0;
+                                            this.draft.line_height = next.clamp(1.0, 1.8);
+                                            this.mark_dirty(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("+"),
+                            )
+                            .children(lh_preset_pills),
+                    ),
+            )
+            // Font Weight & Ligatures
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Font Weight"),
+                    )
+                    .child(div().flex().gap(px(6.0)).children(weight_pills))
+                    .child(
+                        div()
+                            .id("settings-ligatures-toggle")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .pt(px(2.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.draft.font_ligatures = !this.draft.font_ligatures;
+                                    this.mark_dirty(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .rounded(px(3.5))
+                                    .border_1()
+                                    .border_color(if ligatures {
+                                        theme.accent
+                                    } else {
+                                        theme.tab_border
+                                    })
+                                    .bg(if ligatures {
+                                        theme.accent
+                                    } else {
+                                        theme.chrome_bg
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.accent_fg)
+                                    .when(ligatures, |el| el.child("✓")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .child("Enable font ligatures (calt)"),
+                            ),
+                    ),
+            )
+            // Cursor Style
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Cursor Style"),
+                    )
+                    .child(div().flex().gap(px(8.0)).children(cursor_pills)),
+            )
+            // Scrollback History
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Scrollback History (lines per pane)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Lower values save RAM with many split panes"),
+                            ),
+                    )
+                    .child(div().flex().gap(px(8.0)).children(scrollback_pills)),
+            )
+            // Restore open tabs, split layouts, and working directories on startup
+            .child({
+                let restore_session = self.draft.restore_session_on_startup;
+                div()
+                    .id("settings-restore-session-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .cursor_pointer()
+                    .hover(|h| h.border_color(theme.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.restore_session_on_startup =
+                                !this.draft.restore_session_on_startup;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Restore windows, tabs, and split layouts on startup"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Reopen local tabs, custom names, split panes, and directories (window size, position, and monitor are always saved)"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if restore_session {
+                                theme.accent
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if restore_session {
+                                theme.accent_fg
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(if restore_session { "On" } else { "Off" }),
+                    )
+            })
+            // Open new tabs & split panes in the active terminal's working directory
+            .child({
+                let inherit_cwd = self.draft.open_new_tab_in_cwd;
+                div()
+                    .id("settings-open-in-cwd-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .cursor_pointer()
+                    .hover(|h| h.border_color(theme.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.open_new_tab_in_cwd = !this.draft.open_new_tab_in_cwd;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Open new tabs in current directory"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Inherit the active terminal's working directory for new tabs and splits"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if inherit_cwd {
+                                theme.accent
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if inherit_cwd {
+                                theme.accent_fg
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(if inherit_cwd { "On" } else { "Off" }),
+                    )
+            })
+            // Highlight inactive tabs when new output or finished commands arrive
+            .child({
+                let highlight_activity = self.draft.highlight_tab_activity;
+                div()
+                    .id("settings-tab-activity-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .cursor_pointer()
+                    .hover(|h| h.border_color(theme.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.highlight_tab_activity =
+                                !this.draft.highlight_tab_activity;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Highlight background tab activity"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Show a badge when inactive tabs receive new output or finish a command"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if highlight_activity {
+                                theme.accent
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if highlight_activity {
+                                theme.accent_fg
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(if highlight_activity { "On" } else { "Off" }),
+                    )
+            })
+            // Confirm before closing active sessions (Off / Smart / Always)
+            .child({
+                let quit_modes = [
+                    ("off", "Off", false, false),
+                    ("smart", "Active & SSH", true, false),
+                    ("always", "Always", true, true),
+                ];
+                let mut pills = Vec::new();
+                for (idx, (_id, label, enabled, always)) in quit_modes.into_iter().enumerate() {
+                    let selected = self.draft.confirm_before_quit == enabled
+                        && (!enabled || self.draft.confirm_quit_always == always);
+                    let t = theme.clone();
+                    pills.push(
+                        div()
+                            .id(("set-confirm-quit", idx))
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(if selected {
+                                t.button_hover_bg
+                            } else {
+                                t.chrome_bg
+                            })
+                            .border_1()
+                            .border_color(if selected { t.accent } else { t.tab_border })
+                            .text_size(px(11.0))
+                            .text_color(if selected {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.draft.confirm_before_quit = enabled;
+                                    this.draft.confirm_quit_always = always;
+                                    this.mark_dirty(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(label),
+                    );
+                }
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Confirm before quitting"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Smart mode skips prompts for idle local shells while protecting running commands and SSH"),
+                            ),
+                    )
+                    .child(div().flex().items_center().gap(px(5.0)).children(pills))
+            })
+            // Option / Alt key behavior (Smart / Always Meta / OS Characters)
+            .child({
+                let alt_modes = [
+                    ("smart", "Smart"),
+                    ("always", "Always Meta"),
+                    ("never", "OS Chars"),
+                ];
+                let mut pills = Vec::new();
+                for (idx, (id, label)) in alt_modes.into_iter().enumerate() {
+                    let selected = self.draft.option_as_alt == id;
+                    let id_str = id.to_string();
+                    let t = theme.clone();
+                    pills.push(
+                        div()
+                            .id(("set-option-as-alt", idx))
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(if selected {
+                                t.button_hover_bg
+                            } else {
+                                t.chrome_bg
+                            })
+                            .border_1()
+                            .border_color(if selected { t.accent } else { t.tab_border })
+                            .text_size(px(11.0))
+                            .text_color(if selected {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.draft.option_as_alt = id_str.clone();
+                                    this.mark_dirty(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(label),
+                    );
+                }
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Option / Alt key behavior"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Smart keeps international symbols (@, {, }, |, ~) while sending Meta for other keys"),
+                            ),
+                    )
+                    .child(div().flex().items_center().gap(px(5.0)).children(pills))
+            })
+            // Copy on Select
+            .child({
+                let copy_on_select = self.draft.copy_on_select;
+                div()
+                    .id("settings-copy-on-select-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .cursor_pointer()
+                    .hover(|h| h.border_color(theme.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.copy_on_select = !this.draft.copy_on_select;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Copy selection to clipboard automatically"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Copy highlighted terminal text as soon as you release the mouse button"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if copy_on_select {
+                                theme.accent
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if copy_on_select {
+                                theme.accent_fg
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(if copy_on_select { "On" } else { "Off" }),
+                    )
+            })
+            // Confirm before pasting multiline text / control chars
+            .child({
+                let confirm_paste = self.draft.confirm_multiline_paste;
+                div()
+                    .id("settings-confirm-paste-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .cursor_pointer()
+                    .hover(|h| h.border_color(theme.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.confirm_multiline_paste =
+                                !this.draft.confirm_multiline_paste;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Warn on multiline paste"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Show a preview before pasting newlines or control chars (pastejacking protection)"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if confirm_paste {
+                                theme.accent
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if confirm_paste {
+                                theme.accent_fg
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(if confirm_paste { "On" } else { "Off" }),
+                    )
+            })
+            // macOS Secure Keyboard Entry
+            .when(cfg!(target_os = "macos"), |el| {
+                let secure_kb = self.draft.secure_keyboard_entry;
+                el.child(
+                    div()
+                        .id("settings-secure-kb-toggle")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(theme.chrome_bg)
+                        .border_1()
+                        .border_color(theme.chrome_border)
+                        .cursor_pointer()
+                        .hover(|h| h.border_color(theme.accent))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.draft.secure_keyboard_entry =
+                                    !this.draft.secure_keyboard_entry;
+                                this.mark_dirty(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_primary)
+                                        .child("Secure Keyboard Entry (macOS)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_muted)
+                                        .child("Block other non-root apps from observing keystrokes while Fjord is focused"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(if secure_kb {
+                                    theme.accent
+                                } else {
+                                    theme.tab_hover_bg
+                                })
+                                .text_size(px(11.0))
+                                .text_color(if secure_kb {
+                                    theme.accent_fg
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .child(if secure_kb { "On" } else { "Off" }),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+}

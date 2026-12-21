@@ -1,0 +1,1236 @@
+//! Tab and split-pane lifecycle, focus management, renaming, broadcast input, and quit guards.
+
+use super::*;
+
+impl Workspace {
+    pub(super) fn active_pane_view(&self) -> Option<Entity<TerminalView>> {
+        self.tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.active_view().cloned())
+    }
+
+    pub(super) fn focus_active_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(settings) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.settings.as_ref())
+        {
+            settings.view.read(cx).focus_handle(cx).focus(window, cx);
+        } else if let Some(sftp) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.sftp.as_ref())
+        {
+            sftp.view.read(cx).focus_handle(cx).focus(window, cx);
+        } else if let Some(view) = self.active_pane_view() {
+            view.update(cx, |view, cx| view.focus(window, cx));
+        }
+    }
+
+    pub(super) fn active_ssh_config(&self, cx: &App) -> Option<SshConfig> {
+        self.active_pane_view()
+            .and_then(|view| view.read(cx).ssh_config().cloned())
+    }
+
+    pub(super) fn run_snippet_text(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.active_pane_view() {
+            let payload = if command.ends_with('\n') || command.ends_with('\r') {
+                command.to_string()
+            } else {
+                format!("{command}\r")
+            };
+            view.update(cx, |view, cx| {
+                view.send_text(&payload);
+                view.focus(window, cx);
+            });
+        }
+    }
+
+    pub(super) fn subscribe_pane(
+        &self,
+        tab_id: Uuid,
+        pane_id: Uuid,
+        view: &Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(
+            view,
+            window,
+            move |this, _entity, event: &TerminalViewEvent, window, cx| match event {
+                TerminalViewEvent::Focused => {
+                    this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                }
+                TerminalViewEvent::TitleChanged | TerminalViewEvent::Exited => {
+                    this.sync_window_title(window, cx);
+                    this.schedule_persist_window_state(window, cx);
+                    cx.notify();
+                }
+                TerminalViewEvent::RequestClose => {
+                    this.close_pane_by_id(tab_id, pane_id, window, cx);
+                }
+                TerminalViewEvent::RequestReconnect => {
+                    this.reconnect_pane_by_id(tab_id, pane_id, window, cx);
+                }
+                TerminalViewEvent::RequestExportScrollback => {
+                    this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                    this.export_active_scrollback(window, cx);
+                }
+                TerminalViewEvent::SplitRight => {
+                    this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                    this.split_active_pane_local(SplitAxis::Vertical, window, cx);
+                }
+                TerminalViewEvent::SplitDown => {
+                    this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                    this.split_active_pane_local(SplitAxis::Horizontal, window, cx);
+                }
+                TerminalViewEvent::Bell => {
+                    if let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id)
+                        && tab_idx != this.active_tab
+                    {
+                        this.tabs[tab_idx].has_bell = true;
+                        cx.notify();
+                    }
+                }
+                TerminalViewEvent::Activity => {
+                    if let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id)
+                        && tab_idx != this.active_tab
+                        && !this.tabs[tab_idx].has_activity
+                    {
+                        this.tabs[tab_idx].has_activity = true;
+                        if this.config.highlight_tab_activity {
+                            cx.notify();
+                        }
+                    }
+                }
+                TerminalViewEvent::CommandFinished {
+                    exit_code,
+                    duration_secs,
+                } => {
+                    if let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id)
+                        && tab_idx != this.active_tab
+                        && (*duration_secs >= 3 || exit_code.is_some_and(|c| c != 0))
+                    {
+                        this.tabs[tab_idx].finished_command = Some(*exit_code);
+                        if this.config.highlight_tab_activity {
+                            cx.notify();
+                        }
+                    }
+                }
+                TerminalViewEvent::ProgressChanged(progress) => {
+                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.progress = *progress;
+                        cx.notify();
+                    }
+                }
+                TerminalViewEvent::Notification(note) => {
+                    if let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id)
+                        && tab_idx != this.active_tab
+                    {
+                        this.tabs[tab_idx].has_bell = true;
+                        cx.notify();
+                    }
+                    this.handle_terminal_notification(note, window);
+                }
+                TerminalViewEvent::BroadcastBytes(bytes) => {
+                    this.forward_broadcast_bytes(tab_id, pane_id, bytes, cx);
+                }
+                TerminalViewEvent::BroadcastPaste(text) => {
+                    this.forward_broadcast_paste(tab_id, pane_id, text, cx);
+                }
+            },
+        )
+    }
+
+    pub(super) fn add_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_local_tab_in(None, window, cx);
+    }
+
+    pub(super) fn add_local_tab_in(
+        &mut self,
+        explicit_cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let font_config = self.current_font_config();
+        let theme = self.theme.clone();
+        let cursor_style = self.config.cursor_style.clone();
+        let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
+        let working_dir = explicit_cwd.or_else(|| {
+            self.config
+                .open_new_tab_in_cwd
+                .then(|| {
+                    self.active_pane_view()
+                        .and_then(|v| v.read(cx).current_working_dir())
+                })
+                .flatten()
+        });
+
+        match TerminalView::spawn_local_entity(
+            font_config,
+            theme,
+            &cursor_style,
+            scrollback,
+            working_dir,
+            cx,
+        ) {
+            Ok(created) => self.register_tab(created, window, cx),
+            Err(err) => {
+                error!("failed to spawn local PTY terminal: {err}");
+            }
+        }
+    }
+
+    pub(super) fn add_ssh_tab(&mut self, config: SshConfig, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_ssh_tab_styled(config, None, None, window, cx);
+    }
+
+    pub(super) fn add_ssh_tab_styled(
+        &mut self,
+        mut config: SshConfig,
+        custom_title: Option<String>,
+        color_tag: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.host_key_policy == "strict" {
+            config.host_key_policy = HostKeyPolicy::Strict;
+        }
+        config.keepalive_interval_secs = self.config.ssh_keepalive_secs;
+        let font_config = self.current_font_config();
+        let theme = self.theme.clone();
+        let cursor_style = self.config.cursor_style.clone();
+        let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
+
+        match TerminalView::spawn_ssh_entity(
+            config,
+            font_config,
+            theme,
+            &cursor_style,
+            scrollback,
+            cx,
+        ) {
+            Ok(created) => self.register_tab_styled(created, custom_title, color_tag, window, cx),
+            Err(err) => {
+                error!("failed to spawn SSH terminal: {err}");
+            }
+        }
+    }
+
+    pub(super) fn register_tab(
+        &mut self,
+        created: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.register_tab_styled(created, None, None, window, cx);
+    }
+
+    pub(super) fn register_tab_styled(
+        &mut self,
+        created: Entity<TerminalView>,
+        custom_title: Option<String>,
+        color_tag: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = Uuid::new_v4();
+        let pane_id = created.read(cx).id();
+        let confirm_paste = self.config.confirm_multiline_paste;
+        let copy_on_select = self.config.copy_on_select;
+        let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
+        created.update(cx, |v, _| {
+            v.set_confirm_multiline_paste(confirm_paste);
+            v.set_copy_on_select(copy_on_select);
+            v.set_option_as_alt(option_as_alt);
+        });
+        let subscription = self.subscribe_pane(tab_id, pane_id, &created, window, cx);
+
+        self.tabs.push(Tab {
+            id: tab_id,
+            root: Some(PaneNode::new_leaf(
+                pane_id,
+                PaneEntry {
+                    view: created.clone(),
+                    _subscription: subscription,
+                },
+            )),
+            settings: None,
+            sftp: None,
+            active_pane: pane_id,
+            custom_title,
+            color_tag,
+            zoomed_pane: None,
+            broadcast_input: false,
+            has_bell: false,
+            has_activity: false,
+            finished_command: None,
+            progress: ProgressState::None,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        created.update(cx, |view, cx| view.focus(window, cx));
+        self.sync_window_title(window, cx);
+        self.schedule_persist_window_state(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn split_active_pane_local(
+        &mut self,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.split_active_pane_local_in(axis, None, window, cx);
+    }
+
+    pub(super) fn split_active_pane_local_in(
+        &mut self,
+        axis: SplitAxis,
+        explicit_cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.is_empty()
+            || self.tabs.get(self.active_tab).is_some_and(Tab::is_special)
+        {
+            self.add_local_tab_in(explicit_cwd, window, cx);
+            return;
+        }
+        let font_config = self.current_font_config();
+        let theme = self.theme.clone();
+        let cursor_style = self.config.cursor_style.clone();
+        let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
+        let working_dir = explicit_cwd.or_else(|| {
+            self.config
+                .open_new_tab_in_cwd
+                .then(|| {
+                    self.active_pane_view()
+                        .and_then(|v| v.read(cx).current_working_dir())
+                })
+                .flatten()
+        });
+
+        match TerminalView::spawn_local_entity(
+            font_config,
+            theme,
+            &cursor_style,
+            scrollback,
+            working_dir,
+            cx,
+        ) {
+            Ok(created) => self.attach_split_pane(axis, created, window, cx),
+            Err(err) => {
+                error!("failed to spawn local split pane: {err}");
+            }
+        }
+    }
+
+    pub(super) fn split_active_pane_ssh(
+        &mut self,
+        axis: SplitAxis,
+        mut config: SshConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.is_empty()
+            || self.tabs.get(self.active_tab).is_some_and(Tab::is_special)
+        {
+            self.add_ssh_tab(config, window, cx);
+            return;
+        }
+        if self.config.host_key_policy == "strict" {
+            config.host_key_policy = HostKeyPolicy::Strict;
+        }
+        config.keepalive_interval_secs = self.config.ssh_keepalive_secs;
+        let font_config = self.current_font_config();
+        let theme = self.theme.clone();
+        let cursor_style = self.config.cursor_style.clone();
+        let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
+
+        match TerminalView::spawn_ssh_entity(
+            config,
+            font_config,
+            theme,
+            &cursor_style,
+            scrollback,
+            cx,
+        ) {
+            Ok(created) => self.attach_split_pane(axis, created, window, cx),
+            Err(err) => {
+                error!("failed to spawn SSH split pane: {err}");
+            }
+        }
+    }
+
+    pub(super) fn attach_split_pane(
+        &mut self,
+        axis: SplitAxis,
+        created: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_id) = self.tabs.get(self.active_tab).map(|t| t.id) else {
+            self.register_tab(created, window, cx);
+            return;
+        };
+        let new_pane_id = created.read(cx).id();
+        let confirm_paste = self.config.confirm_multiline_paste;
+        let copy_on_select = self.config.copy_on_select;
+        let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
+        created.update(cx, |v, _| {
+            v.set_confirm_multiline_paste(confirm_paste);
+            v.set_copy_on_select(copy_on_select);
+            v.set_option_as_alt(option_as_alt);
+        });
+        let subscription = self.subscribe_pane(tab_id, new_pane_id, &created, window, cx);
+
+        if let Some(tab) = self.tabs.get_mut(self.active_tab)
+            && let Some(root) = tab.root.take()
+        {
+            let target = tab.active_pane;
+            let (updated_root, did_split) = root.split_pane(
+                target,
+                axis,
+                new_pane_id,
+                PaneEntry {
+                    view: created.clone(),
+                    _subscription: subscription,
+                },
+            );
+            tab.root = Some(updated_root);
+            if did_split {
+                tab.active_pane = new_pane_id;
+                // Unzoom when opening a new split so the newly created pane is visible.
+                tab.zoomed_pane = None;
+                let broadcast = tab.broadcast_input;
+                created.update(cx, |view, _| view.set_broadcast_enabled(broadcast));
+            }
+        }
+
+        created.update(cx, |view, cx| view.focus(window, cx));
+        self.sync_window_title(window, cx);
+        self.schedule_persist_window_state(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn focus_pane_by_id(
+        &mut self,
+        tab_id: Uuid,
+        pane_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab_context_menu.take().is_some() {
+            cx.notify();
+        }
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let changed = self.active_tab != tab_idx || self.tabs[tab_idx].active_pane != pane_id;
+        self.active_tab = tab_idx;
+        self.tabs[tab_idx].active_pane = pane_id;
+        if changed {
+            self.sync_window_title(window, cx);
+            self.schedule_persist_window_state(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cycle_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let Some(root) = tab.root.as_ref() else {
+            return;
+        };
+        let next_id = if forward {
+            root.next_leaf_id(tab.active_pane)
+        } else {
+            root.prev_leaf_id(tab.active_pane)
+        };
+        if let Some(next_id) = next_id {
+            tab.active_pane = next_id;
+            if let Some(entry) = root.find(next_id) {
+                entry.view.update(cx, |view, cx| view.focus(window, cx));
+            }
+            self.sync_window_title(window, cx);
+            self.schedule_persist_window_state(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_pane_by_id(
+        &mut self,
+        tab_id: Uuid,
+        pane_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let tab = &mut self.tabs[tab_idx];
+        let Some(root) = tab.root.take() else {
+            self.close_tab_at(tab_idx, false, window, cx);
+            return;
+        };
+
+        let (remaining, next_focus) = root.remove_pane(pane_id);
+        match remaining {
+            None => {
+                self.close_tab_at(tab_idx, false, window, cx);
+            }
+            Some(new_root) => {
+                let focus_id = next_focus.unwrap_or_else(|| new_root.first_leaf_id());
+                let focus_view = new_root.find(focus_id).map(|e| e.view.clone());
+                let remaining_count = new_root.pane_count();
+                tab.root = Some(new_root);
+                tab.active_pane = focus_id;
+                if tab.zoomed_pane == Some(pane_id) || remaining_count <= 1 {
+                    tab.zoomed_pane = None;
+                }
+                if remaining_count <= 1 && tab.broadcast_input {
+                    tab.broadcast_input = false;
+                    tab.for_each_view(&mut |v| {
+                        v.update(cx, |view, _| view.set_broadcast_enabled(false));
+                    });
+                }
+                if tab_idx == self.active_tab {
+                    if let Some(view) = focus_view {
+                        view.update(cx, |v, cx| v.focus(window, cx));
+                    }
+                    self.sync_window_title(window, cx);
+                }
+                self.schedule_persist_window_state(window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn close_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            let tab_id = tab.id;
+            let pane_id = tab.active_pane;
+            self.close_pane_by_id(tab_id, pane_id, window, cx);
+        }
+    }
+
+
+    pub(super) fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.active_tab = index;
+        self.tabs[index].has_bell = false;
+        self.tabs[index].has_activity = false;
+        self.tabs[index].finished_command = None;
+        self.focus_active_terminal(window, cx);
+        self.sync_window_title(window, cx);
+        self.schedule_persist_window_state(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn has_active_sessions(&self, cx: &App) -> bool {
+        let confirm_always = self.config.confirm_quit_always;
+        let mut active = false;
+        for tab in &self.tabs {
+            tab.for_each_view(&mut |view| {
+                let v = view.read(cx);
+                if v.is_exited() {
+                    return;
+                }
+                if confirm_always || v.kind() == SessionKind::Ssh || v.is_busy() {
+                    active = true;
+                }
+            });
+            if active {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn handle_window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.confirmed_close
+            || !self.config.confirm_before_quit
+            || !self.has_active_sessions(cx)
+        {
+            self.persist_closing_window_state(window, cx);
+            return true;
+        }
+        self.prompt_confirm_quit(false, window, cx);
+        false
+    }
+
+    pub(super) fn prompt_confirm_quit(
+        &mut self,
+        quit_app: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quit_prompt_open {
+            return;
+        }
+        self.quit_prompt_open = true;
+
+        let rx = window.prompt(
+            PromptLevel::Warning,
+            "Quit Fjord?",
+            Some("All sessions will be closed."),
+            &[PromptButton::ok("OK"), PromptButton::cancel("Cancel")],
+            cx,
+        );
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let answer = rx.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.quit_prompt_open = false;
+                if matches!(answer, Ok(0)) {
+                    if quit_app {
+                        mark_app_quitting();
+                    }
+                    this.persist_closing_window_state(window, cx);
+                    this.confirmed_close = true;
+                    if quit_app {
+                        cx.quit();
+                    } else {
+                        window.remove_window();
+                    }
+                } else {
+                    this.focus_active_terminal(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirmed_close
+            || !self.config.confirm_before_quit
+            || !self.has_active_sessions(cx)
+        {
+            mark_app_quitting();
+            self.persist_closing_window_state(window, cx);
+            self.confirmed_close = true;
+            cx.quit();
+            return;
+        }
+        self.prompt_confirm_quit(true, window, cx);
+    }
+
+    pub(super) fn on_close_window(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirmed_close
+            || !self.config.confirm_before_quit
+            || !self.has_active_sessions(cx)
+        {
+            self.persist_closing_window_state(window, cx);
+            self.confirmed_close = true;
+            window.remove_window();
+            return;
+        }
+        self.prompt_confirm_quit(false, window, cx);
+    }
+
+    pub(super) fn close_tab_at(
+        &mut self,
+        index: usize,
+        confirm_if_last: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1
+            && confirm_if_last
+            && self.config.confirm_before_quit
+            && !self.confirmed_close
+            && self.has_active_sessions(cx)
+        {
+            self.prompt_confirm_quit(false, window, cx);
+            return;
+        }
+
+        if self.tabs[index].is_settings() {
+            // Revert any unsaved live theme preview when closing the Settings tab directly.
+            let saved_ui = self.config.ui_theme.clone();
+            let saved_scheme = self.config.color_scheme.clone();
+            let saved_sftp = self.config.sftp_theme.clone();
+            self.apply_theme_preview(&saved_ui, &saved_scheme, saved_sftp.as_deref(), window, cx);
+        } else if self.tabs.len() > 1
+            && let Some(root) = self.tabs[index].root.as_ref()
+        {
+            let mut leaf_counter = 0usize;
+            let mut active_leaf_idx = None;
+            let mut zoomed_leaf_idx = None;
+            if let Some(saved_root) = capture_pane_node(
+                root,
+                self.tabs[index].active_pane,
+                self.tabs[index].zoomed_pane,
+                &mut leaf_counter,
+                &mut active_leaf_idx,
+                &mut zoomed_leaf_idx,
+                cx,
+            ) {
+                if self.closed_local_tabs.len() >= 16 {
+                    self.closed_local_tabs.remove(0);
+                }
+                self.closed_local_tabs.push(SavedTab {
+                    custom_title: self.tabs[index].custom_title.clone(),
+                    color_tag: self.tabs[index].color_tag.clone(),
+                    active_pane_index: active_leaf_idx.unwrap_or(0),
+                    zoomed_pane_index: if saved_root.pane_count() > 1 {
+                        zoomed_leaf_idx
+                    } else {
+                        None
+                    },
+                    root: saved_root,
+                });
+            }
+        }
+
+        self.tabs.remove(index);
+
+        if self.tabs.is_empty() {
+            self.persist_closing_window_state(window, cx);
+            self.confirmed_close = true;
+            window.remove_window();
+            return;
+        }
+
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        } else if index < self.active_tab {
+            self.active_tab -= 1;
+        }
+
+        self.focus_active_terminal(window, cx);
+        self.sync_window_title(window, cx);
+        self.schedule_persist_window_state(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_tab_by_id(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(idx) = self.tabs.iter().position(|tab| tab.id == id) {
+            self.close_tab_at(idx, true, window, cx);
+        }
+    }
+
+    pub(super) fn update_font_size(&mut self, new_size: f32, cx: &mut Context<Self>) {
+        let clamped = new_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        if (clamped - self.font_size).abs() < f32::EPSILON {
+            return;
+        }
+        self.font_size = clamped;
+        self.config.font_size = clamped;
+        let _ = self.config.save();
+        for tab in &self.tabs {
+            tab.for_each_view(&mut |view_entity| {
+                view_entity.update(cx, |view, cx| {
+                    view.set_font_size(clamped, cx);
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn sync_window_title(&self, window: &mut Window, cx: &App) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if tab.is_settings() {
+                window.set_window_title("Settings — Fjord");
+            } else if let Some(sftp) = &tab.sftp {
+                let host = sftp.view.read(cx).display_host().to_string();
+                window.set_window_title(&format!("SFTP · {host} — Fjord"));
+            } else if let Some(custom) = &tab.custom_title {
+                window.set_window_title(&format!("{custom} — Fjord"));
+            } else if let Some(view) = tab.active_view() {
+                let title = view.read(cx).default_tab_title();
+                window.set_window_title(&format!("{title} — Fjord"));
+            } else {
+                window.set_window_title("Fjord");
+            }
+        } else {
+            window.set_window_title("Fjord");
+        }
+    }
+
+
+    pub(super) fn toggle_pane_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() || self.overlay.is_some() {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        if tab.pane_count() <= 1 {
+            tab.zoomed_pane = None;
+            return;
+        }
+        if tab.zoomed_pane.is_some() {
+            tab.zoomed_pane = None;
+        } else {
+            tab.zoomed_pane = Some(tab.active_pane);
+        }
+        self.focus_active_terminal(window, cx);
+        self.schedule_persist_window_state(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_broadcast_input(&mut self, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() || self.overlay.is_some() {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        if tab.pane_count() <= 1 && !tab.broadcast_input {
+            return;
+        }
+        let next = !tab.broadcast_input;
+        tab.broadcast_input = next;
+        tab.for_each_view(&mut |view| {
+            view.update(cx, |v, _| v.set_broadcast_enabled(next));
+        });
+        cx.notify();
+    }
+
+    pub(super) fn forward_broadcast_bytes(
+        &self,
+        tab_id: Uuid,
+        source_pane_id: Uuid,
+        bytes: &[u8],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id && t.broadcast_input && t.zoomed_pane.is_none())
+        else {
+            return;
+        };
+        if let Some(root) = &tab.root {
+            root.for_each_leaf(&mut |pane_id, entry| {
+                if pane_id != source_pane_id {
+                    entry.view.read(cx).write_broadcast_bytes(bytes);
+                }
+            });
+        }
+    }
+
+    pub(super) fn forward_broadcast_paste(
+        &self,
+        tab_id: Uuid,
+        source_pane_id: Uuid,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id && t.broadcast_input && t.zoomed_pane.is_none())
+        else {
+            return;
+        };
+        if let Some(root) = &tab.root {
+            root.for_each_leaf(&mut |pane_id, entry| {
+                if pane_id != source_pane_id {
+                    entry.view.read(cx).write_broadcast_paste(text);
+                }
+            });
+        }
+    }
+
+    pub(super) fn equalize_active_splits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() || self.overlay.is_some() {
+            return;
+        }
+        let changed = self
+            .tabs
+            .get_mut(self.active_tab)
+            .and_then(|t| t.root.as_mut())
+            .is_some_and(PaneNode::equalize_ratios);
+        if changed {
+            self.schedule_persist_window_state(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() || self.overlay.is_some() {
+            return;
+        }
+        let Some(saved_tab) = self.closed_local_tabs.pop() else {
+            return;
+        };
+        let tab_id = Uuid::new_v4();
+        let Some(root) = self.restore_pane_node(tab_id, &saved_tab.root, window, cx) else {
+            return;
+        };
+        let leaves = root.leaf_ids();
+        let active_pane = leaves
+            .get(saved_tab.active_pane_index)
+            .copied()
+            .unwrap_or_else(|| root.first_leaf_id());
+        let zoomed_pane = if leaves.len() > 1 {
+            saved_tab
+                .zoomed_pane_index
+                .and_then(|idx| leaves.get(idx).copied())
+        } else {
+            None
+        };
+        self.tabs.push(Tab {
+            id: tab_id,
+            root: Some(root),
+            settings: None,
+            sftp: None,
+            active_pane,
+            custom_title: saved_tab.custom_title,
+            color_tag: saved_tab.color_tag,
+            zoomed_pane,
+            broadcast_input: false,
+            has_bell: false,
+            has_activity: false,
+            finished_command: None,
+            progress: ProgressState::None,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.focus_active_terminal(window, cx);
+        self.sync_window_title(window, cx);
+        self.schedule_persist_window_state(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn reconnect_pane_by_id(
+        &mut self,
+        tab_id: Uuid,
+        pane_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let ssh_config = self.tabs[tab_idx]
+            .root
+            .as_ref()
+            .and_then(|r| r.find(pane_id))
+            .and_then(|entry| entry.view.read(cx).ssh_config().cloned());
+        let Some(mut ssh_cfg) = ssh_config else {
+            return;
+        };
+        ssh_cfg.keepalive_interval_secs = self.config.ssh_keepalive_secs;
+        ssh_cfg.host_key_policy = if self.config.host_key_policy == "strict" {
+            HostKeyPolicy::Strict
+        } else {
+            HostKeyPolicy::TrustOnFirstUse
+        };
+        let font_config = self.current_font_config();
+        let theme = self.theme.clone();
+        let cursor_style = self.config.cursor_style.clone();
+        let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
+
+        let Ok(created) = TerminalView::spawn_ssh_entity(
+            ssh_cfg,
+            font_config,
+            theme,
+            &cursor_style,
+            scrollback,
+            cx,
+        ) else {
+            error!("failed to spawn reconnected SSH session");
+            return;
+        };
+
+        let new_pane_id = created.read(cx).id();
+        let broadcast = self.tabs[tab_idx].broadcast_input;
+        created.update(cx, |v, _| v.set_broadcast_enabled(broadcast));
+        let sub = self.subscribe_pane(tab_id, new_pane_id, &created, window, cx);
+
+        if let Some(root) = self.tabs[tab_idx].root.as_mut()
+            && root.replace_leaf(
+                pane_id,
+                new_pane_id,
+                PaneEntry {
+                    view: created.clone(),
+                    _subscription: sub,
+                },
+            )
+        {
+            if self.tabs[tab_idx].active_pane == pane_id {
+                self.tabs[tab_idx].active_pane = new_pane_id;
+            }
+            if self.tabs[tab_idx].zoomed_pane == Some(pane_id) {
+                self.tabs[tab_idx].zoomed_pane = Some(new_pane_id);
+            }
+            if tab_idx == self.active_tab {
+                created.update(cx, |v, cx| v.focus(window, cx));
+            }
+            self.sync_window_title(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn export_active_scrollback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.active_pane_view() else {
+            return;
+        };
+        let transcript = view.read(cx).export_scrollback_text();
+        let default_dir = dirs::desktop_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let default_name = format!("fjord-session-{unix_secs}.log");
+        let receiver = cx.prompt_for_new_path(&default_dir, Some(&default_name));
+        let task = window.spawn(cx, async move |_cx| {
+            let Ok(Ok(Some(dest_path))) = receiver.await else {
+                return;
+            };
+            if let Ok(meta) = std::fs::symlink_metadata(&dest_path)
+                && meta.file_type().is_symlink()
+            {
+                warn!("Refusing to export scrollback over a symlink");
+                return;
+            }
+            let write_res: std::io::Result<()> = (|| {
+                use std::io::Write as _;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+                }
+                let mut file = opts.open(&dest_path)?;
+                if !file.metadata()?.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing non-regular export target",
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
+                file.write_all(transcript.as_bytes())?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                warn!(path = %dest_path.display(), "Failed to write exported scrollback: {err}");
+            } else {
+                info!(path = %dest_path.display(), "Exported terminal scrollback log");
+            }
+        });
+        self._export_task = Some(task);
+    }
+
+    pub(super) fn handle_terminal_notification(&mut self, note: &TerminalNotification, window: &Window) {
+        if window.is_window_active() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.last_notification_at
+            && now.saturating_duration_since(prev) < Duration::from_secs(2)
+        {
+            return;
+        }
+        self.last_notification_at = Some(now);
+
+        let title = note
+            .title
+            .clone()
+            .unwrap_or_else(|| "Fjord".to_string());
+        let body = note.body.clone();
+
+        std::thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = std::process::Command::new("/usr/bin/osascript")
+                    .args([
+                        "-e",
+                        "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run",
+                        "--",
+                        &body,
+                        &title,
+                    ])
+                    .output();
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (title, body);
+            }
+        });
+    }
+
+    pub(super) fn start_rename_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            let tab_id = tab.id;
+            self.start_rename_tab(tab_id, window, cx);
+        }
+    }
+
+    pub(super) fn start_rename_tab(&mut self, tab_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if tab.is_settings() {
+            return;
+        }
+        let initial = tab
+            .custom_title
+            .clone()
+            .or_else(|| tab.active_view().map(|v| v.read(cx).default_tab_title().to_string()))
+            .unwrap_or_default();
+        self.tab_context_menu = None;
+        let field = TextFieldState::with_text(initial);
+        field.select_all();
+        self.renaming_tab = Some((tab_id, field));
+        self.rename_focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_rename_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming_tab.take().is_some() {
+            self.focus_active_terminal(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn duplicate_tab_by_id(&mut self, tab_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if tab.is_special() {
+            return;
+        }
+        let ssh_cfg = tab
+            .active_view()
+            .and_then(|v| v.read(cx).ssh_config().cloned());
+        let local_cwd = tab
+            .active_view()
+            .and_then(|v| v.read(cx).current_working_dir());
+        let custom_title = tab.custom_title.clone();
+        let color_tag = tab.color_tag.clone();
+
+        if let Some(cfg) = ssh_cfg {
+            self.add_ssh_tab_styled(cfg, custom_title, color_tag, window, cx);
+        } else {
+            self.add_local_tab_in(local_cwd, window, cx);
+        }
+    }
+
+    pub(super) fn close_other_tabs(&mut self, keep_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let ids_to_close: Vec<Uuid> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != keep_id)
+            .map(|t| t.id)
+            .collect();
+        for id in ids_to_close {
+            self.close_tab_by_id(id, window, cx);
+        }
+    }
+
+    pub(super) fn close_tabs_to_right(&mut self, tab_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let ids_to_close: Vec<Uuid> = self
+            .tabs
+            .iter()
+            .skip(idx + 1)
+            .map(|t| t.id)
+            .collect();
+        for id in ids_to_close {
+            self.close_tab_by_id(id, window, cx);
+        }
+    }
+
+    pub(super) fn commit_rename_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((tab_id, field)) = self.renaming_tab.take() {
+            let raw = field.text();
+            let trimmed = raw.trim().to_string();
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.custom_title = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.chars().take(64).collect())
+                };
+            }
+            self.sync_window_title(window, cx);
+            self.focus_active_terminal(window, cx);
+            self.schedule_persist_window_state(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_rename_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        match key {
+            "enter" => {
+                self.commit_rename_tab(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            "escape" => {
+                self.cancel_rename_tab(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            _ => {}
+        }
+
+        if let Some((_, field)) = &self.renaming_tab {
+            let field = field.clone();
+            let outcome = field.handle_key_down(event, false, cx);
+            if outcome.handled {
+                if outcome.text_changed && field.text().chars().count() > 64 {
+                    let truncated: String = field.text().chars().take(64).collect();
+                    field.set_text(truncated);
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    pub(super) fn move_tab_by(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let target = (self.active_tab as isize + delta).clamp(0, self.tabs.len() as isize - 1) as usize;
+        if target != self.active_tab {
+            self.tabs.swap(self.active_tab, target);
+            self.active_tab = target;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn reorder_tab_to(&mut self, dragged_id: Uuid, target_idx: usize, cx: &mut Context<Self>) {
+        let Some(from_idx) = self.tabs.iter().position(|t| t.id == dragged_id) else {
+            return;
+        };
+        if from_idx == target_idx || target_idx >= self.tabs.len() {
+            return;
+        }
+        let active_id = self.tabs.get(self.active_tab).map(|t| t.id);
+        let tab = self.tabs.remove(from_idx);
+        self.tabs.insert(target_idx, tab);
+        if let Some(aid) = active_id
+            && let Some(new_active) = self.tabs.iter().position(|t| t.id == aid)
+        {
+            self.active_tab = new_active;
+        }
+        cx.notify();
+    }
+
+}

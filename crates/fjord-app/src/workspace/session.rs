@@ -1,0 +1,584 @@
+//! Window geometry persistence, session restoration, 3-layer vault sync, and live config application.
+
+use super::*;
+
+impl Workspace {
+    pub(super) fn record_window_bounds(&mut self, window: &Window, cx: &App) {
+        let wb = window.window_bounds();
+        if window_bounds_are_sane(wb) {
+            self.last_valid_window_bounds = Some(wb);
+        }
+        if let Some(uuid) = window
+            .display(cx)
+            .and_then(|d| d.uuid().ok())
+            .map(|u| u.to_string())
+        {
+            self.last_display_uuid = Some(uuid);
+        }
+    }
+
+    pub(super) fn capture_window_state(&self, window: &Window, cx: &App) -> Option<SavedWindowState> {
+        let current = window.window_bounds();
+        let bounds = if window_bounds_are_sane(current) {
+            current
+        } else {
+            self.last_valid_window_bounds?
+        };
+        let display_uuid = window
+            .display(cx)
+            .and_then(|d| d.uuid().ok())
+            .map(|u| u.to_string())
+            .or_else(|| self.last_display_uuid.clone());
+
+        let mut saved_tabs = Vec::new();
+        let mut saved_active_tab = 0usize;
+        let saved_sidebar_open = self.config.restore_session_on_startup && self.sidebar_open;
+
+        if self.config.restore_session_on_startup {
+            for (idx, tab) in self.tabs.iter().enumerate() {
+                if tab.is_special() {
+                    continue;
+                }
+                let Some(root) = tab.root.as_ref() else {
+                    continue;
+                };
+                let mut leaf_counter = 0usize;
+                let mut active_leaf_idx = None;
+                let mut zoomed_leaf_idx = None;
+                let Some(saved_root) = capture_pane_node(
+                    root,
+                    tab.active_pane,
+                    tab.zoomed_pane,
+                    &mut leaf_counter,
+                    &mut active_leaf_idx,
+                    &mut zoomed_leaf_idx,
+                    cx,
+                ) else {
+                    continue;
+                };
+                if idx == self.active_tab {
+                    saved_active_tab = saved_tabs.len();
+                }
+                saved_tabs.push(SavedTab {
+                    custom_title: tab.custom_title.clone(),
+                    color_tag: tab.color_tag.clone(),
+                    active_pane_index: active_leaf_idx.unwrap_or(0),
+                    zoomed_pane_index: if saved_root.pane_count() > 1 {
+                        zoomed_leaf_idx
+                    } else {
+                        None
+                    },
+                    root: saved_root,
+                });
+            }
+        }
+
+        Some(SavedWindowState::from_window_bounds(
+            display_uuid,
+            bounds,
+            saved_sidebar_open,
+            saved_active_tab,
+            saved_tabs,
+        ))
+    }
+
+    pub(super) fn backup_device_profile(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !self.sidebar.read(cx).is_unlocked() {
+            return;
+        }
+        if !force
+            && self
+                .last_device_backup_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+        {
+            return;
+        }
+        let window_state_json = serialize_live_app_state_json();
+        let profile = DeviceProfile {
+            id: self.config.device_id,
+            name: self.config.device_name.clone(),
+            os: current_os_id().to_string(),
+            window_state_json,
+            updated_at: 0,
+            deleted: false,
+        };
+        let saved = self
+            .sidebar
+            .update(cx, |sb, cx| sb.save_device_profile(profile, cx));
+        if saved {
+            self.last_device_backup_at = Some(Instant::now());
+        }
+    }
+
+    pub(super) fn persist_live_window_state(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        self._save_state_task = None;
+        self.record_window_bounds(window, cx);
+        if let Some(state) = self.capture_window_state(window, cx) {
+            record_live_window(self.window_id, state);
+            self.backup_device_profile(false, cx);
+        }
+    }
+
+    pub(super) fn persist_closing_window_state(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        self._save_state_task = None;
+        self.record_window_bounds(window, cx);
+        let final_state = self.capture_window_state(window, cx);
+        record_window_closing(self.window_id, final_state);
+        self.backup_device_profile(true, cx);
+    }
+
+    pub(super) fn schedule_persist_window_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        self.record_window_bounds(window, cx);
+        let weak = cx.entity().downgrade();
+        let task = window.spawn(cx, async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1200))
+                .await;
+            let _ = cx.update(|window, cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.persist_live_window_state(window, cx);
+                    });
+                }
+            });
+        });
+        self._save_state_task = Some(task);
+    }
+
+    pub(super) fn restore_saved_session(
+        &mut self,
+        saved: SavedWindowState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut restored_any = false;
+        for saved_tab in saved.tabs {
+            let tab_id = Uuid::new_v4();
+            let Some(root) = self.restore_pane_node(tab_id, &saved_tab.root, window, cx) else {
+                continue;
+            };
+            let leaves = root.leaf_ids();
+            let active_pane = leaves
+                .get(saved_tab.active_pane_index)
+                .copied()
+                .unwrap_or_else(|| root.first_leaf_id());
+            let zoomed_pane = if leaves.len() > 1 {
+                saved_tab
+                    .zoomed_pane_index
+                    .and_then(|idx| leaves.get(idx).copied())
+            } else {
+                None
+            };
+            self.tabs.push(Tab {
+                id: tab_id,
+                root: Some(root),
+                settings: None,
+                sftp: None,
+                active_pane,
+                custom_title: saved_tab.custom_title,
+                color_tag: saved_tab.color_tag,
+                zoomed_pane,
+                broadcast_input: false,
+                has_bell: false,
+                has_activity: false,
+                finished_command: None,
+                progress: ProgressState::None,
+            });
+            restored_any = true;
+        }
+
+        if !restored_any {
+            return false;
+        }
+
+        self.sidebar_open = saved.sidebar_open;
+        self.active_tab = saved.active_tab.min(self.tabs.len() - 1);
+        self.focus_active_terminal(window, cx);
+        self.sync_window_title(window, cx);
+        self.sync_secure_keyboard_entry(window, cx);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn restore_pane_node(
+        &mut self,
+        tab_id: Uuid,
+        node: &SavedPaneNode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneNode<PaneEntry>> {
+        match node {
+            SavedPaneNode::Leaf { cwd } => {
+                let working_dir = resolve_saved_cwd(cwd.as_deref());
+                let font_config = self.current_font_config();
+                let theme = self.theme.clone();
+                let cursor_style = self.config.cursor_style.clone();
+                let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
+                match TerminalView::spawn_local_entity(
+                    font_config,
+                    theme,
+                    &cursor_style,
+                    scrollback,
+                    working_dir,
+                    cx,
+                ) {
+                    Ok(created) => {
+                        let pane_id = created.read(cx).id();
+                        let confirm_paste = self.config.confirm_multiline_paste;
+                        let copy_on_select = self.config.copy_on_select;
+                        let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
+                        created.update(cx, |v, _| {
+                            v.set_confirm_multiline_paste(confirm_paste);
+                            v.set_copy_on_select(copy_on_select);
+                            v.set_option_as_alt(option_as_alt);
+                        });
+                        let sub = self.subscribe_pane(tab_id, pane_id, &created, window, cx);
+                        Some(PaneNode::new_leaf(
+                            pane_id,
+                            PaneEntry {
+                                view: created,
+                                _subscription: sub,
+                            },
+                        ))
+                    }
+                    Err(err) => {
+                        error!("failed to restore local PTY pane: {err}");
+                        None
+                    }
+                }
+            }
+            SavedPaneNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let first_node = self.restore_pane_node(tab_id, first, window, cx);
+                let second_node = self.restore_pane_node(tab_id, second, window, cx);
+                match (first_node, second_node) {
+                    (Some(f), Some(s)) => Some(PaneNode::Split {
+                        split_id: Uuid::new_v4(),
+                        axis: (*axis).into(),
+                        ratio: ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO),
+                        first: Box::new(f),
+                        second: Box::new(s),
+                    }),
+                    (Some(only), None) | (None, Some(only)) => Some(only),
+                    (None, None) => None,
+                }
+            }
+        }
+    }
+
+    pub(super) fn show_setup_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = None;
+        let cfg = self.config.clone();
+        let schemes = self.schemes.clone();
+        let ui_font = self.ui_font_family.clone();
+        let view = cx.new(|cx| SetupScreen::new(cfg, schemes, ui_font, window, cx));
+        let sub = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &SetupEvent, window, cx| match event {
+                SetupEvent::ThemeChanged {
+                    ui_theme_id,
+                    color_scheme_id,
+                } => {
+                    this.config.ui_theme = ui_theme_id.clone();
+                    this.config.color_scheme = color_scheme_id.clone();
+                    this.apply_config_live(window, cx);
+                }
+                SetupEvent::Complete { config } => {
+                    this.config = (**config).clone();
+                    this.setup_screen = None;
+                    this.apply_config_live(window, cx);
+                    this.sidebar.update(cx, |sb, cx| {
+                        sb.reload_from_config((**config).clone(), cx);
+                    });
+                    this.sidebar_open = false;
+                    if this.tabs.is_empty() {
+                        this.add_local_tab(window, cx);
+                    } else {
+                        this.focus_active_terminal(window, cx);
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        self.setup_screen = Some(ActiveSetup { view, _sub: sub });
+        window.set_window_title("Welcome — Fjord");
+        self.sync_secure_keyboard_entry(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn current_font_config(&self) -> TerminalFontConfig {
+        TerminalFontConfig {
+            family: self.mono_font_family.clone(),
+            size: self.font_size,
+            line_height: self.config.line_height.clamp(1.0, 1.8),
+            weight: self.config.font_weight.clone(),
+            ligatures: self.config.font_ligatures,
+        }
+    }
+
+    pub(super) fn push_vault_settings(&mut self, cx: &mut Context<Self>) {
+        let global_payload = self.config.to_vault_settings();
+        let os_payload = self.config.to_os_profile();
+        let (saved_global, saved_os) = self.sidebar.update(cx, |sb, cx| {
+            let g = sb.save_vault_settings(global_payload, cx);
+            let o = sb.save_os_profile(os_payload, cx);
+            (g, o)
+        });
+        let mut changed = false;
+        if let Some(ts) = saved_global {
+            self.config.last_synced_settings_at = ts;
+            changed = true;
+        }
+        if let Some(ts) = saved_os {
+            self.config.last_synced_os_at = ts;
+            changed = true;
+        }
+        if changed {
+            let _ = self.config.save();
+        }
+    }
+
+    /// Pull newer synced global (`settings.fjord`) and per-OS (`os/<os>.fjord`) preferences from
+    /// an unlocked vault, backfill missing OS/extended profiles once, and ensure this device is
+    /// registered under `devices/<device-id>.fjord`.
+    pub(super) fn sync_settings_from_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (unlocked, vs, os_prof, has_own_device) = {
+            let sb = self.sidebar.read(cx);
+            let snap = sb.snapshot();
+            let own = snap.devices.iter().any(|d| d.id == self.config.device_id);
+            (
+                sb.is_unlocked(),
+                snap.settings.clone(),
+                snap.os_profile.clone(),
+                own,
+            )
+        };
+        if !unlocked {
+            return;
+        }
+        let needs_global_backfill = self.config.needs_sftp_prefs_backfill(&vs);
+        let needs_os_backfill = os_prof.is_none();
+        let pulled_global = self.config.merge_vault_settings(&vs);
+        let pulled_os = os_prof
+            .as_ref()
+            .is_some_and(|p| self.config.merge_os_profile(p));
+
+        if needs_global_backfill || needs_os_backfill {
+            self.push_vault_settings(cx);
+        }
+        if !has_own_device {
+            self.backup_device_profile(true, cx);
+        }
+        if pulled_global || pulled_os {
+            let _ = self.config.save();
+            if pulled_os {
+                bind_keys_with_overrides(cx, &self.config.keybindings);
+            }
+            self.apply_config_to_views(window, cx);
+        }
+    }
+
+    pub(super) fn restore_device_session(&mut self, device_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let maybe_json = {
+            let sb = self.sidebar.read(cx);
+            sb.snapshot()
+                .devices
+                .iter()
+                .find(|d| d.id == device_id && d.os == current_os_id())
+                .and_then(|d| d.window_state_json.clone())
+        };
+        let Some(json) = maybe_json else {
+            return;
+        };
+        let Some(app_state) = parse_saved_app_state_json(&json) else {
+            return;
+        };
+        if app_state.windows.is_empty() {
+            return;
+        }
+        write_app_state_snapshot(app_state.clone());
+        let before_count = self.tabs.len();
+        let mut restored_any = false;
+        for saved_win in app_state.windows {
+            if self.restore_saved_session(saved_win, window, cx) {
+                restored_any = true;
+            }
+        }
+        if restored_any {
+            self.close_settings_tab(false, window, cx);
+            if before_count < self.tabs.len() {
+                self.select_tab(before_count, window, cx);
+            }
+            self.schedule_persist_window_state(window, cx);
+        }
+    }
+
+    pub(super) fn apply_config_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_config_to_views(window, cx);
+        self.push_vault_settings(cx);
+    }
+
+    pub(super) fn apply_config_to_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme = Theme::compose(
+            &self.config.ui_theme,
+            &self.config.color_scheme,
+            &self.schemes,
+        );
+        sync_native_window_appearance(window, self.theme.is_ui_dark());
+        self.font_size = self.config.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        self.mono_font_family =
+            resolve_mono_font_family(window, self.config.font_family.as_deref()).into();
+
+        let new_theme = self.theme.clone();
+        let new_font_cfg = self.current_font_config();
+        let cursor_style = self.config.cursor_style.clone();
+        let scrollback_lines = self.config.scrollback_lines.clamp(500, 100_000);
+
+        self.sidebar.update(cx, |sb, cx| {
+            sb.set_theme(new_theme.clone(), cx);
+        });
+
+        let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
+        let copy_on_select = self.config.copy_on_select;
+        let sftp_theme = Theme::resolve_surface(
+            self.config.sftp_theme.as_deref(),
+            &self.config.ui_theme,
+            &self.config.color_scheme,
+            &self.schemes,
+        );
+        let settings_theme = Theme::resolve_surface(
+            self.config.settings_theme.as_deref(),
+            &self.config.ui_theme,
+            &self.config.color_scheme,
+            &self.schemes,
+        );
+        if let Some(ActiveOverlay::ConnectionManager { view, .. }) = &self.overlay {
+            view.update(cx, |modal, cx| modal.set_theme(settings_theme.clone(), cx));
+        }
+        let sftp_prefs = self.config.sftp_view_prefs();
+        for tab in &self.tabs {
+            if let Some(sftp) = &tab.sftp {
+                sftp.view.update(cx, |view, cx| {
+                    view.set_theme(sftp_theme.clone(), cx);
+                    view.set_prefs(sftp_prefs.clone(), cx);
+                });
+            }
+            tab.for_each_view(&mut |view_entity| {
+                view_entity.update(cx, |view, cx| {
+                    view.set_theme(new_theme.clone(), cx);
+                    view.set_font_config(new_font_cfg.clone(), cx);
+                    view.set_scrollback_lines(scrollback_lines);
+                    view.set_cursor_style(&cursor_style, cx);
+                    view.set_confirm_multiline_paste(self.config.confirm_multiline_paste);
+                    view.set_copy_on_select(copy_on_select);
+                    view.set_option_as_alt(option_as_alt);
+                });
+            });
+        }
+        self.sync_secure_keyboard_entry(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn apply_theme_preview(
+        &mut self,
+        ui_theme_id: &str,
+        color_scheme_id: &str,
+        sftp_theme_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new_theme = Theme::compose(ui_theme_id, color_scheme_id, &self.schemes);
+        let sftp_theme =
+            Theme::resolve_surface(sftp_theme_id, ui_theme_id, color_scheme_id, &self.schemes);
+        self.theme = new_theme.clone();
+        sync_native_window_appearance(window, self.theme.is_ui_dark());
+        self.sidebar.update(cx, |sb, cx| {
+            sb.set_theme(new_theme.clone(), cx);
+        });
+        for tab in &self.tabs {
+            if let Some(sftp) = &tab.sftp {
+                sftp.view
+                    .update(cx, |view, cx| view.set_theme(sftp_theme.clone(), cx));
+            }
+            tab.for_each_view(&mut |view_entity| {
+                view_entity.update(cx, |view, cx| {
+                    view.set_theme(new_theme.clone(), cx);
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn sync_secure_keyboard_entry(&self, window: &Window, cx: &App) {
+        if !window.is_window_active() {
+            set_window_secure_keyboard_entry(self.window_secure_id, false);
+            return;
+        }
+        let vault_unlocked = self.sidebar.read(cx).is_unlocked();
+        let sensitive_overlay = self.setup_screen.is_some()
+            || self.mfa_modal.is_some()
+            || (self.sidebar_open && !vault_unlocked)
+            || matches!(
+                self.overlay,
+                Some(ActiveOverlay::QuickConnect { .. })
+            )
+            || (matches!(self.overlay, Some(ActiveOverlay::ConnectionManager { .. }))
+                && !vault_unlocked);
+        set_window_secure_keyboard_entry(
+            self.window_secure_id,
+            self.config.secure_keyboard_entry || sensitive_overlay,
+        );
+    }
+
+    pub(super) fn show_mfa_prompt(
+        &mut self,
+        prompt: KeyboardInteractivePrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let theme = self.theme.clone();
+        let ui_font = self.ui_font_family.clone();
+        let view = cx.new(|cx| MfaModal::new(theme, ui_font, prompt, window, cx));
+        let sub = cx.subscribe_in(&view, window, |this, _view, event: &MfaModalEvent, window, cx| {
+            match event {
+                MfaModalEvent::Closed => {
+                    this.mfa_modal = None;
+                    this.focus_active_terminal(window, cx);
+                    cx.notify();
+                }
+            }
+        });
+        self.mfa_modal = Some(ActiveMfa { view, _sub: sub });
+        cx.notify();
+    }
+
+    pub(super) fn check_vault_auto_lock(&mut self, cx: &mut Context<Self>) {
+        let mins = self.config.vault_auto_lock_mins;
+        if mins == 0 || !self.sidebar.read(cx).is_unlocked() {
+            return;
+        }
+        if self.last_activity.elapsed() >= Duration::from_secs(u64::from(mins) * 60) {
+            info!(
+                idle_mins = mins,
+                "Auto-locking encrypted vault after inactivity timeout"
+            );
+            self.sidebar.update(cx, |sb, cx| sb.lock_vault(cx));
+            cx.notify();
+        }
+    }
+
+}

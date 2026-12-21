@@ -1,0 +1,988 @@
+//! Terminal keyboard, mouse selection/reporting, scroll, drag-and-drop, clipboard, and search handlers.
+
+use super::*;
+
+impl TerminalView {
+    /// Open and focus the inline scrollback search bar (`Cmd+F` / `Ctrl+Shift+F`), pre-filling
+    /// from any single-line terminal selection.
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = true;
+        self.context_menu = None;
+        if let Some(selected) = self.terminal.selection_text() {
+            let trimmed = selected.trim();
+            if !trimmed.is_empty() && !trimmed.contains('\n') && trimmed.chars().count() <= 200 {
+                self.search_query.set_text(trimmed.to_string());
+                self.search_query.select_all();
+            }
+        }
+        self.search_focus_handle.focus(window, cx);
+        if !self.search_query.is_empty() {
+            self.run_search(true);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = false;
+        self.search_matches.clear();
+        self.search_error = None;
+        self.focus_handle.focus(window, cx);
+        self.terminal.set_focused(true);
+        cx.notify();
+    }
+
+    pub(super) fn run_search(&mut self, jump_to_latest: bool) {
+        if self.search_query.is_empty() {
+            self.search_matches.clear();
+            self.search_active_idx = 0;
+            self.search_error = None;
+            return;
+        }
+        let query = self.search_query.text();
+        match self.terminal.search(
+            &query,
+            self.search_case_sensitive,
+            self.search_regex,
+        ) {
+            Ok(matches) => {
+                self.search_error = None;
+                self.search_matches = matches;
+                if self.search_matches.is_empty() {
+                    self.search_active_idx = 0;
+                } else {
+                    if jump_to_latest || self.search_active_idx >= self.search_matches.len() {
+                        // Start at the most recent (bottom-most) match.
+                        self.search_active_idx = self.search_matches.len() - 1;
+                    }
+                    let line = self.search_matches[self.search_active_idx].line;
+                    self.terminal.scroll_to_line(line);
+                }
+            }
+            Err(err) => {
+                self.search_matches.clear();
+                self.search_active_idx = 0;
+                self.search_error = Some(err);
+            }
+        }
+    }
+
+    pub(super) fn step_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.search_matches.is_empty() {
+            self.run_search(true);
+            cx.notify();
+            return;
+        }
+        let len = self.search_matches.len();
+        self.search_active_idx = if forward {
+            (self.search_active_idx + 1) % len
+        } else if self.search_active_idx == 0 {
+            len - 1
+        } else {
+            self.search_active_idx - 1
+        };
+        let line = self.search_matches[self.search_active_idx].line;
+        self.terminal.scroll_to_line(line);
+        cx.notify();
+    }
+
+    pub(super) fn on_search_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+
+        match key {
+            "escape" => {
+                self.close_search(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            "enter" => {
+                // Enter steps down (next match), Shift+Enter steps up (previous match).
+                self.step_search(!mods.shift, cx);
+                cx.stop_propagation();
+                return;
+            }
+            _ => {}
+        }
+
+        if mods.control && key == "u" {
+            self.search_query.clear();
+            self.run_search(true);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        let outcome = self.search_query.handle_key_down(event, false, cx);
+        if outcome.handled {
+            if outcome.text_changed {
+                self.run_search(true);
+            }
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme.clone();
+        let query_empty = self.search_query.is_empty();
+        let count_text: SharedString = if self.search_error.is_some() {
+            "Invalid regex".into()
+        } else if query_empty {
+            "".into()
+        } else if self.search_matches.is_empty() {
+            "0 / 0".into()
+        } else {
+            format!("{} / {}", self.search_active_idx + 1, self.search_matches.len()).into()
+        };
+        let case_on = self.search_case_sensitive;
+        let regex_on = self.search_regex;
+        let search_weak = cx.entity().downgrade();
+
+        div()
+            .id(("term-search-bar", self.id.as_u128() as usize))
+            .occlude()
+            .track_focus(&self.search_focus_handle)
+            .on_key_down(cx.listener(Self::on_search_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.search_focus_handle.focus(window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .absolute()
+            .top(px(10.0))
+            .right(px(14.0))
+            .w(px(360.0))
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(theme.tab_active_bg)
+            .border_1()
+            .border_color(if self.search_error.is_some() {
+                rgb(0xe06c75).into()
+            } else {
+                theme.accent
+            })
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .cursor_default()
+            // Search input field
+            .child(div().flex_1().min_w_0().child(render_text_field(
+                ("term-search-input", self.id.as_u128() as usize),
+                &self.search_query,
+                "Find in scrollback…",
+                true,
+                TextFieldStyle {
+                    font_family: self.font_config.family.clone(),
+                    font_size: px(12.0),
+                    height: px(24.0),
+                    padding_x: px(7.0),
+                    radius: px(5.0),
+                    bg: theme.chrome_bg,
+                    border: theme.tab_border,
+                    focused_border: theme.tab_border,
+                    text_color: theme.text_primary,
+                    placeholder_color: theme.text_muted,
+                    caret_color: theme.accent,
+                    selection_bg: theme.accent.opacity(0.32),
+                    masked: false,
+                },
+                move |window, cx| {
+                    if let Some(entity) = search_weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.search_focus_handle.focus(window, cx);
+                            cx.notify();
+                        });
+                    }
+                },
+            )))
+            // Match count
+            .when(!count_text.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.5))
+                        .text_color(if self.search_error.is_some() {
+                            rgb(0xe06c75).into()
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(count_text),
+                )
+            })
+            // Case-sensitive toggle (Aa)
+            .child(
+                div()
+                    .id(("search-case", self.id.as_u128() as usize))
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(if case_on {
+                        theme.accent
+                    } else {
+                        theme.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if case_on {
+                        theme.accent
+                    } else {
+                        theme.tab_border
+                    })
+                    .text_size(px(10.5))
+                    .text_color(if case_on {
+                        theme.accent_fg
+                    } else {
+                        theme.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.search_case_sensitive = !this.search_case_sensitive;
+                            this.run_search(true);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("Aa"),
+            )
+            // Regex toggle (.*)
+            .child(
+                div()
+                    .id(("search-regex", self.id.as_u128() as usize))
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(if regex_on {
+                        theme.accent
+                    } else {
+                        theme.chrome_bg
+                    })
+                    .border_1()
+                    .border_color(if regex_on {
+                        theme.accent
+                    } else {
+                        theme.tab_border
+                    })
+                    .text_size(px(10.5))
+                    .text_color(if regex_on {
+                        theme.accent_fg
+                    } else {
+                        theme.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.search_regex = !this.search_regex;
+                            this.run_search(true);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(".*"),
+            )
+            // Previous match (↑)
+            .child(
+                div()
+                    .id(("search-prev", self.id.as_u128() as usize))
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.text_secondary)
+                    .cursor_pointer()
+                    .hover(|h| h.bg(theme.button_hover_bg).text_color(theme.text_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.step_search(false, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("↑"),
+            )
+            // Next match (↓)
+            .child(
+                div()
+                    .id(("search-next", self.id.as_u128() as usize))
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.text_secondary)
+                    .cursor_pointer()
+                    .hover(|h| h.bg(theme.button_hover_bg).text_color(theme.text_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.step_search(true, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("↓"),
+            )
+            // Close (×)
+            .child(
+                div()
+                    .id(("search-close", self.id.as_u128() as usize))
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .cursor_pointer()
+                    .hover(|h| h.bg(theme.button_hover_bg).text_color(theme.text_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_search(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("×"),
+            )
+    }
+
+    pub(super) fn pixel_to_cell(&self, position: Point<Pixels>) -> (usize, usize, CellSide) {
+        let cell_w = f32::from(self.cell_width).max(1.0);
+        let cell_h = f32::from(self.line_height).max(1.0);
+
+        let rel_x = (f32::from(position.x) - f32::from(self.grid_origin.x)).max(0.0);
+        let rel_y = (f32::from(position.y) - f32::from(self.grid_origin.y)).max(0.0);
+
+        let col = (rel_x / cell_w).floor() as usize;
+        let row = (rel_y / cell_h).floor() as usize;
+        let frac_x = (rel_x / cell_w) - col as f32;
+        let side = if frac_x < 0.5 {
+            CellSide::Left
+        } else {
+            CellSide::Right
+        };
+
+        (col, row, side)
+    }
+
+    pub(super) fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.is_some() {
+            if event.keystroke.key == "escape" {
+                self.context_menu = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            self.context_menu = None;
+        }
+
+        if self.exited.is_some() {
+            if cfg!(target_os = "windows")
+                && event.keystroke.modifiers.alt
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.shift
+                && event.keystroke.key.eq_ignore_ascii_case("f4")
+            {
+                return;
+            }
+            if self.kind == SessionKind::Ssh
+                && event.keystroke.key.eq_ignore_ascii_case("r")
+                && !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.control
+            {
+                cx.emit(TerminalViewEvent::RequestReconnect);
+            } else if event.keystroke.key == "enter" || event.keystroke.key == "escape" {
+                cx.emit(TerminalViewEvent::RequestClose);
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // While an IME / dead-key composition is active, let the OS input handler process the
+        // keystroke (unless it's a platform shortcut like Cmd+Q/Cmd+W).
+        if self.ime_marked_text.is_some() && !event.keystroke.modifiers.platform {
+            return;
+        }
+
+        let modifiers = KeyModifiers {
+            shift: event.keystroke.modifiers.shift,
+            control: event.keystroke.modifiers.control,
+            alt: event.keystroke.modifiers.alt,
+            platform: event.keystroke.modifiers.platform,
+        };
+
+        let mode = self.terminal.mode();
+        if let Some(bytes) = encode_key_with_options(
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modifiers,
+            mode,
+            self.option_as_alt,
+        ) {
+            self.terminal.write_bytes(&bytes);
+            if self.broadcast_enabled {
+                cx.emit(TerminalViewEvent::BroadcastBytes(bytes));
+            }
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn gpui_modifiers_to_term(mods: gpui::Modifiers) -> KeyModifiers {
+        KeyModifiers {
+            shift: mods.shift,
+            control: mods.control,
+            alt: mods.alt,
+            platform: mods.platform,
+        }
+    }
+
+    pub(super) fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_focused = self.is_focused && self.focus_handle.is_focused(window);
+        self.focus_handle.focus(window, cx);
+        self.is_focused = true;
+        self.terminal.set_focused(true);
+        self.context_menu = None;
+        cx.emit(TerminalViewEvent::Focused);
+
+        if event.button != MouseButton::Left {
+            return;
+        }
+
+        let (col, row, side) = self.pixel_to_cell(event.position);
+        let link_mod = (cfg!(target_os = "macos") && event.modifiers.platform)
+            || (!cfg!(target_os = "macos") && event.modifiers.control);
+        if link_mod && let Some(url_match) = self.terminal.url_at_viewport(col, row) {
+            self.hovered_url = None;
+            if let Some(reason) = suspicious_url_reason(&url_match) {
+                let target_url = url_match.url.clone();
+                let safe_display_url = fjord_ssh::sanitize_terminal_text(&target_url);
+                let detail = format!("{reason}\n\nDestination:\n{safe_display_url}");
+                let prompt = window.prompt(
+                    PromptLevel::Warning,
+                    "Open suspicious link?",
+                    Some(&detail),
+                    &[PromptButton::ok("Open Anyway"), PromptButton::cancel("Cancel")],
+                    cx,
+                );
+                cx.spawn_in(window, async move |_weak, cx| {
+                    if matches!(prompt.await, Ok(0)) {
+                        let _ = cx.update(|_window, cx| cx.open_url(&target_url));
+                    }
+                })
+                .detach();
+            } else {
+                cx.open_url(&url_match.url);
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.terminal.mouse_reporting_active() && !event.modifiers.shift {
+            // Do not pass the very first click into an unfocused mouse-reporting TUI pane
+            // so clicking a split pane to focus it never triggers an accidental TUI action.
+            if !was_focused {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            let mods = Self::gpui_modifiers_to_term(event.modifiers);
+            if self.terminal.send_mouse(
+                TermMouseButton::Left,
+                MouseEventKind::Press,
+                col,
+                row,
+                mods,
+            ) {
+                self.mouse_reported_button = Some(TermMouseButton::Left);
+                self.last_mouse_cell = Some((col, row));
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        self.is_selecting = true;
+        if event.modifiers.shift && event.click_count == 1 && self.terminal.has_selection() {
+            self.terminal.update_selection(col, row, side);
+        } else {
+            let selection_type = match event.click_count {
+                2 => TermSelectionType::Semantic,
+                3 => TermSelectionType::Lines,
+                _ => TermSelectionType::Simple,
+            };
+            self.terminal.start_selection(col, row, side, selection_type);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn on_middle_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_focused = self.is_focused && self.focus_handle.is_focused(window);
+        self.focus_handle.focus(window, cx);
+        self.is_focused = true;
+        self.terminal.set_focused(true);
+        self.context_menu = None;
+        cx.emit(TerminalViewEvent::Focused);
+
+        if self.terminal.mouse_reporting_active() && !event.modifiers.shift {
+            if !was_focused {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            let (col, row, _) = self.pixel_to_cell(event.position);
+            let mods = Self::gpui_modifiers_to_term(event.modifiers);
+            if self.terminal.send_mouse(
+                TermMouseButton::Middle,
+                MouseEventKind::Press,
+                col,
+                row,
+                mods,
+            ) {
+                self.mouse_reported_button = Some(TermMouseButton::Middle);
+                self.last_mouse_cell = Some((col, row));
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    pub(super) fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_focused = self.is_focused && self.focus_handle.is_focused(window);
+        self.focus_handle.focus(window, cx);
+        self.is_focused = true;
+        self.terminal.set_focused(true);
+        cx.emit(TerminalViewEvent::Focused);
+
+        // Forward right-click to mouse-aware TUIs unless Shift is held to open the context menu.
+        if self.terminal.mouse_reporting_active() && !event.modifiers.shift {
+            if !was_focused {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            let (col, row, _) = self.pixel_to_cell(event.position);
+            let mods = Self::gpui_modifiers_to_term(event.modifiers);
+            if self.terminal.send_mouse(
+                TermMouseButton::Right,
+                MouseEventKind::Press,
+                col,
+                row,
+                mods,
+            ) {
+                self.context_menu = None;
+                self.mouse_reported_button = Some(TermMouseButton::Right);
+                self.last_mouse_cell = Some((col, row));
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        if native_menu::is_supported() {
+            let has_selection = self.terminal.has_selection();
+            let items = vec![
+                NativeMenuItem::action_enabled(0, "Copy", has_selection),
+                NativeMenuItem::action(1, "Paste"),
+                NativeMenuItem::action(2, "Clear Terminal"),
+                NativeMenuItem::Separator,
+                NativeMenuItem::action(3, "Split Right"),
+                NativeMenuItem::action(4, "Split Down"),
+                NativeMenuItem::action(5, "Close Pane"),
+                NativeMenuItem::Separator,
+                NativeMenuItem::action(6, "Scroll to Bottom"),
+                NativeMenuItem::action(7, "Reset Terminal"),
+                NativeMenuItem::action(8, "Export Scrollback…"),
+            ];
+            if let Some(menu_task) = native_menu::popup_context_menu(
+                window,
+                event.position,
+                self.theme.is_ui_dark(),
+                items,
+                cx,
+            ) {
+                self.context_menu = None;
+                self._menu_task = Some(cx.spawn_in(window, async move |weak, cx| {
+                    let Some(choice) = menu_task.await else {
+                        return;
+                    };
+                    let _ = weak.update_in(cx, |this, window, cx| match choice {
+                        0 => this.copy(&Copy, window, cx),
+                        1 => this.paste(&Paste, window, cx),
+                        2 => this.clear_terminal(&ClearTerminal, window, cx),
+                        3 => cx.emit(TerminalViewEvent::SplitRight),
+                        4 => cx.emit(TerminalViewEvent::SplitDown),
+                        5 => cx.emit(TerminalViewEvent::RequestClose),
+                        6 => this.scroll_to_bottom(&ScrollToBottom, window, cx),
+                        7 => this.reset_terminal_state(cx),
+                        8 => cx.emit(TerminalViewEvent::RequestExportScrollback),
+                        _ => {}
+                    });
+                }));
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        let local = point(
+            (event.position.x - self.view_origin.x).max(px(4.0)),
+            (event.position.y - self.view_origin.y).max(px(4.0)),
+        );
+        self.context_menu = Some(local);
+        cx.notify();
+        cx.stop_propagation();
+    }
+
+    pub(super) fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_selecting {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.is_selecting = false;
+                self.drag_select_pos = None;
+                self._drag_scroll_task = None;
+                return;
+            }
+            self.drag_select_pos = Some(event.position);
+            let (col, row, side) = self.pixel_to_cell(event.position);
+            self.terminal.update_selection(col, row, side);
+            self.update_drag_autoscroll(cx);
+            cx.notify();
+            return;
+        }
+
+        let (col, row, _) = self.pixel_to_cell(event.position);
+
+        if self.terminal.mouse_reporting_active()
+            && !event.modifiers.shift
+            && self.last_mouse_cell != Some((col, row))
+        {
+            let mods = Self::gpui_modifiers_to_term(event.modifiers);
+            let sent = if let Some(btn) = self.mouse_reported_button {
+                self.terminal
+                    .send_mouse(btn, MouseEventKind::Drag, col, row, mods)
+            } else {
+                self.terminal.send_mouse(
+                    TermMouseButton::None,
+                    MouseEventKind::Move,
+                    col,
+                    row,
+                    mods,
+                )
+            };
+            if sent {
+                self.last_mouse_cell = Some((col, row));
+            }
+        }
+
+        let link_mod = (cfg!(target_os = "macos") && event.modifiers.platform)
+            || (!cfg!(target_os = "macos") && event.modifiers.control);
+        let next_hover = if link_mod {
+            self.terminal.url_at_viewport(col, row)
+        } else {
+            None
+        };
+        if next_hover != self.hovered_url {
+            self.hovered_url = next_hover;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_selecting = self.is_selecting;
+        self.is_selecting = false;
+        self.drag_select_pos = None;
+        self._drag_scroll_task = None;
+        if was_selecting
+            && self.copy_on_select
+            && let Some(selected) = self.terminal.selection_text()
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+        }
+        if let Some(btn) = self.mouse_reported_button.take() {
+            let (col, row, _) = self.pixel_to_cell(event.position);
+            let mods = Self::gpui_modifiers_to_term(event.modifiers);
+            self.terminal
+                .send_mouse(btn, MouseEventKind::Release, col, row, mods);
+            self.last_mouse_cell = None;
+        }
+    }
+
+    pub(super) fn update_drag_autoscroll(&mut self, cx: &mut Context<Self>) {
+        let Some(pos) = self.drag_select_pos else {
+            self._drag_scroll_task = None;
+            return;
+        };
+        let rows = self.terminal.size().rows as f32;
+        let top_y = f32::from(self.grid_origin.y);
+        let bottom_y = top_y + rows * f32::from(self.line_height).max(1.0);
+        let y = f32::from(pos.y);
+
+        if y >= top_y && y <= bottom_y {
+            self._drag_scroll_task = None;
+            return;
+        }
+        if self._drag_scroll_task.is_some() {
+            return;
+        }
+
+        let task = cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(45))
+                    .await;
+                let keep_going = cx
+                    .update(|cx| {
+                        let Some(entity) = weak.upgrade() else {
+                            return false;
+                        };
+                        entity.update(cx, |this, cx| {
+                            if !this.is_selecting {
+                                this._drag_scroll_task = None;
+                                return false;
+                            }
+                            let Some(pos) = this.drag_select_pos else {
+                                this._drag_scroll_task = None;
+                                return false;
+                            };
+                            let line_h = f32::from(this.line_height).max(1.0);
+                            let rows = this.terminal.size().rows as f32;
+                            let top_y = f32::from(this.grid_origin.y);
+                            let bottom_y = top_y + rows * line_h;
+                            let y = f32::from(pos.y);
+                            let delta = if y < top_y {
+                                ((top_y - y) / line_h).ceil().clamp(1.0, 4.0) as i32
+                            } else if y > bottom_y {
+                                -(((y - bottom_y) / line_h).ceil().clamp(1.0, 4.0) as i32)
+                            } else {
+                                this._drag_scroll_task = None;
+                                return false;
+                            };
+                            this.terminal.scroll_lines(delta);
+                            let (col, row, side) = this.pixel_to_cell(pos);
+                            this.terminal.update_selection(col, row, side);
+                            cx.notify();
+                            true
+                        })
+                    });
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        self._drag_scroll_task = Some(task);
+    }
+
+    pub(super) fn on_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (lines_x, lines_y) = match event.delta {
+            ScrollDelta::Lines(delta) => (delta.x.round() as i32, delta.y.round() as i32),
+            ScrollDelta::Pixels(delta) => {
+                let line_px = f32::from(self.line_height).max(1.0);
+                let col_px = (f32::from(self.cell_width) * 2.0).max(8.0);
+                self.scroll_pixel_remainder += f32::from(delta.y);
+                let step_y = (self.scroll_pixel_remainder / line_px).trunc() as i32;
+                self.scroll_pixel_remainder -= step_y as f32 * line_px;
+
+                self.scroll_pixel_remainder_x += f32::from(delta.x);
+                let step_x = (self.scroll_pixel_remainder_x / col_px).trunc() as i32;
+                self.scroll_pixel_remainder_x -= step_x as f32 * col_px;
+                (step_x, step_y)
+            }
+        };
+
+        if lines_y != 0 || lines_x != 0 {
+            self.hovered_url = None;
+            if self.terminal.mouse_reporting_active() && !event.modifiers.shift {
+                let (col, row, _) = self.pixel_to_cell(event.position);
+                let mods = Self::gpui_modifiers_to_term(event.modifiers);
+                if lines_y != 0 {
+                    let btn = if lines_y > 0 {
+                        TermMouseButton::WheelUp
+                    } else {
+                        TermMouseButton::WheelDown
+                    };
+                    for _ in 0..lines_y.unsigned_abs().min(10) {
+                        self.terminal
+                            .send_mouse(btn, MouseEventKind::Press, col, row, mods);
+                    }
+                }
+                if lines_x != 0 {
+                    let btn = if lines_x > 0 {
+                        TermMouseButton::WheelLeft
+                    } else {
+                        TermMouseButton::WheelRight
+                    };
+                    for _ in 0..lines_x.unsigned_abs().min(10) {
+                        self.terminal
+                            .send_mouse(btn, MouseEventKind::Press, col, row, mods);
+                    }
+                }
+                cx.stop_propagation();
+                return;
+            }
+            if lines_y != 0 {
+                self.terminal.scroll_lines(lines_y);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn on_drop_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.exited.is_some() {
+            return;
+        }
+        let is_windows_local = cfg!(windows) && self.kind == SessionKind::Local;
+        let Some(formatted) = format_dropped_paths(paths.paths(), is_windows_local) else {
+            return;
+        };
+        self.focus_handle.focus(window, cx);
+        self.terminal.set_focused(true);
+        cx.emit(TerminalViewEvent::Focused);
+        self.perform_paste(formatted, cx);
+    }
+
+    pub(super) fn copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(selected) = self.terminal.selection_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            self.terminal.clear_selection();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn perform_paste(&mut self, text: String, cx: &mut Context<Self>) {
+        self.terminal.paste_text(&text);
+        if self.broadcast_enabled {
+            cx.emit(TerminalViewEvent::BroadcastPaste(text));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        if self.confirm_multiline_paste
+            && let Some((title, detail)) = unsafe_paste_summary(&text)
+        {
+            let prompt = window.prompt(
+                PromptLevel::Warning,
+                &title,
+                Some(&detail),
+                &[PromptButton::ok("Paste"), PromptButton::cancel("Cancel")],
+                cx,
+            );
+            cx.spawn_in(window, async move |weak, cx| {
+                if matches!(prompt.await, Ok(0)) {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.perform_paste(text, cx);
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+        self.perform_paste(text, cx);
+    }
+
+    pub fn clear_terminal_and_scrollback(&mut self, cx: &mut Context<Self>) {
+        self.terminal.clear_scrollback_and_screen();
+        cx.notify();
+    }
+
+    pub(super) fn clear_terminal(&mut self, _: &ClearTerminal, _window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_terminal_and_scrollback(cx);
+    }
+
+    pub fn reset_terminal_state(&mut self, cx: &mut Context<Self>) {
+        self.terminal.reset_terminal();
+        self.gpu_images.clear();
+        self.progress = ProgressState::None;
+        self.ime_marked_text = None;
+        self.mouse_reported_button = None;
+        self.last_mouse_cell = None;
+        self.cached_frame = None;
+        cx.notify();
+    }
+
+    pub(super) fn reset_terminal(&mut self, _: &ResetTerminal, _window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_terminal_state(cx);
+    }
+
+    pub(super) fn scroll_page_up(&mut self, _: &ScrollPageUp, _window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal.scroll_page_up();
+        cx.notify();
+    }
+
+    pub(super) fn scroll_page_down(
+        &mut self,
+        _: &ScrollPageDown,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal.scroll_page_down();
+        cx.notify();
+    }
+
+    pub(super) fn scroll_to_bottom(
+        &mut self,
+        _: &ScrollToBottom,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal.scroll_to_bottom();
+        cx.notify();
+    }
+
+    pub(super) fn prev_prompt(&mut self, _: &PrevPrompt, _window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal.scroll_to_prev_prompt();
+        cx.notify();
+    }
+
+    pub(super) fn next_prompt(&mut self, _: &NextPrompt, _window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal.scroll_to_next_prompt();
+        cx.notify();
+    }
+}
+
+
