@@ -12,6 +12,7 @@ use gpui::{
 };
 use uuid::Uuid;
 
+use crate::native_menu::{self, NativeMenuItem};
 use crate::sidebar::VaultSidebar;
 use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::{HOST_COLOR_PRESETS, Theme, host_color_hex};
@@ -88,6 +89,7 @@ pub struct ConnectionManagerModal {
     confirm_delete_group: Option<Uuid>,
     group_dialog: Option<GroupDialog>,
     context_menu: Option<(ContextMenuTarget, Point<Pixels>)>,
+    _menu_task: Option<Task<()>>,
     open_dropdown: Option<EditorDropdown>,
 
     // Unlock / create vault buffers
@@ -175,6 +177,7 @@ impl ConnectionManagerModal {
             confirm_delete_group: None,
             group_dialog: None,
             context_menu: None,
+            _menu_task: None,
             open_dropdown: None,
             passphrase_buf: TextFieldState::new(),
             remember_in_keychain: true,
@@ -1110,7 +1113,7 @@ impl ConnectionManagerModal {
                 div()
                     .id("conn-editor-scroll")
                     .flex_1()
-                    .overflow_y_scroll()
+                    .overflow_y_scroll().restrict_scroll_to_axis()
                     .p(px(18.0))
                     .flex()
                     .flex_col()
@@ -1226,7 +1229,7 @@ impl ConnectionManagerModal {
                                                 let mut list = div()
                                                     .id("conn-edit-group-menu-list")
                                                     .max_h(px(200.0))
-                                                    .overflow_y_scroll()
+                                                    .overflow_y_scroll().restrict_scroll_to_axis()
                                                     .flex()
                                                     .flex_col()
                                                     .gap(px(2.0));
@@ -1452,7 +1455,7 @@ impl ConnectionManagerModal {
                                         let mut list = div()
                                             .id("conn-edit-ssh-key-menu-list")
                                             .max_h(px(200.0))
-                                            .overflow_y_scroll()
+                                            .overflow_y_scroll().restrict_scroll_to_axis()
                                             .flex()
                                             .flex_col()
                                             .gap(px(2.0))
@@ -1778,7 +1781,7 @@ impl ConnectionManagerModal {
                                                 let mut list = div()
                                                     .id("conn-edit-jump-menu-list")
                                                     .max_h(px(200.0))
-                                                    .overflow_y_scroll()
+                                                    .overflow_y_scroll().restrict_scroll_to_axis()
                                                     .flex()
                                                     .flex_col()
                                                     .gap(px(2.0));
@@ -2262,6 +2265,86 @@ impl ConnectionManagerModal {
             .into_any_element()
     }
 
+    fn open_context_menu(
+        &mut self,
+        target: ContextMenuTarget,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !native_menu::is_supported() {
+            self.context_menu = Some((target, pos));
+            cx.notify();
+            return;
+        }
+        let items = match &target {
+            ContextMenuTarget::Host(_) => vec![
+                NativeMenuItem::action(1, "Connect"),
+                NativeMenuItem::action(2, "Split Right"),
+                NativeMenuItem::action(3, "SFTP File Browser"),
+                NativeMenuItem::Separator,
+                NativeMenuItem::action(4, "Edit Connection…"),
+                NativeMenuItem::Separator,
+                NativeMenuItem::action(5, "Delete Connection"),
+            ],
+            ContextMenuTarget::Group(_) => vec![
+                NativeMenuItem::action(10, "New Connection"),
+                NativeMenuItem::action(11, "Rename Group…"),
+                NativeMenuItem::Separator,
+                NativeMenuItem::action(12, "Delete Group"),
+            ],
+        };
+        if let Some(menu_task) =
+            native_menu::popup_context_menu(window, pos, self.theme.is_ui_dark(), items, cx)
+        {
+            self.context_menu = None;
+            self._menu_task = Some(cx.spawn_in(window, async move |weak, cx| {
+                let Some(choice) = menu_task.await else {
+                    return;
+                };
+                let _ = weak.update_in(cx, |this, window, cx| match (&target, choice) {
+                    (ContextMenuTarget::Host(host), 1) => {
+                        cx.emit(ConnectionManagerEvent::Connect(host.clone()));
+                    }
+                    (ContextMenuTarget::Host(host), 2) => {
+                        cx.emit(ConnectionManagerEvent::SplitRight(host.clone()));
+                    }
+                    (ContextMenuTarget::Host(host), 3) => {
+                        cx.emit(ConnectionManagerEvent::OpenSftp(host.clone()));
+                    }
+                    (ContextMenuTarget::Host(host), 4) => {
+                        this.open_edit_editor(host, cx);
+                    }
+                    (ContextMenuTarget::Host(host), 5) => {
+                        this.confirm_delete_host = Some(host.id);
+                        this.confirm_delete_group = None;
+                        cx.notify();
+                    }
+                    (ContextMenuTarget::Group(group), 10) => {
+                        this.group_filter = GroupFilter::Group(group.id);
+                        this.open_new_editor(cx);
+                    }
+                    (ContextMenuTarget::Group(group), 11) => {
+                        this.new_group_buf.set_text(group.name.clone());
+                        this.new_group_buf.select_all();
+                        this.group_dialog = Some(GroupDialog::Rename(group.clone()));
+                        this.active_field = ActiveField::NewGroup;
+                        this.error = None;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }
+                    (ContextMenuTarget::Group(group), 12) => {
+                        this.confirm_delete_group = Some(group.id);
+                        this.confirm_delete_host = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                });
+            }));
+            cx.notify();
+        }
+    }
+
     fn render_context_menu(
         &self,
         target: ContextMenuTarget,
@@ -2656,11 +2739,12 @@ impl Render for ConnectionManagerModal {
                                 this.open_dropdown = None;
                                 this.confirm_delete_group = None;
                                 this.confirm_delete_host = None;
-                                this.context_menu = Some((
+                                this.open_context_menu(
                                     ContextMenuTarget::Group(group_ctx.clone()),
                                     ev.position,
-                                ));
-                                cx.notify();
+                                    window,
+                                    cx,
+                                );
                                 cx.stop_propagation();
                             }),
                         )
@@ -2730,7 +2814,7 @@ impl Render for ConnectionManagerModal {
                     div()
                         .id("conn-groups-scroll")
                         .flex_1()
-                        .overflow_y_scroll()
+                        .overflow_y_scroll().restrict_scroll_to_axis()
                         .px(px(6.0))
                         .flex()
                         .flex_col()
@@ -2845,11 +2929,12 @@ impl Render for ConnectionManagerModal {
                                         this.open_dropdown = None;
                                         this.confirm_delete_host = None;
                                         this.confirm_delete_group = None;
-                                        this.context_menu = Some((
+                                        this.open_context_menu(
                                             ContextMenuTarget::Host(host_ctx.clone()),
                                             ev.position,
-                                        ));
-                                        cx.notify();
+                                            window,
+                                            cx,
+                                        );
                                         cx.stop_propagation();
                                     }),
                                 )
@@ -3242,7 +3327,7 @@ impl Render for ConnectionManagerModal {
                             div()
                                 .id("conn-mgr-hosts-scroll")
                                 .flex_1()
-                                .overflow_y_scroll()
+                                .overflow_y_scroll().restrict_scroll_to_axis()
                                 .p(px(12.0))
                                 .flex()
                                 .flex_col()

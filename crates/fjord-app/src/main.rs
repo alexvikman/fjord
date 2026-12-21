@@ -8,6 +8,7 @@ mod command_palette;
 mod connection_manager;
 mod ipc;
 mod mfa_modal;
+mod native_menu;
 mod pane_tree;
 mod quick_connect;
 mod security;

@@ -71,6 +71,31 @@ pub struct LocalAppConfig {
     pub ui_theme: String,
     #[serde(default = "default_color_scheme")]
     pub color_scheme: String,
+    /// Optional UI theme override for SFTP File Browser tabs (`None` = match Main Window theme).
+    #[serde(default)]
+    pub sftp_theme: Option<String>,
+    /// Date display format in the SFTP file browser: `"readable"` (`21 Dec 2026 at 14:01`)
+    /// or `"iso"` (`2026-12-21 14:01`).
+    #[serde(default = "default_sftp_date_format")]
+    pub sftp_date_format: String,
+    /// Sort folders before files in SFTP file lists (`false` = sort folders and files together).
+    #[serde(default)]
+    pub sftp_folders_first: bool,
+    /// Show the Size column in SFTP file panes.
+    #[serde(default = "default_true")]
+    pub sftp_col_size: bool,
+    /// Show the Date column in SFTP file panes.
+    #[serde(default = "default_true")]
+    pub sftp_col_date: bool,
+    /// Show the Kind column in SFTP file panes.
+    #[serde(default)]
+    pub sftp_col_kind: bool,
+    /// Show the Permissions column in SFTP file panes.
+    #[serde(default)]
+    pub sftp_col_permissions: bool,
+    /// Optional UI theme override for Settings (`None` = match Main Window theme).
+    #[serde(default)]
+    pub settings_theme: Option<String>,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
     #[serde(default)]
@@ -131,6 +156,36 @@ pub struct LocalAppConfig {
     /// Automatically check GitHub Releases for updates in the background on startup.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+}
+
+/// Persisted display & sorting preferences for SFTP file panes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SftpViewPrefs {
+    /// `"readable"` (`21 Dec 2026 at 14:01`) or `"iso"` (`2026-12-21 14:01`).
+    pub date_format: String,
+    /// When `true`, directories always appear above regular files; when `false`, all entries sort together.
+    pub folders_first: bool,
+    pub show_size: bool,
+    pub show_date: bool,
+    pub show_kind: bool,
+    pub show_permissions: bool,
+}
+
+impl Default for SftpViewPrefs {
+    fn default() -> Self {
+        Self {
+            date_format: default_sftp_date_format(),
+            folders_first: false,
+            show_size: true,
+            show_date: true,
+            show_kind: false,
+            show_permissions: false,
+        }
+    }
+}
+
+fn default_sftp_date_format() -> String {
+    "readable".to_string()
 }
 
 fn default_config_version() -> u32 {
@@ -206,6 +261,14 @@ impl Default for LocalAppConfig {
             onboarding_completed: false,
             ui_theme: default_ui_theme(),
             color_scheme: default_color_scheme(),
+            sftp_theme: None,
+            sftp_date_format: default_sftp_date_format(),
+            sftp_folders_first: false,
+            sftp_col_size: true,
+            sftp_col_date: true,
+            sftp_col_kind: false,
+            sftp_col_permissions: false,
+            settings_theme: None,
             font_size: default_font_size(),
             font_family: None,
             line_height: default_line_height(),
@@ -234,6 +297,31 @@ impl Default for LocalAppConfig {
 }
 
 impl LocalAppConfig {
+    /// Extract the persisted SFTP file browser display and sorting preferences.
+    pub fn sftp_view_prefs(&self) -> SftpViewPrefs {
+        SftpViewPrefs {
+            date_format: self.sftp_date_format.clone(),
+            folders_first: self.sftp_folders_first,
+            show_size: self.sftp_col_size,
+            show_date: self.sftp_col_date,
+            show_kind: self.sftp_col_kind,
+            show_permissions: self.sftp_col_permissions,
+        }
+    }
+
+    /// Apply updated SFTP file browser display and sorting preferences onto this config.
+    pub fn apply_sftp_view_prefs(&mut self, prefs: &SftpViewPrefs) {
+        self.sftp_date_format = match prefs.date_format.as_str() {
+            "iso" => "iso".to_string(),
+            _ => default_sftp_date_format(),
+        };
+        self.sftp_folders_first = prefs.folders_first;
+        self.sftp_col_size = prefs.show_size;
+        self.sftp_col_date = prefs.show_date;
+        self.sftp_col_kind = prefs.show_kind;
+        self.sftp_col_permissions = prefs.show_permissions;
+    }
+
     /// Validate and clamp loaded configuration values so malformed or tampered `config.json`
     /// files cannot silently downgrade security policies or point `vault_dir` at `/` or `$HOME`.
     pub fn sanitize(&mut self) {
@@ -270,6 +358,28 @@ impl LocalAppConfig {
             "always" | "never" => alt_norm,
             _ => default_option_as_alt(),
         };
+
+        if let Some(ref mut sftp_t) = self.sftp_theme {
+            let clean = sftp_t.trim().to_ascii_lowercase();
+            if clean.is_empty() || clean.len() > 32 {
+                self.sftp_theme = None;
+            } else {
+                *sftp_t = clean;
+            }
+        }
+        let date_fmt_norm = self.sftp_date_format.trim().to_ascii_lowercase();
+        self.sftp_date_format = match date_fmt_norm.as_str() {
+            "iso" => "iso".to_string(),
+            _ => default_sftp_date_format(),
+        };
+        if let Some(ref mut settings_t) = self.settings_theme {
+            let clean = settings_t.trim().to_ascii_lowercase();
+            if clean.is_empty() || clean.len() > 32 {
+                self.settings_theme = None;
+            } else {
+                *settings_t = clean;
+            }
+        }
 
         if let Some(ref mut user) = self.default_ssh_user {
             let clean: String = user

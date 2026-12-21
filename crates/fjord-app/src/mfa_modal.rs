@@ -327,6 +327,7 @@ impl Render for MfaModal {
                             .p(px(16.0))
                             .max_h(px(440.0))
                             .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
                             .when(!server_name.is_empty(), |el| {
                                 el.child(
                                     div()

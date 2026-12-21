@@ -715,6 +715,7 @@ impl Render for SetupScreen {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .track_scroll(&self.scroll_handle)
                     .px(px(28.0))
                     .py(px(24.0))

@@ -19,9 +19,9 @@ use fjord_vault::{
 };
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, PromptButton,
-    PromptLevel, SharedString, Subscription, Task, Window, WindowBounds, WindowControlArea, canvas,
-    div, point, prelude::*, px, relative, rgb, rgba,
+    KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PathBuilder,
+    Pixels, PromptButton, PromptLevel, SharedString, Subscription, Task, Window, WindowBounds,
+    WindowControlArea, canvas, div, point, prelude::*, px, relative, rgb, rgba,
 };
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -42,6 +42,7 @@ use crate::ipc::{
     resolve_existing_cwd,
 };
 use crate::mfa_modal::{MfaModal, MfaModalEvent};
+use crate::native_menu::{self, NativeMenuItem};
 use crate::pane_tree::{MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneNode, SplitAxis};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
 use crate::security::{set_secure_keyboard_entry, set_window_secure_keyboard_entry};
@@ -51,7 +52,7 @@ use crate::session_state::{
 };
 use crate::settings_modal::{SettingsEvent, SettingsModal, SettingsSection};
 use crate::setup_screen::{SetupEvent, SetupScreen};
-use crate::sftp_modal::{SftpModal, SftpModalEvent};
+use crate::sftp_modal::{SftpBrowserView, SftpViewEvent};
 use crate::sidebar::{SidebarEvent, VaultSidebar};
 use crate::terminal_view::{SessionKind, TerminalFontConfig, TerminalView, TerminalViewEvent};
 use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
@@ -84,6 +85,11 @@ struct SettingsTabEntry {
     _sub: Subscription,
 }
 
+struct SftpTabEntry {
+    view: Entity<SftpBrowserView>,
+    _sub: Subscription,
+}
+
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppMenuSubmenu {
@@ -96,6 +102,7 @@ struct Tab {
     id: Uuid,
     root: Option<PaneNode<PaneEntry>>,
     settings: Option<SettingsTabEntry>,
+    sftp: Option<SftpTabEntry>,
     active_pane: Uuid,
     custom_title: Option<String>,
     color_tag: Option<String>,
@@ -225,6 +232,14 @@ impl Tab {
         self.settings.is_some()
     }
 
+    fn is_sftp(&self) -> bool {
+        self.sftp.is_some()
+    }
+
+    fn is_special(&self) -> bool {
+        self.is_settings() || self.is_sftp()
+    }
+
     fn active_view(&self) -> Option<&Entity<TerminalView>> {
         let root = self.root.as_ref()?;
         root.find(self.active_pane)
@@ -275,10 +290,6 @@ enum ActiveOverlay {
         view: Entity<CommandPalette>,
         _sub: Subscription,
     },
-    Sftp {
-        view: Entity<SftpModal>,
-        _sub: Subscription,
-    },
     Tools {
         view: Entity<ToolsModal>,
         _sub: Subscription,
@@ -297,6 +308,7 @@ pub struct Workspace {
     tabs: Vec<Tab>,
     closed_local_tabs: Vec<SavedTab>,
     active_tab: usize,
+    show_tab_numbers: bool,
     sidebar: Entity<VaultSidebar>,
     _sidebar_subscription: Subscription,
     sidebar_open: bool,
@@ -308,6 +320,7 @@ pub struct Workspace {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     app_menu_submenu: Option<AppMenuSubmenu>,
     tab_context_menu: Option<(Uuid, gpui::Point<Pixels>)>,
+    _tab_menu_task: Option<Task<()>>,
     split_drag: Option<SplitDrag>,
     quick_connect_split: Option<SplitAxis>,
     quit_prompt_open: bool,
@@ -511,6 +524,10 @@ impl Workspace {
             cx.observe_window_activation(window, |this, window, cx| {
                 this.sync_secure_keyboard_entry(window, cx);
                 let active = window.is_window_active();
+                if !active && this.show_tab_numbers {
+                    this.show_tab_numbers = false;
+                    cx.notify();
+                }
                 if let Some(tab) = this.tabs.get_mut(this.active_tab) {
                     if active
                         && (tab.has_bell || tab.has_activity || tab.finished_command.is_some())
@@ -549,6 +566,7 @@ impl Workspace {
             tabs: Vec::new(),
             closed_local_tabs: Vec::new(),
             active_tab: 0,
+            show_tab_numbers: false,
             sidebar,
             _sidebar_subscription: sidebar_subscription,
             sidebar_open: false,
@@ -559,6 +577,7 @@ impl Workspace {
             app_menu_open: false,
             app_menu_submenu: None,
             tab_context_menu: None,
+            _tab_menu_task: None,
             split_drag: None,
             quick_connect_split: None,
             quit_prompt_open: false,
@@ -593,7 +612,7 @@ impl Workspace {
             entity.update(cx, |this, cx| this.handle_window_should_close(window, cx))
         });
 
-        sync_native_window_appearance(window, workspace.theme.is_dark());
+        sync_native_window_appearance(window, workspace.theme.is_ui_dark());
         workspace.sync_secure_keyboard_entry(window, cx);
 
         if needs_setup {
@@ -676,7 +695,7 @@ impl Workspace {
 
         if self.config.restore_session_on_startup {
             for (idx, tab) in self.tabs.iter().enumerate() {
-                if tab.is_settings() {
+                if tab.is_special() {
                     continue;
                 }
                 let Some(root) = tab.root.as_ref() else {
@@ -792,6 +811,7 @@ impl Workspace {
                 id: tab_id,
                 root: Some(root),
                 settings: None,
+                sftp: None,
                 active_pane,
                 custom_title: saved_tab.custom_title,
                 color_tag: saved_tab.color_tag,
@@ -945,7 +965,7 @@ impl Workspace {
             &self.config.color_scheme,
             &self.schemes,
         );
-        sync_native_window_appearance(window, self.theme.is_dark());
+        sync_native_window_appearance(window, self.theme.is_ui_dark());
         self.font_size = self.config.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         self.mono_font_family =
             resolve_mono_font_family(window, self.config.font_family.as_deref()).into();
@@ -977,7 +997,20 @@ impl Workspace {
 
         let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
         let copy_on_select = self.config.copy_on_select;
+        let sftp_theme = Theme::resolve_surface(
+            self.config.sftp_theme.as_deref(),
+            &self.config.ui_theme,
+            &self.config.color_scheme,
+            &self.schemes,
+        );
+        let sftp_prefs = self.config.sftp_view_prefs();
         for tab in &self.tabs {
+            if let Some(sftp) = &tab.sftp {
+                sftp.view.update(cx, |view, cx| {
+                    view.set_theme(sftp_theme.clone(), cx);
+                    view.set_prefs(sftp_prefs.clone(), cx);
+                });
+            }
             tab.for_each_view(&mut |view_entity| {
                 view_entity.update(cx, |view, cx| {
                     view.set_theme(new_theme.clone(), cx);
@@ -998,16 +1031,23 @@ impl Workspace {
         &mut self,
         ui_theme_id: &str,
         color_scheme_id: &str,
+        sftp_theme_id: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let new_theme = Theme::compose(ui_theme_id, color_scheme_id, &self.schemes);
+        let sftp_theme =
+            Theme::resolve_surface(sftp_theme_id, ui_theme_id, color_scheme_id, &self.schemes);
         self.theme = new_theme.clone();
-        sync_native_window_appearance(window, self.theme.is_dark());
+        sync_native_window_appearance(window, self.theme.is_ui_dark());
         self.sidebar.update(cx, |sb, cx| {
             sb.set_theme(new_theme.clone(), cx);
         });
         for tab in &self.tabs {
+            if let Some(sftp) = &tab.sftp {
+                sftp.view
+                    .update(cx, |view, cx| view.set_theme(sftp_theme.clone(), cx));
+            }
             tab.for_each_view(&mut |view_entity| {
                 view_entity.update(cx, |view, cx| {
                     view.set_theme(new_theme.clone(), cx);
@@ -1088,6 +1128,12 @@ impl Workspace {
             .and_then(|tab| tab.settings.as_ref())
         {
             settings.view.read(cx).focus_handle(cx).focus(window, cx);
+        } else if let Some(sftp) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.sftp.as_ref())
+        {
+            sftp.view.read(cx).focus_handle(cx).focus(window, cx);
         } else if let Some(view) = self.active_pane_view() {
             view.update(cx, |view, cx| view.focus(window, cx));
         }
@@ -1322,6 +1368,7 @@ impl Workspace {
                 },
             )),
             settings: None,
+            sftp: None,
             active_pane: pane_id,
             custom_title,
             color_tag,
@@ -1356,7 +1403,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.tabs.is_empty()
-            || self.tabs.get(self.active_tab).is_some_and(Tab::is_settings)
+            || self.tabs.get(self.active_tab).is_some_and(Tab::is_special)
         {
             self.add_local_tab_in(explicit_cwd, window, cx);
             return;
@@ -1398,7 +1445,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.tabs.is_empty()
-            || self.tabs.get(self.active_tab).is_some_and(Tab::is_settings)
+            || self.tabs.get(self.active_tab).is_some_and(Tab::is_special)
         {
             self.add_ssh_tab(config, window, cx);
             return;
@@ -1610,7 +1657,8 @@ impl Workspace {
                 }
                 ConnectionManagerEvent::OpenSftp(profile) => {
                     let config = this.ssh_config_for_host(profile, cx);
-                    this.open_sftp_for_config(config, window, cx);
+                    let label = Some(profile.name.clone());
+                    this.open_sftp_for_config(config, label, window, cx);
                 }
                 ConnectionManagerEvent::Close => this.close_overlay(window, cx),
             },
@@ -1723,7 +1771,8 @@ impl Workspace {
         if revert_preview {
             let saved_ui = self.config.ui_theme.clone();
             let saved_scheme = self.config.color_scheme.clone();
-            self.apply_theme_preview(&saved_ui, &saved_scheme, window, cx);
+            let saved_sftp = self.config.sftp_theme.clone();
+            self.apply_theme_preview(&saved_ui, &saved_scheme, saved_sftp.as_deref(), window, cx);
         }
         if let Some(idx) = self.find_settings_tab_index() {
             self.tabs.remove(idx);
@@ -1796,8 +1845,15 @@ impl Workspace {
                 SettingsEvent::PreviewTheme {
                     ui_theme_id,
                     color_scheme_id,
+                    sftp_theme_id,
                 } => {
-                    this.apply_theme_preview(ui_theme_id, color_scheme_id, window, cx);
+                    this.apply_theme_preview(
+                        ui_theme_id,
+                        color_scheme_id,
+                        sftp_theme_id.as_deref(),
+                        window,
+                        cx,
+                    );
                 }
                 SettingsEvent::Save {
                     config,
@@ -1864,6 +1920,7 @@ impl Workspace {
                 view: modal,
                 _sub: sub,
             }),
+            sftp: None,
             active_pane: Uuid::nil(),
             custom_title: None,
             color_tag: None,
@@ -2104,32 +2161,94 @@ impl Workspace {
         if self.setup_screen.is_some() {
             return;
         }
-        let Some(ssh_cfg) = self.active_ssh_config(cx) else {
-            return;
-        };
-        self.open_sftp_for_config(ssh_cfg, window, cx);
+        if let Some(ssh_cfg) = self.active_ssh_config(cx) {
+            self.open_sftp_for_config(ssh_cfg, None, window, cx);
+        } else {
+            // Not on an SSH terminal tab: open Connection Manager so the user can launch
+            // a standalone SFTP tab for any saved host.
+            self.open_connection_manager(window, cx);
+        }
     }
 
     fn open_sftp_for_config(
         &mut self,
         ssh_cfg: SshConfig,
+        display_label: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let theme = self.theme.clone();
+        self.overlay = None;
+        let target_key = format!("{}@{}:{}", ssh_cfg.username, ssh_cfg.host, ssh_cfg.port);
+        if let Some(existing_idx) = self.tabs.iter().position(|t| {
+            t.sftp
+                .as_ref()
+                .is_some_and(|s| s.view.read(cx).ssh_target_key() == target_key)
+        }) {
+            self.select_tab(existing_idx, window, cx);
+            return;
+        }
+
+        let theme = Theme::resolve_surface(
+            self.config.sftp_theme.as_deref(),
+            &self.config.ui_theme,
+            &self.config.color_scheme,
+            &self.schemes,
+        );
+        let sftp_prefs = self.config.sftp_view_prefs();
         let ui_font = self.ui_font_family.clone();
-        let modal = cx.new(|cx| SftpModal::new(ssh_cfg, theme, ui_font, window, cx));
+        let mono_font = self.mono_font_family.clone();
+        let tab_id = Uuid::new_v4();
+        let view = cx.new(|cx| {
+            SftpBrowserView::new(
+                ssh_cfg,
+                display_label,
+                theme,
+                sftp_prefs,
+                ui_font,
+                mono_font,
+                window,
+                cx,
+            )
+        });
         let sub = cx.subscribe_in(
-            &modal,
+            &view,
             window,
-            |this, _, event: &SftpModalEvent, window, cx| match event {
-                SftpModalEvent::Close => this.close_overlay(window, cx),
+            move |this, sender, event: &SftpViewEvent, _, cx| match event {
+                SftpViewEvent::StateChanged => cx.notify(),
+                SftpViewEvent::PrefsChanged(prefs) => {
+                    this.config.apply_sftp_view_prefs(prefs);
+                    let _ = this.config.save();
+                    for tab in &this.tabs {
+                        if let Some(sftp) = &tab.sftp
+                            && sftp.view.entity_id() != sender.entity_id()
+                        {
+                            sftp.view
+                                .update(cx, |v, cx| v.set_prefs(prefs.clone(), cx));
+                        }
+                    }
+                    cx.notify();
+                }
             },
         );
-        self.overlay = Some(ActiveOverlay::Sftp {
-            view: modal,
-            _sub: sub,
-        });
+        let tab = Tab {
+            id: tab_id,
+            root: None,
+            settings: None,
+            sftp: Some(SftpTabEntry { view, _sub: sub }),
+            active_pane: Uuid::nil(),
+            custom_title: None,
+            color_tag: None,
+            zoomed_pane: None,
+            broadcast_input: false,
+            has_bell: false,
+            has_activity: false,
+            finished_command: None,
+            progress: ProgressState::None,
+        };
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.focus_active_terminal(window, cx);
+        self.sync_window_title(window, cx);
         cx.notify();
     }
 
@@ -2486,7 +2605,8 @@ impl Workspace {
             // Revert any unsaved live theme preview when closing the Settings tab directly.
             let saved_ui = self.config.ui_theme.clone();
             let saved_scheme = self.config.color_scheme.clone();
-            self.apply_theme_preview(&saved_ui, &saved_scheme, window, cx);
+            let saved_sftp = self.config.sftp_theme.clone();
+            self.apply_theme_preview(&saved_ui, &saved_scheme, saved_sftp.as_deref(), window, cx);
         } else if self.tabs.len() > 1
             && let Some(root) = self.tabs[index].root.as_ref()
         {
@@ -2568,6 +2688,9 @@ impl Workspace {
         if let Some(tab) = self.tabs.get(self.active_tab) {
             if tab.is_settings() {
                 window.set_window_title("Settings — Fjord");
+            } else if let Some(sftp) = &tab.sftp {
+                let host = sftp.view.read(cx).display_host().to_string();
+                window.set_window_title(&format!("SFTP · {host} — Fjord"));
             } else if let Some(custom) = &tab.custom_title {
                 window.set_window_title(&format!("{custom} — Fjord"));
             } else if let Some(view) = tab.active_view() {
@@ -2890,6 +3013,7 @@ impl Workspace {
             id: tab_id,
             root: Some(root),
             settings: None,
+            sftp: None,
             active_pane,
             custom_title: saved_tab.custom_title,
             color_tag: saved_tab.color_tag,
@@ -3111,7 +3235,7 @@ impl Workspace {
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
-        if tab.is_settings() {
+        if tab.is_special() {
             return;
         }
         let ssh_cfg = tab
@@ -3357,7 +3481,7 @@ impl Workspace {
                 }
             }
             IpcCommand::Sftp { target } => match self.resolve_ipc_ssh_config(&target, cx) {
-                Ok(ssh_cfg) => self.open_sftp_for_config(ssh_cfg, window, cx),
+                Ok(ssh_cfg) => self.open_sftp_for_config(ssh_cfg, None, window, cx),
                 Err(err) => {
                     warn!(target = %target, "IPC SFTP command failed to resolve target: {err}");
                 }
@@ -3561,11 +3685,7 @@ impl Workspace {
     }
 
     fn on_open_sftp(&mut self, _: &OpenSftp, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.overlay, Some(ActiveOverlay::Sftp { .. })) {
-            self.close_overlay(window, cx);
-        } else {
-            self.open_sftp(window, cx);
-        }
+        self.open_sftp(window, cx);
     }
 
     fn on_open_tools(&mut self, _: &OpenTools, window: &mut Window, cx: &mut Context<Self>) {
@@ -4202,8 +4322,24 @@ impl Workspace {
             .map(|(idx, tab)| {
                 let is_active = idx == active_idx;
                 let is_settings = tab.is_settings();
+                let is_sftp = tab.is_sftp();
+                let is_special = tab.is_special();
                 let (auto_title, is_exited, kind, any_busy) = if is_settings {
                     ("Settings".into(), false, SessionKind::Local, false)
+                } else if let Some(sftp) = &tab.sftp {
+                    let sftp_ref = sftp.view.read(cx);
+                    let active_xfers = sftp_ref.active_transfer_count();
+                    let label = if active_xfers > 0 {
+                        format!("SFTP · {} ({active_xfers})", sftp_ref.display_host())
+                    } else {
+                        format!("SFTP · {}", sftp_ref.display_host())
+                    };
+                    (
+                        SharedString::from(label),
+                        sftp_ref.has_error(),
+                        SessionKind::Ssh,
+                        sftp_ref.is_connecting() || active_xfers > 0,
+                    )
                 } else if let Some(view_entity) = tab.active_view() {
                     let view_ref = view_entity.read(cx);
                     let mut busy = false;
@@ -4241,6 +4377,10 @@ impl Workspace {
                 let has_attention = is_bell || is_cmd_failed || is_cmd_ok || is_activity;
                 let tab_progress = tab.progress;
                 let dot_color = if is_settings {
+                    theme.accent
+                } else if is_sftp && is_exited {
+                    rgb(0xe06c75).into()
+                } else if is_sftp {
                     theme.accent
                 } else if is_exited {
                     theme.status_exited
@@ -4298,6 +4438,17 @@ impl Workspace {
                 let active_bg = tab_theme.pill_tab_active_bg();
                 let active_border = tab_theme.pill_tab_active_border();
                 let show_inline_controls = is_active;
+                let tab_shortcut_num: Option<usize> = if self.show_tab_numbers {
+                    if idx < 8 {
+                        Some(idx + 1)
+                    } else if idx == tab_count.saturating_sub(1) && tab_count >= 9 {
+                        Some(9)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
 
                 div()
                     .id(("tab", tab_id.as_u128() as usize))
@@ -4305,11 +4456,11 @@ impl Workspace {
                     .relative()
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
+                    .gap(px(6.0))
                     .h(px(pill_height))
                     .min_w(px(92.0))
                     .max_w(px(230.0))
-                    .pl(px(10.0))
+                    .pl(px(8.0))
                     .pr(px(7.0))
                     .rounded(px(7.0))
                     .border_1()
@@ -4365,12 +4516,11 @@ impl Workspace {
                     )
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                             this.app_menu_open = false;
                             this.app_menu_submenu = None;
                             this.dragging_tab = None;
-                            this.tab_context_menu = Some((tab_id, event.position));
-                            cx.notify();
+                            this.open_tab_context_menu(tab_id, event.position, window, cx);
                             cx.stop_propagation();
                         }),
                     )
@@ -4415,25 +4565,60 @@ impl Workspace {
                                 .bg(color),
                         )
                     })
-                    .child(if any_busy && !has_attention && !is_exited && !is_settings {
+                    .child(
                         div()
                             .flex_none()
-                            .w(px(8.0))
-                            .h(px(8.0))
-                            .rounded_full()
-                            .border_2()
-                            .border_color(rgb(0x60a5fa))
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex_none()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .rounded_full()
-                            .bg(dot_color)
-                            .when(!is_active && !has_attention, |d| d.opacity(0.75))
-                            .into_any_element()
-                    })
+                            .w(px(15.0))
+                            .h(px(15.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if let Some(num) = tab_shortcut_num {
+                                div()
+                                    .w(px(15.0))
+                                    .h(px(15.0))
+                                    .rounded(px(4.0))
+                                    .bg(if is_active {
+                                        tab_theme.accent
+                                    } else {
+                                        tab_theme.badge_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if is_active {
+                                        tab_theme.accent
+                                    } else {
+                                        tab_theme.chrome_border
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_active {
+                                        tab_theme.accent_fg
+                                    } else {
+                                        tab_theme.text_primary
+                                    })
+                                    .child(num.to_string())
+                                    .into_any_element()
+                            } else if any_busy && !has_attention && !is_exited && !is_settings {
+                                div()
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .rounded_full()
+                                    .border_2()
+                                    .border_color(rgb(0x60a5fa))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(dot_color)
+                                    .when(!is_active && !has_attention, |d| d.opacity(0.75))
+                                    .into_any_element()
+                            }),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -4466,7 +4651,7 @@ impl Workspace {
                                 .child(badge_text),
                         )
                     })
-                    .when(tab_count > 1 || is_settings, |el| {
+                    .when(tab_count > 1 || is_special, |el| {
                         el.child(
                             div()
                                 .id(("tab-close", tab_id.as_u128() as usize))
@@ -5280,6 +5465,80 @@ impl Workspace {
         }
     }
 
+    fn open_tab_context_menu(
+        &mut self,
+        tab_id: Uuid,
+        pos: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !native_menu::is_supported() {
+            self.tab_context_menu = Some((tab_id, pos));
+            cx.notify();
+            return;
+        }
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let is_special = self.tabs[tab_idx].is_special();
+        let tab_count = self.tabs.len();
+        let has_others = tab_count > 1;
+        let has_right = tab_idx + 1 < tab_count;
+
+        let mut items = Vec::new();
+        if !is_special {
+            items.push(NativeMenuItem::action(1, "Rename Tab…"));
+            items.push(NativeMenuItem::action(2, "Duplicate Tab"));
+            items.push(NativeMenuItem::Separator);
+            items.push(NativeMenuItem::action(3, "Split Vertically (Right)"));
+            items.push(NativeMenuItem::action(4, "Split Horizontally (Down)"));
+            items.push(NativeMenuItem::Separator);
+        }
+        items.push(NativeMenuItem::action(5, "Close Tab"));
+        if has_others {
+            items.push(NativeMenuItem::action(6, "Close Other Tabs"));
+        }
+        if has_right {
+            items.push(NativeMenuItem::action(7, "Close Tabs to the Right"));
+        }
+
+        if let Some(menu_task) =
+            native_menu::popup_context_menu(window, pos, self.theme.is_ui_dark(), items, cx)
+        {
+            self.tab_context_menu = None;
+            self._tab_menu_task = Some(cx.spawn_in(window, async move |weak, cx| {
+                let Some(choice) = menu_task.await else {
+                    return;
+                };
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    let Some(cur_idx) = this.tabs.iter().position(|t| t.id == tab_id) else {
+                        return;
+                    };
+                    match choice {
+                        1 => {
+                            this.select_tab(cur_idx, window, cx);
+                            this.start_rename_tab(tab_id, window, cx);
+                        }
+                        2 => this.duplicate_tab_by_id(tab_id, window, cx),
+                        3 => {
+                            this.select_tab(cur_idx, window, cx);
+                            this.split_active_pane_local(SplitAxis::Vertical, window, cx);
+                        }
+                        4 => {
+                            this.select_tab(cur_idx, window, cx);
+                            this.split_active_pane_local(SplitAxis::Horizontal, window, cx);
+                        }
+                        5 => this.close_tab_by_id(tab_id, window, cx),
+                        6 => this.close_other_tabs(tab_id, window, cx),
+                        7 => this.close_tabs_to_right(tab_id, window, cx),
+                        _ => {}
+                    }
+                });
+            }));
+            cx.notify();
+        }
+    }
+
     fn render_tab_context_menu(
         &self,
         tab_id: Uuid,
@@ -5288,7 +5547,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let tab_idx = self.tabs.iter().position(|t| t.id == tab_id)?;
-        let is_settings = self.tabs[tab_idx].is_settings();
+        let is_settings = self.tabs[tab_idx].is_special();
         let tab_count = self.tabs.len();
         let has_others = tab_count > 1;
         let has_right = tab_idx + 1 < tab_count;
@@ -5758,7 +6017,6 @@ impl Workspace {
             Some(ActiveOverlay::CommandPalette { view, .. }) => {
                 Some(view.clone().into_any_element())
             }
-            Some(ActiveOverlay::Sftp { view, .. }) => Some(view.clone().into_any_element()),
             Some(ActiveOverlay::Tools { view, .. }) => Some(view.clone().into_any_element()),
             None => None,
         }
@@ -5801,7 +6059,7 @@ impl Render for Workspace {
         let is_settings_active = self
             .tabs
             .get(self.active_tab)
-            .is_some_and(Tab::is_settings);
+            .is_some_and(Tab::is_special);
         let canvas_inset = if is_settings_active {
             0.0
         } else {
@@ -5819,6 +6077,9 @@ impl Render for Workspace {
         let active_pane_tree = self.tabs.get(self.active_tab).and_then(|tab| {
             if let Some(settings) = &tab.settings {
                 return Some(settings.view.clone().into_any_element());
+            }
+            if let Some(sftp) = &tab.sftp {
+                return Some(sftp.view.clone().into_any_element());
             }
             tab.root.as_ref().map(|root| {
                 if let Some(zoomed_id) = tab.zoomed_pane
@@ -5870,6 +6131,20 @@ impl Render for Workspace {
                     }
                 }),
             )
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
+                let m = &event.modifiers;
+                let should_show = if !window.is_window_active() {
+                    false
+                } else if cfg!(target_os = "macos") {
+                    m.platform && !m.control && !m.alt && !m.shift
+                } else {
+                    m.alt && !m.control && !m.platform && !m.shift
+                };
+                if this.show_tab_numbers != should_show {
+                    this.show_tab_numbers = should_show;
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.last_activity = Instant::now();
                 if event.keystroke.key == "escape" {

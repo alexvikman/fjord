@@ -16,6 +16,7 @@ pub struct UiThemeInfo {
     pub id: &'static str,
     pub name: &'static str,
     pub description: &'static str,
+    pub is_light: bool,
     pub preview_chrome: u32,
     pub preview_surface: u32,
     pub preview_accent: u32,
@@ -27,6 +28,7 @@ pub const UI_THEMES: &[UiThemeInfo] = &[
         id: "slate",
         name: "Slate",
         description: "Razor-sharp deep slate chrome with luminous borders and breathable spacing",
+        is_light: false,
         preview_chrome: 0x0c0d10,
         preview_surface: 0x101218,
         preview_accent: 0x5b6c8c,
@@ -35,6 +37,7 @@ pub const UI_THEMES: &[UiThemeInfo] = &[
         id: "minimal",
         name: "Minimal",
         description: "Borderless monochrome dark chrome with crisp hairline underline",
+        is_light: false,
         preview_chrome: 0x0a0a0d,
         preview_surface: 0x111216,
         preview_accent: 0xe5e7eb,
@@ -43,6 +46,7 @@ pub const UI_THEMES: &[UiThemeInfo] = &[
         id: "obsidian",
         name: "Obsidian",
         description: "Pure pitch-black chrome with ultra-crisp minimal borders",
+        is_light: false,
         preview_chrome: 0x000000,
         preview_surface: 0x0a0a0a,
         preview_accent: 0xfacc15,
@@ -51,6 +55,7 @@ pub const UI_THEMES: &[UiThemeInfo] = &[
         id: "standard",
         name: "Standard",
         description: "Balanced dark chrome with rounded top tabs and accent indicator",
+        is_light: false,
         preview_chrome: 0x101219,
         preview_surface: 0x161922,
         preview_accent: 0x5ea7f5,
@@ -59,14 +64,25 @@ pub const UI_THEMES: &[UiThemeInfo] = &[
         id: "compact",
         name: "Compact",
         description: "Space-saving dense tab bar and tighter terminal padding",
+        is_light: false,
         preview_chrome: 0x101219,
         preview_surface: 0x161922,
         preview_accent: 0x5ea7f5,
     },
     UiThemeInfo {
+        id: "daylight",
+        name: "Daylight",
+        description: "Crisp pure-white light interface ideal for file lists and Settings",
+        is_light: true,
+        preview_chrome: 0xf4f4f5,
+        preview_surface: 0xffffff,
+        preview_accent: 0x0066cc,
+    },
+    UiThemeInfo {
         id: "paper",
         name: "Paper",
-        description: "Clean light interface chrome suited for bright workspaces",
+        description: "Cool slate-tinted light interface suited for bright workspaces",
+        is_light: true,
         preview_chrome: 0xe9ecf2,
         preview_surface: 0xfafbfc,
         preview_accent: 0x2563eb,
@@ -75,6 +91,7 @@ pub const UI_THEMES: &[UiThemeInfo] = &[
         id: "relaxed",
         name: "Relaxed",
         description: "Soft charcoal slate chrome with gentle contrast",
+        is_light: false,
         preview_chrome: 0x1c1f26,
         preview_surface: 0x262b34,
         preview_accent: 0x7aa2f7,
@@ -83,6 +100,7 @@ pub const UI_THEMES: &[UiThemeInfo] = &[
         id: "noctis",
         name: "Noctis",
         description: "Deep midnight-teal chrome with luminous emerald accents",
+        is_light: false,
         preview_chrome: 0x05181d,
         preview_surface: 0x08232b,
         preview_accent: 0x49e9a6,
@@ -142,6 +160,12 @@ impl Theme {
         luma < 128.0
     }
 
+    /// Returns `true` when the UI chrome / surface theme itself is dark (independent of the
+    /// terminal color scheme, e.g. for Light SFTP/Settings paired with a Dark terminal).
+    pub fn is_ui_dark(&self) -> bool {
+        !matches!(self.ui_theme_id.as_str(), "paper" | "daylight")
+    }
+
     /// Subtle 1px outer window hairline border for non-macOS platforms (macOS draws its native
     /// continuous-corner bezel automatically via `sync_native_window_appearance`).
     pub fn window_border(&self) -> Hsla {
@@ -157,7 +181,7 @@ impl Theme {
         match self.ui_theme_id.as_str() {
             "slate" => rgb(0x111319).into(),
             "obsidian" | "minimal" => rgb(0x161820).into(),
-            "paper" => rgb(0xffffff).into(),
+            "paper" | "daylight" => rgb(0xffffff).into(),
             _ => self.tab_active_bg,
         }
     }
@@ -168,6 +192,7 @@ impl Theme {
             "slate" => rgb(0x0c0d11).into(),
             "obsidian" | "minimal" => rgb(0x11131a).into(),
             "paper" => rgb(0xf2f5f9).into(),
+            "daylight" => rgb(0xf6f6f7).into(),
             _ => self.chrome_bg,
         }
     }
@@ -178,6 +203,7 @@ impl Theme {
             "slate" => rgb(0x151821).into(),
             "obsidian" | "minimal" => rgb(0x1e212c).into(),
             "paper" => rgb(0xf7f9fc).into(),
+            "daylight" => rgb(0xf9fafb).into(),
             _ => self.tab_hover_bg,
         }
     }
@@ -186,7 +212,7 @@ impl Theme {
     pub fn modal_input_bg(&self) -> Hsla {
         match self.ui_theme_id.as_str() {
             "slate" | "obsidian" | "minimal" => rgb(0x0b0d11).into(),
-            "paper" => rgb(0xffffff).into(),
+            "paper" | "daylight" => rgb(0xffffff).into(),
             _ => self.chrome_bg,
         }
     }
@@ -197,6 +223,7 @@ impl Theme {
             "slate" => rgb(0x2d3342).into(),
             "obsidian" | "minimal" => rgb(0x343a49).into(),
             "paper" => rgb(0xcbd5e1).into(),
+            "daylight" => rgb(0xd4d4d8).into(),
             _ => self.tab_border,
         }
     }
@@ -207,6 +234,7 @@ impl Theme {
             "slate" | "minimal" => rgb(0x08090c).into(),
             "obsidian" => rgb(0x000000).into(),
             "paper" => rgb(0xe1e6ef).into(),
+            "daylight" => rgb(0xeaeaec).into(),
             "relaxed" => rgb(0x161920).into(),
             "noctis" => rgb(0x031217).into(),
             _ => rgb(0x0b0d12).into(),
@@ -224,6 +252,8 @@ impl Theme {
             ("obsidian", false) => rgb(0x060709).into(),
             ("paper", true) => rgb(0xf3f6fa).into(),
             ("paper", false) => rgb(0xe9eef5).into(),
+            ("daylight", true) => rgb(0xf7f7f8).into(),
+            ("daylight", false) => rgb(0xefefef).into(),
             ("relaxed", true) => rgb(0x21252f).into(),
             ("relaxed", false) => rgb(0x1a1e26).into(),
             ("noctis", true) => rgb(0x061f27).into(),
@@ -244,6 +274,8 @@ impl Theme {
             ("obsidian", false) => rgb(0x14161c).into(),
             ("paper", true) => rgb(0xd4dce7).into(),
             ("paper", false) => rgb(0xdde3ec).into(),
+            ("daylight", true) => rgb(0xdcdce0).into(),
+            ("daylight", false) => rgb(0xe4e4e7).into(),
             ("noctis", true) => rgb(0x0e3440).into(),
             ("noctis", false) => rgb(0x09242d).into(),
             (_, true) => rgb(0x212636).into(),
@@ -259,6 +291,7 @@ impl Theme {
                 "slate" | "minimal" => rgb(0x262b38).into(),
                 "obsidian" => rgb(0x22252e).into(),
                 "paper" => rgb(0xc4cddb).into(),
+                "daylight" => rgb(0xd4d4d8).into(),
                 "relaxed" => rgb(0x323948).into(),
                 "noctis" => rgb(0x123e4b).into(),
                 _ => rgb(0x283042).into(),
@@ -269,6 +302,7 @@ impl Theme {
                 "slate" | "minimal" => rgb(0x5b6c8c).into(),
                 "obsidian" => rgb(0x6d7891).into(),
                 "paper" => rgb(0x3b82f6).into(),
+                "daylight" => rgb(0x0066cc).into(),
                 "relaxed" => rgb(0x6d84b0).into(),
                 "noctis" => rgb(0x38b29b).into(),
                 _ => rgb(0x5e78a8).into(),
@@ -278,6 +312,7 @@ impl Theme {
                 "slate" | "minimal" => rgb(0x1a1d26).into(),
                 "obsidian" => rgb(0x171920).into(),
                 "paper" => rgb(0xd2d9e4).into(),
+                "daylight" => rgb(0xdcdce0).into(),
                 "relaxed" => rgb(0x242934).into(),
                 "noctis" => rgb(0x0b2a34).into(),
                 _ => rgb(0x1b202c).into(),
@@ -289,6 +324,7 @@ impl Theme {
     pub fn pane_icon_bg(&self) -> Hsla {
         match self.ui_theme_id.as_str() {
             "paper" => rgb(0xe3e8f0).into(),
+            "daylight" => rgb(0xebebef).into(),
             "noctis" => rgb(0x0b2c36).into(),
             "relaxed" => rgb(0x2a303d).into(),
             _ => rgb(0x1a1e28).into(),
@@ -299,6 +335,7 @@ impl Theme {
     pub fn pane_icon_border(&self) -> Hsla {
         match self.ui_theme_id.as_str() {
             "paper" => rgb(0xcbd5e1).into(),
+            "daylight" => rgb(0xd4d4d8).into(),
             "noctis" => rgb(0x164a59).into(),
             "relaxed" => rgb(0x3c4456).into(),
             _ => rgb(0x2b3142).into(),
@@ -310,7 +347,7 @@ impl Theme {
         match self.ui_theme_id.as_str() {
             "slate" | "minimal" => rgb(0x171a22).into(),
             "obsidian" => rgb(0x14161c).into(),
-            "paper" => rgb(0xffffff).into(),
+            "paper" | "daylight" => rgb(0xffffff).into(),
             "relaxed" => rgb(0x272c37).into(),
             "noctis" => rgb(0x092933).into(),
             _ => rgb(0x1a1e2a).into(),
@@ -323,10 +360,26 @@ impl Theme {
             "slate" | "minimal" => rgb(0x2a303f).into(),
             "obsidian" => rgb(0x292d38).into(),
             "paper" => rgb(0xc8d1df).into(),
+            "daylight" => rgb(0xd4d4d8).into(),
             "relaxed" => rgb(0x3b4354).into(),
             "noctis" => rgb(0x164a59).into(),
             _ => rgb(0x2f374b).into(),
         }
+    }
+
+    /// Resolve a surface-specific UI theme override (`SFTP`, `Settings`), falling back to the
+    /// Main Window UI theme when `override_id` is `None`.
+    pub fn resolve_surface(
+        override_id: Option<&str>,
+        fallback_ui_theme_id: &str,
+        color_scheme_id: &str,
+        schemes: &[ColorScheme],
+    ) -> Self {
+        let effective_ui = override_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && UI_THEMES.iter().any(|t| t.id == *id))
+            .unwrap_or(fallback_ui_theme_id);
+        Self::compose(effective_ui, color_scheme_id, schemes)
     }
 
     /// Combine an application chrome theme with a terminal color scheme.
@@ -417,6 +470,31 @@ impl Theme {
                 status_exited: rgb(0x636d83).into(),
                 badge_bg: rgba(0x1f2536e6).into(),
                 overlay_backdrop: rgba(0x090b10b8).into(),
+                terminal_bg,
+                terminal_palette,
+            },
+            "daylight" => Self {
+                ui_theme_id: "daylight".to_string(),
+                color_scheme_id: resolved_scheme_id,
+                titlebar_height: 38.0,
+                tab_height: 30.0,
+                terminal_pad_x: 12.0,
+                terminal_pad_y: 10.0,
+                chrome_bg: rgb(0xf4f4f5).into(),
+                tab_hover_bg: rgb(0xe8e8ec).into(),
+                tab_active_bg: rgb(0xffffff).into(),
+                tab_border: rgb(0xd4d4d8).into(),
+                chrome_border: rgb(0xdcdce0).into(),
+                accent: rgb(0x0066cc).into(),
+                accent_fg: rgb(0xffffff).into(),
+                text_primary: rgb(0x18181b).into(),
+                text_secondary: rgb(0x52525b).into(),
+                text_muted: rgb(0x71717a).into(),
+                button_hover_bg: rgb(0xe4e4e7).into(),
+                status_active: rgb(0x16a34a).into(),
+                status_exited: rgb(0xa1a1aa).into(),
+                badge_bg: rgba(0xfffffff0).into(),
+                overlay_backdrop: rgba(0x18181b55).into(),
                 terminal_bg,
                 terminal_palette,
             },
@@ -1103,6 +1181,26 @@ mod tests {
         assert_eq!(pitch.terminal_palette.background, RgbColor::from_hex(0x000000));
         assert_eq!(pitch.terminal_palette.cursor, RgbColor::from_hex(0xe5e7eb));
         assert_eq!(pitch.terminal_palette.ansi[2], RgbColor::from_hex(0x98e024));
+    }
+
+    #[test]
+    fn resolves_per_surface_theme_override_and_light_mode() {
+        let schemes = builtin_color_schemes();
+        // Override with Daylight while keeping a dark terminal color scheme
+        let light_sftp = Theme::resolve_surface(Some("daylight"), "slate", "slate-dark", &schemes);
+        assert_eq!(light_sftp.ui_theme_id, "daylight");
+        assert!(!light_sftp.is_ui_dark());
+        // Terminal palette remains dark for DEC 2031 / terminal preview
+        assert!(light_sftp.is_dark());
+
+        // None or unknown override falls back to main window UI theme
+        let inherited = Theme::resolve_surface(None, "slate", "slate-dark", &schemes);
+        assert_eq!(inherited.ui_theme_id, "slate");
+        assert!(inherited.is_ui_dark());
+
+        let unknown = Theme::resolve_surface(Some("nonexistent"), "paper", "slate-dark", &schemes);
+        assert_eq!(unknown.ui_theme_id, "paper");
+        assert!(!unknown.is_ui_dark());
     }
 
     #[test]

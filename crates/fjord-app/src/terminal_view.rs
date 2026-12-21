@@ -32,6 +32,7 @@ use crate::actions::{
     ClearTerminal, Copy, NextPrompt, Paste, PrevPrompt, ResetTerminal, ScrollPageDown,
     ScrollPageUp, ScrollToBottom,
 };
+use crate::native_menu::{self, NativeMenuItem};
 use crate::security::unsafe_paste_summary;
 use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::{Theme, rgb_to_hsla};
@@ -186,6 +187,7 @@ pub struct TerminalView {
     last_activity_emit: Instant,
     deferred_flush_deadline: Option<Instant>,
     deferred_flush_task: Option<Task<()>>,
+    _menu_task: Option<Task<()>>,
     _event_task: Task<()>,
     _metadata_task: Task<()>,
 }
@@ -676,6 +678,7 @@ impl TerminalView {
             last_activity_emit: Instant::now() - Duration::from_secs(1),
             deferred_flush_deadline: None,
             deferred_flush_task: None,
+            _menu_task: None,
             _event_task: event_task,
             _metadata_task: metadata_task,
         }
@@ -1516,6 +1519,52 @@ impl TerminalView {
                 self.context_menu = None;
                 self.mouse_reported_button = Some(TermMouseButton::Right);
                 self.last_mouse_cell = Some((col, row));
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        if native_menu::is_supported() {
+            let has_selection = self.terminal.has_selection();
+            let items = vec![
+                NativeMenuItem::action_enabled(0, "Copy", has_selection),
+                NativeMenuItem::action(1, "Paste"),
+                NativeMenuItem::action(2, "Clear Terminal"),
+                NativeMenuItem::Separator,
+                NativeMenuItem::action(3, "Split Right"),
+                NativeMenuItem::action(4, "Split Down"),
+                NativeMenuItem::action(5, "Close Pane"),
+                NativeMenuItem::Separator,
+                NativeMenuItem::action(6, "Scroll to Bottom"),
+                NativeMenuItem::action(7, "Reset Terminal"),
+                NativeMenuItem::action(8, "Export Scrollback…"),
+            ];
+            if let Some(menu_task) = native_menu::popup_context_menu(
+                window,
+                event.position,
+                self.theme.is_ui_dark(),
+                items,
+                cx,
+            ) {
+                self.context_menu = None;
+                self._menu_task = Some(cx.spawn_in(window, async move |weak, cx| {
+                    let Some(choice) = menu_task.await else {
+                        return;
+                    };
+                    let _ = weak.update_in(cx, |this, window, cx| match choice {
+                        0 => this.copy(&Copy, window, cx),
+                        1 => this.paste(&Paste, window, cx),
+                        2 => this.clear_terminal(&ClearTerminal, window, cx),
+                        3 => cx.emit(TerminalViewEvent::SplitRight),
+                        4 => cx.emit(TerminalViewEvent::SplitDown),
+                        5 => cx.emit(TerminalViewEvent::RequestClose),
+                        6 => this.scroll_to_bottom(&ScrollToBottom, window, cx),
+                        7 => this.reset_terminal_state(cx),
+                        8 => cx.emit(TerminalViewEvent::RequestExportScrollback),
+                        _ => {}
+                    });
+                }));
+                cx.notify();
                 cx.stop_propagation();
                 return;
             }

@@ -1,0 +1,513 @@
+//! Native macOS context menus (`NSMenu`), `Open With` application discovery (`NSWorkspace`),
+//! and cross-platform OS file open / Quick Look helpers.
+//!
+//! On macOS, context menus are presented via AppKit's `NSMenu` scheduled cleanly onto GPUI's
+//! foreground executor so AppKit's modal menu-tracking loop never re-enters GPUI's active `App`
+//! borrow. On Windows/Linux, callers fall back to Fjord's GPUI popup menus.
+
+use std::path::{Path, PathBuf};
+
+use gpui::{App, Pixels, Point, Task, Window};
+
+/// Declarative menu item for native OS popup menus.
+#[derive(Debug, Clone)]
+pub enum NativeMenuItem {
+    Action {
+        id: usize,
+        title: String,
+        enabled: bool,
+        checked: bool,
+        /// Optional local path (app bundle or directory/file) whose 16x16 OS icon is displayed.
+        icon_path: Option<PathBuf>,
+    },
+    Submenu {
+        title: String,
+        items: Vec<NativeMenuItem>,
+    },
+    Separator,
+}
+
+impl NativeMenuItem {
+    pub fn action(id: usize, title: impl Into<String>) -> Self {
+        Self::Action {
+            id,
+            title: title.into(),
+            enabled: true,
+            checked: false,
+            icon_path: None,
+        }
+    }
+
+    pub fn action_enabled(id: usize, title: impl Into<String>, enabled: bool) -> Self {
+        Self::Action {
+            id,
+            title: title.into(),
+            enabled,
+            checked: false,
+            icon_path: None,
+        }
+    }
+
+    pub fn action_checked(
+        id: usize,
+        title: impl Into<String>,
+        checked: bool,
+        icon_path: Option<PathBuf>,
+    ) -> Self {
+        Self::Action {
+            id,
+            title: title.into(),
+            enabled: true,
+            checked,
+            icon_path,
+        }
+    }
+
+    pub fn submenu(title: impl Into<String>, items: Vec<NativeMenuItem>) -> Self {
+        Self::Submenu {
+            title: title.into(),
+            items,
+        }
+    }
+}
+
+/// Whether the current platform supports native OS context menus directly.
+#[inline]
+pub const fn is_supported() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// Present a native OS context menu at `window_pos` (GPUI window coordinates, top-left origin).
+///
+/// Returns `Some(Task<Option<usize>>)` on macOS that resolves to the selected `NativeMenuItem::Action::id`
+/// (or `None` if dismissed), or `None` on platforms that should render GPUI's fallback menu.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn popup_context_menu(
+    window: &Window,
+    window_pos: Point<Pixels>,
+    is_dark: bool,
+    items: Vec<NativeMenuItem>,
+    cx: &App,
+) -> Option<Task<Option<usize>>> {
+    use std::cell::Cell;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, sel};
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+        NSControlStateValueOff, NSControlStateValueOn, NSMenu, NSMenuItem, NSView, NSWorkspace,
+    };
+    use objc2_foundation::{NSObject, NSPoint, NSSize, NSString};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    if items.is_empty() {
+        return None;
+    }
+
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return None;
+    };
+
+    // Retain the NSView so it remains alive until the foreground executor runs on the next tick.
+    // SAFETY: `gpui_platform_macos` returns a live `NSView` pointer on the main AppKit thread.
+    let view_ptr = appkit.ns_view.as_ptr().cast::<NSView>();
+    let retained_view: Retained<NSView> = unsafe { Retained::retain(view_ptr)? };
+
+    // Wrapper used only to move the retained NSView into GPUI's main-thread foreground executor.
+    struct MainThreadView(Retained<NSView>);
+    // SAFETY: `MainThreadView` is only ever dereferenced inside `foreground_executor` after
+    // verifying `MainThreadMarker::new()`.
+    unsafe impl Send for MainThreadView {}
+
+    let main_view = MainThreadView(retained_view);
+    let pos_x = f32::from(window_pos.x) as f64;
+    let pos_y = f32::from(window_pos.y) as f64;
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "FjordNativeMenuTarget"]
+        #[ivars = Cell<Option<isize>>]
+        struct FjordNativeMenuTarget;
+
+        impl FjordNativeMenuTarget {
+            #[unsafe(method(menuItemSelected:))]
+            fn menu_item_selected(&self, sender: &NSMenuItem) {
+                self.ivars().set(Some(sender.tag()));
+            }
+        }
+    );
+
+    impl FjordNativeMenuTarget {
+        fn new(mtm: MainThreadMarker) -> Retained<Self> {
+            let this = mtm.alloc::<Self>().set_ivars(Cell::new(None));
+            // SAFETY: `NSObject::init` initializes the newly allocated object.
+            unsafe { objc2::msg_send![super(this), init] }
+        }
+    }
+
+    fn build_ns_menu(
+        items: &[NativeMenuItem],
+        target: &FjordNativeMenuTarget,
+        workspace: &NSWorkspace,
+        mtm: MainThreadMarker,
+    ) -> Retained<NSMenu> {
+        let menu = NSMenu::new(mtm);
+        menu.setAutoenablesItems(false);
+        let empty = NSString::from_str("");
+
+        for entry in items {
+            match entry {
+                NativeMenuItem::Separator => {
+                    let sep = NSMenuItem::separatorItem(mtm);
+                    menu.addItem(&sep);
+                }
+                NativeMenuItem::Action {
+                    id,
+                    title,
+                    enabled,
+                    checked,
+                    icon_path,
+                } => {
+                    let ns_title = NSString::from_str(title);
+                    // SAFETY: valid selector `menuItemSelected:` on `FjordNativeMenuTarget`.
+                    let item = unsafe {
+                        NSMenuItem::initWithTitle_action_keyEquivalent(
+                            mtm.alloc(),
+                            &ns_title,
+                            Some(sel!(menuItemSelected:)),
+                            &empty,
+                        )
+                    };
+                    item.setTag(*id as isize);
+                    item.setEnabled(*enabled);
+                    item.setState(if *checked {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                    // SAFETY: `target` stays alive for the full synchronous lifetime of `popUpMenu`.
+                    unsafe {
+                        let target_obj: &AnyObject =
+                            &*(target as *const FjordNativeMenuTarget as *const AnyObject);
+                        item.setTarget(Some(target_obj));
+                    }
+                    if let Some(path) = icon_path {
+                        let ns_path = NSString::from_str(&path.to_string_lossy());
+                        let icon = workspace.iconForFile(&ns_path);
+                        icon.setSize(NSSize::new(16.0, 16.0));
+                        item.setImage(Some(&icon));
+                    }
+                    menu.addItem(&item);
+                }
+                NativeMenuItem::Submenu { title, items: sub } => {
+                    let ns_title = NSString::from_str(title);
+                    let parent_item = unsafe {
+                        NSMenuItem::initWithTitle_action_keyEquivalent(
+                            mtm.alloc(),
+                            &ns_title,
+                            None,
+                            &empty,
+                        )
+                    };
+                    if sub.is_empty() {
+                        parent_item.setEnabled(false);
+                    } else {
+                        let sub_menu = build_ns_menu(sub, target, workspace, mtm);
+                        parent_item.setSubmenu(Some(&sub_menu));
+                    }
+                    menu.addItem(&parent_item);
+                }
+            }
+        }
+        menu
+    }
+
+    let task = cx.foreground_executor().spawn(async move {
+        let mtm = MainThreadMarker::new()?;
+        let ns_view = &main_view.0;
+        // Abort cleanly if the window was closed before the menu popped up.
+        ns_view.window()?;
+
+        let target = FjordNativeMenuTarget::new(mtm);
+        let workspace = NSWorkspace::sharedWorkspace();
+        let menu = build_ns_menu(&items, &target, &workspace, mtm);
+
+        // Match the active surface's light/dark appearance (e.g. Daylight SFTP vs Slate Terminal).
+        // SAFETY: `NSAppearanceNameDarkAqua` / `NSAppearanceNameAqua` are static AppKit globals.
+        let appearance_name = unsafe {
+            if is_dark {
+                NSAppearanceNameDarkAqua
+            } else {
+                NSAppearanceNameAqua
+            }
+        };
+        if let Some(appearance) = NSAppearance::appearanceNamed(appearance_name) {
+            menu.setAppearance(Some(&appearance));
+        }
+
+        let bounds = ns_view.bounds();
+        let y = if ns_view.isFlipped() {
+            pos_y
+        } else {
+            (bounds.size.height - pos_y).max(0.0)
+        };
+        let location = NSPoint::new(pos_x, y);
+
+        let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, location, Some(ns_view));
+        target.ivars().get().and_then(|t| usize::try_from(t).ok())
+    });
+
+    Some(task)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn popup_context_menu(
+    _window: &Window,
+    _window_pos: Point<Pixels>,
+    _is_dark: bool,
+    _items: Vec<NativeMenuItem>,
+    _cx: &App,
+) -> Option<Task<Option<usize>>> {
+    None
+}
+
+/// Discover installed macOS applications capable of opening a file (with the default app first).
+///
+/// For remote files that aren't downloaded yet, pass `local_path = None` and the remote `file_name`
+/// so we probe macOS LaunchServices using an empty temp file with the same extension.
+#[cfg(target_os = "macos")]
+pub fn open_with_apps_for_file(local_path: Option<&Path>, file_name: &str) -> Vec<(String, PathBuf)> {
+    use std::collections::HashSet;
+
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSString, NSURL};
+
+    let probe_path: PathBuf = match local_path {
+        Some(p) if p.exists() => p.to_path_buf(),
+        _ => {
+            let ext = Path::new(file_name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| !e.is_empty() && e.len() <= 16 && e.chars().all(|c| c.is_ascii_alphanumeric()));
+            let dir = std::env::temp_dir().join("fjord-openwith-probe");
+            let _ = std::fs::create_dir_all(&dir);
+            let probe = match ext {
+                Some(e) => dir.join(format!("sample.{e}")),
+                None => dir.join("sample.txt"),
+            };
+            if !probe.exists() {
+                let _ = std::fs::File::create(&probe);
+            }
+            probe
+        }
+    };
+
+    let workspace = NSWorkspace::sharedWorkspace();
+    let ns_path = NSString::from_str(&probe_path.to_string_lossy());
+    let file_url = NSURL::fileURLWithPath(&ns_path);
+
+    let default_app_path: Option<PathBuf> = workspace
+        .URLForApplicationToOpenURL(&file_url)
+        .and_then(|u| u.path())
+        .map(|p| PathBuf::from(p.to_string()));
+
+    let urls = workspace.URLsForApplicationsToOpenURL(&file_url);
+    let mut apps: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    for idx in 0..urls.count() {
+        let url = urls.objectAtIndex(idx);
+        let Some(p_ns) = url.path() else {
+            continue;
+        };
+        let app_path = PathBuf::from(p_ns.to_string());
+        if !seen.insert(app_path.clone()) {
+            continue;
+        }
+        let raw_name = app_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Application")
+            .to_string();
+        apps.push((raw_name, app_path));
+    }
+
+    // Place the default application first (with "(default)" suffix), sort the rest alphabetically.
+    apps.sort_by(|a, b| {
+        let a_def = default_app_path.as_ref().is_some_and(|d| d == &a.1);
+        let b_def = default_app_path.as_ref().is_some_and(|d| d == &b.1);
+        b_def
+            .cmp(&a_def)
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+    });
+    if let Some(def) = &default_app_path
+        && let Some(first) = apps.first_mut()
+        && &first.1 == def
+    {
+        first.0 = format!("{} (default)", first.0);
+    }
+    apps.truncate(16);
+    apps
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn open_with_apps_for_file(
+    _local_path: Option<&Path>,
+    _file_name: &str,
+) -> Vec<(String, PathBuf)> {
+    Vec::new()
+}
+
+/// Open a local file or directory with the OS default application (or a specific app bundle).
+pub fn open_path_with_os(path: &Path, app: Option<&Path>) {
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if let Some(app_path) = app {
+            cmd.arg("-a").arg(app_path);
+        }
+        let _ = cmd.arg(path).spawn();
+    }
+    #[cfg(windows)]
+    {
+        let _ = app;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = app;
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+/// Open the OS "Open With…" picker dialog on Windows (on macOS, apps are listed inline in the submenu).
+#[cfg(windows)]
+pub fn open_with_dialog_windows(path: &Path) {
+    let _ = std::process::Command::new("rundll32.exe")
+        .arg("shell32.dll,OpenAs_RunDLL")
+        .arg(path)
+        .spawn();
+}
+
+/// Launch macOS Quick Look (`qlmanage -p`) for a local file.
+#[cfg(target_os = "macos")]
+pub fn quick_look_path(path: &Path) {
+    let _ = std::process::Command::new("qlmanage")
+        .arg("-p")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// Create a private per-user temporary preview directory (`0o700` on Unix) for opening or
+/// Quick Looking remote SFTP files without touching the local pane directory.
+pub fn remote_preview_temp_dir() -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join(format!("fjord-sftp-preview-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Could not create temp preview folder: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
+}
+
+/// Convert a Unix epoch timestamp (seconds) into local calendar components:
+/// `(year, month 1..=12, day 1..=31, hour 0..=23, minute 0..=59)`.
+///
+/// Uses the OS timezone database (`localtime_r` on Unix, `_localtime64_s` on Windows) so
+/// historical daylight-saving offsets match Finder and File Explorer, falling back to UTC
+/// if the timestamp falls outside the OS range.
+#[allow(unsafe_code)]
+pub fn local_calendar_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
+    #[cfg(unix)]
+    {
+        if let Ok(t) = libc::time_t::try_from(secs) {
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            // SAFETY: `t` and `tm` are valid stack locals; `localtime_r` is thread-safe.
+            let res = unsafe { libc::localtime_r(&t, &mut tm) };
+            if !res.is_null() {
+                return (
+                    i64::from(tm.tm_year) + 1900,
+                    (tm.tm_mon + 1).clamp(1, 12) as u32,
+                    tm.tm_mday.clamp(1, 31) as u32,
+                    tm.tm_hour.clamp(0, 23) as u32,
+                    tm.tm_min.clamp(0, 59) as u32,
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct WinTm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+        }
+        unsafe extern "C" {
+            fn _localtime64_s(tm: *mut WinTm, timer: *const i64) -> i32;
+        }
+        if let Ok(t) = i64::try_from(secs) {
+            let mut tm = WinTm {
+                tm_sec: 0,
+                tm_min: 0,
+                tm_hour: 0,
+                tm_mday: 0,
+                tm_mon: 0,
+                tm_year: 0,
+                tm_wday: 0,
+                tm_yday: 0,
+                tm_isdst: 0,
+            };
+            // SAFETY: `tm` and `t` are valid stack locals passed to UCRT `_localtime64_s`.
+            if unsafe { _localtime64_s(&mut tm, &t) } == 0 {
+                return (
+                    i64::from(tm.tm_year) + 1900,
+                    (tm.tm_mon + 1).clamp(1, 12) as u32,
+                    tm.tm_mday.clamp(1, 31) as u32,
+                    tm.tm_hour.clamp(0, 23) as u32,
+                    tm.tm_min.clamp(0, 59) as u32,
+                );
+            }
+        }
+    }
+
+    utc_calendar_parts(secs)
+}
+
+/// Pure UTC fallback calendar decomposition (Howard Hinnant's civil-from-days algorithm).
+pub fn utc_calendar_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = (rem / 3600) as u32;
+    let minute = ((rem % 3600) / 60) as u32;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d, hour, minute)
+}

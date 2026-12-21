@@ -2,12 +2,13 @@
 //!
 //! Uses Fjord's existing `russh` + 1Password SSH agent authentication with zero external SFTP crates.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::ssh::{
@@ -22,25 +23,33 @@ const SSH_FXP_OPEN: u8 = 3;
 const SSH_FXP_CLOSE: u8 = 4;
 const SSH_FXP_READ: u8 = 5;
 const SSH_FXP_WRITE: u8 = 6;
+const SSH_FXP_LSTAT: u8 = 7;
+const SSH_FXP_SETSTAT: u8 = 9;
 const SSH_FXP_OPENDIR: u8 = 11;
 const SSH_FXP_READDIR: u8 = 12;
 const SSH_FXP_REMOVE: u8 = 13;
 const SSH_FXP_MKDIR: u8 = 14;
 const SSH_FXP_RMDIR: u8 = 15;
 const SSH_FXP_REALPATH: u8 = 16;
+const SSH_FXP_STAT: u8 = 17;
 const SSH_FXP_RENAME: u8 = 18;
 const SSH_FXP_STATUS: u8 = 101;
 const SSH_FXP_HANDLE: u8 = 102;
 const SSH_FXP_DATA: u8 = 103;
 const SSH_FXP_NAME: u8 = 104;
+const SSH_FXP_ATTRS: u8 = 105;
+const SSH_FXP_EXTENDED: u8 = 200;
 
 const SSH_FX_OK: u32 = 0;
 const SSH_FX_EOF: u32 = 1;
+const SSH_FX_NO_SUCH_FILE: u32 = 2;
+const SSH_FX_PERMISSION_DENIED: u32 = 3;
 
 const SSH_FXF_READ: u32 = 0x0000_0001;
 const SSH_FXF_WRITE: u32 = 0x0000_0002;
 const SSH_FXF_CREAT: u32 = 0x0000_0008;
 const SSH_FXF_TRUNC: u32 = 0x0000_0010;
+const SSH_FXF_EXCL: u32 = 0x0000_0020;
 
 const SSH_FILEXFER_ATTR_SIZE: u32 = 0x0000_0001;
 const SSH_FILEXFER_ATTR_UIDGID: u32 = 0x0000_0002;
@@ -54,14 +63,152 @@ const SFTP_PIPELINE_DEPTH: usize = 32;
 const LOCAL_IO_BUF_BYTES: usize = 256 * 1024;
 const SFTP_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ATTR_EXTENSIONS: u32 = 256;
+const MAX_RECURSIVE_DEPTH: usize = 32;
+const MAX_RECURSIVE_ENTRIES: usize = 10_000;
+const MAX_SYMLINK_STATS_PER_DIR: usize = 128;
+
+/// Remote file/directory metadata returned by `SSH_FXP_STAT` / `SSH_FXP_LSTAT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SftpStat {
+    pub size: u64,
+    pub permissions: u32,
+    pub mtime: Option<u64>,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+}
+
+/// How to handle an existing destination file during an upload or download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferConflictPolicy {
+    Overwrite,
+    Resume,
+    Rename,
+    Skip,
+}
+
+/// Live streaming transfer progress snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferProgress {
+    pub transferred: u64,
+    pub total: Option<u64>,
+}
+
+/// Outcome of a completed streaming file transfer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferOutcome {
+    pub bytes_transferred: u64,
+    pub dest_path: String,
+    pub skipped: bool,
+    pub resumed_from: u64,
+}
+
+/// A remote file discovered during recursive directory traversal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteTreeEntry {
+    pub remote_path: String,
+    /// Relative path segments under the traversed root (guaranteed safe single-segment names).
+    pub rel_components: Vec<String>,
+    pub size: u64,
+    pub mtime: Option<u64>,
+    pub is_dir: bool,
+}
+
+/// Format a byte count into a concise human-readable string (`0 B`, `14.2 KB`, `1.8 GB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    if bytes >= GB {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Format a POSIX mode bitmask as symbolic rwx string (e.g. `rwxr-xr-x`) + octal (`0755`).
+pub fn format_unix_mode(permissions: u32) -> String {
+    let mode = permissions & 0o777;
+    if mode == 0 {
+        return "—".to_string();
+    }
+    let bits = [
+        (0o400, 'r'),
+        (0o200, 'w'),
+        (0o100, 'x'),
+        (0o040, 'r'),
+        (0o020, 'w'),
+        (0o010, 'x'),
+        (0o004, 'r'),
+        (0o002, 'w'),
+        (0o001, 'x'),
+    ];
+    let mut sym = String::with_capacity(9);
+    for (mask, ch) in bits {
+        sym.push(if mode & mask != 0 { ch } else { '-' });
+    }
+    sym
+}
+
+/// Format a Unix epoch timestamp (UTC) as `YYYY-MM-DD HH:MM`.
+pub fn format_unix_timestamp(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+}
+
+/// Join a POSIX remote base directory and entry name without duplicating slashes.
+pub fn join_remote_path(base: &str, name: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.is_empty() || base == "." {
+        if base.is_empty() {
+            format!("/{name}")
+        } else {
+            name.to_string()
+        }
+    } else {
+        format!("{base}/{name}")
+    }
+}
+
+/// Compute the parent directory of a POSIX remote path (clamped at `/`).
+pub fn parent_remote_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/".to_string();
+    }
+    match trimmed.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(idx) => trimmed[..idx].to_string(),
+        None => ".".to_string(),
+    }
+}
 
 /// A single directory entry returned by SFTP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SftpEntry {
     pub name: String,
     pub is_dir: bool,
+    pub is_symlink: bool,
     pub size: u64,
     pub permissions: u32,
+    pub mtime: Option<u64>,
 }
 
 impl SftpEntry {
@@ -72,20 +219,19 @@ impl SftpEntry {
 
     pub fn formatted_size(&self) -> String {
         if self.is_dir {
-            return "DIR".to_string();
+            return "—".to_string();
         }
-        const KB: u64 = 1024;
-        const MB: u64 = KB * 1024;
-        const GB: u64 = MB * 1024;
-        if self.size >= GB {
-            format!("{:.1} GB", self.size as f64 / GB as f64)
-        } else if self.size >= MB {
-            format!("{:.1} MB", self.size as f64 / MB as f64)
-        } else if self.size >= KB {
-            format!("{:.1} KB", self.size as f64 / KB as f64)
-        } else {
-            format!("{} B", self.size)
-        }
+        format_bytes(self.size)
+    }
+
+    pub fn formatted_permissions(&self) -> String {
+        format_unix_mode(self.permissions)
+    }
+
+    pub fn formatted_mtime(&self) -> String {
+        self.mtime
+            .map(format_unix_timestamp)
+            .unwrap_or_else(|| "—".to_string())
     }
 }
 
@@ -111,6 +257,19 @@ struct SftpSessionInner {
     client: AsyncMutex<Option<SftpClient>>,
 }
 
+impl Drop for SftpSessionInner {
+    fn drop(&mut self) {
+        // `russh::ChannelStream` calls `tokio::spawn` inside its `Drop` impl, so dropping
+        // `SftpClient` on a non-Tokio UI thread panics with "no reactor running". Always move
+        // any live client onto the shared Tokio runtime for clean async teardown.
+        if let Some(client) = self.client.get_mut().take() {
+            runtime().spawn(async move {
+                drop(client);
+            });
+        }
+    }
+}
+
 impl SftpSession {
     pub fn new(config: SshConfig) -> Self {
         Self {
@@ -119,6 +278,23 @@ impl SftpSession {
                 client: AsyncMutex::new(None),
             }),
         }
+    }
+
+    /// Create an independent `SftpSession` sharing the same SSH configuration (for background
+    /// transfer queue workers so bulk transfers never block interactive directory browsing).
+    pub fn clone_for_worker(&self) -> Self {
+        Self::new(self.inner.config.clone())
+    }
+
+    /// Explicitly drop the cached SFTP channel so the next operation establishes a fresh one.
+    pub fn reset_connection_blocking(&self) {
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            if let Some(old) = slot.take() {
+                old.acquired.mark_broken();
+            }
+        });
     }
 
     async fn ensure_client<'a>(
@@ -240,6 +416,39 @@ impl SftpSession {
         })
     }
 
+    /// Create a new empty remote file exclusively (`SSH_FXF_CREAT | SSH_FXF_EXCL` so existing
+    /// files are never clobbered) and refresh `list_dir`.
+    pub fn create_empty_file_and_list_blocking(
+        &self,
+        target_file: String,
+        list_dir: String,
+    ) -> Result<SftpListing, String> {
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let client = this.ensure_client(&mut slot).await?;
+            let flags = SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL;
+            match client.open_file(&target_file, flags).await {
+                Ok(handle) => {
+                    let _ = client.close_handle(&handle).await;
+                }
+                Err(err) => {
+                    if is_transport_error(&err) {
+                        slot.take();
+                    }
+                    return Err(err);
+                }
+            }
+            let res = list_directory_with_client(client, &list_dir).await;
+            if let Err(ref err) = res
+                && is_transport_error(err)
+            {
+                slot.take();
+            }
+            res
+        })
+    }
+
     pub fn rename_and_list_blocking(
         &self,
         old_path: String,
@@ -272,16 +481,90 @@ impl SftpSession {
         is_dir: bool,
         list_dir: String,
     ) -> Result<SftpListing, String> {
+        let (_, listing) = self.delete_recursive_and_list_blocking(target, is_dir, false, list_dir)?;
+        Ok(listing)
+    }
+
+    /// Delete a remote file, symlink, or (possibly non-empty) directory recursively and refresh `list_dir`.
+    /// Never follows symlinks during recursive deletion.
+    pub fn delete_recursive_and_list_blocking(
+        &self,
+        target: String,
+        is_dir: bool,
+        is_symlink: bool,
+        list_dir: String,
+    ) -> Result<(usize, SftpListing), String> {
         let this = self.clone();
         runtime().block_on(async move {
             let mut slot = this.inner.client.lock().await;
             let client = this.ensure_client(&mut slot).await?;
-            let op_res = if is_dir {
-                client.rmdir(&target).await
+            let deleted = if is_dir && !is_symlink {
+                let mut count = 0usize;
+                if let Err(err) = delete_dir_recursive_with_client(client, &target, 0, &mut count).await {
+                    if is_transport_error(&err) {
+                        slot.take();
+                    }
+                    return Err(err);
+                }
+                count
             } else {
-                client.remove(&target).await
+                if let Err(err) = client.remove(&target).await {
+                    if is_transport_error(&err) {
+                        slot.take();
+                    }
+                    return Err(err);
+                }
+                1
             };
-            if let Err(err) = op_res {
+            let listing = match list_directory_with_client(client, &list_dir).await {
+                Ok(l) => l,
+                Err(err) => {
+                    if is_transport_error(&err) {
+                        slot.take();
+                    }
+                    return Err(err);
+                }
+            };
+            Ok((deleted, listing))
+        })
+    }
+
+    /// Inspect a remote path (`SSH_FXP_STAT`), returning `Ok(None)` when the path does not exist.
+    pub fn stat_blocking(&self, remote_path: String) -> Result<Option<SftpStat>, String> {
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let had_existing = slot.is_some();
+            let client = this.ensure_client(&mut slot).await?;
+            match client.stat_optional(&remote_path).await {
+                Ok(st) => Ok(st),
+                Err(err) if had_existing && is_transport_error(&err) => {
+                    slot.take();
+                    let fresh = this.ensure_client(&mut slot).await?;
+                    fresh.stat_optional(&remote_path).await
+                }
+                Err(err) => {
+                    if is_transport_error(&err) {
+                        slot.take();
+                    }
+                    Err(err)
+                }
+            }
+        })
+    }
+
+    /// Change UNIX permissions (`SSH_FXP_SETSTAT`) on a remote entry and refresh `list_dir`.
+    pub fn chmod_and_list_blocking(
+        &self,
+        remote_path: String,
+        permissions: u32,
+        list_dir: String,
+    ) -> Result<SftpListing, String> {
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let client = this.ensure_client(&mut slot).await?;
+            if let Err(err) = client.setstat_permissions(&remote_path, permissions & 0o7777).await {
                 if is_transport_error(&err) {
                     slot.take();
                 }
@@ -290,6 +573,106 @@ impl SftpSession {
             let res = list_directory_with_client(client, &list_dir).await;
             if let Err(ref err) = res
                 && is_transport_error(err)
+            {
+                slot.take();
+            }
+            res
+        })
+    }
+
+    /// Recursively collect files & subdirectories inside a remote directory (never following
+    /// symlinks) so whole folders can be enqueued for download safely.
+    pub fn collect_remote_tree_blocking(
+        &self,
+        remote_dir: String,
+    ) -> Result<Vec<RemoteTreeEntry>, String> {
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let client = this.ensure_client(&mut slot).await?;
+            let mut out = Vec::new();
+            let res = collect_remote_tree_with_client(client, &remote_dir, &[], 0, &mut out).await;
+            if let Err(ref err) = res
+                && is_transport_error(err)
+            {
+                slot.take();
+            }
+            res?;
+            Ok(out)
+        })
+    }
+
+    /// Download a remote file into `dest_dir` with live progress, cancellation, conflict policy,
+    /// resume offset support, `mtime` preservation, and atomic `.fjord.part` staging.
+    ///
+    /// Pass `known_size` and `known_mtime` (from a directory listing or recursive tree walk) to
+    /// avoid an extra `SSH_FXP_STAT` round-trip per file on non-resume downloads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn download_file_streaming<F>(
+        &self,
+        remote_path: String,
+        dest_dir: PathBuf,
+        policy: TransferConflictPolicy,
+        known_size: Option<u64>,
+        known_mtime: Option<u64>,
+        cancel: Arc<AtomicBool>,
+        mut on_progress: F,
+    ) -> Result<TransferOutcome, String>
+    where
+        F: FnMut(TransferProgress),
+    {
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let client = this.ensure_client(&mut slot).await?;
+            let res = download_file_streaming_with_client(
+                client,
+                &remote_path,
+                &dest_dir,
+                policy,
+                known_size,
+                known_mtime,
+                &cancel,
+                &mut on_progress,
+            )
+            .await;
+            if let Err(ref err) = res
+                && (is_transport_error(err) || cancel.load(Ordering::Acquire))
+            {
+                slot.take();
+            }
+            res
+        })
+    }
+
+    /// Upload a local regular file to `remote_path` with live progress, cancellation, conflict
+    /// policy, resume offset support, parent `mkdir -p`, and best-effort `mtime` preservation.
+    pub fn upload_file_streaming<F>(
+        &self,
+        local_path: PathBuf,
+        remote_path: String,
+        policy: TransferConflictPolicy,
+        cancel: Arc<AtomicBool>,
+        mut on_progress: F,
+    ) -> Result<TransferOutcome, String>
+    where
+        F: FnMut(TransferProgress),
+    {
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let client = this.ensure_client(&mut slot).await?;
+            let res = upload_file_streaming_with_client(
+                client,
+                &local_path,
+                &remote_path,
+                policy,
+                &cancel,
+                &mut on_progress,
+            )
+            .await;
+            if let Err(ref err) = res
+                && (is_transport_error(err) || cancel.load(Ordering::Acquire))
             {
                 slot.take();
             }
@@ -505,9 +888,12 @@ async fn open_sftp(config: &SshConfig) -> Result<SftpClient, String> {
 
     let mut client = SftpClient {
         acquired,
-        stream: channel.into_stream(),
+        stream: Some(channel.into_stream()),
         write_buf: Vec::with_capacity(CHUNK_SIZE + 64),
+        io_buf: vec![0u8; CHUNK_SIZE],
         next_id: 1,
+        supports_posix_rename: false,
+        known_remote_dirs: HashSet::with_capacity(64),
     };
 
     // Send SSH_FXP_INIT (version 3).
@@ -519,6 +905,19 @@ async fn open_sftp(config: &SshConfig) -> Result<SftpClient, String> {
     let reply = client.read_packet().await?;
     if reply.first() != Some(&SSH_FXP_VERSION) {
         return Err("Unexpected SFTP server handshake response".to_string());
+    }
+    let mut rd = PacketReader::new(&reply[1..]);
+    let _server_version = rd.u32().unwrap_or(3);
+    while rd.remaining() >= 8 {
+        let Ok(ext_name) = rd.string() else {
+            break;
+        };
+        let Ok(_ext_data) = rd.bytes() else {
+            break;
+        };
+        if ext_name == "posix-rename@openssh.com" {
+            client.supports_posix_rename = true;
+        }
     }
     Ok(client)
 }
@@ -566,11 +965,703 @@ async fn list_directory_with_client(
     }
     let _ = client.close_handle(&handle).await;
 
+    // Resolve symlinks (bounded) via `SSH_FXP_STAT` so symlinks to directories (e.g. `current -> releases/...`)
+    // can be navigated cleanly while still displaying as symlinks and refusing recursive symlink loops.
+    let mut resolved_symlinks = 0usize;
+    for entry in &mut entries {
+        if entry.is_symlink && resolved_symlinks < MAX_SYMLINK_STATS_PER_DIR {
+            resolved_symlinks += 1;
+            let full = join_remote_path(&canonical, &entry.name);
+            if let Ok(Some(target)) = client.stat_optional(&full).await {
+                entry.is_dir = target.is_dir;
+                if !target.is_dir && entry.size == 0 {
+                    entry.size = target.size;
+                }
+            }
+        }
+    }
+
     entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
 
     Ok(SftpListing {
         path: canonical,
         entries,
+    })
+}
+
+async fn delete_dir_recursive_with_client(
+    client: &mut SftpClient,
+    remote_dir: &str,
+    depth: usize,
+    deleted_count: &mut usize,
+) -> Result<(), String> {
+    if depth > MAX_RECURSIVE_DEPTH {
+        return Err("Refusing recursive delete beyond maximum directory depth (32)".to_string());
+    }
+    if *deleted_count >= MAX_RECURSIVE_ENTRIES {
+        return Err(format!(
+            "Refusing recursive delete exceeding {MAX_RECURSIVE_ENTRIES} items"
+        ));
+    }
+    let handle = client.opendir(remote_dir).await?;
+    let mut children = Vec::new();
+    while let Some(batch) = client.readdir(&handle).await? {
+        if batch.is_empty() {
+            break;
+        }
+        for entry in batch {
+            if entry.name != "." && entry.name != ".." {
+                children.push(entry);
+                if children.len() >= MAX_RECURSIVE_ENTRIES {
+                    break;
+                }
+            }
+        }
+        if children.len() >= MAX_RECURSIVE_ENTRIES {
+            break;
+        }
+    }
+    let _ = client.close_handle(&handle).await;
+
+    for child in children {
+        let child_path = join_remote_path(remote_dir, &child.name);
+        if child.is_dir && !child.is_symlink {
+            Box::pin(delete_dir_recursive_with_client(
+                client,
+                &child_path,
+                depth + 1,
+                deleted_count,
+            ))
+            .await?;
+        } else {
+            // Never follow symlinks during recursive delete; unlink the symlink itself.
+            client.remove(&child_path).await?;
+            *deleted_count += 1;
+        }
+    }
+    client.rmdir(remote_dir).await?;
+    *deleted_count += 1;
+    Ok(())
+}
+
+async fn collect_remote_tree_with_client(
+    client: &mut SftpClient,
+    remote_dir: &str,
+    rel_prefix: &[String],
+    depth: usize,
+    out: &mut Vec<RemoteTreeEntry>,
+) -> Result<(), String> {
+    if depth > MAX_RECURSIVE_DEPTH || out.len() >= MAX_RECURSIVE_ENTRIES {
+        return Ok(());
+    }
+    let handle = client.opendir(remote_dir).await?;
+    let mut children = Vec::new();
+    while let Some(batch) = client.readdir(&handle).await? {
+        if batch.is_empty() {
+            break;
+        }
+        for entry in batch {
+            if entry.name != "." && entry.name != ".." {
+                children.push(entry);
+                if children.len() >= MAX_RECURSIVE_ENTRIES {
+                    break;
+                }
+            }
+        }
+        if children.len() >= MAX_RECURSIVE_ENTRIES {
+            break;
+        }
+    }
+    let _ = client.close_handle(&handle).await;
+
+    for child in children {
+        if out.len() >= MAX_RECURSIVE_ENTRIES || child.is_symlink {
+            continue;
+        }
+        let Ok(safe_seg) = sanitize_download_name(&child.name) else {
+            continue;
+        };
+        let mut rel = rel_prefix.to_vec();
+        rel.push(safe_seg);
+        let child_path = join_remote_path(remote_dir, &child.name);
+        if child.is_dir {
+            out.push(RemoteTreeEntry {
+                remote_path: child_path.clone(),
+                rel_components: rel.clone(),
+                size: 0,
+                mtime: child.mtime,
+                is_dir: true,
+            });
+            Box::pin(collect_remote_tree_with_client(
+                client,
+                &child_path,
+                &rel,
+                depth + 1,
+                out,
+            ))
+            .await?;
+        } else {
+            out.push(RemoteTreeEntry {
+                remote_path: child_path,
+                rel_components: rel,
+                size: child.size,
+                mtime: child.mtime,
+                is_dir: false,
+            });
+        }
+    }
+    Ok(())
+}
+
+const MAX_KNOWN_REMOTE_DIRS: usize = 4096;
+
+async fn ensure_remote_parent_dirs(client: &mut SftpClient, remote_path: &str) {
+    let parent = parent_remote_path(remote_path);
+    if parent.is_empty() || parent == "." || parent == "/" {
+        return;
+    }
+    if client.known_remote_dirs.contains(&parent) {
+        return;
+    }
+    if client.stat_optional(&parent).await.ok().flatten().is_some() {
+        client.remember_remote_dir(&parent);
+        return;
+    }
+    let mut acc = if parent.starts_with('/') {
+        String::from("/")
+    } else {
+        String::new()
+    };
+    for seg in parent.split('/').filter(|s| !s.is_empty()) {
+        if !acc.is_empty() && !acc.ends_with('/') {
+            acc.push('/');
+        }
+        acc.push_str(seg);
+        if client.known_remote_dirs.contains(&acc) {
+            continue;
+        }
+        if client.stat_optional(&acc).await.ok().flatten().is_none() {
+            let _ = client.mkdir(&acc).await;
+        }
+        client.remember_remote_dir(&acc);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_file_streaming_with_client<F>(
+    client: &mut SftpClient,
+    remote_path: &str,
+    dest_dir: &Path,
+    policy: TransferConflictPolicy,
+    known_size: Option<u64>,
+    known_mtime: Option<u64>,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<TransferOutcome, String>
+where
+    F: FnMut(TransferProgress),
+{
+    if cancel.load(Ordering::Acquire) {
+        return Err("Transfer cancelled".to_string());
+    }
+    let safe_name = sanitize_download_name(remote_path)?;
+    if !dest_dir.is_dir() {
+        tokio::fs::create_dir_all(dest_dir)
+            .await
+            .map_err(|e| format!("Could not create download directory: {e}"))?;
+    }
+
+    // Reuse `known_size` from the directory listing/tree walk on non-resume transfers so small
+    // files skip an extra `SSH_FXP_STAT` round-trip. Always stat for Resume to verify current size.
+    let (total_size, remote_mtime) =
+        if policy != TransferConflictPolicy::Resume && known_size.is_some() {
+            (known_size, known_mtime)
+        } else {
+            let st = client.stat_optional(remote_path).await?;
+            (st.as_ref().map(|s| s.size), st.and_then(|s| s.mtime).or(known_mtime))
+        };
+
+    let direct_dest = dest_dir.join(&safe_name);
+    let exists_locally = tokio::fs::symlink_metadata(&direct_dest).await.is_ok();
+
+    let (file, write_path, final_path, start_offset, staged_overwrite) =
+        if exists_locally {
+            match policy {
+                TransferConflictPolicy::Skip => {
+                    return Ok(TransferOutcome {
+                        bytes_transferred: 0,
+                        dest_path: direct_dest.display().to_string(),
+                        skipped: true,
+                        resumed_from: 0,
+                    });
+                }
+                TransferConflictPolicy::Rename => {
+                    let (f, chosen) = create_unique_private_file(dest_dir, &safe_name).await?;
+                    (f, chosen.clone(), chosen, 0u64, false)
+                }
+                TransferConflictPolicy::Resume => {
+                    let lmeta = tokio::fs::symlink_metadata(&direct_dest)
+                        .await
+                        .map_err(|e| format!("Could not inspect {}: {e}", direct_dest.display()))?;
+                    if !lmeta.file_type().is_file() {
+                        return Err("Refusing to resume into symlink or non-regular file".to_string());
+                    }
+                    let existing_len = lmeta.len();
+                    if let Some(total) = total_size
+                        && existing_len >= total
+                    {
+                        on_progress(TransferProgress {
+                            transferred: total,
+                            total: Some(total),
+                        });
+                        return Ok(TransferOutcome {
+                            bytes_transferred: 0,
+                            dest_path: direct_dest.display().to_string(),
+                            skipped: false,
+                            resumed_from: existing_len,
+                        });
+                    }
+                    let mut opts = tokio::fs::OpenOptions::new();
+                    opts.write(true);
+                    #[cfg(unix)]
+                    {
+                        opts.custom_flags(libc::O_NOFOLLOW);
+                    }
+                    let mut f = opts
+                        .open(&direct_dest)
+                        .await
+                        .map_err(|e| format!("Could not open {} for resume: {e}", direct_dest.display()))?;
+                    f.seek(std::io::SeekFrom::Start(existing_len))
+                        .await
+                        .map_err(|e| format!("Could not seek {} for resume: {e}", direct_dest.display()))?;
+                    (f, direct_dest.clone(), direct_dest, existing_len, false)
+                }
+                TransferConflictPolicy::Overwrite => {
+                    // Stage into a unique private `.fjord.part` sibling so a failed or cancelled
+                    // download never corrupts the existing file.
+                    let part_name = format!(".{safe_name}.fjord.part");
+                    let (f, part_path) = create_unique_private_file(dest_dir, &part_name).await?;
+                    (f, part_path, direct_dest, 0u64, true)
+                }
+            }
+        } else {
+            let (f, chosen) = create_unique_private_file(dest_dir, &safe_name).await?;
+            (f, chosen.clone(), chosen, 0u64, false)
+        };
+
+    let handle = client.open_file(remote_path, SSH_FXF_READ).await?;
+    let mut writer = BufWriter::with_capacity(LOCAL_IO_BUF_BYTES, file);
+
+    on_progress(TransferProgress {
+        transferred: start_offset,
+        total: total_size,
+    });
+
+    const MAX_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+    let mut written_offset = start_offset;
+    let mut last_report = Instant::now();
+
+    let copy_res: Result<(), String> = async {
+        // Zero-byte file: skip all `SSH_FXP_READ` round-trips.
+        if total_size == Some(0) {
+            return writer.flush().await.map_err(|e| format!("Flush failed: {e}"));
+        }
+
+        let mut next_request_offset = start_offset;
+        let mut in_flight: VecDeque<(u32, u64)> = VecDeque::with_capacity(SFTP_PIPELINE_DEPTH);
+
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err("Transfer cancelled".to_string());
+            }
+            let mut queued_any = false;
+            while in_flight.len() < SFTP_PIPELINE_DEPTH {
+                if let Some(total) = total_size
+                    && next_request_offset >= total
+                    && !in_flight.is_empty()
+                {
+                    break;
+                }
+                let req_id = client
+                    .send_read_request(&handle, next_request_offset, CHUNK_SIZE as u32)
+                    .await?;
+                in_flight.push_back((req_id, next_request_offset));
+                next_request_offset += CHUNK_SIZE as u64;
+                queued_any = true;
+                if let Some(total) = total_size
+                    && next_request_offset >= total
+                {
+                    break;
+                }
+            }
+            if queued_any {
+                client.flush_stream().await?;
+            }
+
+            let Some((expected_id, expected_offset)) = in_flight.pop_front() else {
+                break;
+            };
+
+            match client.recv_read_response(expected_id).await? {
+                Some(bytes) if !bytes.is_empty() => {
+                    if bytes.len() > CHUNK_SIZE {
+                        return Err(format!(
+                            "SFTP transport error: server returned oversized read chunk ({} > {})",
+                            bytes.len(),
+                            CHUNK_SIZE
+                        ));
+                    }
+                    if expected_offset == written_offset {
+                        let new_total = written_offset.saturating_add(bytes.len() as u64);
+                        if new_total > MAX_DOWNLOAD_BYTES {
+                            return Err(
+                                "SFTP transport error: remote file exceeds 16 GiB safety limit"
+                                    .to_string(),
+                            );
+                        }
+                        writer
+                            .write_all(&bytes)
+                            .await
+                            .map_err(|e| format!("Local write failed: {e}"))?;
+                        written_offset = new_total;
+
+                        if last_report.elapsed() >= Duration::from_millis(60) {
+                            last_report = Instant::now();
+                            on_progress(TransferProgress {
+                                transferred: written_offset,
+                                total: total_size,
+                            });
+                        }
+
+                        // If we received a short chunk and have reached the expected file size,
+                        // we are done without spending an extra EOF `SSH_FXP_READ` round-trip.
+                        if bytes.len() < CHUNK_SIZE {
+                            while let Some((drain_id, _)) = in_flight.pop_front() {
+                                client.recv_read_response(drain_id).await?;
+                            }
+                            if total_size.is_some_and(|t| written_offset >= t) {
+                                break;
+                            }
+                            next_request_offset = written_offset;
+                        }
+                    }
+                }
+                _ => {
+                    while let Some((drain_id, _)) = in_flight.pop_front() {
+                        client.recv_read_response(drain_id).await?;
+                    }
+                    break;
+                }
+            }
+        }
+        writer.flush().await.map_err(|e| format!("Flush failed: {e}"))
+    }
+    .await;
+
+    let skip_close = copy_res.as_ref().is_err_and(|e| is_transport_error(e))
+        || cancel.load(Ordering::Acquire);
+    if !skip_close {
+        let _ = client.close_handle(&handle).await;
+    }
+
+    let inner_file = writer.into_inner();
+    if let Err(err) = copy_res {
+        drop(inner_file);
+        if staged_overwrite || start_offset == 0 {
+            let _ = tokio::fs::remove_file(&write_path).await;
+        }
+        return Err(err);
+    }
+
+    // Best-effort preservation of the remote modification timestamp on the downloaded file
+    // before closing / atomically renaming it into place.
+    if let Some(mtime) = remote_mtime {
+        let std_file = inner_file.into_std().await;
+        let ts = std::time::UNIX_EPOCH + Duration::from_secs(mtime);
+        let _ = std_file.set_modified(ts);
+        drop(std_file);
+    } else {
+        drop(inner_file);
+    }
+
+    if staged_overwrite {
+        // Refuse overwriting a symlink at the destination path.
+        if let Ok(meta) = tokio::fs::symlink_metadata(&final_path).await
+            && meta.file_type().is_symlink()
+        {
+            let _ = tokio::fs::remove_file(&write_path).await;
+            return Err("Refusing to overwrite symlink at destination".to_string());
+        }
+        if let Err(err) = tokio::fs::rename(&write_path, &final_path).await {
+            let _ = tokio::fs::remove_file(&write_path).await;
+            return Err(format!("Could not finalize downloaded file: {err}"));
+        }
+    }
+
+    on_progress(TransferProgress {
+        transferred: written_offset,
+        total: total_size.or(Some(written_offset)),
+    });
+
+    Ok(TransferOutcome {
+        bytes_transferred: written_offset.saturating_sub(start_offset),
+        dest_path: final_path.display().to_string(),
+        skipped: false,
+        resumed_from: start_offset,
+    })
+}
+
+async fn upload_file_streaming_with_client<F>(
+    client: &mut SftpClient,
+    local_path: &Path,
+    remote_path: &str,
+    policy: TransferConflictPolicy,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<TransferOutcome, String>
+where
+    F: FnMut(TransferProgress),
+{
+    if cancel.load(Ordering::Acquire) {
+        return Err("Transfer cancelled".to_string());
+    }
+    let mut file = open_regular_file_nofollow(local_path).await?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|e| format!("Could not stat {}: {e}", local_path.display()))?;
+    let local_size = meta.len();
+    let local_mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    #[cfg(unix)]
+    let local_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let local_mode: Option<u32> = None;
+
+    ensure_remote_parent_dirs(client, remote_path).await;
+
+    let mut target_remote = remote_path.to_string();
+    let mut start_offset = 0u64;
+    let mut open_flags = SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC;
+
+    // On `Overwrite`, skip the extra `SSH_FXP_STAT` round-trip completely — `OPEN` with
+    // `CREAT | TRUNC` creates or replaces the remote file in a single RTT.
+    if policy != TransferConflictPolicy::Overwrite
+        && let Some(existing) = client.stat_optional(&target_remote).await?
+    {
+        match policy {
+            TransferConflictPolicy::Skip => {
+                return Ok(TransferOutcome {
+                    bytes_transferred: 0,
+                    dest_path: target_remote,
+                    skipped: true,
+                    resumed_from: 0,
+                });
+            }
+            TransferConflictPolicy::Rename => {
+                let parent = parent_remote_path(&target_remote);
+                let orig_name = target_remote.rsplit('/').next().unwrap_or("upload");
+                let (stem, ext) = match orig_name.rsplit_once('.') {
+                    Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+                    _ => (orig_name, None),
+                };
+                let mut found = None;
+                for attempt in 1..100u32 {
+                    let cand_name = match ext {
+                        Some(ext) => format!("{stem} ({attempt}).{ext}"),
+                        None => format!("{stem} ({attempt})"),
+                    };
+                    let cand = join_remote_path(&parent, &cand_name);
+                    if client.stat_optional(&cand).await?.is_none() {
+                        found = Some(cand);
+                        break;
+                    }
+                }
+                target_remote = found.ok_or_else(|| {
+                    format!("Could not allocate a unique remote name for {orig_name}")
+                })?;
+            }
+            TransferConflictPolicy::Resume => {
+                if !existing.is_dir && existing.size < local_size {
+                    start_offset = existing.size;
+                    open_flags = SSH_FXF_WRITE | SSH_FXF_CREAT;
+                    file.seek(std::io::SeekFrom::Start(start_offset))
+                        .await
+                        .map_err(|e| format!("Local seek failed: {e}"))?;
+                } else if !existing.is_dir && existing.size >= local_size {
+                    on_progress(TransferProgress {
+                        transferred: local_size,
+                        total: Some(local_size),
+                    });
+                    return Ok(TransferOutcome {
+                        bytes_transferred: 0,
+                        dest_path: target_remote,
+                        skipped: false,
+                        resumed_from: existing.size,
+                    });
+                }
+            }
+            TransferConflictPolicy::Overwrite => {}
+        }
+    }
+
+    let mut reader = BufReader::with_capacity(LOCAL_IO_BUF_BYTES, file);
+    let handle = match client
+        .open_file_with_mode(&target_remote, open_flags, local_mode)
+        .await
+    {
+        Ok(h) => h,
+        Err(err) if !is_transport_error(&err) => {
+            // If a cached parent dir was removed externally, invalidate and retry once.
+            let parent = parent_remote_path(&target_remote);
+            if client.known_remote_dirs.remove(&parent) {
+                ensure_remote_parent_dirs(client, &target_remote).await;
+                client
+                    .open_file_with_mode(&target_remote, open_flags, local_mode)
+                    .await?
+            } else {
+                return Err(err);
+            }
+        }
+        Err(err) => return Err(err),
+    };
+
+    on_progress(TransferProgress {
+        transferred: start_offset,
+        total: Some(local_size),
+    });
+
+    // Reuse the client's 32 KiB scratch buffer instead of heap-allocating per file.
+    let mut buf = std::mem::take(&mut client.io_buf);
+    if buf.len() < CHUNK_SIZE {
+        buf.resize(CHUNK_SIZE, 0);
+    }
+
+    let mut offset = start_offset;
+    let mut acked_offset = start_offset;
+    let mut in_flight: VecDeque<(u32, u64)> = VecDeque::with_capacity(SFTP_PIPELINE_DEPTH);
+    let mut last_report = Instant::now();
+    let mut close_sent = false;
+    let mut first_app_err: Option<String> = None;
+
+    let transfer_res: Result<(), String> = async {
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err("Transfer cancelled".to_string());
+            }
+            let n = reader
+                .read(&mut buf[..CHUNK_SIZE])
+                .await
+                .map_err(|e| format!("Local read failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let req_id = client.send_write_request(&handle, offset, &buf[..n]).await?;
+            offset += n as u64;
+            in_flight.push_back((req_id, offset));
+
+            if in_flight.len() >= SFTP_PIPELINE_DEPTH
+                && let Some((expected_id, end_off)) = in_flight.pop_front()
+            {
+                client.flush_stream().await?;
+                match client.expect_ok_status(expected_id, "write").await {
+                    Ok(()) => {
+                        acked_offset = end_off;
+                    }
+                    Err(err) if is_transport_error(&err) => return Err(err),
+                    Err(err) => {
+                        if first_app_err.is_none() {
+                            first_app_err = Some(err);
+                        }
+                        break;
+                    }
+                }
+                if last_report.elapsed() >= Duration::from_millis(60) {
+                    last_report = Instant::now();
+                    on_progress(TransferProgress {
+                        transferred: acked_offset,
+                        total: Some(local_size),
+                    });
+                }
+            }
+        }
+
+        // Pipeline `SSH_FXP_CLOSE` (and best-effort `SSH_FXP_SETSTAT` mtime) together with
+        // the trailing `WRITE` batch in ONE flush — cutting small-file uploads from 4+ RTT to 2 RTT.
+        let close_id = client.send_close_request(&handle).await?;
+        close_sent = true;
+        let mtime_id = if first_app_err.is_none()
+            && let Some(mtime) = local_mtime
+        {
+            Some(
+                client
+                    .send_setstat_mtime_request(&target_remote, mtime)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        client.flush_stream().await?;
+
+        // Drain every in-flight response in order so the reused SFTP stream stays strictly in sync
+        // even if one write fails with an application-level error (e.g. disk full).
+        while let Some((expected_id, end_off)) = in_flight.pop_front() {
+            if cancel.load(Ordering::Acquire) {
+                return Err("Transfer cancelled".to_string());
+            }
+            match client.expect_ok_status(expected_id, "write").await {
+                Ok(()) => {
+                    acked_offset = end_off;
+                }
+                Err(err) if is_transport_error(&err) => return Err(err),
+                Err(err) => {
+                    if first_app_err.is_none() {
+                        first_app_err = Some(err);
+                    }
+                }
+            }
+        }
+        client
+            .recv_status_ignoring_app_err(close_id, "close")
+            .await?;
+        if let Some(id) = mtime_id {
+            client
+                .recv_status_ignoring_app_err(id, "setstat")
+                .await?;
+        }
+        if let Some(err) = first_app_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+    .await;
+
+    client.io_buf = buf;
+
+    let skip_close = close_sent
+        || transfer_res.as_ref().is_err_and(|e| is_transport_error(e))
+        || cancel.load(Ordering::Acquire);
+    if !skip_close {
+        let _ = client.close_handle(&handle).await;
+    }
+    transfer_res?;
+
+    on_progress(TransferProgress {
+        transferred: acked_offset,
+        total: Some(local_size),
+    });
+
+    Ok(TransferOutcome {
+        bytes_transferred: acked_offset.saturating_sub(start_offset),
+        dest_path: target_remote,
+        skipped: false,
+        resumed_from: start_offset,
     })
 }
 
@@ -866,14 +1957,44 @@ pub async fn delete_entry(
 
 struct SftpClient {
     acquired: AcquiredSession,
-    stream: russh::ChannelStream<russh::client::Msg>,
+    stream: Option<russh::ChannelStream<russh::client::Msg>>,
     write_buf: Vec<u8>,
+    io_buf: Vec<u8>,
     next_id: u32,
+    supports_posix_rename: bool,
+    known_remote_dirs: HashSet<String>,
+}
+
+impl Drop for SftpClient {
+    fn drop(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                drop(stream);
+            } else {
+                runtime().spawn(async move {
+                    drop(stream);
+                });
+            }
+        }
+    }
 }
 
 impl SftpClient {
+    fn stream_mut(&mut self) -> Result<&mut russh::ChannelStream<russh::client::Msg>, String> {
+        self.stream
+            .as_mut()
+            .ok_or_else(|| "SFTP read failed: channel closed".to_string())
+    }
+
     fn is_closed(&self) -> bool {
-        self.acquired.handle.is_closed()
+        self.acquired.handle.is_closed() || self.stream.is_none()
+    }
+
+    fn remember_remote_dir(&mut self, dir: &str) {
+        if self.known_remote_dirs.len() >= MAX_KNOWN_REMOTE_DIRS {
+            self.known_remote_dirs.clear();
+        }
+        self.known_remote_dirs.insert(dir.to_string());
     }
 
     fn take_id(&mut self) -> u32 {
@@ -889,13 +2010,18 @@ impl SftpClient {
         self.write_buf.extend_from_slice(&len.to_be_bytes());
         self.write_buf.extend_from_slice(payload);
 
+        let write_buf = &self.write_buf;
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| "SFTP write failed: channel closed".to_string())?;
         tokio::time::timeout(SFTP_OP_TIMEOUT, async {
-            self.stream
-                .write_all(&self.write_buf)
+            stream
+                .write_all(write_buf)
                 .await
                 .map_err(|e| format!("SFTP write failed: {e}"))?;
             if flush {
-                self.stream
+                stream
                     .flush()
                     .await
                     .map_err(|e| format!("SFTP flush failed: {e}"))?;
@@ -911,16 +2037,18 @@ impl SftpClient {
     }
 
     async fn flush_stream(&mut self) -> Result<(), String> {
-        tokio::time::timeout(SFTP_OP_TIMEOUT, self.stream.flush())
+        let stream = self.stream_mut()?;
+        tokio::time::timeout(SFTP_OP_TIMEOUT, stream.flush())
             .await
             .map_err(|_| "SFTP flush timed out".to_string())?
             .map_err(|e| format!("SFTP flush failed: {e}"))
     }
 
     async fn read_packet(&mut self) -> Result<Vec<u8>, String> {
+        let stream = self.stream_mut()?;
         tokio::time::timeout(SFTP_OP_TIMEOUT, async {
             let mut len_buf = [0u8; 4];
-            self.stream
+            stream
                 .read_exact(&mut len_buf)
                 .await
                 .map_err(|e| format!("SFTP read failed: {e}"))?;
@@ -929,7 +2057,7 @@ impl SftpClient {
                 return Err(format!("Invalid SFTP packet size: {len}"));
             }
             let mut payload = vec![0u8; len];
-            self.stream
+            stream
                 .read_exact(&mut payload)
                 .await
                 .map_err(|e| format!("SFTP body read failed: {e}"))?;
@@ -1012,17 +2140,21 @@ impl SftpClient {
                 for _ in 0..count {
                     let name = rd.string()?;
                     let longname = rd.string()?;
-                    let (size, permissions) = rd.attrs()?;
+                    let attrs = rd.attrs()?;
                     if name.len() > MAX_ENTRY_NAME_BYTES {
                         return Err("SFTP server returned excessively long filename".to_string());
                     }
-                    let is_dir = (permissions & 0o170000) == 0o040000
+                    let is_symlink = (attrs.permissions & 0o170000) == 0o120000
+                        || longname.starts_with('l');
+                    let is_dir = (attrs.permissions & 0o170000) == 0o040000
                         || longname.starts_with('d');
                     out.push(SftpEntry {
                         name,
                         is_dir,
-                        size,
-                        permissions,
+                        is_symlink,
+                        size: attrs.size,
+                        permissions: attrs.permissions,
+                        mtime: attrs.mtime,
                     });
                 }
                 Ok(Some(out))
@@ -1041,6 +2173,15 @@ impl SftpClient {
     }
 
     async fn open_file(&mut self, path: &str, pflags: u32) -> Result<Vec<u8>, String> {
+        self.open_file_with_mode(path, pflags, None).await
+    }
+
+    async fn open_file_with_mode(
+        &mut self,
+        path: &str,
+        pflags: u32,
+        mode: Option<u32>,
+    ) -> Result<Vec<u8>, String> {
         if path.contains('\0') {
             return Err("Refusing SFTP path containing NUL byte".to_string());
         }
@@ -1050,7 +2191,14 @@ impl SftpClient {
         pkt.extend_from_slice(&id.to_be_bytes());
         put_str(&mut pkt, path);
         pkt.extend_from_slice(&pflags.to_be_bytes());
-        pkt.extend_from_slice(&0u32.to_be_bytes()); // empty ATTRS
+        if let Some(perms) = mode {
+            // SFTP v3 applies OPEN ATTRS permissions only when creating a new file (preserving
+            // executable bits on uploaded scripts without altering existing remote permissions).
+            pkt.extend_from_slice(&SSH_FILEXFER_ATTR_PERMISSIONS.to_be_bytes());
+            pkt.extend_from_slice(&(perms & 0o777).to_be_bytes());
+        } else {
+            pkt.extend_from_slice(&0u32.to_be_bytes()); // empty ATTRS
+        }
         self.write_packet(&pkt).await?;
 
         let reply = self.read_packet().await?;
@@ -1143,6 +2291,110 @@ impl SftpClient {
         Err(format!("Unexpected SFTP {op_name} packet: {ptype}"))
     }
 
+    async fn stat_optional(&mut self, path: &str) -> Result<Option<SftpStat>, String> {
+        self.stat_packet(SSH_FXP_STAT, path).await
+    }
+
+    #[allow(dead_code)]
+    async fn lstat_optional(&mut self, path: &str) -> Result<Option<SftpStat>, String> {
+        self.stat_packet(SSH_FXP_LSTAT, path).await
+    }
+
+    async fn stat_packet(&mut self, op: u8, path: &str) -> Result<Option<SftpStat>, String> {
+        let id = self.take_id();
+        let mut pkt = Vec::new();
+        pkt.push(op);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_str(&mut pkt, path);
+        self.write_packet(&pkt).await?;
+
+        let reply = self.read_packet().await?;
+        let mut rd = PacketReader::new(&reply);
+        let ptype = rd.u8()?;
+        let rid = rd.u32()?;
+        if rid != id {
+            return Err("Mismatched SFTP response ID".to_string());
+        }
+        match ptype {
+            SSH_FXP_ATTRS => {
+                let attrs = rd.attrs()?;
+                Ok(Some(SftpStat {
+                    size: attrs.size,
+                    permissions: attrs.permissions,
+                    mtime: attrs.mtime,
+                    is_dir: (attrs.permissions & 0o170000) == 0o040000,
+                    is_symlink: (attrs.permissions & 0o170000) == 0o120000,
+                }))
+            }
+            SSH_FXP_STATUS => {
+                let code = rd.u32()?;
+                if code == SSH_FX_NO_SUCH_FILE {
+                    Ok(None)
+                } else if code == SSH_FX_PERMISSION_DENIED {
+                    Err("Permission denied".to_string())
+                } else {
+                    let msg = rd.string().unwrap_or_else(|_| format!("status {code}"));
+                    Err(format!("SFTP stat error ({code}): {msg}"))
+                }
+            }
+            other => Err(format!("Unexpected SFTP stat packet: {other}")),
+        }
+    }
+
+    async fn setstat_permissions(&mut self, path: &str, permissions: u32) -> Result<(), String> {
+        let id = self.take_id();
+        let mut pkt = Vec::new();
+        pkt.push(SSH_FXP_SETSTAT);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_str(&mut pkt, path);
+        pkt.extend_from_slice(&SSH_FILEXFER_ATTR_PERMISSIONS.to_be_bytes());
+        pkt.extend_from_slice(&permissions.to_be_bytes());
+        self.write_packet(&pkt).await?;
+        self.expect_ok_status(id, "chmod").await
+    }
+
+    async fn send_setstat_mtime_request(&mut self, path: &str, mtime: u64) -> Result<u32, String> {
+        let mtime32 = mtime.min(u32::MAX as u64) as u32;
+        let id = self.take_id();
+        let mut pkt = Vec::with_capacity(24 + path.len());
+        pkt.push(SSH_FXP_SETSTAT);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_str(&mut pkt, path);
+        pkt.extend_from_slice(&SSH_FILEXFER_ATTR_ACMODTIME.to_be_bytes());
+        pkt.extend_from_slice(&mtime32.to_be_bytes());
+        pkt.extend_from_slice(&mtime32.to_be_bytes());
+        self.write_packet_raw(&pkt, false).await?;
+        Ok(id)
+    }
+
+    async fn send_close_request(&mut self, handle: &[u8]) -> Result<u32, String> {
+        let id = self.take_id();
+        let mut pkt = Vec::with_capacity(9 + handle.len());
+        pkt.push(SSH_FXP_CLOSE);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_bytes(&mut pkt, handle);
+        self.write_packet_raw(&pkt, false).await?;
+        Ok(id)
+    }
+
+    async fn recv_status_ignoring_app_err(
+        &mut self,
+        expected_id: u32,
+        op_name: &str,
+    ) -> Result<(), String> {
+        let reply = self.read_packet().await?;
+        let mut rd = PacketReader::new(&reply);
+        let ptype = rd.u8()?;
+        let rid = rd.u32()?;
+        if rid != expected_id {
+            return Err("Mismatched SFTP response ID".to_string());
+        }
+        if ptype != SSH_FXP_STATUS {
+            return Err(format!("Unexpected SFTP {op_name} packet: {ptype}"));
+        }
+        Ok(())
+    }
+
     async fn mkdir(&mut self, path: &str) -> Result<(), String> {
         let id = self.take_id();
         let mut pkt = Vec::new();
@@ -1157,12 +2409,24 @@ impl SftpClient {
     async fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), String> {
         let id = self.take_id();
         let mut pkt = Vec::new();
-        pkt.push(SSH_FXP_RENAME);
-        pkt.extend_from_slice(&id.to_be_bytes());
-        put_str(&mut pkt, old_path);
-        put_str(&mut pkt, new_path);
+        if self.supports_posix_rename {
+            pkt.push(SSH_FXP_EXTENDED);
+            pkt.extend_from_slice(&id.to_be_bytes());
+            put_str(&mut pkt, "posix-rename@openssh.com");
+            put_str(&mut pkt, old_path);
+            put_str(&mut pkt, new_path);
+        } else {
+            pkt.push(SSH_FXP_RENAME);
+            pkt.extend_from_slice(&id.to_be_bytes());
+            put_str(&mut pkt, old_path);
+            put_str(&mut pkt, new_path);
+        }
         self.write_packet(&pkt).await?;
-        self.expect_ok_status(id, "rename").await
+        let res = self.expect_ok_status(id, "rename").await;
+        if res.is_ok() {
+            self.known_remote_dirs.clear();
+        }
+        res
     }
 
     async fn remove(&mut self, path: &str) -> Result<(), String> {
@@ -1182,7 +2446,11 @@ impl SftpClient {
         pkt.extend_from_slice(&id.to_be_bytes());
         put_str(&mut pkt, path);
         self.write_packet(&pkt).await?;
-        self.expect_ok_status(id, "rmdir").await
+        let res = self.expect_ok_status(id, "rmdir").await;
+        if res.is_ok() {
+            self.known_remote_dirs.clear();
+        }
+        res
     }
 
     async fn close_handle(&mut self, handle: &[u8]) -> Result<(), String> {
@@ -1212,6 +2480,12 @@ fn parse_status_error(rd: &mut PacketReader<'_>) -> String {
     format!("SFTP error ({code}): {msg}")
 }
 
+struct RawAttrs {
+    size: u64,
+    permissions: u32,
+    mtime: Option<u64>,
+}
+
 struct PacketReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -1220,6 +2494,10 @@ struct PacketReader<'a> {
 impl<'a> PacketReader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
@@ -1260,10 +2538,11 @@ impl<'a> PacketReader<'a> {
         Ok(String::from_utf8_lossy(&b).into_owned())
     }
 
-    fn attrs(&mut self) -> Result<(u64, u32), String> {
+    fn attrs(&mut self) -> Result<RawAttrs, String> {
         let flags = self.u32()?;
         let mut size = 0u64;
         let mut permissions = 0u32;
+        let mut mtime = None;
 
         if flags & SSH_FILEXFER_ATTR_SIZE != 0 {
             size = self.u64()?;
@@ -1277,7 +2556,7 @@ impl<'a> PacketReader<'a> {
         }
         if flags & SSH_FILEXFER_ATTR_ACMODTIME != 0 {
             let _atime = self.u32()?;
-            let _mtime = self.u32()?;
+            mtime = Some(self.u32()? as u64);
         }
         if flags & SSH_FILEXFER_ATTR_EXTENDED != 0 {
             let ext_count = self.u32()?;
@@ -1289,7 +2568,11 @@ impl<'a> PacketReader<'a> {
                 let _v = self.bytes()?;
             }
         }
-        Ok((size, permissions))
+        Ok(RawAttrs {
+            size,
+            permissions,
+            mtime,
+        })
     }
 }
 
@@ -1361,5 +2644,29 @@ mod tests {
         assert!(runtime().block_on(open_regular_file_nofollow(&link)).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formats_paths_permissions_and_timestamps_cleanly() {
+        assert_eq!(join_remote_path("/", "etc"), "/etc");
+        assert_eq!(join_remote_path("/home/forge/", ".ssh"), "/home/forge/.ssh");
+        assert_eq!(join_remote_path(".", "foo"), "foo");
+        assert_eq!(parent_remote_path("/"), "/");
+        assert_eq!(parent_remote_path("/home"), "/");
+        assert_eq!(parent_remote_path("/home/forge/app/"), "/home/forge");
+        assert_eq!(format_unix_mode(0o100755), "rwxr-xr-x");
+        assert_eq!(format_unix_mode(0o644), "rw-r--r--");
+        assert_eq!(format_unix_timestamp(0), "1970-01-01 00:00");
+        assert_eq!(format_unix_timestamp(1_766_318_400), "2025-12-21 12:00");
+    }
+
+    #[test]
+    fn dropping_sftp_session_off_tokio_thread_never_panics() {
+        let cfg = SshConfig::parse_target("test@127.0.0.1").unwrap();
+        let session = SftpSession::new(cfg);
+        let handle = std::thread::spawn(move || {
+            drop(session);
+        });
+        handle.join().expect("dropping SftpSession outside Tokio runtime must not panic");
     }
 }
