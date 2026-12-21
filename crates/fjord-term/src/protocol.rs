@@ -76,6 +76,9 @@ const MAX_CSI_BUF: usize = 32;
 /// Maximum payload length for OSC sequences inspected by the interceptor.
 const MAX_OSC_BUF: usize = 4096;
 
+/// Maximum payload length for `OSC 1337;File=...` inline image sequences (16 MiB).
+const MAX_OSC_INLINE_IMAGE_BUF: usize = 16 * 1024 * 1024;
+
 /// Maximum payload length for DCS sequences (e.g. `XTGETTCAP`).
 const MAX_DCS_BUF: usize = 512;
 
@@ -152,6 +155,8 @@ pub(crate) struct ScanOutcome {
     pub prompt_events: Vec<PromptMarkEvent>,
     /// Complete `APC G` inline graphics command payloads (`ESC _ G <payload> ESC \`).
     pub graphics_commands: Vec<Vec<u8>>,
+    /// Complete `OSC 1337;File=...` inline image payloads (`<args>:<base64>`).
+    pub inline_image_commands: Vec<Vec<u8>>,
     /// Updated tab progress state from `OSC 9;4`.
     pub progress: Option<ProgressState>,
     /// Desktop notifications emitted via `OSC 9` / `OSC 777`.
@@ -388,37 +393,44 @@ impl ProtocolInterceptor {
                     if b == 0x07 {
                         // BEL terminates OSC.
                         self.handle_osc(&mut outcome);
-                        self.osc_buf.clear();
+                        self.reset_osc_buf();
                         self.state = ScanState::Ground;
                     } else if b == 0x1b {
                         self.state = ScanState::OscEsc;
-                    } else if self.osc_buf.len() < MAX_OSC_BUF {
-                        self.osc_buf.push(b);
                     } else {
-                        // Oversized OSC payload; drop safely.
-                        self.osc_buf.clear();
-                        self.state = ScanState::Ground;
+                        let limit = if self.osc_buf.starts_with(b"1337;File=") {
+                            MAX_OSC_INLINE_IMAGE_BUF
+                        } else {
+                            MAX_OSC_BUF
+                        };
+                        if self.osc_buf.len() < limit {
+                            self.osc_buf.push(b);
+                        } else {
+                            // Oversized OSC payload; drop safely.
+                            self.reset_osc_buf();
+                            self.state = ScanState::Ground;
+                        }
                     }
                 }
                 ScanState::OscEsc => {
                     if b == b'\\' {
                         // ST (`ESC \`) terminates OSC.
                         self.handle_osc(&mut outcome);
-                        self.osc_buf.clear();
+                        self.reset_osc_buf();
                         self.state = ScanState::Ground;
                     } else if b == b'[' {
-                        self.osc_buf.clear();
+                        self.reset_osc_buf();
                         self.csi_buf.clear();
                         self.state = ScanState::Csi;
                     } else if b == b']' {
-                        self.osc_buf.clear();
+                        self.reset_osc_buf();
                         self.state = ScanState::Osc;
                     } else if b == b'P' {
-                        self.osc_buf.clear();
+                        self.reset_osc_buf();
                         self.dcs_buf.clear();
                         self.state = ScanState::Dcs;
                     } else {
-                        self.osc_buf.clear();
+                        self.reset_osc_buf();
                         self.state = ScanState::Ground;
                     }
                 }
@@ -756,7 +768,21 @@ impl ProtocolInterceptor {
         }
     }
 
+    fn reset_osc_buf(&mut self) {
+        if self.osc_buf.capacity() > MAX_OSC_BUF * 2 {
+            self.osc_buf = Vec::new();
+        } else {
+            self.osc_buf.clear();
+        }
+    }
+
     fn handle_osc(&mut self, outcome: &mut ScanOutcome) {
+        if let Some(rest) = self.osc_buf.strip_prefix(b"1337;File=") {
+            if outcome.inline_image_commands.len() < 8 {
+                outcome.inline_image_commands.push(rest.to_vec());
+            }
+            return;
+        }
         let Ok(payload) = std::str::from_utf8(&self.osc_buf) else {
             return;
         };

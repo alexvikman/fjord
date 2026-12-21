@@ -76,6 +76,10 @@ impl Workspace {
                     this.focus_pane_by_id(tab_id, pane_id, window, cx);
                     this.export_active_scrollback(window, cx);
                 }
+                TerminalViewEvent::RequestToggleSessionLog => {
+                    this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                    this.toggle_active_session_logging(window, cx);
+                }
                 TerminalViewEvent::SplitRight => {
                     this.focus_pane_by_id(tab_id, pane_id, window, cx);
                     this.split_active_pane_local(SplitAxis::Vertical, window, cx);
@@ -182,6 +186,58 @@ impl Workspace {
                         }
                     }
                 }
+                TerminalViewEvent::TriggerMatched(ev) => {
+                    match ev.action {
+                        TriggerActionKind::Bell => {
+                            match this.config.bell_mode.as_str() {
+                                "visual" => {
+                                    if let Some(pane_view) = this
+                                        .tabs
+                                        .iter()
+                                        .find(|t| t.id == tab_id)
+                                        .and_then(|t| t.root.as_ref())
+                                        .and_then(|r| r.find(pane_id))
+                                        .map(|entry| entry.view.clone())
+                                    {
+                                        pane_view.update(cx, |v, cx| v.trigger_visual_bell(cx));
+                                    }
+                                    cx.notify();
+                                }
+                                "sound" => crate::security::play_system_beep(),
+                                _ => {}
+                            }
+                            if let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id)
+                                && tab_idx != this.active_tab
+                            {
+                                this.tabs[tab_idx].has_bell = true;
+                                cx.notify();
+                            }
+                        }
+                        TriggerActionKind::Notify => {
+                            if let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id) {
+                                if tab_idx != this.active_tab {
+                                    this.tabs[tab_idx].has_bell = true;
+                                    cx.notify();
+                                }
+                                if let Some(pane_view) = this.tabs[tab_idx]
+                                    .root
+                                    .as_ref()
+                                    .and_then(|r| r.find(pane_id))
+                                    .map(|entry| entry.view.clone())
+                                {
+                                    let toast = format!("Trigger: {}", ev.rule_name);
+                                    pane_view.update(cx, |v, cx| v.show_toast(toast, cx));
+                                }
+                            }
+                            let note = TerminalNotification {
+                                title: Some(format!("Fjord · {}", ev.rule_name)),
+                                body: ev.matched_line.clone(),
+                            };
+                            this.handle_terminal_notification(&note, window);
+                        }
+                        TriggerActionKind::Highlight => {}
+                    }
+                }
                 TerminalViewEvent::ProgressChanged(progress) => {
                     if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.progress = *progress;
@@ -235,6 +291,20 @@ impl Workspace {
             .or_else(|| self.resolve_startup_directory())
     }
 
+    pub(super) fn compiled_trigger_specs(&self) -> Vec<TriggerRuleSpec> {
+        self.config
+            .output_triggers
+            .iter()
+            .map(|t| TriggerRuleSpec {
+                name: t.name.clone(),
+                pattern: t.pattern.clone(),
+                action: TriggerActionKind::from_config(&t.action),
+                color: host_color_hex(t.color.as_deref()).map(RgbColor::from_hex),
+                enabled: t.enabled,
+            })
+            .collect()
+    }
+
     pub(super) fn configure_terminal_view(
         &self,
         view: &Entity<TerminalView>,
@@ -246,6 +316,7 @@ impl Workspace {
         let min_contrast = self.config.minimum_contrast;
         let word_mode = self.config.word_selection_mode.clone();
         let cursor_blink = self.config.cursor_blink;
+        let triggers = self.compiled_trigger_specs();
         view.update(cx, |v, cx| {
             v.set_confirm_multiline_paste(confirm_paste);
             v.set_copy_on_select(copy_on_select);
@@ -253,6 +324,7 @@ impl Workspace {
             v.set_minimum_contrast(min_contrast, cx);
             v.set_word_selection_mode(&word_mode);
             v.set_cursor_blink(cursor_blink, cx);
+            v.set_triggers(&triggers, cx);
         });
     }
 
@@ -580,6 +652,33 @@ impl Workspace {
             self.close_tab_at(tab_idx, false, window, cx);
             return;
         };
+        if root.pane_count() <= 1 {
+            tab.root = Some(root);
+            self.close_tab_at(tab_idx, false, window, cx);
+            return;
+        }
+
+        // Snapshot closed split pane metadata so Cmd+Shift+T can reopen closed split panes too.
+        let closed_pane_snapshot = root.find(pane_id).map(|entry| {
+            let v = entry.view.read(cx);
+            let ssh = v.ssh_config().cloned().map(|cfg| {
+                (
+                    cfg,
+                    v.host_color().map(ToString::to_string),
+                    v.env_badge().map(|b| b.to_string()),
+                )
+            });
+            let local_cwd = if ssh.is_none() {
+                v.current_working_dir()
+            } else {
+                None
+            };
+            ClosedItem::SplitPane {
+                tab_id,
+                local_cwd,
+                ssh,
+            }
+        });
 
         let (remaining, next_focus) = root.remove_pane(pane_id);
         match remaining {
@@ -587,6 +686,10 @@ impl Workspace {
                 self.close_tab_at(tab_idx, false, window, cx);
             }
             Some(new_root) => {
+                if let Some(item) = closed_pane_snapshot {
+                    self.push_closed_item(item);
+                }
+                let tab = &mut self.tabs[tab_idx];
                 let focus_id = next_focus.unwrap_or_else(|| new_root.first_leaf_id());
                 let focus_view = new_root.find(focus_id).map(|e| e.view.clone());
                 let remaining_count = new_root.pane_count();
@@ -847,10 +950,7 @@ impl Workspace {
                 &mut zoomed_leaf_idx,
                 cx,
             ) {
-                if self.closed_local_tabs.len() >= 16 {
-                    self.closed_local_tabs.remove(0);
-                }
-                self.closed_local_tabs.push(SavedTab {
+                self.push_closed_item(ClosedItem::LocalTab(SavedTab {
                     custom_title: self.tabs[index].custom_title.clone(),
                     color_tag: self.tabs[index].color_tag.clone(),
                     active_pane_index: active_leaf_idx.unwrap_or(0),
@@ -860,7 +960,23 @@ impl Workspace {
                         None
                     },
                     root: saved_root,
-                });
+                }));
+            } else if let Some(view) = self.tabs[index].active_view() {
+                let v = view.read(cx);
+                if let Some(cfg) = v.ssh_config().cloned() {
+                    let custom_title = self.tabs[index].custom_title.clone();
+                    let color_tag = v
+                        .host_color()
+                        .map(ToString::to_string)
+                        .or_else(|| self.tabs[index].color_tag.clone());
+                    let env_badge = v.env_badge().map(|b| b.to_string());
+                    self.push_closed_item(ClosedItem::SshTab {
+                        config: cfg,
+                        custom_title,
+                        color_tag,
+                        env_badge,
+                    });
+                }
             }
         }
 
@@ -1030,49 +1146,145 @@ impl Workspace {
         }
     }
 
+    fn push_closed_item(&mut self, item: ClosedItem) {
+        if self.closed_items.len() >= 16 {
+            self.closed_items.remove(0);
+        }
+        self.closed_items.push(item);
+    }
+
     pub(super) fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.setup_screen.is_some() || self.overlay.is_some() {
             return;
         }
-        let Some(saved_tab) = self.closed_local_tabs.pop() else {
+        let Some(closed) = self.closed_items.pop() else {
             return;
         };
-        let tab_id = Uuid::new_v4();
-        let Some(root) = self.restore_pane_node(tab_id, &saved_tab.root, window, cx) else {
+        match closed {
+            ClosedItem::LocalTab(saved_tab) => {
+                let tab_id = Uuid::new_v4();
+                let Some(root) = self.restore_pane_node(tab_id, &saved_tab.root, window, cx) else {
+                    return;
+                };
+                let leaves = root.leaf_ids();
+                let active_pane = leaves
+                    .get(saved_tab.active_pane_index)
+                    .copied()
+                    .unwrap_or_else(|| root.first_leaf_id());
+                let zoomed_pane = if leaves.len() > 1 {
+                    saved_tab
+                        .zoomed_pane_index
+                        .and_then(|idx| leaves.get(idx).copied())
+                } else {
+                    None
+                };
+                self.tabs.push(Tab {
+                    id: tab_id,
+                    root: Some(root),
+                    settings: None,
+                    sftp: None,
+                    active_pane,
+                    custom_title: saved_tab.custom_title,
+                    color_tag: saved_tab.color_tag,
+                    zoomed_pane,
+                    broadcast_input: false,
+                    has_bell: false,
+                    has_activity: false,
+                    finished_command: None,
+                    progress: ProgressState::None,
+                });
+                self.active_tab = self.tabs.len() - 1;
+                self.focus_active_terminal(window, cx);
+                self.sync_window_title(window, cx);
+                self.schedule_persist_window_state(window, cx);
+                cx.notify();
+            }
+            ClosedItem::SshTab {
+                config,
+                custom_title,
+                color_tag,
+                env_badge,
+            } => {
+                let tags: Vec<String> = env_badge.into_iter().collect();
+                self.add_ssh_tab_with_env(config, custom_title, color_tag, &tags, window, cx);
+            }
+            ClosedItem::SplitPane {
+                tab_id,
+                local_cwd,
+                ssh,
+            } => {
+                if let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    self.active_tab = tab_idx;
+                    if let Some((ssh_cfg, host_color, env_badge)) = ssh {
+                        let tags: Vec<String> = env_badge.into_iter().collect();
+                        self.split_active_pane_ssh_with_env(
+                            SplitAxis::Vertical,
+                            ssh_cfg,
+                            host_color,
+                            &tags,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        self.split_active_pane_local_in(
+                            SplitAxis::Vertical,
+                            local_cwd,
+                            window,
+                            cx,
+                        );
+                    }
+                } else if let Some((ssh_cfg, host_color, env_badge)) = ssh {
+                    let tags: Vec<String> = env_badge.into_iter().collect();
+                    self.add_ssh_tab_with_env(ssh_cfg, None, host_color, &tags, window, cx);
+                } else {
+                    self.add_local_tab_in(local_cwd, window, cx);
+                }
+            }
+        }
+    }
+
+    pub(super) fn split_active_pane_ssh_with_env(
+        &mut self,
+        axis: SplitAxis,
+        mut config: SshConfig,
+        host_color: Option<String>,
+        tags: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.is_empty()
+            || self.tabs.get(self.active_tab).is_some_and(Tab::is_special)
+        {
+            self.add_ssh_tab_with_env(config, None, host_color, tags, window, cx);
             return;
-        };
-        let leaves = root.leaf_ids();
-        let active_pane = leaves
-            .get(saved_tab.active_pane_index)
-            .copied()
-            .unwrap_or_else(|| root.first_leaf_id());
-        let zoomed_pane = if leaves.len() > 1 {
-            saved_tab
-                .zoomed_pane_index
-                .and_then(|idx| leaves.get(idx).copied())
-        } else {
-            None
-        };
-        self.tabs.push(Tab {
-            id: tab_id,
-            root: Some(root),
-            settings: None,
-            sftp: None,
-            active_pane,
-            custom_title: saved_tab.custom_title,
-            color_tag: saved_tab.color_tag,
-            zoomed_pane,
-            broadcast_input: false,
-            has_bell: false,
-            has_activity: false,
-            finished_command: None,
-            progress: ProgressState::None,
-        });
-        self.active_tab = self.tabs.len() - 1;
-        self.focus_active_terminal(window, cx);
-        self.sync_window_title(window, cx);
-        self.schedule_persist_window_state(window, cx);
-        cx.notify();
+        }
+        if self.config.host_key_policy == "strict" {
+            config.host_key_policy = HostKeyPolicy::Strict;
+        }
+        config.keepalive_interval_secs = self.config.ssh_keepalive_secs;
+        let font_config = self.current_font_config();
+        let theme = self.theme.clone();
+        let cursor_style = self.config.cursor_style.clone();
+        let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
+
+        match TerminalView::spawn_ssh_entity(
+            config,
+            font_config,
+            theme,
+            &cursor_style,
+            scrollback,
+            cx,
+        ) {
+            Ok(created) => {
+                if host_color.is_some() || !tags.is_empty() {
+                    created.update(cx, |v, cx| v.set_host_environment(host_color, tags, cx));
+                }
+                self.attach_split_pane(axis, created, window, cx);
+            }
+            Err(err) => {
+                error!("failed to spawn SSH split pane: {err}");
+            }
+        }
     }
 
     pub(super) fn reconnect_pane_by_id(
@@ -1218,6 +1430,51 @@ impl Workspace {
         self._export_task = Some(task);
     }
 
+    pub(super) fn toggle_active_session_logging(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.active_pane_view() else {
+            return;
+        };
+        if view.read(cx).is_logging() {
+            view.update(cx, |v, cx| {
+                let _ = v.stop_session_log(cx);
+            });
+            cx.notify();
+            return;
+        }
+
+        let default_dir = dirs::desktop_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let default_name = format!("fjord-live-{unix_secs}.log");
+        let receiver = cx.prompt_for_new_path(&default_dir, Some(&default_name));
+        let weak_view = view.downgrade();
+        let task = window.spawn(cx, async move |cx| {
+            let Ok(Ok(Some(dest_path))) = receiver.await else {
+                return;
+            };
+            let _ = cx.update(|_window, cx| {
+                if let Some(target) = weak_view.upgrade() {
+                    let res = target.update(cx, |v, cx| v.start_session_log(dest_path.clone(), cx));
+                    if let Err(err) = res {
+                        warn!(path = %dest_path.display(), "Failed to start session logging: {err}");
+                        target.update(cx, |v, cx| {
+                            v.show_toast(format!("Log failed: {err}"), cx);
+                        });
+                    }
+                }
+            });
+        });
+        self._export_task = Some(task);
+    }
+
     pub(super) fn handle_terminal_notification(&mut self, note: &TerminalNotification, window: &Window) {
         if !self.config.desktop_notifications || window.is_window_active() {
             return;
@@ -1235,25 +1492,7 @@ impl Workspace {
             .clone()
             .unwrap_or_else(|| "Fjord".to_string());
         let body = note.body.clone();
-
-        std::thread::spawn(move || {
-            #[cfg(target_os = "macos")]
-            {
-                let _ = std::process::Command::new("/usr/bin/osascript")
-                    .args([
-                        "-e",
-                        "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run",
-                        "--",
-                        &body,
-                        &title,
-                    ])
-                    .output();
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = (title, body);
-            }
-        });
+        send_desktop_notification(title, body);
     }
 
     pub(super) fn start_rename_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {

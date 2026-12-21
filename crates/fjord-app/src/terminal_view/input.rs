@@ -518,8 +518,18 @@ impl TerminalView {
         }
 
         self.is_selecting = true;
+        self.alt_click_pending = None;
         if event.modifiers.shift && event.click_count == 1 && self.terminal.has_selection() {
             self.terminal.update_selection(col, row, side);
+        } else if event.modifiers.alt
+            && event.click_count == 1
+            && !event.modifiers.platform
+            && !event.modifiers.control
+        {
+            // Option+Drag selects a rectangular column block; plain Option+Click jumps the prompt cursor.
+            self.alt_click_pending = Some((col, row));
+            self.terminal
+                .start_selection(col, row, side, TermSelectionType::Block);
         } else {
             let selection_type = match event.click_count {
                 2 => TermSelectionType::Semantic,
@@ -604,8 +614,10 @@ impl TerminalView {
 
         if native_menu::is_supported() {
             let has_selection = self.terminal.has_selection();
+            let logging_active = self.is_logging();
             let items = vec![
                 NativeMenuItem::action_enabled(0, "Copy", has_selection),
+                NativeMenuItem::action(9, "Copy Last Command Output"),
                 NativeMenuItem::action(1, "Paste"),
                 NativeMenuItem::action(2, "Clear Terminal"),
                 NativeMenuItem::Separator,
@@ -616,6 +628,14 @@ impl TerminalView {
                 NativeMenuItem::action(6, "Scroll to Bottom"),
                 NativeMenuItem::action(7, "Reset Terminal"),
                 NativeMenuItem::action(8, "Export Scrollback…"),
+                NativeMenuItem::action(
+                    10,
+                    if logging_active {
+                        "Stop Session Logging"
+                    } else {
+                        "Start Session Logging…"
+                    },
+                ),
             ];
             if let Some(menu_task) = native_menu::popup_context_menu(
                 window,
@@ -639,6 +659,8 @@ impl TerminalView {
                         6 => this.scroll_to_bottom(&ScrollToBottom, window, cx),
                         7 => this.reset_terminal_state(cx),
                         8 => cx.emit(TerminalViewEvent::RequestExportScrollback),
+                        9 => this.copy_last_command_output_to_clipboard(cx),
+                        10 => cx.emit(TerminalViewEvent::RequestToggleSessionLog),
                         _ => {}
                     });
                 }));
@@ -672,6 +694,11 @@ impl TerminalView {
             }
             self.drag_select_pos = Some(event.position);
             let (col, row, side) = self.pixel_to_cell(event.position);
+            if let Some((start_col, start_row)) = self.alt_click_pending
+                && (col != start_col || row != start_row)
+            {
+                self.alt_click_pending = None;
+            }
             self.terminal.update_selection(col, row, side);
             self.update_drag_autoscroll(cx);
             cx.notify();
@@ -722,10 +749,27 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let was_selecting = self.is_selecting;
+        let alt_click = self.alt_click_pending.take();
         self.is_selecting = false;
         self.drag_select_pos = None;
         self._drag_scroll_task = None;
-        if was_selecting
+        if let Some((click_col, click_row)) = alt_click {
+            self.terminal.clear_selection();
+            if let Some(delta) = self.terminal.prompt_cursor_delta_for_click(click_col, click_row) {
+                let seq: &[u8] = if delta > 0 { b"\x1b[C" } else { b"\x1b[D" };
+                let steps = delta.unsigned_abs().min(512);
+                let mut payload = Vec::with_capacity(seq.len() * steps);
+                for _ in 0..steps {
+                    payload.extend_from_slice(seq);
+                }
+                self.reset_cursor_blink();
+                self.terminal.write_bytes(&payload);
+                if self.broadcast_enabled {
+                    cx.emit(TerminalViewEvent::BroadcastBytes(payload));
+                }
+            }
+            cx.notify();
+        } else if was_selecting
             && self.copy_on_select
             && let Some(selected) = self.terminal.selection_text()
         {
@@ -889,6 +933,15 @@ impl TerminalView {
             self.terminal.clear_selection();
             cx.notify();
         }
+    }
+
+    pub(super) fn copy_last_command_output(
+        &mut self,
+        _: &CopyLastCommandOutput,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_last_command_output_to_clipboard(cx);
     }
 
     pub(super) fn perform_paste(&mut self, text: String, cx: &mut Context<Self>) {

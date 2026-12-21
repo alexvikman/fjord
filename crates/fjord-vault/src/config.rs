@@ -57,6 +57,26 @@ pub struct ConfigLoadResult {
     pub notice: Option<ConfigLoadNotice>,
 }
 
+/// A user-configured regex output trigger synced in `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputTriggerConfig {
+    #[serde(default)]
+    pub name: String,
+    pub pattern: String,
+    /// Action: `"highlight"`, `"notify"`, or `"bell"`.
+    #[serde(default = "default_trigger_action")]
+    pub action: String,
+    /// Optional color preset ID for highlight triggers (`"red"`, `"amber"`, `"green"`, `"blue"`, `"purple"`, `"cyan"`).
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_trigger_action() -> String {
+    "highlight".to_string()
+}
+
 /// Local non-synced configuration stored under the OS config directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalAppConfig {
@@ -172,6 +192,9 @@ pub struct LocalAppConfig {
     /// Minimum command duration (seconds) before sending a background completion notification (`0` disables).
     #[serde(default = "default_notify_command_min_secs")]
     pub notify_command_min_secs: u16,
+    /// User-configured regex output triggers (highlight matches, fire desktop alerts, or ring bell).
+    #[serde(default)]
+    pub output_triggers: Vec<OutputTriggerConfig>,
     /// Optional per-OS default shell override (`None` = OS default; e.g. `"zsh"`, `"fish"`, `"pwsh"`, `"wsl"`, `"git-bash"`, `"cmd"`).
     #[serde(default)]
     pub default_shell: Option<String>,
@@ -253,6 +276,8 @@ pub struct SyncedGlobalSettings {
     pub desktop_notifications: bool,
     #[serde(default = "default_notify_command_min_secs")]
     pub notify_command_min_secs: u16,
+    #[serde(default)]
+    pub output_triggers: Vec<OutputTriggerConfig>,
     #[serde(default)]
     pub default_ssh_user: Option<String>,
     #[serde(default = "default_true")]
@@ -508,6 +533,7 @@ impl Default for LocalAppConfig {
             bell_mode: default_bell_mode(),
             desktop_notifications: true,
             notify_command_min_secs: default_notify_command_min_secs(),
+            output_triggers: Vec::new(),
             default_shell: None,
             startup_directory: None,
             host_key_policy: default_host_key_policy(),
@@ -577,6 +603,7 @@ impl LocalAppConfig {
             bell_mode: self.bell_mode.clone(),
             desktop_notifications: self.desktop_notifications,
             notify_command_min_secs: self.notify_command_min_secs,
+            output_triggers: self.output_triggers.clone(),
             default_ssh_user: self.default_ssh_user.clone(),
             open_new_tab_in_cwd: self.open_new_tab_in_cwd,
             restore_session_on_startup: self.restore_session_on_startup,
@@ -619,6 +646,7 @@ impl LocalAppConfig {
         self.bell_mode = gs.bell_mode;
         self.desktop_notifications = gs.desktop_notifications;
         self.notify_command_min_secs = gs.notify_command_min_secs;
+        self.output_triggers = gs.output_triggers;
         self.default_ssh_user = gs.default_ssh_user;
         self.open_new_tab_in_cwd = gs.open_new_tab_in_cwd;
         self.restore_session_on_startup = gs.restore_session_on_startup;
@@ -855,6 +883,42 @@ impl LocalAppConfig {
             _ => default_bell_mode(),
         };
         self.notify_command_min_secs = self.notify_command_min_secs.min(3600);
+        self.output_triggers.truncate(64);
+        self.output_triggers.retain_mut(|t| {
+            t.name = t
+                .name
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect::<String>()
+                .trim()
+                .to_string();
+            t.pattern = t
+                .pattern
+                .chars()
+                .filter(|c| *c != '\0' && *c != '\r' && *c != '\n')
+                .take(256)
+                .collect::<String>()
+                .trim()
+                .to_string();
+            let act = t.action.trim().to_ascii_lowercase();
+            t.action = match act.as_str() {
+                "notify" | "bell" | "highlight" => act,
+                _ => default_trigger_action(),
+            };
+            if let Some(ref mut col) = t.color {
+                let norm = col.trim().to_ascii_lowercase();
+                if matches!(
+                    norm.as_str(),
+                    "red" | "amber" | "green" | "blue" | "purple" | "cyan"
+                ) {
+                    *col = norm;
+                } else {
+                    t.color = None;
+                }
+            }
+            !t.pattern.is_empty()
+        });
         if let Some(ref mut sh) = self.default_shell {
             let clean: String = sh
                 .chars()

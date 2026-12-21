@@ -298,6 +298,17 @@ impl Workspace {
         }
     }
 
+    pub(super) fn on_toggle_session_logging(
+        &mut self,
+        _: &ToggleSessionLogging,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.setup_screen.is_none() && self.overlay.is_none() {
+            self.toggle_active_session_logging(window, cx);
+        }
+    }
+
     pub(super) fn on_open_palette(
         &mut self,
         _: &OpenCommandPalette,

@@ -487,6 +487,123 @@ impl GraphicsStore {
         }
     }
 
+    /// Decode and place an `OSC 1337;File=<args>:<base64>` inline image payload.
+    ///
+    /// Supports `inline=1`, optional `width` / `height` (`N`, `Npx`, `N%`, `auto`), and PNG images
+    /// bounded by the same dimension and memory limits as `APC G`.
+    pub(crate) fn handle_osc1337_file(
+        &mut self,
+        payload: &[u8],
+        cursor_line: i32,
+        cursor_col: usize,
+        cell_w: u16,
+        cell_h: u16,
+        screen_cols: usize,
+    ) -> GraphicsCommandOutcome {
+        let Some(colon_pos) = payload.iter().position(|&b| b == b':') else {
+            return GraphicsCommandOutcome {
+                reply: None,
+                cursor_advance_rows: 0,
+                dirty: false,
+            };
+        };
+        let Ok(header) = std::str::from_utf8(&payload[..colon_pos]) else {
+            return GraphicsCommandOutcome {
+                reply: None,
+                cursor_advance_rows: 0,
+                dirty: false,
+            };
+        };
+        let b64_data = &payload[colon_pos + 1..];
+        if b64_data.is_empty() || b64_data.len() > MAX_PENDING_BASE64_BYTES {
+            return GraphicsCommandOutcome {
+                reply: None,
+                cursor_advance_rows: 0,
+                dirty: false,
+            };
+        }
+
+        let mut inline = false;
+        let mut req_cols = 0u32;
+        let mut req_rows = 0u32;
+
+        for pair in header.split(';') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            match k.trim() {
+                "inline" => inline = v.trim() == "1",
+                "width" => {
+                    req_cols = parse_osc1337_dimension(v.trim(), cell_w, screen_cols);
+                }
+                "height" => {
+                    req_rows = parse_osc1337_dimension(v.trim(), cell_h, 60);
+                }
+                _ => {}
+            }
+        }
+        if !inline {
+            return GraphicsCommandOutcome {
+                reply: None,
+                cursor_advance_rows: 0,
+                dirty: false,
+            };
+        }
+
+        let stripped: Vec<u8> = b64_data
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        let Ok(raw_bytes) = BASE64.decode(&stripped) else {
+            return GraphicsCommandOutcome {
+                reply: None,
+                cursor_advance_rows: 0,
+                dirty: false,
+            };
+        };
+        let Ok((width, height, bgra)) = decode_png_to_bgra(&raw_bytes) else {
+            return GraphicsCommandOutcome {
+                reply: None,
+                cursor_advance_rows: 0,
+                dirty: false,
+            };
+        };
+
+        let id = self.alloc_id(0);
+        let img = Arc::new(TerminalImage {
+            id,
+            width,
+            height,
+            bgra: Arc::new(bgra),
+        });
+        self.insert_image(img);
+
+        let (cols, rows) = compute_placement_cells(
+            width,
+            height,
+            req_cols,
+            req_rows,
+            cell_w,
+            cell_h,
+            screen_cols,
+        );
+        self.add_placement(StoredPlacement {
+            image_id: id,
+            placement_id: 0,
+            line: cursor_line,
+            col: cursor_col,
+            cols,
+            rows,
+            z_index: 0,
+        });
+        GraphicsCommandOutcome {
+            reply: None,
+            cursor_advance_rows: rows,
+            dirty: true,
+        }
+    }
+
     fn insert_image(&mut self, img: Arc<TerminalImage>) {
         const MAX_IMAGES: usize = 512;
         const PER_IMAGE_OVERHEAD_BYTES: usize = 256;
@@ -626,6 +743,27 @@ fn format_reply(
             Some(resp.into_bytes())
         }
     }
+}
+
+fn parse_osc1337_dimension(spec: &str, cell_px: u16, total_cells: usize) -> u32 {
+    if spec.is_empty() || spec.eq_ignore_ascii_case("auto") {
+        return 0;
+    }
+    if let Some(px_str) = spec.strip_suffix("px") {
+        let px = px_str.parse::<u32>().unwrap_or(0);
+        if px == 0 {
+            return 0;
+        }
+        return px.div_ceil(u32::from(cell_px.max(1))).clamp(1, 512);
+    }
+    if let Some(pct_str) = spec.strip_suffix('%') {
+        let pct = pct_str.parse::<u32>().unwrap_or(0).min(100);
+        if pct == 0 {
+            return 0;
+        }
+        return (((total_cells.max(1) as u32) * pct) / 100).clamp(1, 512);
+    }
+    spec.parse::<u32>().unwrap_or(0).min(512)
 }
 
 fn compute_placement_cells(
@@ -917,5 +1055,32 @@ mod tests {
         assert_eq!(visible[0].image.height, 2);
         // RGBA [10, 20, 30, 255] -> BGRA [30, 20, 10, 255]
         assert_eq!(&visible[0].image.bgra[..4], &[30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn decodes_osc1337_inline_png_image() {
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let rgba = [200u8, 100, 50, 255].repeat(16);
+            writer.write_image_data(&rgba).unwrap();
+        }
+        let b64 = BASE64.encode(&png_bytes);
+        let payload = format!("inline=1;width=10;height=4:{b64}");
+
+        let mut store = GraphicsStore::new();
+        let out = store.handle_osc1337_file(payload.as_bytes(), 2, 0, 8, 16, 80);
+        assert!(out.dirty);
+        assert_eq!(out.cursor_advance_rows, 4);
+
+        let mut visible = Vec::new();
+        store.visible_placements(0, 24, &mut visible);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].cols, 10);
+        assert_eq!(visible[0].rows, 4);
+        assert_eq!(&visible[0].image.bgra[..4], &[50, 100, 200, 255]);
     }
 }

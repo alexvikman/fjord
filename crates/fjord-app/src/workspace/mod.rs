@@ -19,7 +19,7 @@ use fjord_ssh::ssh::{
 };
 use fjord_ssh::ssh_config::{ImportedSshHost, load_default_ssh_config};
 use fjord_term::input::OptionAsAlt;
-use fjord_term::{ProgressState, TerminalNotification};
+use fjord_term::{ProgressState, RgbColor, TerminalNotification, TriggerActionKind, TriggerRuleSpec};
 use fjord_vault::{
     ConfigLoadNotice, DeviceProfile, HostGroup, HostProfile, LocalAppConfig, VaultStore,
     current_os_id,
@@ -39,8 +39,8 @@ use crate::actions::{
     NextTab, OpenCommandPalette, OpenConnectionManager, OpenSettings, OpenSftp, OpenTools, PrevTab,
     QuickConnect, Quit, RenameTab, ReopenClosedTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
     SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight,
-    SplitRightSsh, ToggleBroadcastInput, TogglePaneZoom, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
-    bind_keys_with_overrides,
+    SplitRightSsh, ToggleBroadcastInput, TogglePaneZoom, ToggleSessionLogging, ToggleSidebar,
+    ZoomIn, ZoomOut, ZoomReset, bind_keys_with_overrides,
 };
 use crate::command_palette::{CommandPalette, PaletteCommand, PaletteEvent};
 use crate::connection_manager::{ConnectionManagerEvent, ConnectionManagerModal};
@@ -52,7 +52,9 @@ use crate::mfa_modal::{MfaModal, MfaModalEvent};
 use crate::native_menu::{self, NativeMenuItem};
 use crate::pane_tree::{MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneNode, SplitAxis};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
-use crate::security::{set_secure_keyboard_entry, set_window_secure_keyboard_entry};
+use crate::security::{
+    send_desktop_notification, set_secure_keyboard_entry, set_window_secure_keyboard_entry,
+};
 use crate::session_state::{
     SavedPaneNode, SavedTab, SavedWindowState, mark_app_quitting, parse_saved_app_state_json,
     record_live_window, record_window_closing, resolve_saved_cwd, serialize_live_app_state_json,
@@ -304,6 +306,21 @@ enum ActiveOverlay {
     },
 }
 
+enum ClosedItem {
+    LocalTab(SavedTab),
+    SshTab {
+        config: SshConfig,
+        custom_title: Option<String>,
+        color_tag: Option<String>,
+        env_badge: Option<String>,
+    },
+    SplitPane {
+        tab_id: Uuid,
+        local_cwd: Option<PathBuf>,
+        ssh: Option<(SshConfig, Option<String>, Option<String>)>,
+    },
+}
+
 /// Main window view hosting the first-run setup screen, tab bar, vault sidebar, terminals, and modals.
 pub struct Workspace {
     config: LocalAppConfig,
@@ -314,7 +331,7 @@ pub struct Workspace {
     ui_font_family: SharedString,
     font_size: f32,
     tabs: Vec<Tab>,
-    closed_local_tabs: Vec<SavedTab>,
+    closed_items: Vec<ClosedItem>,
     active_tab: usize,
     show_tab_numbers: bool,
     sidebar: Entity<VaultSidebar>,
@@ -581,7 +598,7 @@ impl Workspace {
             ui_font_family,
             font_size,
             tabs: Vec::new(),
-            closed_local_tabs: Vec::new(),
+            closed_items: Vec::new(),
             active_tab: 0,
             show_tab_numbers: false,
             sidebar,
@@ -837,6 +854,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_move_tab_left))
             .on_action(cx.listener(Self::on_move_tab_right))
             .on_action(cx.listener(Self::on_export_scrollback))
+            .on_action(cx.listener(Self::on_toggle_session_logging))
             .on_action(cx.listener(Self::on_find))
             .on_action(cx.listener(Self::on_open_palette))
             .on_action(cx.listener(Self::on_open_settings))

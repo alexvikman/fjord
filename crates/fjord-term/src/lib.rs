@@ -6,6 +6,7 @@ pub mod graphics;
 pub mod input;
 pub mod palette;
 mod protocol;
+pub mod session_extras;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -34,15 +35,17 @@ const MAX_SEARCH_MATCHES: usize = 10_000;
 const MAX_REGEX_SIZE_BYTES: usize = 1024 * 1024;
 const MAX_URL_LEN: usize = 2048;
 
-/// A clickable HTTP(S) URL detected on a visible viewport row.
+/// A clickable HTTP(S) URL detected on a visible viewport row (or across soft-wrapped rows).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UrlMatch {
-    /// Viewport row index (`0..screen_lines`).
+    /// Primary viewport row index (`0..screen_lines`) under the hovered cell.
     pub row: usize,
-    /// Inclusive start column index.
+    /// Inclusive start column index on `row`.
     pub start_col: usize,
-    /// Exclusive end column index.
+    /// Exclusive end column index on `row`.
     pub end_col: usize,
+    /// All visible `(viewport_row, start_col, end_col)` segments when the URL spans wrapped rows.
+    pub spans: Vec<(usize, usize, usize)>,
     /// Validated `http://` or `https://` URL string.
     pub url: String,
     /// True when the link came from an explicit `OSC 8` escape sequence.
@@ -178,6 +181,9 @@ pub use input::{
 };
 pub use palette::{RgbColor, TerminalPalette};
 pub use protocol::{ProgressState, TerminalNotification};
+pub use session_extras::{
+    TriggerActionKind, TriggerMatchEvent, TriggerRuleSpec, validate_trigger_regex,
+};
 
 /// Events forwarded from the terminal engine to the UI layer.
 #[derive(Debug, Clone)]
@@ -198,6 +204,8 @@ pub enum TerminalEvent {
         exit_code: Option<i32>,
         duration_secs: u64,
     },
+    /// Emitted when a configured `Notify` or `Bell` output trigger matches live terminal output.
+    TriggerMatched(TriggerMatchEvent),
     Exit(SessionExit),
 }
 
@@ -216,6 +224,7 @@ pub const CELL_FLAG_ITALIC: u8 = 1 << 1;
 pub const CELL_FLAG_UNDERLINE: u8 = 1 << 2;
 pub const CELL_FLAG_STRIKETHROUGH: u8 = 1 << 3;
 pub const CELL_FLAG_WIDE: u8 = 1 << 4;
+pub const CELL_FLAG_HAS_ZEROWIDTH: u8 = 1 << 5;
 
 /// A single compact styled character cell in a rendered row (12 bytes packed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +264,11 @@ impl RenderCell {
     #[inline]
     pub fn wide(self) -> bool {
         (self.flags & CELL_FLAG_WIDE) != 0
+    }
+
+    #[inline]
+    pub fn has_zerowidth(self) -> bool {
+        (self.flags & CELL_FLAG_HAS_ZEROWIDTH) != 0
     }
 }
 
@@ -301,9 +315,14 @@ pub struct RenderSnapshot {
     pub history_size: usize,
     pub background: RgbColor,
     pub bg_rects: Vec<BgRect>,
+    /// Translucent highlight spans matched by active `TriggerActionKind::Highlight` rules.
+    pub trigger_highlights: Vec<BgRect>,
     pub underline_spans: Vec<UnderlineSpan>,
     pub images: Vec<RenderImagePlacement>,
     pub cells: Vec<RenderCell>,
+    /// Extra zero-width combining codepoints (NFD diacritics, emoji variation selectors, ZWJ)
+    /// attached to specific cells in `cells`, sorted by cell index. Empty for ASCII frames.
+    pub cell_zerowidth: Vec<(usize, String)>,
     pub row_ranges: Vec<(usize, usize)>,
     pub row_hashes: Vec<u64>,
     pub cursor: Option<RenderCursor>,
@@ -318,9 +337,11 @@ impl Default for RenderSnapshot {
             history_size: 0,
             background: RgbColor::new(0, 0, 0),
             bg_rects: Vec::new(),
+            trigger_highlights: Vec::new(),
             underline_spans: Vec::new(),
             images: Vec::new(),
             cells: Vec::new(),
+            cell_zerowidth: Vec::new(),
             row_ranges: Vec::new(),
             row_hashes: Vec::new(),
             cursor: None,
@@ -336,6 +357,21 @@ impl RenderSnapshot {
             return &[];
         };
         self.cells.get(start..end).unwrap_or(&[])
+    }
+
+    /// Base index into `self.cells` for the first cell of `row`.
+    #[inline]
+    pub fn row_base_index(&self, row: usize) -> usize {
+        self.row_ranges.get(row).map_or(0, |&(start, _)| start)
+    }
+
+    /// Zero-width combining suffix attached to `cells[cell_idx]`, if any.
+    #[inline]
+    pub fn zerowidth_for_cell(&self, cell_idx: usize) -> Option<&str> {
+        self.cell_zerowidth
+            .binary_search_by_key(&cell_idx, |&(idx, _)| idx)
+            .ok()
+            .map(|pos| self.cell_zerowidth[pos].1.as_str())
     }
 
     /// 64-bit content hash for `row` (used for dirty-row GPU text shaping).
@@ -646,6 +682,12 @@ fn semantic_escape_chars_for_mode(mode: &str) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CommandRange {
+    start_line: i32,
+    end_line: Option<i32>,
+}
+
 /// Active terminal emulator instance paired with a transport (local PTY or SSH).
 pub struct Terminal {
     term: Arc<Mutex<Term<EventProxy>>>,
@@ -660,11 +702,14 @@ pub struct Terminal {
     current_working_dir: Arc<Mutex<Option<PathBuf>>>,
     initial_working_dir: Option<PathBuf>,
     prompt_marks: Arc<Mutex<VecDeque<i32>>>,
+    command_ranges: Arc<Mutex<VecDeque<CommandRange>>>,
     command_running: Arc<AtomicBool>,
     color_scheme_reporting: Arc<AtomicBool>,
     is_dark_theme: Arc<AtomicBool>,
     in_band_resize_reporting: Arc<AtomicBool>,
     graphics: Arc<Mutex<graphics::GraphicsStore>>,
+    session_logger: Arc<Mutex<Option<session_extras::SessionLogger>>>,
+    triggers: Arc<Mutex<session_extras::TriggerEngine>>,
     exited: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     wakeup_pending: Arc<AtomicBool>,
@@ -730,11 +775,16 @@ impl Terminal {
         let size = Arc::new(Mutex::new(initial_size));
         let current_working_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
         let prompt_marks: Arc<Mutex<VecDeque<i32>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let command_ranges: Arc<Mutex<VecDeque<CommandRange>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
         let command_running = Arc::new(AtomicBool::new(false));
         let color_scheme_reporting = Arc::new(AtomicBool::new(false));
         let is_dark_theme = Arc::new(AtomicBool::new(true));
         let in_band_resize_reporting = Arc::new(AtomicBool::new(false));
         let graphics = Arc::new(Mutex::new(graphics::GraphicsStore::new()));
+        let session_logger: Arc<Mutex<Option<session_extras::SessionLogger>>> =
+            Arc::new(Mutex::new(None));
+        let triggers = Arc::new(Mutex::new(session_extras::TriggerEngine::default()));
 
         let pending_chunk_replies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
         let proxy = EventProxy {
@@ -770,13 +820,17 @@ impl Terminal {
         let reader_transport = Arc::clone(&transport_slot);
         let reader_cwd = Arc::clone(&current_working_dir);
         let reader_prompts = Arc::clone(&prompt_marks);
+        let reader_cmd_ranges = Arc::clone(&command_ranges);
         let reader_cmd_running = Arc::clone(&command_running);
         let reader_graphics = Arc::clone(&graphics);
+        let reader_logger = Arc::clone(&session_logger);
+        let reader_triggers = Arc::clone(&triggers);
         let reader_size = Arc::clone(&size);
         let reader_proxy_replies = Arc::clone(&pending_chunk_replies);
         let mut parser: ansi::Processor = ansi::Processor::new();
         let mut osc_guard = OscLengthGuard::default();
         let mut osc_scratch = Vec::new();
+        let mut trigger_events = Vec::new();
         let mut interceptor = protocol::ProtocolInterceptor::new(
             Arc::clone(&color_scheme_reporting),
             Arc::clone(&is_dark_theme),
@@ -788,9 +842,23 @@ impl Terminal {
         let mut has_active_progress = false;
 
         let exit_flag = Arc::clone(&exited);
+        let exit_logger = Arc::clone(&session_logger);
         let exit_on_event = Arc::clone(&on_event);
 
         let on_output: OutputCallback = Box::new(move |bytes| {
+            if let Some(logger) = reader_logger.lock().as_mut() {
+                logger.write_chunk(bytes);
+            }
+            {
+                let mut trig = reader_triggers.lock();
+                if trig.has_stream_rules() {
+                    trigger_events.clear();
+                    trig.scan_stream_chunk(bytes, &mut trigger_events);
+                }
+            }
+            for ev in trigger_events.drain(..) {
+                (reader_on_event)(TerminalEvent::TriggerMatched(ev));
+            }
             let mut scan = interceptor.scan(bytes);
             let mut reply_count = 0usize;
             let mut reply_bytes = 0usize;
@@ -891,7 +959,7 @@ impl Terminal {
             }
 
             let mut graphics_dirty = false;
-            if !scan.graphics_commands.is_empty() {
+            if !scan.graphics_commands.is_empty() || !scan.inline_image_commands.is_empty() {
                 let sz = *reader_size.lock();
                 let cell_w = (sz.pixel_width / sz.cols.max(1)).max(8);
                 let cell_h = (sz.pixel_height / sz.rows.max(1)).max(16);
@@ -925,16 +993,55 @@ impl Terminal {
                         cur_line = next_line;
                     }
                 }
+                for payload in &scan.inline_image_commands {
+                    let g_out = reader_graphics.lock().handle_osc1337_file(
+                        payload,
+                        cur_line,
+                        cursor_col,
+                        cell_w,
+                        cell_h,
+                        screen_cols,
+                    );
+                    graphics_dirty |= g_out.dirty;
+                    if g_out.cursor_advance_rows > 0 {
+                        let newlines = "\r\n".repeat(g_out.cursor_advance_rows.min(200));
+                        let (extra_scroll, next_line, next_min) = {
+                            let mut locked = reader_term.lock();
+                            let prev_h = locked.history_size();
+                            parser.advance(&mut *locked, newlines.as_bytes());
+                            let new_h = locked.history_size();
+                            let delta = new_h.saturating_sub(prev_h) as i32;
+                            (delta, locked.grid().cursor.point.line.0, -(new_h as i32))
+                        };
+                        if extra_scroll > 0 {
+                            reader_graphics.lock().on_scroll(extra_scroll, next_min);
+                        }
+                        cur_line = next_line;
+                    }
+                }
             }
 
             if scrolled_lines > 0 || !scan.prompt_events.is_empty() {
                 let mut marks = reader_prompts.lock();
+                let mut cmd_ranges = reader_cmd_ranges.lock();
                 if scrolled_lines > 0 {
                     for m in marks.iter_mut() {
                         *m -= scrolled_lines;
                     }
                     while marks.front().is_some_and(|&m| m < min_history_line) {
                         marks.pop_front();
+                    }
+                    for r in cmd_ranges.iter_mut() {
+                        r.start_line -= scrolled_lines;
+                        if let Some(ref mut end) = r.end_line {
+                            *end -= scrolled_lines;
+                        }
+                    }
+                    while cmd_ranges
+                        .front()
+                        .is_some_and(|r| r.end_line.unwrap_or(r.start_line) < min_history_line)
+                    {
+                        cmd_ranges.pop_front();
                     }
                 }
                 let mut latest_cmd_finished: Option<(Option<i32>, u64)> = None;
@@ -946,6 +1053,11 @@ impl Terminal {
                             reader_cmd_running.store(false, Ordering::Release);
                             saw_prompt_start = true;
                             saw_prompt_or_end = true;
+                            if let Some(last) = cmd_ranges.back_mut()
+                                && last.end_line.is_none()
+                            {
+                                last.end_line = Some(cursor_line);
+                            }
                             if marks.back().copied() != Some(cursor_line) {
                                 if marks.len() >= MAX_PROMPT_MARKS {
                                     marks.pop_front();
@@ -956,10 +1068,22 @@ impl Terminal {
                         protocol::PromptMarkEvent::CommandStart => {
                             reader_cmd_running.store(true, Ordering::Release);
                             cmd_started_at = Some(std::time::Instant::now());
+                            if cmd_ranges.len() >= MAX_PROMPT_MARKS {
+                                cmd_ranges.pop_front();
+                            }
+                            cmd_ranges.push_back(CommandRange {
+                                start_line: cursor_line,
+                                end_line: None,
+                            });
                         }
                         protocol::PromptMarkEvent::CommandEnd(exit_code) => {
                             reader_cmd_running.store(false, Ordering::Release);
                             saw_prompt_or_end = true;
+                            if let Some(last) = cmd_ranges.back_mut()
+                                && last.end_line.is_none()
+                            {
+                                last.end_line = Some(cursor_line);
+                            }
                             let duration_secs = cmd_started_at
                                 .take()
                                 .map(|t| t.elapsed().as_secs())
@@ -968,6 +1092,7 @@ impl Terminal {
                         }
                     }
                 }
+                drop(cmd_ranges);
                 drop(marks);
 
                 // Returning to a primary-screen shell prompt (`OSC 133;A`) clears stale mouse
@@ -1036,6 +1161,9 @@ impl Terminal {
 
         let on_exit: ExitCallback = Box::new(move |exit| {
             exit_flag.store(true, Ordering::SeqCst);
+            if let Some(mut logger) = exit_logger.lock().take() {
+                logger.finish();
+            }
             (exit_on_event)(TerminalEvent::Exit(exit));
         });
 
@@ -1055,11 +1183,14 @@ impl Terminal {
             current_working_dir,
             initial_working_dir,
             prompt_marks,
+            command_ranges,
             command_running,
             color_scheme_reporting,
             is_dark_theme,
             in_band_resize_reporting,
             graphics,
+            session_logger,
+            triggers,
             exited,
             generation,
             wakeup_pending,
@@ -1431,6 +1562,7 @@ impl Terminal {
         }
         *self.graphics.lock() = graphics::GraphicsStore::new();
         self.prompt_marks.lock().clear();
+        self.command_ranges.lock().clear();
         self.command_running.store(false, Ordering::Release);
         self.in_band_resize_reporting.store(false, Ordering::Release);
         self.color_scheme_reporting.store(false, Ordering::Release);
@@ -1677,6 +1809,175 @@ impl Terminal {
         }
     }
 
+    /// Extract the plain-text output of the most recent command marked by shell integration
+    /// (`OSC 133;C` .. `OSC 133;D`), joining soft-wrapped lines cleanly.
+    pub fn last_command_output_text(&self) -> Option<String> {
+        let range = {
+            let ranges = self.command_ranges.lock();
+            ranges
+                .iter()
+                .rev()
+                .find(|r| r.end_line.is_some())
+                .copied()
+                .or_else(|| ranges.back().copied())
+        }?;
+
+        let term = self.term.lock();
+        let grid = term.grid();
+        let cols = grid.columns();
+        let min_line = -(grid.history_size() as i32);
+        let max_line = grid.screen_lines() as i32 - 1;
+        let start = (range.start_line + 1).clamp(min_line, max_line);
+        let end_exclusive = range
+            .end_line
+            .unwrap_or(grid.cursor.point.line.0)
+            .clamp(min_line, max_line + 1);
+        if start >= end_exclusive {
+            return None;
+        }
+
+        let mut out = String::new();
+        let mut cur_line = String::with_capacity(cols);
+        for line_idx in start..end_exclusive {
+            let row = &grid[Line(line_idx)];
+            let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            for col in 0..cols {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                cur_line.push(if cell.c == '\0' { ' ' } else { cell.c });
+                if let Some(zw) = cell.zerowidth() {
+                    for &z in zw {
+                        cur_line.push(z);
+                    }
+                }
+            }
+            if !wrapped {
+                out.push_str(cur_line.trim_end());
+                out.push('\n');
+                cur_line.clear();
+            }
+        }
+        if !cur_line.is_empty() {
+            out.push_str(cur_line.trim_end());
+            out.push('\n');
+        }
+        let trimmed = out.trim_end_matches('\n');
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    /// Compute the signed horizontal cursor step delta (`+N` right / `-N` left) to jump the
+    /// interactive shell prompt cursor to viewport `(col, row)` on `Option+Click`.
+    ///
+    /// Only activates on the primary screen at the live bottom when no foreground command or
+    /// mouse-reporting TUI is active, and when `(col, row)` lies on the cursor's logical prompt line.
+    pub fn prompt_cursor_delta_for_click(&self, col: usize, row: usize) -> Option<isize> {
+        if self.is_exited() || self.is_command_running() {
+            return None;
+        }
+        let term = self.term.lock();
+        let mode = *term.mode();
+        if mode.contains(TermMode::ALT_SCREEN) || mode.intersects(TermMode::MOUSE_MODE) {
+            return None;
+        }
+        let grid = term.grid();
+        if grid.display_offset() != 0 {
+            return None;
+        }
+        let screen_lines = grid.screen_lines();
+        let cols = grid.columns();
+        if row >= screen_lines || col >= cols {
+            return None;
+        }
+        let cursor_pt = grid.cursor.point;
+        let cursor_line = cursor_pt.line.0;
+        let click_line = row as i32;
+        if cursor_line < 0 || cursor_line >= screen_lines as i32 {
+            return None;
+        }
+
+        // Verify `click_line` and `cursor_line` belong to the same soft-wrapped logical line.
+        let (lo, hi) = if click_line <= cursor_line {
+            (click_line, cursor_line)
+        } else {
+            (cursor_line, click_line)
+        };
+        if hi - lo > 8 {
+            return None;
+        }
+        for l in lo..hi {
+            if !grid[Line(l)][Column(cols - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+            {
+                return None;
+            }
+        }
+
+        let linear_offset = |target_line: i32, target_col: usize| -> isize {
+            let mut count = 0isize;
+            for l in lo..=target_line {
+                let r = &grid[Line(l)];
+                let limit = if l == target_line {
+                    target_col.min(cols)
+                } else {
+                    cols
+                };
+                for c in 0..limit {
+                    if !r[Column(c)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+
+        let cursor_off = linear_offset(cursor_line, cursor_pt.column.0);
+        let click_off = linear_offset(click_line, col);
+        let delta = click_off - cursor_off;
+        if delta == 0 || delta.abs() > 512 {
+            None
+        } else {
+            Some(delta)
+        }
+    }
+
+    /// Start real-time plain-text session logging to `path`.
+    pub fn start_session_log(&self, path: PathBuf) -> std::io::Result<()> {
+        let logger = session_extras::SessionLogger::open(path, &self.default_label)?;
+        let mut guard = self.session_logger.lock();
+        if let Some(mut prev) = guard.take() {
+            prev.finish();
+        }
+        *guard = Some(logger);
+        Ok(())
+    }
+
+    /// Stop active real-time session logging and flush pending bytes to disk.
+    pub fn stop_session_log(&self) -> Option<PathBuf> {
+        let mut guard = self.session_logger.lock();
+        guard.take().map(|mut logger| {
+            logger.finish();
+            logger.path().to_path_buf()
+        })
+    }
+
+    /// Active session log file path if real-time logging is enabled.
+    pub fn session_log_path(&self) -> Option<PathBuf> {
+        self.session_logger
+            .lock()
+            .as_ref()
+            .map(|l| l.path().to_path_buf())
+    }
+
+    /// Replace the active output trigger rules for this terminal session.
+    pub fn set_triggers(&self, rules: &[TriggerRuleSpec]) {
+        self.triggers.lock().set_rules(rules);
+        self.bump_generation();
+        (self.on_event)(TerminalEvent::Wakeup);
+    }
+
     /// Scroll the viewport so grid `line` (negative = scrollback history) is centered if possible.
     pub fn scroll_to_line(&self, line: i32) {
         {
@@ -1797,6 +2098,12 @@ impl Terminal {
         let min_contrast = *self.minimum_contrast.lock();
         let term = self.term.lock();
         build_render_snapshot_into(&term, palette, min_contrast, true, out);
+        {
+            let trig = self.triggers.lock();
+            if trig.has_highlight_rules() {
+                collect_visible_trigger_highlights(&term, &trig, &mut out.trigger_highlights);
+            }
+        }
         let display_offset = out.display_offset;
         let rows = out.rows;
         drop(term);
@@ -1820,6 +2127,12 @@ impl Terminal {
         let min_contrast = *self.minimum_contrast.lock();
         let term = self.term.lock();
         build_render_snapshot_into(&term, palette, min_contrast, cursor_visible, out);
+        {
+            let trig = self.triggers.lock();
+            if trig.has_highlight_rules() {
+                collect_visible_trigger_highlights(&term, &trig, &mut out.trigger_highlights);
+            }
+        }
         let display_offset = out.display_offset;
         let rows = out.rows;
         drop(term);
@@ -1830,6 +2143,9 @@ impl Terminal {
 
     /// Close the underlying session transport cleanly.
     pub fn close(&self) {
+        if let Some(mut logger) = self.session_logger.lock().take() {
+            logger.finish();
+        }
         self.transport.close();
     }
 }
@@ -1985,7 +2301,9 @@ fn build_render_snapshot_into<T: EventListener>(
     let default_bg_override = colors[NamedColor::Background].is_some();
 
     out.cells.clear();
+    out.cell_zerowidth.clear();
     out.bg_rects.clear();
+    out.trigger_highlights.clear();
     out.underline_spans.clear();
     out.row_ranges.clear();
     out.row_ranges.resize(rows, (0usize, 0usize));
@@ -2171,13 +2489,31 @@ fn build_render_snapshot_into<T: EventListener>(
             if wide {
                 packed_flags |= CELL_FLAG_WIDE;
             }
+            let zw_slice = if hidden { None } else { cell.zerowidth() };
+            let has_zw = zw_slice.is_some_and(|s| !s.is_empty());
+            if has_zw {
+                packed_flags |= CELL_FLAG_HAS_ZEROWIDTH;
+            }
             let render_cell = RenderCell {
                 ch,
                 col: col.min(u16::MAX as usize) as u16,
                 fg,
                 flags: packed_flags,
             };
-            out.row_hashes[row] = hash_cell(out.row_hashes[row], render_cell);
+            let cell_idx = out.cells.len();
+            let mut h = hash_cell(out.row_hashes[row], render_cell);
+            if let Some(zw) = zw_slice
+                && !zw.is_empty()
+            {
+                let mut suffix = String::with_capacity(zw.len() * 3);
+                for &z in zw {
+                    suffix.push(z);
+                    h ^= z as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                out.cell_zerowidth.push((cell_idx, suffix));
+            }
+            out.row_hashes[row] = h;
             out.cells.push(render_cell);
         }
     }
@@ -2198,6 +2534,58 @@ fn build_render_snapshot_into<T: EventListener>(
     out.history_size = history_size;
     out.background = palette.background;
     out.cursor = cursor_viewport;
+}
+
+fn collect_visible_trigger_highlights<T: EventListener>(
+    term: &Term<T>,
+    triggers: &session_extras::TriggerEngine,
+    out: &mut Vec<BgRect>,
+) {
+    out.clear();
+    let grid = term.grid();
+    let cols = grid.columns();
+    let rows = grid.screen_lines();
+    let display_offset = grid.display_offset() as i32;
+    let mut row_text = String::with_capacity(cols);
+    let mut byte_to_col: Vec<usize> = Vec::with_capacity(cols + 1);
+    let mut matches = Vec::new();
+
+    for vp_row in 0..rows {
+        let line_idx = vp_row as i32 - display_offset;
+        let row = &grid[Line(line_idx)];
+        row_text.clear();
+        byte_to_col.clear();
+        for col_idx in 0..cols {
+            let cell = &row[Column(col_idx)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            row_text.push(ch);
+            while byte_to_col.len() < row_text.len() {
+                byte_to_col.push(col_idx);
+            }
+        }
+        let trimmed = row_text.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        triggers.collect_row_highlights(trimmed, &mut matches);
+        for &(start_b, end_b, color) in &matches {
+            if start_b < end_b && end_b <= byte_to_col.len() {
+                let start_col = byte_to_col[start_b];
+                let end_col = (byte_to_col[end_b - 1] + 1).min(cols);
+                if end_col > start_col {
+                    out.push(BgRect {
+                        row: vp_row,
+                        start_col,
+                        col_span: end_col - start_col,
+                        color,
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn url_regex() -> &'static Regex {
@@ -2277,7 +2665,8 @@ fn url_at_term_viewport<T>(term: &Term<T>, col: usize, row: usize) -> Option<Url
     let display_offset = grid.display_offset() as i32;
     let line_idx = row as i32 - display_offset;
     let min_line = -(term.history_size() as i32);
-    if line_idx < min_line || line_idx >= screen_lines as i32 {
+    let max_line = screen_lines as i32 - 1;
+    if line_idx < min_line || line_idx > max_line {
         return None;
     }
 
@@ -2310,12 +2699,18 @@ fn url_at_term_viewport<T>(term: &Term<T>, col: usize, row: usize) -> Option<Url
                 let cell = &grid_row[Column(c_idx)];
                 if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) && cell.c != '\0' {
                     visible.push(cell.c);
+                    if let Some(zw) = cell.zerowidth() {
+                        for &z in zw {
+                            visible.push(z);
+                        }
+                    }
                 }
             }
             return Some(UrlMatch {
                 row,
                 start_col,
                 end_col,
+                spans: vec![(row, start_col, end_col)],
                 url: uri.to_string(),
                 is_osc8: true,
                 visible_text: Some(visible),
@@ -2324,38 +2719,86 @@ fn url_at_term_viewport<T>(term: &Term<T>, col: usize, row: usize) -> Option<Url
         return None;
     }
 
-    // 2) Fallback: regex-detected raw HTTP(S) URLs on the row.
-    let mut row_text = String::with_capacity(cols);
-    let mut byte_to_col: Vec<usize> = Vec::with_capacity(cols + 1);
-    for col_idx in 0..cols {
-        let cell = &grid_row[Column(col_idx)];
-        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-            continue;
-        }
-        let ch = if cell.c == '\0' { ' ' } else { cell.c };
-        row_text.push(ch);
-        while byte_to_col.len() < row_text.len() {
-            byte_to_col.push(col_idx);
+    // 2) Fallback: regex-detected raw HTTP(S) URLs across soft-wrapped logical lines (`WRAPLINE`).
+    const MAX_WRAP_EXTENSION: i32 = 16;
+    let mut start_line = line_idx;
+    while start_line > min_line
+        && line_idx - start_line < MAX_WRAP_EXTENSION
+        && grid[Line(start_line - 1)][Column(cols - 1)]
+            .flags
+            .contains(Flags::WRAPLINE)
+    {
+        start_line -= 1;
+    }
+    let mut end_line = line_idx;
+    while end_line < max_line
+        && end_line - line_idx < MAX_WRAP_EXTENSION
+        && grid[Line(end_line)][Column(cols - 1)]
+            .flags
+            .contains(Flags::WRAPLINE)
+    {
+        end_line += 1;
+    }
+
+    let line_count = (end_line - start_line + 1) as usize;
+    let mut logical_text = String::with_capacity(cols * line_count);
+    let mut byte_to_pos: Vec<(i32, usize)> = Vec::with_capacity(cols * line_count + 1);
+    for l_idx in start_line..=end_line {
+        let r = &grid[Line(l_idx)];
+        for col_idx in 0..cols {
+            let cell = &r[Column(col_idx)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            logical_text.push(ch);
+            if let Some(zw) = cell.zerowidth() {
+                for &z in zw {
+                    logical_text.push(z);
+                }
+            }
+            while byte_to_pos.len() < logical_text.len() {
+                byte_to_pos.push((l_idx, col_idx));
+            }
         }
     }
 
-    for m in url_regex().find_iter(&row_text) {
+    for m in url_regex().find_iter(&logical_text) {
         let trimmed = trim_url_trailing_punctuation(m.as_str());
         if trimmed.is_empty() || !is_safe_http_url(trimmed) {
             continue;
         }
         let start_byte = m.start();
         let end_byte = start_byte + trimmed.len();
-        if end_byte == 0 || end_byte > byte_to_col.len() {
+        if end_byte == 0 || end_byte > byte_to_pos.len() {
             continue;
         }
-        let start_col = byte_to_col[start_byte];
-        let end_col = (byte_to_col[end_byte - 1] + 1).min(cols);
-        if col >= start_col && col < end_col {
+        let (s_line, s_col) = byte_to_pos[start_byte];
+        let (e_line, e_col_inclusive) = byte_to_pos[end_byte - 1];
+        let e_col = (e_col_inclusive + 1).min(cols);
+
+        let contains_hover = (line_idx > s_line || (line_idx == s_line && col >= s_col))
+            && (line_idx < e_line || (line_idx == e_line && col < e_col));
+        if contains_hover {
+            let mut spans = Vec::new();
+            let mut hover_span = (s_col, e_col);
+            for l_idx in s_line..=e_line {
+                let vp_row_i32 = l_idx + display_offset;
+                if vp_row_i32 < 0 || vp_row_i32 >= screen_lines as i32 {
+                    continue;
+                }
+                let seg_start = if l_idx == s_line { s_col } else { 0 };
+                let seg_end = if l_idx == e_line { e_col } else { cols };
+                spans.push((vp_row_i32 as usize, seg_start, seg_end));
+                if l_idx == line_idx {
+                    hover_span = (seg_start, seg_end);
+                }
+            }
             return Some(UrlMatch {
                 row,
-                start_col,
-                end_col,
+                start_col: hover_span.0,
+                end_col: hover_span.1,
+                spans,
                 url: trimmed.to_string(),
                 is_osc8: false,
                 visible_text: None,
@@ -2405,70 +2848,110 @@ fn search_term_grid<T>(
     let cols = term.columns();
     let screen_lines = term.screen_lines() as i32;
     let history_size = term.history_size() as i32;
+    const MAX_LOGICAL_WRAP_LINES: i32 = 64;
 
     let mut matches = Vec::new();
-    let mut row_text = String::with_capacity(cols);
-    let mut byte_to_col: Vec<usize> = Vec::with_capacity(cols + 1);
+    let mut logical_text = String::with_capacity(cols);
+    let mut byte_to_pos: Vec<(i32, usize)> = Vec::with_capacity(cols + 1);
 
-    for line_idx in -history_size..screen_lines {
-        row_text.clear();
-        byte_to_col.clear();
-        let row = &grid[Line(line_idx)];
-        let mut is_one_to_one = true;
-        for col_idx in 0..cols {
-            let cell = &row[Column(col_idx)];
-            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                if is_one_to_one {
-                    byte_to_col.extend(0..row_text.len());
-                    is_one_to_one = false;
+    let mut line_idx = -history_size;
+    while line_idx < screen_lines {
+        let group_start = line_idx;
+        let mut group_end = group_start;
+        while group_end + 1 < screen_lines
+            && group_end - group_start + 1 < MAX_LOGICAL_WRAP_LINES
+            && cols > 0
+            && grid[Line(group_end)][Column(cols - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        {
+            group_end += 1;
+        }
+        line_idx = group_end + 1;
+
+        logical_text.clear();
+        byte_to_pos.clear();
+        let single_line = group_start == group_end;
+        let mut is_one_to_one = single_line;
+
+        for l_idx in group_start..=group_end {
+            let row = &grid[Line(l_idx)];
+            for col_idx in 0..cols {
+                let cell = &row[Column(col_idx)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    if is_one_to_one {
+                        for b in 0..logical_text.len() {
+                            byte_to_pos.push((group_start, b));
+                        }
+                        is_one_to_one = false;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let ch = if cell.c == '\0' { ' ' } else { cell.c };
-            if is_one_to_one && ch.is_ascii() {
-                row_text.push(ch);
-            } else {
-                if is_one_to_one {
-                    byte_to_col.extend(0..row_text.len());
-                    is_one_to_one = false;
-                }
-                row_text.push(ch);
-                while byte_to_col.len() < row_text.len() {
-                    byte_to_col.push(col_idx);
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                let zw = cell.zerowidth().filter(|z| !z.is_empty());
+                if is_one_to_one && ch.is_ascii() && zw.is_none() {
+                    logical_text.push(ch);
+                } else {
+                    if is_one_to_one {
+                        for b in 0..logical_text.len() {
+                            byte_to_pos.push((group_start, b));
+                        }
+                        is_one_to_one = false;
+                    }
+                    logical_text.push(ch);
+                    if let Some(zw_chars) = zw {
+                        for &z in zw_chars {
+                            logical_text.push(z);
+                        }
+                    }
+                    while byte_to_pos.len() < logical_text.len() {
+                        byte_to_pos.push((l_idx, col_idx));
+                    }
                 }
             }
         }
+
         // Trim trailing whitespace so `$` regex anchors behave naturally and empty lines skip fast.
-        let trimmed_len = row_text.trim_end().len();
+        let trimmed_len = logical_text.trim_end().len();
         if trimmed_len == 0 {
             continue;
         }
-        let slice = &row_text[..trimmed_len];
+        let slice = &logical_text[..trimmed_len];
 
-        let map_span = |start_byte: usize, end_byte: usize| -> (usize, usize) {
-            if is_one_to_one {
-                (start_byte, end_byte.min(cols))
-            } else {
-                (
-                    byte_to_col[start_byte],
-                    (byte_to_col[end_byte - 1] + 1).min(cols),
-                )
+        let mut push_match = |start_byte: usize, end_byte: usize| -> bool {
+            if start_byte >= end_byte {
+                return false;
             }
+            if is_one_to_one {
+                matches.push(SearchMatch {
+                    line: group_start,
+                    start_col: start_byte,
+                    end_col: end_byte.min(cols),
+                });
+                return matches.len() >= MAX_SEARCH_MATCHES;
+            }
+            let (s_line, s_col) = byte_to_pos[start_byte];
+            let (e_line, e_col_inclusive) = byte_to_pos[end_byte - 1];
+            let e_col = (e_col_inclusive + 1).min(cols);
+            for l_idx in s_line..=e_line {
+                let seg_start = if l_idx == s_line { s_col } else { 0 };
+                let seg_end = if l_idx == e_line { e_col } else { cols };
+                matches.push(SearchMatch {
+                    line: l_idx,
+                    start_col: seg_start,
+                    end_col: seg_end,
+                });
+                if matches.len() >= MAX_SEARCH_MATCHES {
+                    return true;
+                }
+            }
+            false
         };
 
         match &mode {
             SearchMode::Regex(re) => {
                 for m in re.find_iter(slice) {
-                    if m.start() == m.end() {
-                        continue;
-                    }
-                    let (start_col, end_col) = map_span(m.start(), m.end());
-                    matches.push(SearchMatch {
-                        line: line_idx,
-                        start_col,
-                        end_col,
-                    });
-                    if matches.len() >= MAX_SEARCH_MATCHES {
+                    if push_match(m.start(), m.end()) {
                         return Ok(matches);
                     }
                 }
@@ -2476,13 +2959,7 @@ fn search_term_grid<T>(
             SearchMode::PlainCaseSensitive(needle) => {
                 let nlen = needle.len();
                 for (start_byte, _) in slice.match_indices(needle) {
-                    let (start_col, end_col) = map_span(start_byte, start_byte + nlen);
-                    matches.push(SearchMatch {
-                        line: line_idx,
-                        start_col,
-                        end_col,
-                    });
-                    if matches.len() >= MAX_SEARCH_MATCHES {
+                    if push_match(start_byte, start_byte + nlen) {
                         return Ok(matches);
                     }
                 }
@@ -2502,13 +2979,7 @@ fn search_term_grid<T>(
                     if (b == first_lo || b == first_hi)
                         && hay[pos..pos + nlen].eq_ignore_ascii_case(needle_lower)
                     {
-                        let (start_col, end_col) = map_span(pos, pos + nlen);
-                        matches.push(SearchMatch {
-                            line: line_idx,
-                            start_col,
-                            end_col,
-                        });
-                        if matches.len() >= MAX_SEARCH_MATCHES {
+                        if push_match(pos, pos + nlen) {
                             return Ok(matches);
                         }
                         pos += nlen;
@@ -3000,6 +3471,7 @@ mod tests {
             row: 0,
             start_col: 0,
             end_col: 10,
+            spans: vec![],
             url: "https://github.com/alexvikman/fjord".to_string(),
             is_osc8: true,
             visible_text: Some("Open docs".to_string()),
@@ -3010,6 +3482,7 @@ mod tests {
             row: 0,
             start_col: 0,
             end_col: 20,
+            spans: vec![],
             url: "https://docs.github.com/en".to_string(),
             is_osc8: true,
             visible_text: Some("https://github.com/en".to_string()),
@@ -3020,6 +3493,7 @@ mod tests {
             row: 0,
             start_col: 0,
             end_col: 24,
+            spans: vec![],
             url: "https://evil.example/login".to_string(),
             is_osc8: true,
             visible_text: Some("https://github.com/login".to_string()),
@@ -3030,6 +3504,7 @@ mod tests {
             row: 0,
             start_col: 0,
             end_col: 20,
+            spans: vec![],
             url: "https://xn--pple-43d.com/auth".to_string(),
             is_osc8: false,
             visible_text: None,
@@ -3041,6 +3516,7 @@ mod tests {
             row: 0,
             start_col: 0,
             end_col: 20,
+            spans: vec![],
             url: "HTTPS://xn--pple-43d.com/auth".to_string(),
             is_osc8: false,
             visible_text: None,
@@ -3052,6 +3528,7 @@ mod tests {
             row: 0,
             start_col: 0,
             end_col: 20,
+            spans: vec![],
             url: r"https://evil.example\@github.com/login".to_string(),
             is_osc8: true,
             visible_text: Some("https://github.com/login".to_string()),
@@ -3062,6 +3539,7 @@ mod tests {
             row: 0,
             start_col: 0,
             end_col: 20,
+            spans: vec![],
             url: "https://github.com@evil.example/login".to_string(),
             is_osc8: false,
             visible_text: None,
@@ -3203,5 +3681,64 @@ mod tests {
         assert!(contrast_ratio(pale_yellow, light_bg) < 1.5);
         let darkened = enforce_minimum_contrast(pale_yellow, light_bg, 4.5);
         assert!(contrast_ratio(darkened, light_bg) >= 4.5);
+    }
+
+    #[test]
+    fn preserves_nfd_combining_marks_in_render_snapshot() {
+        let dims = TermDimensions {
+            columns: 40,
+            screen_lines: 6,
+        };
+        let mut term = Term::new(
+            TermConfig::default(),
+            &dims,
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        // macOS NFD decomposed "åäö" (`a` + U+030A, `a` + U+0308, `o` + U+0308)
+        parser.advance(&mut term, "a\u{030A}a\u{0308}o\u{0308}".as_bytes());
+
+        let snap = build_render_snapshot(&term, &TerminalPalette::default());
+        let row0 = snap.row_cells(0);
+        let base = snap.row_base_index(0);
+        assert_eq!(row0.len(), 3);
+        assert!(row0[0].has_zerowidth());
+        assert_eq!(row0[0].ch, 'a');
+        assert_eq!(snap.zerowidth_for_cell(base), Some("\u{030A}"));
+        assert_eq!(snap.zerowidth_for_cell(base + 1), Some("\u{0308}"));
+        assert_eq!(snap.zerowidth_for_cell(base + 2), Some("\u{0308}"));
+    }
+
+    #[test]
+    fn detects_wrapped_urls_and_searches_across_soft_wraps() {
+        let dims = TermDimensions {
+            columns: 24,
+            screen_lines: 6,
+        };
+        let mut term = Term::new(
+            TermConfig::default(),
+            &dims,
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        let long_url = "https://example.com/very/long/path/token12345";
+        parser.advance(&mut term, long_url.as_bytes());
+
+        // Hover on row 0 AND row 1 must both return the complete unwrapped URL.
+        let m0 = url_at_term_viewport(&term, 5, 0).expect("row 0 URL match");
+        let m1 = url_at_term_viewport(&term, 4, 1).expect("row 1 wrapped URL match");
+        assert_eq!(m0.url, long_url);
+        assert_eq!(m1.url, long_url);
+        assert_eq!(m0.spans.len(), 2);
+        assert_eq!(m1.spans.len(), 2);
+
+        // Search for a token spanning across the column-24 wrap boundary ("very/long").
+        let hits = search_term_grid(&term, "very/long", false, false).unwrap();
+        assert!(
+            hits.len() >= 2,
+            "wrapped search match should span both physical rows, got: {hits:?}"
+        );
+        assert_eq!(hits[0].line, 0);
+        assert_eq!(hits[1].line, 1);
     }
 }

@@ -406,6 +406,7 @@ impl Workspace {
         let min_contrast = self.config.minimum_contrast;
         let word_selection_mode = self.config.word_selection_mode.clone();
         let cursor_blink = self.config.cursor_blink;
+        let triggers = self.compiled_trigger_specs();
         let sftp_theme = Theme::resolve_surface(
             self.config.sftp_theme.as_deref(),
             &self.config.ui_theme,
@@ -441,6 +442,7 @@ impl Workspace {
                     view.set_minimum_contrast(min_contrast, cx);
                     view.set_word_selection_mode(&word_selection_mode);
                     view.set_cursor_blink(cursor_blink, cx);
+                    view.set_triggers(&triggers, cx);
                 });
             });
         }

@@ -238,6 +238,8 @@ impl Element for TerminalElement {
                     shape_row_chunks(
                         row_idx,
                         row_cells,
+                        snap.row_base_index(row_idx),
+                        &snap,
                         font_size,
                         cell_width,
                         &fonts[0],
@@ -416,6 +418,26 @@ impl Element for TerminalElement {
             ));
         }
 
+        // Paint translucent highlight pills for matched Output Trigger rules.
+        for rect in &prepaint.snapshot.trigger_highlights {
+            let x = origin.x + cell_w * rect.start_col as f32;
+            let y = origin.y + line_h * rect.row as f32;
+            let width = cell_w * rect.col_span as f32;
+            let color = rgb_to_hsla(rect.color);
+            window.paint_quad(fill(
+                Bounds::new(point(x, y), size(width, line_h)),
+                color.opacity(0.28),
+            ));
+            window.paint_quad(quad(
+                Bounds::new(point(x, y), size(width, line_h)),
+                Corners::all(px(2.0)),
+                transparent_black(),
+                Edges::all(px(1.0)),
+                color.opacity(0.65),
+                BorderStyle::default(),
+            ));
+        }
+
         // Paint scrollback search highlights behind text glyphs.
         for (row, start_col, end_col, is_active) in search_highlights {
             let x = origin.x + cell_w * start_col as f32;
@@ -506,15 +528,27 @@ impl Element for TerminalElement {
             );
         }
 
-        // Paint accent underline beneath a Cmd/Ctrl-hovered URL.
+        // Paint accent underline beneath a Cmd/Ctrl-hovered URL (across all wrapped spans).
         if let Some(link) = hovered_url {
-            let x = origin.x + cell_w * link.start_col as f32;
-            let y = origin.y + line_h * (link.row as f32 + 1.0) - px(2.0);
-            let width = cell_w * link.end_col.saturating_sub(link.start_col).max(1) as f32;
-            window.paint_quad(fill(
-                Bounds::new(point(x, y), size(width, px(1.5))),
-                accent_color,
-            ));
+            if link.spans.is_empty() {
+                let x = origin.x + cell_w * link.start_col as f32;
+                let y = origin.y + line_h * (link.row as f32 + 1.0) - px(2.0);
+                let width = cell_w * link.end_col.saturating_sub(link.start_col).max(1) as f32;
+                window.paint_quad(fill(
+                    Bounds::new(point(x, y), size(width, px(1.5))),
+                    accent_color,
+                ));
+            } else {
+                for &(span_row, span_start, span_end) in &link.spans {
+                    let x = origin.x + cell_w * span_start as f32;
+                    let y = origin.y + line_h * (span_row as f32 + 1.0) - px(2.0);
+                    let width = cell_w * span_end.saturating_sub(span_start).max(1) as f32;
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, y), size(width, px(1.5))),
+                        accent_color,
+                    ));
+                }
+            }
         }
 
         // Paint non-block or unfocused cursor overlay, update IME anchor bounds, and paint IME preedit.
@@ -708,6 +742,8 @@ fn make_font(
 fn shape_row_chunks(
     row_idx: usize,
     cells: &[RenderCell],
+    row_base_idx: usize,
+    snapshot: &RenderSnapshot,
     font_size: Pixels,
     cell_width: Pixels,
     regular_font: &Font,
@@ -725,22 +761,30 @@ fn shape_row_chunks(
         let mut expected_col = start_col;
         text.clear();
         runs.clear();
-        let mut is_wide_chunk = false;
+        let mut is_isolated_cluster = false;
 
         while i < cells.len() {
             let cell = cells[i];
             let cell_col = cell.col_usize();
             let cell_wide = cell.wide();
-            // Break into a new grid-aligned chunk when there is a column gap or wide glyph boundary.
+            let cell_has_zw = cell.has_zerowidth();
+            // Break into a new grid-aligned chunk when there is a column gap, wide glyph, or
+            // multi-codepoint combining cluster (NFD diacritics / emoji variation selectors).
             if cell_col != expected_col {
                 break;
             }
-            if cell_wide && !text.is_empty() {
+            if (cell_wide || cell_has_zw) && !text.is_empty() {
                 break;
             }
 
-            let ch_len = cell.ch.len_utf8();
+            let mut cluster_len = cell.ch.len_utf8();
             text.push(cell.ch);
+            if cell_has_zw
+                && let Some(zw) = snapshot.zerowidth_for_cell(row_base_idx + i)
+            {
+                text.push_str(zw);
+                cluster_len += zw.len();
+            }
 
             let fg = rgb_to_hsla(cell.fg);
             let font = match (cell.bold(), cell.italic()) {
@@ -760,10 +804,10 @@ fn shape_row_chunks(
                     && last.font.style == font.style
                     && last.strikethrough == strikethrough
                 {
-                    last.len += ch_len;
+                    last.len += cluster_len;
                 } else {
                     runs.push(TextRun {
-                        len: ch_len,
+                        len: cluster_len,
                         font: font.clone(),
                         color: fg,
                         background_color: None,
@@ -773,7 +817,7 @@ fn shape_row_chunks(
                 }
             } else {
                 runs.push(TextRun {
-                    len: ch_len,
+                    len: cluster_len,
                     font: font.clone(),
                     color: fg,
                     background_color: None,
@@ -785,9 +829,10 @@ fn shape_row_chunks(
             expected_col = cell_col + if cell_wide { 2 } else { 1 };
             i += 1;
 
-            // Isolate wide characters so the next column starts at an exact grid coordinate.
-            if cell_wide {
-                is_wide_chunk = true;
+            // Isolate wide glyphs and combining clusters so the shaper renders them naturally
+            // without forcing per-codepoint advances, while the next cell snaps to `expected_col`.
+            if cell_wide || cell_has_zw {
+                is_isolated_cluster = true;
                 break;
             }
         }
@@ -795,7 +840,11 @@ fn shape_row_chunks(
         if !text.is_empty() {
             // Lock single-width runs to exact pixel-snapped cell widths so every glyph aligns
             // crisply to the monospace grid without horizontal drift.
-            let force_width = if is_wide_chunk { None } else { Some(cell_width) };
+            let force_width = if is_isolated_cluster {
+                None
+            } else {
+                Some(cell_width)
+            };
             let shaped =
                 window
                     .text_system()

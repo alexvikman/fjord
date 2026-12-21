@@ -18,8 +18,8 @@ use fjord_term::input::{OptionAsAlt, encode_key_with_options};
 use fjord_term::{
     CellSide, KeyModifiers, MouseButton as TermMouseButton, MouseEventKind, ProgressState,
     RenderCell, RenderSnapshot, SearchMatch, TermCursorShape, TermSelectionType, Terminal,
-    TerminalEvent, TerminalNotification, UnderlineKind, UnderlineSpan, UrlMatch,
-    suspicious_url_reason,
+    TerminalEvent, TerminalNotification, TriggerMatchEvent, TriggerRuleSpec, UnderlineKind,
+    UnderlineSpan, UrlMatch, suspicious_url_reason,
 };
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges, Element,
@@ -35,8 +35,8 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::actions::{
-    ClearTerminal, Copy, NextPrompt, Paste, PrevPrompt, ResetTerminal, ScrollPageDown,
-    ScrollPageUp, ScrollToBottom,
+    ClearTerminal, Copy, CopyLastCommandOutput, NextPrompt, Paste, PrevPrompt, ResetTerminal,
+    ScrollPageDown, ScrollPageUp, ScrollToBottom,
 };
 use crate::native_menu::{self, NativeMenuItem};
 use crate::security::unsafe_paste_summary;
@@ -89,6 +89,7 @@ pub enum TerminalViewEvent {
     RequestClose,
     RequestReconnect,
     RequestExportScrollback,
+    RequestToggleSessionLog,
     SplitRight,
     SplitDown,
     Bell,
@@ -97,6 +98,7 @@ pub enum TerminalViewEvent {
         exit_code: Option<i32>,
         duration_secs: u64,
     },
+    TriggerMatched(TriggerMatchEvent),
     ProgressChanged(ProgressState),
     Notification(TerminalNotification),
     BroadcastBytes(Vec<u8>),
@@ -163,6 +165,7 @@ pub struct TerminalView {
     view_origin: Point<Pixels>,
     context_menu: Option<Point<Pixels>>,
     is_selecting: bool,
+    alt_click_pending: Option<(usize, usize)>,
     drag_select_pos: Option<Point<Pixels>>,
     _drag_scroll_task: Option<Task<()>>,
     mouse_reported_button: Option<TermMouseButton>,
@@ -194,6 +197,8 @@ pub struct TerminalView {
     _bell_flash_task: Option<Task<()>>,
     host_color: Option<String>,
     env_badge: Option<SharedString>,
+    toast_message: Option<SharedString>,
+    _toast_task: Option<Task<()>>,
     progress: ProgressState,
     cached_foreground_app: Option<String>,
     cached_cwd_display: Option<String>,
@@ -514,6 +519,9 @@ impl TerminalView {
                                         duration_secs,
                                     });
                                 }
+                                TerminalEvent::TriggerMatched(ev) => {
+                                    cx.emit(TerminalViewEvent::TriggerMatched(ev));
+                                }
                                 TerminalEvent::Exit(exit) => {
                                     let keep_open_for_ssh_error = this.kind == SessionKind::Ssh
                                         && (exit.code == Some(255) || exit.signal.is_some());
@@ -662,6 +670,7 @@ impl TerminalView {
             view_origin: point(px(0.0), px(0.0)),
             context_menu: None,
             is_selecting: false,
+            alt_click_pending: None,
             drag_select_pos: None,
             _drag_scroll_task: None,
             mouse_reported_button: None,
@@ -696,6 +705,8 @@ impl TerminalView {
             _bell_flash_task: None,
             host_color: None,
             env_badge: None,
+            toast_message: None,
+            _toast_task: None,
             progress: ProgressState::None,
             cached_foreground_app: None,
             cached_cwd_display: initial_cwd_display,
@@ -970,6 +981,63 @@ impl TerminalView {
         self.env_badge.as_ref()
     }
 
+    pub fn show_toast(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.toast_message = Some(msg.into());
+        let task = cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2400))
+                .await;
+            cx.update(|cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.toast_message = None;
+                        this._toast_task = None;
+                        cx.notify();
+                    });
+                }
+            });
+        });
+        self._toast_task = Some(task);
+        cx.notify();
+    }
+
+    pub fn is_logging(&self) -> bool {
+        self.terminal.session_log_path().is_some()
+    }
+
+    pub fn start_session_log(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) -> std::io::Result<()> {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        self.terminal.start_session_log(path)?;
+        self.show_toast(format!("Logging session to {name}"), cx);
+        Ok(())
+    }
+
+    pub fn stop_session_log(&mut self, cx: &mut Context<Self>) -> Option<std::path::PathBuf> {
+        let stopped = self.terminal.stop_session_log();
+        if stopped.is_some() {
+            self.show_toast("Session logging stopped", cx);
+        }
+        stopped
+    }
+
+    pub fn set_triggers(&mut self, rules: &[TriggerRuleSpec], cx: &mut Context<Self>) {
+        self.terminal.set_triggers(rules);
+        self.cached_frame = None;
+        cx.notify();
+    }
+
+    pub fn copy_last_command_output_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(output) = self.terminal.last_command_output_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(output));
+            self.show_toast("Copied last command output", cx);
+        } else {
+            self.show_toast("No command output captured yet", cx);
+        }
+    }
+
     /// Immediately propagate OS window activation changes into `DEC 1004` focus reporting
     /// (`\x1b[I` / `\x1b[O`) without waiting for the next paint frame.
     pub fn sync_window_focus(
@@ -1093,6 +1161,7 @@ impl Render for TerminalView {
                 CursorStyle::IBeam
             })
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::copy_last_command_output))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::clear_terminal))
             .on_action(cx.listener(Self::reset_terminal))
@@ -1180,6 +1249,25 @@ impl Render for TerminalView {
                                             }),
                                         )
                                         .child("Copy"),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-copy-last-output")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .text_color(menu_theme.text_primary)
+                                        .cursor_default()
+                                        .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.context_menu = None;
+                                                this.copy_last_command_output_to_clipboard(cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Copy Last Output"),
                                 )
                                 .child(
                                     div()
@@ -1345,11 +1433,60 @@ impl Render for TerminalView {
                                             }),
                                         )
                                         .child("Export Scrollback…"),
-                                ),
+                                )
+                                .child({
+                                    let logging = self.is_logging();
+                                    div()
+                                        .id("ctx-toggle-session-log")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .text_color(if logging {
+                                            rgb(0xe06c75).into()
+                                        } else {
+                                            menu_theme.text_secondary
+                                        })
+                                        .cursor_default()
+                                        .hover(|h| {
+                                            h.bg(menu_theme.button_hover_bg)
+                                                .text_color(menu_theme.text_primary)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.context_menu = None;
+                                                cx.emit(TerminalViewEvent::RequestToggleSessionLog);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(if logging {
+                                            "Stop Session Logging"
+                                        } else {
+                                            "Start Session Logging…"
+                                        })
+                                }),
                         ),
                 )
             })
             .when(self.search_open, |this| this.child(self.render_search_bar(cx)))
+            .when_some(self.toast_message.clone(), |this, toast| {
+                let t = theme.clone();
+                this.child(
+                    div()
+                        .absolute()
+                        .bottom(px(12.0))
+                        .right(px(14.0))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(t.badge_bg)
+                        .border_1()
+                        .border_color(t.accent)
+                        .text_size(px(11.5))
+                        .text_color(t.text_primary)
+                        .child(toast),
+                )
+            })
             .when_some(hovered_url, |this, link| {
                 let t = theme.clone();
                 let hint = if cfg!(target_os = "macos") {

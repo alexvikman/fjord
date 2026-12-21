@@ -1,0 +1,419 @@
+//! Live plain-text session logging and regex output trigger engine.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use regex::{Regex, RegexBuilder};
+
+use crate::RgbColor;
+
+const MAX_TRIGGER_REGEX_BYTES: usize = 512 * 1024;
+const MAX_TRIGGER_LINE_LEN: usize = 4096;
+const TRIGGER_NOTIFY_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// Validate a user-entered trigger regex pattern with the same complexity cap used at runtime.
+pub fn validate_trigger_regex(pattern: &str) -> Result<(), String> {
+    if pattern.trim().is_empty() {
+        return Err("Pattern cannot be empty".to_string());
+    }
+    RegexBuilder::new(pattern)
+        .size_limit(MAX_TRIGGER_REGEX_BYTES)
+        .build()
+        .map(|_| ())
+        .map_err(|err| format!("Invalid regex: {err}"))
+}
+
+/// Action triggered when live terminal output matches a configured regex rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerActionKind {
+    /// Emit a background desktop notification.
+    Notify,
+    /// Ring the terminal bell (respecting configured bell mode).
+    Bell,
+    /// Highlight matching spans directly inside the terminal grid.
+    Highlight,
+}
+
+impl TriggerActionKind {
+    pub fn from_config(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bell" => Self::Bell,
+            "highlight" => Self::Highlight,
+            _ => Self::Notify,
+        }
+    }
+
+    pub const fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Notify => "notify",
+            Self::Bell => "bell",
+            Self::Highlight => "highlight",
+        }
+    }
+}
+
+/// Runtime specification for a single output trigger rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerRuleSpec {
+    pub name: String,
+    pub pattern: String,
+    pub action: TriggerActionKind,
+    pub color: Option<RgbColor>,
+    pub enabled: bool,
+}
+
+/// Event emitted when a live `Notify` or `Bell` trigger matches a line of terminal output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerMatchEvent {
+    pub rule_name: String,
+    pub action: TriggerActionKind,
+    pub matched_line: String,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum StripState {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+    StringSeq,
+    StringEsc,
+}
+
+/// Lightweight streaming ANSI escape sequence stripper that converts raw PTY/SSH output into
+/// clean plain text across arbitrary chunk boundaries.
+#[derive(Debug, Default)]
+pub(crate) struct AnsiPlainTextFilter {
+    state: StripState,
+}
+
+impl AnsiPlainTextFilter {
+    pub(crate) fn filter(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        for &b in input {
+            match self.state {
+                StripState::Ground => match b {
+                    0x1b => self.state = StripState::Esc,
+                    0x9b => self.state = StripState::Csi,
+                    0x9d => self.state = StripState::Osc,
+                    0x90 | 0x98 | 0x9e | 0x9f => self.state = StripState::StringSeq,
+                    b'\n' | b'\t' => out.push(b),
+                    b'\r' => {}
+                    0x20..=0x7e | 0x80..=0xff => out.push(b),
+                    _ => {}
+                },
+                StripState::Esc => match b {
+                    b'[' => self.state = StripState::Csi,
+                    b']' => self.state = StripState::Osc,
+                    b'P' | b'X' | b'^' | b'_' => self.state = StripState::StringSeq,
+                    b'(' | b')' | b'*' | b'+' | b'#' | b'%' => {
+                        // Ignore 3-byte charset designator by staying one byte? Keep simple: next
+                        // byte is consumed as Ground if printable, or wait: handle standard 2-byte
+                        // ESC cleanly by transitioning to Ground.
+                        self.state = StripState::Ground;
+                    }
+                    _ => self.state = StripState::Ground,
+                },
+                StripState::Csi => {
+                    if (0x40..=0x7e).contains(&b) {
+                        self.state = StripState::Ground;
+                    } else if b == 0x1b {
+                        self.state = StripState::Esc;
+                    }
+                }
+                StripState::Osc => {
+                    if b == 0x07 || b == 0x9c {
+                        self.state = StripState::Ground;
+                    } else if b == 0x1b {
+                        self.state = StripState::OscEsc;
+                    }
+                }
+                StripState::OscEsc => {
+                    if b == b'\\' {
+                        self.state = StripState::Ground;
+                    } else if b == 0x1b {
+                        self.state = StripState::OscEsc;
+                    } else {
+                        self.state = StripState::Osc;
+                    }
+                }
+                StripState::StringSeq => {
+                    if b == 0x9c {
+                        self.state = StripState::Ground;
+                    } else if b == 0x1b {
+                        self.state = StripState::StringEsc;
+                    }
+                }
+                StripState::StringEsc => {
+                    if b == b'\\' {
+                        self.state = StripState::Ground;
+                    } else if b == 0x1b {
+                        self.state = StripState::StringEsc;
+                    } else {
+                        self.state = StripState::StringSeq;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Real-time plain-text session transcript writer.
+pub(crate) struct SessionLogger {
+    path: PathBuf,
+    writer: std::io::BufWriter<std::fs::File>,
+    filter: AnsiPlainTextFilter,
+    scratch: Vec<u8>,
+}
+
+impl SessionLogger {
+    pub(crate) fn open(path: PathBuf, session_label: &str) -> std::io::Result<Self> {
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to log session over a symlink",
+            ));
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing non-regular session log target",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        let mut writer = std::io::BufWriter::new(file);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(writer, "--- Fjord session log started ({session_label}, unix={ts}) ---");
+        let _ = writer.flush();
+        Ok(Self {
+            path,
+            writer,
+            filter: AnsiPlainTextFilter::default(),
+            scratch: Vec::with_capacity(4096),
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn write_chunk(&mut self, raw: &[u8]) {
+        self.filter.filter(raw, &mut self.scratch);
+        if self.scratch.is_empty() {
+            return;
+        }
+        if self.writer.write_all(&self.scratch).is_ok() && self.scratch.contains(&b'\n') {
+            let _ = self.writer.flush();
+        }
+    }
+
+    pub(crate) fn finish(&mut self) {
+        let _ = self.writer.flush();
+    }
+}
+
+struct CompiledTrigger {
+    name: String,
+    regex: Regex,
+    action: TriggerActionKind,
+    color: RgbColor,
+    last_fired: Option<Instant>,
+}
+
+/// Per-terminal compiled trigger set for live stream alerts and visible-row highlighting.
+#[derive(Default)]
+pub(crate) struct TriggerEngine {
+    stream_rules: Vec<CompiledTrigger>,
+    highlight_rules: Vec<CompiledTrigger>,
+    filter: AnsiPlainTextFilter,
+    plain_scratch: Vec<u8>,
+    line_buf: String,
+}
+
+impl TriggerEngine {
+    pub(crate) fn set_rules(&mut self, specs: &[TriggerRuleSpec]) {
+        self.stream_rules.clear();
+        self.highlight_rules.clear();
+        self.line_buf.clear();
+
+        for spec in specs.iter().take(64) {
+            if !spec.enabled || spec.pattern.trim().is_empty() {
+                continue;
+            }
+            let Ok(regex) = RegexBuilder::new(&spec.pattern)
+                .size_limit(MAX_TRIGGER_REGEX_BYTES)
+                .build()
+            else {
+                continue;
+            };
+            let compiled = CompiledTrigger {
+                name: if spec.name.trim().is_empty() {
+                    spec.pattern.clone()
+                } else {
+                    spec.name.clone()
+                },
+                regex,
+                action: spec.action,
+                color: spec.color.unwrap_or(RgbColor::new(224, 108, 117)),
+                last_fired: None,
+            };
+            if spec.action == TriggerActionKind::Highlight {
+                self.highlight_rules.push(compiled);
+            } else {
+                self.stream_rules.push(compiled);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_stream_rules(&self) -> bool {
+        !self.stream_rules.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_highlight_rules(&self) -> bool {
+        !self.highlight_rules.is_empty()
+    }
+
+    /// Scan a raw PTY/SSH output chunk against enabled `Notify` and `Bell` triggers.
+    pub(crate) fn scan_stream_chunk(&mut self, raw: &[u8], out: &mut Vec<TriggerMatchEvent>) {
+        if self.stream_rules.is_empty() || raw.is_empty() {
+            return;
+        }
+        self.filter.filter(raw, &mut self.plain_scratch);
+        if self.plain_scratch.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(&self.plain_scratch);
+        let now = Instant::now();
+        for ch in text.chars() {
+            if ch == '\n' {
+                let trimmed = self.line_buf.trim();
+                if !trimmed.is_empty() {
+                    for rule in &mut self.stream_rules {
+                        if let Some(prev) = rule.last_fired
+                            && now.saturating_duration_since(prev) < TRIGGER_NOTIFY_COOLDOWN
+                        {
+                            continue;
+                        }
+                        if rule.regex.is_match(trimmed) {
+                            rule.last_fired = Some(now);
+                            let snippet: String = trimmed.chars().take(180).collect();
+                            out.push(TriggerMatchEvent {
+                                rule_name: rule.name.clone(),
+                                action: rule.action,
+                                matched_line: snippet,
+                            });
+                            if out.len() >= 4 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.line_buf.clear();
+            } else if self.line_buf.len() < MAX_TRIGGER_LINE_LEN {
+                self.line_buf.push(ch);
+            }
+        }
+    }
+
+    /// Find all highlight matches `(start_byte, end_byte, color)` on a single visible row string.
+    pub(crate) fn collect_row_highlights(
+        &self,
+        row_text: &str,
+        out: &mut Vec<(usize, usize, RgbColor)>,
+    ) {
+        out.clear();
+        if self.highlight_rules.is_empty() || row_text.is_empty() {
+            return;
+        }
+        for rule in &self.highlight_rules {
+            for m in rule.regex.find_iter(row_text) {
+                if m.start() < m.end() {
+                    out.push((m.start(), m.end(), rule.color));
+                    if out.len() >= 32 {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ansi_filter_strips_csi_and_osc_across_chunks() {
+        let mut filter = AnsiPlainTextFilter::default();
+        let mut out = Vec::new();
+        let mut combined = String::new();
+
+        for chunk in [
+            b"\x1b[1;31mERROR\x1b".as_slice(),
+            b"[0m: pod \x1b]0;title\x07crash".as_slice(),
+            b"ed\r\n".as_slice(),
+        ] {
+            filter.filter(chunk, &mut out);
+            combined.push_str(&String::from_utf8_lossy(&out));
+        }
+        assert_eq!(combined, "ERROR: pod crashed\n");
+    }
+
+    #[test]
+    fn trigger_engine_matches_stream_and_highlights_with_cooldown() {
+        let mut engine = TriggerEngine::default();
+        engine.set_rules(&[
+            TriggerRuleSpec {
+                name: "Deploy Done".into(),
+                pattern: r"Deploy complete".into(),
+                action: TriggerActionKind::Notify,
+                color: None,
+                enabled: true,
+            },
+            TriggerRuleSpec {
+                name: "Errors".into(),
+                pattern: r"FATAL|OOMKilled".into(),
+                action: TriggerActionKind::Highlight,
+                color: Some(RgbColor::new(224, 108, 117)),
+                enabled: true,
+            },
+        ]);
+
+        let mut events = Vec::new();
+        engine.scan_stream_chunk(b"\x1b[32mDeploy complete!\x1b[0m\r\n", &mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].rule_name, "Deploy Done");
+        assert_eq!(events[0].action, TriggerActionKind::Notify);
+
+        // Cooldown prevents flooding on immediate duplicate line.
+        events.clear();
+        engine.scan_stream_chunk(b"Deploy complete again\n", &mut events);
+        assert!(events.is_empty());
+
+        let mut hl = Vec::new();
+        engine.collect_row_highlights("pod worker-1 status OOMKilled (FATAL)", &mut hl);
+        assert_eq!(hl.len(), 2);
+    }
+}

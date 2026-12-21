@@ -16,7 +16,7 @@ impl Workspace {
     ) -> AnyElement {
         let theme = &self.theme;
         let active_chrome = !multi_pane || is_active;
-        let (header_info, bell_flash, host_color_rgb, env_badge) = {
+        let (header_info, bell_flash, is_logging, host_color_rgb, env_badge) = {
             let v = entry.view.read(cx);
             let hc = if self.config.highlight_colored_ssh_panes {
                 host_color_hex(v.host_color())
@@ -28,7 +28,13 @@ impl Workspace {
             } else {
                 None
             };
-            (v.pane_header_info(), v.is_bell_flash_active(), hc, badge)
+            (
+                v.pane_header_info(),
+                v.is_bell_flash_active(),
+                v.is_logging(),
+                hc,
+                badge,
+            )
         };
 
         let host_accent: Option<gpui::Hsla> = host_color_rgb.map(|hex| rgb(hex).into());
@@ -152,6 +158,39 @@ impl Workspace {
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(badge_accent)
                                         .child(badge),
+                                )
+                            })
+                            .when(is_logging, |row| {
+                                let rec_color: gpui::Hsla = rgb(0xe06c75).into();
+                                row.child(
+                                    div()
+                                        .id(("pane-logging-pill", pane_id.as_u128() as usize))
+                                        .flex_none()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(rec_color.opacity(0.20))
+                                        .border_1()
+                                        .border_color(rec_color.opacity(0.55))
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rec_color)
+                                        .cursor_pointer()
+                                        .tooltip(action_tooltip(
+                                            "Session logging active · Click to stop",
+                                            None::<&'static str>,
+                                            theme.clone(),
+                                            self.ui_font_family.clone(),
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                                                this.toggle_active_session_logging(window, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("● LOG"),
                                 )
                             })
                             .when_some(header_info.subtitle, |row, sub| {

@@ -1826,6 +1826,8 @@ impl SettingsModal {
                             .child(if confirm_paste { "On" } else { "Off" }),
                     )
             })
+            // Output Triggers (Regex Watchers)
+            .child(self.render_triggers_card(cx))
             // macOS Secure Keyboard Entry
             .when(cfg!(target_os = "macos"), |el| {
                 let secure_kb = self.draft.secure_keyboard_entry;
@@ -1893,4 +1895,408 @@ impl SettingsModal {
             .into_any_element()
     }
 
+    fn render_triggers_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let trigger_name_input = self.render_text_input(
+            "settings-trigger-name-input",
+            &self.trigger_name_buf,
+            "Label (e.g. Prod Errors)",
+            ActiveField::TriggerName,
+            cx,
+        );
+        let trigger_pattern_input = self.render_text_input(
+            "settings-trigger-pattern-input",
+            &self.trigger_pattern_buf,
+            r"Regex (e.g. FATAL|OOMKilled|panic:)",
+            ActiveField::TriggerPattern,
+            cx,
+        );
+
+        let mut action_pills = Vec::new();
+        for (idx, (id, label)) in [
+            ("highlight", "Highlight"),
+            ("notify", "Notify"),
+            ("bell", "Bell"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let selected = self.trigger_action_draft == id;
+            let id_str = id.to_string();
+            let t = theme.clone();
+            action_pills.push(
+                div()
+                    .id(("set-trig-act", idx))
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(if selected {
+                        t.button_hover_bg
+                    } else {
+                        t.tab_active_bg
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent } else { t.tab_border })
+                    .text_size(px(11.0))
+                    .text_color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.trigger_action_draft = id_str.clone();
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(label),
+            );
+        }
+
+        let mut color_dots = Vec::new();
+        if self.trigger_action_draft == "highlight" {
+            for (idx, &(cid, _label, hex)) in HOST_COLOR_PRESETS.iter().enumerate() {
+                let selected = self.trigger_color_draft == cid;
+                let cid_str = cid.to_string();
+                let t = theme.clone();
+                color_dots.push(
+                    div()
+                        .id(("set-trig-col", idx))
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .rounded_full()
+                        .bg(rgb(hex))
+                        .border_2()
+                        .border_color(if selected {
+                            t.text_primary
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.trigger_color_draft = cid_str.clone();
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        ),
+                );
+            }
+        }
+
+        let mut rows = Vec::new();
+        for (idx, trig) in self.draft.output_triggers.iter().enumerate() {
+            let t = theme.clone();
+            let enabled = trig.enabled;
+            let action_label = match trig.action.as_str() {
+                "notify" => "Notify",
+                "bell" => "Bell",
+                _ => "Highlight",
+            };
+            let color_hex = if trig.action == "highlight" {
+                host_color_hex(trig.color.as_deref()).or(Some(0xe06c75))
+            } else {
+                None
+            };
+            rows.push(
+                div()
+                    .id(("set-trig-row", idx))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(5.0))
+                    .bg(t.tab_active_bg)
+                    .border_1()
+                    .border_color(t.chrome_border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .when_some(color_hex, |r, hex| {
+                                r.child(div().flex_none().w(px(8.0)).h(px(8.0)).rounded_full().bg(rgb(hex)))
+                            })
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.5))
+                                    .text_color(if enabled {
+                                        t.text_primary
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .child(trig.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.chrome_bg)
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_secondary)
+                                    .child(trig.pattern.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(t.chrome_bg)
+                                    .text_size(px(10.0))
+                                    .text_color(t.text_muted)
+                                    .child(action_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id(("set-trig-toggle", idx))
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(if enabled { t.accent } else { t.tab_hover_bg })
+                                    .text_size(px(10.5))
+                                    .text_color(if enabled {
+                                        t.accent_fg
+                                    } else {
+                                        t.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(item) =
+                                                this.draft.output_triggers.get_mut(idx)
+                                            {
+                                                item.enabled = !item.enabled;
+                                                this.mark_dirty(cx);
+                                            }
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(if enabled { "On" } else { "Off" }),
+                            )
+                            .child(
+                                div()
+                                    .id(("set-trig-del", idx))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .text_size(px(11.5))
+                                    .text_color(t.text_muted)
+                                    .cursor_pointer()
+                                    .hover(|h| {
+                                        h.bg(t.button_hover_bg).text_color(t.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if idx < this.draft.output_triggers.len() {
+                                                this.draft.output_triggers.remove(idx);
+                                                this.mark_dirty(cx);
+                                            }
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("×"),
+                            ),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(10.0))
+            .rounded(px(6.0))
+            .bg(theme.chrome_bg)
+            .border_1()
+            .border_color(theme.chrome_border)
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Output Triggers (Regex Watchers)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Highlight critical errors or fire alerts when live local/SSH output matches a regex"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id("set-trig-preset-err")
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.tab_active_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|h| {
+                                        h.bg(theme.button_hover_bg).text_color(theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.draft.output_triggers.push(OutputTriggerConfig {
+                                                name: "Errors".to_string(),
+                                                pattern: r"(?i)\b(FATAL|OOMKilled|PANIC)\b"
+                                                    .to_string(),
+                                                action: "highlight".to_string(),
+                                                color: Some("red".to_string()),
+                                                enabled: true,
+                                            });
+                                            this.mark_dirty(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("+ Error Highlight"),
+                            )
+                            .child(
+                                div()
+                                    .id("set-trig-preset-deploy")
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.tab_active_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|h| {
+                                        h.bg(theme.button_hover_bg).text_color(theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.draft.output_triggers.push(OutputTriggerConfig {
+                                                name: "Deploy Done".to_string(),
+                                                pattern: r"(?i)(deploy(ment)? complete|build succeeded)"
+                                                    .to_string(),
+                                                action: "notify".to_string(),
+                                                color: None,
+                                                enabled: true,
+                                            });
+                                            this.mark_dirty(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("+ Deploy Alert"),
+                            ),
+                    ),
+            )
+            .when(!rows.is_empty(), |el| {
+                el.child(div().flex().flex_col().gap(px(5.0)).children(rows))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .pt(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().w(px(150.0)).flex_none().child(trigger_name_input))
+                            .child(div().flex_1().min_w_0().child(trigger_pattern_input)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().flex().items_center().gap(px(5.0)).children(action_pills))
+                                    .when(!color_dots.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .children(color_dots),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("set-trig-add")
+                                    .px(px(10.0))
+                                    .py(px(4.5))
+                                    .rounded(px(5.0))
+                                    .bg(theme.accent)
+                                    .text_size(px(11.0))
+                                    .text_color(theme.accent_fg)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.add_draft_trigger(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("+ Add Trigger"),
+                            ),
+                    )
+                    .when_some(self.trigger_error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(0xe06c75))
+                                .child(err),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
 }

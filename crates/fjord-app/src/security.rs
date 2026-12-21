@@ -75,6 +75,62 @@ pub fn play_system_beep() {
     }
 }
 
+/// Dispatch a best-effort native OS desktop notification off the UI thread.
+///
+/// Uses `osascript` with `argv` separation on macOS and WinRT `ToastNotification` via
+/// environment-variable-bound PowerShell on Windows so untrusted terminal text can never inject
+/// shell or script syntax.
+pub fn send_desktop_notification(title: String, body: String) {
+    std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run",
+                    "--",
+                    &body,
+                    &title,
+                ])
+                .output();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let script = concat!(
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;",
+                "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null;",
+                "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument;",
+                "$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\"/><text id=\"2\"/></binding></visual></toast>');",
+                "$nodes = $xml.GetElementsByTagName('text');",
+                "$nodes.Item(0).AppendChild($xml.CreateTextNode($env:FJORD_NOTIFY_TITLE)) > $null;",
+                "$nodes.Item(1).AppendChild($xml.CreateTextNode($env:FJORD_NOTIFY_BODY)) > $null;",
+                "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml);",
+                "$appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';",
+                "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast);"
+            );
+            let _ = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    script,
+                ])
+                .env("FJORD_NOTIFY_TITLE", &title)
+                .env("FJORD_NOTIFY_BODY", &body)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (title, body);
+        }
+    });
+}
+
 /// Balance macOS `EnableSecureEventInput` / `DisableSecureEventInput` per window so an inactive
 /// or closing secondary window never disables Secure Keyboard Entry for another active window.
 pub fn set_window_secure_keyboard_entry(window_id: u64, enabled: bool) {

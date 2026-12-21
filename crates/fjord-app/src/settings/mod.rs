@@ -12,7 +12,8 @@ use std::path::PathBuf;
 
 use fjord_ssh::agent::{AgentStatus, detect_agent_status};
 use fjord_vault::{
-    LocalAppConfig, VaultStore, current_os_id, custom_themes_dir, expand_user_path,
+    LocalAppConfig, OutputTriggerConfig, VaultStore, current_os_id, custom_themes_dir,
+    expand_user_path,
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -29,7 +30,8 @@ use crate::sidebar::{SidebarEvent, VaultSidebar};
 use crate::terminal_view::parse_font_weight;
 use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::{
-    ColorScheme, Theme, UI_THEMES, load_all_color_schemes, resolve_startup_mono_font_family,
+    ColorScheme, HOST_COLOR_PRESETS, Theme, UI_THEMES, host_color_hex, load_all_color_schemes,
+    resolve_startup_mono_font_family,
 };
 use crate::updater::{
     UpdateChannel, UpdateState, can_self_install_for_channel, can_self_install_release,
@@ -86,6 +88,8 @@ enum ActiveField {
     None,
     CustomFont,
     StartupDirectory,
+    TriggerName,
+    TriggerPattern,
     SyncFolder,
     VaultPassphrase,
     DefaultSshUser,
@@ -117,6 +121,11 @@ pub struct SettingsModal {
 
     custom_font_buf: TextFieldState,
     startup_dir_buf: TextFieldState,
+    trigger_name_buf: TextFieldState,
+    trigger_pattern_buf: TextFieldState,
+    trigger_action_draft: String,
+    trigger_color_draft: String,
+    trigger_error: Option<String>,
     sync_path_buf: TextFieldState,
     vault_passphrase_buf: TextFieldState,
     vault_error: Option<String>,
@@ -208,6 +217,11 @@ impl SettingsModal {
             vault_unlocked,
             custom_font_buf,
             startup_dir_buf,
+            trigger_name_buf: TextFieldState::new(),
+            trigger_pattern_buf: TextFieldState::new(),
+            trigger_action_draft: "highlight".to_string(),
+            trigger_color_draft: "red".to_string(),
+            trigger_error: None,
             sync_path_buf,
             vault_passphrase_buf: TextFieldState::new(),
             vault_error: None,
@@ -409,11 +423,52 @@ impl SettingsModal {
         self._browse_task = Some(task);
     }
 
+    fn add_draft_trigger(&mut self, cx: &mut Context<Self>) {
+        let pattern = self.trigger_pattern_buf.text().trim().to_string();
+        if pattern.is_empty() {
+            self.trigger_error = Some("Enter a regular expression pattern".to_string());
+            self.active_field = ActiveField::TriggerPattern;
+            cx.notify();
+            return;
+        }
+        if let Err(err) = fjord_term::validate_trigger_regex(&pattern) {
+            self.trigger_error = Some(err);
+            self.active_field = ActiveField::TriggerPattern;
+            cx.notify();
+            return;
+        }
+        let name = self.trigger_name_buf.text().trim().to_string();
+        let name = if name.is_empty() {
+            pattern.chars().take(32).collect()
+        } else {
+            name
+        };
+        let action = self.trigger_action_draft.clone();
+        let color = if action == "highlight" {
+            Some(self.trigger_color_draft.clone())
+        } else {
+            None
+        };
+        self.draft.output_triggers.push(OutputTriggerConfig {
+            name,
+            pattern,
+            action,
+            color,
+            enabled: true,
+        });
+        self.trigger_name_buf.clear();
+        self.trigger_pattern_buf.clear();
+        self.trigger_error = None;
+        self.mark_dirty(cx);
+    }
+
     fn active_field_state(&self) -> Option<(&TextFieldState, bool)> {
         match self.active_field {
             ActiveField::None => None,
             ActiveField::CustomFont => Some((&self.custom_font_buf, false)),
             ActiveField::StartupDirectory => Some((&self.startup_dir_buf, false)),
+            ActiveField::TriggerName => Some((&self.trigger_name_buf, false)),
+            ActiveField::TriggerPattern => Some((&self.trigger_pattern_buf, false)),
             ActiveField::SyncFolder => Some((&self.sync_path_buf, false)),
             ActiveField::VaultPassphrase => Some((&self.vault_passphrase_buf, true)),
             ActiveField::DefaultSshUser => Some((&self.default_user_buf, false)),
@@ -471,6 +526,16 @@ impl SettingsModal {
 
         if key == "enter" && self.active_field == ActiveField::VaultPassphrase {
             self.submit_vault_unlock(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key == "enter"
+            && matches!(
+                self.active_field,
+                ActiveField::TriggerName | ActiveField::TriggerPattern
+            )
+        {
+            self.add_draft_trigger(cx);
             cx.stop_propagation();
             return;
         }
