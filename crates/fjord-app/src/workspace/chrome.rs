@@ -808,6 +808,29 @@ impl Workspace {
                                     })
                                     .child(num.to_string())
                                     .into_any_element()
+                            } else if is_bell || is_cmd_failed || is_cmd_ok {
+                                let (badge_text, badge_color) = if is_bell {
+                                    ("!", rgb(0xf0a040))
+                                } else if is_cmd_failed {
+                                    ("!", rgb(0xe06c75))
+                                } else {
+                                    ("✓", rgb(0x4ade80))
+                                };
+                                div()
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .rounded(px(3.5))
+                                    .bg(tab_theme.chrome_bg)
+                                    .border_1()
+                                    .border_color(badge_color)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(badge_color)
+                                    .child(badge_text)
+                                    .into_any_element()
                             } else if any_busy && !has_attention && !is_exited && !is_settings {
                                 div()
                                     .w(px(8.0))
@@ -833,31 +856,11 @@ impl Workspace {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_size(px(12.0))
-                            .when(is_active, |d| d.font_weight(FontWeight::MEDIUM))
+                            // Keep a uniform font weight across active and inactive tabs so
+                            // switching tabs never shifts glyph widths or moves the `+` button.
+                            .font_weight(FontWeight::MEDIUM)
                             .child(title),
                     )
-                    .when(is_bell || is_cmd_failed || is_cmd_ok, |el| {
-                        let (badge_text, badge_color) = if is_bell {
-                            ("!", rgb(0xf0a040))
-                        } else if is_cmd_failed {
-                            ("!", rgb(0xe06c75))
-                        } else {
-                            ("✓", rgb(0x4ade80))
-                        };
-                        el.child(
-                            div()
-                                .flex_none()
-                                .px(px(4.0))
-                                .py(px(0.5))
-                                .rounded(px(3.5))
-                                .bg(tab_theme.chrome_bg)
-                                .border_1()
-                                .border_color(badge_color)
-                                .text_size(px(9.5))
-                                .text_color(badge_color)
-                                .child(badge_text),
-                        )
-                    })
                     .when(tab_count > 1 || is_special, |el| {
                         el.child(
                             div()
