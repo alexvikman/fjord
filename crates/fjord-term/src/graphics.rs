@@ -64,6 +64,9 @@ struct StoredPlacement {
     cols: usize,
     rows: usize,
     z_index: i32,
+    /// Whether this placement belongs to the alternate screen buffer (so primary-screen images
+    /// never leak over `vim`/`htop`/`less`, and vice versa).
+    on_alt_screen: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -197,32 +200,45 @@ impl GraphicsStore {
         }
     }
 
-    /// Shift all placements up into scrollback when terminal lines scroll, pruning expired ones.
+    /// Shift all primary-screen placements up into scrollback when terminal lines scroll.
     pub(crate) fn on_scroll(&mut self, scrolled_lines: i32, min_history_line: i32) {
         if scrolled_lines <= 0 || self.placements.is_empty() {
             return;
         }
         for pl in &mut self.placements {
-            pl.line -= scrolled_lines;
+            if !pl.on_alt_screen {
+                pl.line -= scrolled_lines;
+            }
         }
         self.placements
-            .retain(|pl| pl.line + (pl.rows as i32) > min_history_line);
+            .retain(|pl| pl.on_alt_screen || pl.line + (pl.rows as i32) > min_history_line);
     }
 
-    /// Collect all placements currently intersecting the visible viewport.
+    /// Clear transient placements created inside the alternate screen buffer when leaving it.
+    pub(crate) fn clear_alt_screen_placements(&mut self) -> bool {
+        let before = self.placements.len();
+        self.placements.retain(|pl| !pl.on_alt_screen);
+        self.placements.len() != before
+    }
+
+    /// Collect all placements currently intersecting the visible viewport on the active screen buffer.
     pub(crate) fn visible_placements(
         &self,
         display_offset: usize,
         screen_lines: usize,
+        in_alt_screen: bool,
         out: &mut Vec<RenderImagePlacement>,
     ) {
         out.clear();
         if self.placements.is_empty() {
             return;
         }
-        let offset = display_offset as i32;
+        let offset = if in_alt_screen { 0 } else { display_offset as i32 };
         let rows_i32 = screen_lines as i32;
         for pl in &self.placements {
+            if pl.on_alt_screen != in_alt_screen {
+                continue;
+            }
             let vp_row = pl.line + offset;
             if vp_row >= rows_i32 || vp_row + pl.rows as i32 <= 0 {
                 continue;
@@ -246,6 +262,7 @@ impl GraphicsStore {
     }
 
     /// Handle one complete `APC G` payload (bytes after `ESC _ G` and before `ESC \`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_apc_command(
         &mut self,
         raw: &[u8],
@@ -254,6 +271,7 @@ impl GraphicsStore {
         cell_w: u16,
         cell_h: u16,
         screen_cols: usize,
+        on_alt_screen: bool,
     ) -> GraphicsCommandOutcome {
         let (control_bytes, payload_bytes) = match raw.iter().position(|&b| b == b';') {
             Some(idx) => (&raw[..idx], &raw[idx + 1..]),
@@ -419,6 +437,7 @@ impl GraphicsStore {
                         cols,
                         rows,
                         z_index: params.z_index,
+                        on_alt_screen,
                     });
                     if !params.do_not_move_cursor {
                         advance_rows = rows;
@@ -463,6 +482,7 @@ impl GraphicsStore {
                     cols,
                     rows,
                     z_index: params.z_index,
+                    on_alt_screen,
                 });
                 GraphicsCommandOutcome {
                     reply: format_reply(img.id, params.placement_id, params.quiet, Ok(())),
@@ -491,6 +511,7 @@ impl GraphicsStore {
     ///
     /// Supports `inline=1`, optional `width` / `height` (`N`, `Npx`, `N%`, `auto`), and PNG images
     /// bounded by the same dimension and memory limits as `APC G`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_osc1337_file(
         &mut self,
         payload: &[u8],
@@ -499,6 +520,7 @@ impl GraphicsStore {
         cell_w: u16,
         cell_h: u16,
         screen_cols: usize,
+        on_alt_screen: bool,
     ) -> GraphicsCommandOutcome {
         let Some(colon_pos) = payload.iter().position(|&b| b == b':') else {
             return GraphicsCommandOutcome {
@@ -596,6 +618,7 @@ impl GraphicsStore {
             cols,
             rows,
             z_index: 0,
+            on_alt_screen,
         });
         GraphicsCommandOutcome {
             reply: None,
@@ -977,32 +1000,36 @@ mod tests {
 
         // Capability query (a=q) returns OK without storing image.
         let q_cmd = format!("a=q,i=42,s=1,v=1,f=32;{px_b64}");
-        let q_out = store.handle_apc_command(q_cmd.as_bytes(), 0, 0, 8, 16, 80);
+        let q_out = store.handle_apc_command(q_cmd.as_bytes(), 0, 0, 8, 16, 80, false);
         assert_eq!(q_out.reply, Some(b"\x1b_Gi=42;OK\x1b\\".to_vec()));
         assert!(!q_out.dirty);
         assert!(store.live_image_ids().is_empty());
 
         // Transmit & display (a=T) stores BGRA pixel [0, 0, 255, 255] and places it.
         let t_cmd = format!("a=T,i=7,s=1,v=1,f=32,c=2,r=2;{px_b64}");
-        let t_out = store.handle_apc_command(t_cmd.as_bytes(), 3, 5, 8, 16, 80);
+        let t_out = store.handle_apc_command(t_cmd.as_bytes(), 3, 5, 8, 16, 80, false);
         assert_eq!(t_out.reply, Some(b"\x1b_Gi=7;OK\x1b\\".to_vec()));
         assert!(t_out.dirty);
         assert_eq!(t_out.cursor_advance_rows, 2);
 
         let mut visible = Vec::new();
-        store.visible_placements(0, 24, &mut visible);
+        store.visible_placements(0, 24, false, &mut visible);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].row, 3);
         assert_eq!(visible[0].col, 5);
         assert_eq!(visible[0].image.bgra.as_slice(), &[0, 0, 255, 255]);
 
+        // Primary-screen placements must never leak onto the alternate screen (`vim`/`htop`).
+        store.visible_placements(0, 24, true, &mut visible);
+        assert!(visible.is_empty());
+
         // Scroll shifts placement up into scrollback.
         store.on_scroll(2, -100);
-        store.visible_placements(0, 24, &mut visible);
+        store.visible_placements(0, 24, false, &mut visible);
         assert_eq!(visible[0].row, 1);
 
         // Delete all + free data (d=A).
-        let d_out = store.handle_apc_command(b"a=d,d=A", 0, 0, 8, 16, 80);
+        let d_out = store.handle_apc_command(b"a=d,d=A", 0, 0, 8, 16, 80, false);
         assert!(d_out.dirty);
         assert!(store.live_image_ids().is_empty());
     }
@@ -1011,13 +1038,13 @@ mod tests {
     fn refuses_local_file_medium_and_oversized_dimensions() {
         let mut store = GraphicsStore::new();
         let file_cmd = b"a=T,t=f,i=9,f=100;L2V0Yy9wYXNzd2Q=";
-        let out = store.handle_apc_command(file_cmd, 0, 0, 8, 16, 80);
+        let out = store.handle_apc_command(file_cmd, 0, 0, 8, 16, 80, false);
         let reply = String::from_utf8(out.reply.unwrap()).unwrap();
         assert!(reply.contains("ENOTSUP"));
         assert!(store.live_image_ids().is_empty());
 
         let huge_cmd = b"a=T,i=10,s=9999,v=9999,f=32;AAAA";
-        let out2 = store.handle_apc_command(huge_cmd, 0, 0, 8, 16, 80);
+        let out2 = store.handle_apc_command(huge_cmd, 0, 0, 8, 16, 80, false);
         let reply2 = String::from_utf8(out2.reply.unwrap()).unwrap();
         assert!(reply2.contains("EINVAL"));
     }
@@ -1039,17 +1066,17 @@ mod tests {
 
         let mut store = GraphicsStore::new();
         let c1 = format!("a=T,f=100,i=11,m=1;{}", &b64[..mid]);
-        let r1 = store.handle_apc_command(c1.as_bytes(), 0, 0, 8, 16, 80);
+        let r1 = store.handle_apc_command(c1.as_bytes(), 0, 0, 8, 16, 80, false);
         assert!(!r1.dirty);
         assert!(r1.reply.is_none());
 
         let c2 = format!("m=0;{}", &b64[mid..]);
-        let r2 = store.handle_apc_command(c2.as_bytes(), 0, 0, 8, 16, 80);
+        let r2 = store.handle_apc_command(c2.as_bytes(), 0, 0, 8, 16, 80, false);
         assert!(r2.dirty);
         assert_eq!(r2.reply, Some(b"\x1b_Gi=11;OK\x1b\\".to_vec()));
 
         let mut visible = Vec::new();
-        store.visible_placements(0, 24, &mut visible);
+        store.visible_placements(0, 24, false, &mut visible);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].image.width, 2);
         assert_eq!(visible[0].image.height, 2);
@@ -1072,12 +1099,12 @@ mod tests {
         let payload = format!("inline=1;width=10;height=4:{b64}");
 
         let mut store = GraphicsStore::new();
-        let out = store.handle_osc1337_file(payload.as_bytes(), 2, 0, 8, 16, 80);
+        let out = store.handle_osc1337_file(payload.as_bytes(), 2, 0, 8, 16, 80, false);
         assert!(out.dirty);
         assert_eq!(out.cursor_advance_rows, 4);
 
         let mut visible = Vec::new();
-        store.visible_placements(0, 24, &mut visible);
+        store.visible_placements(0, 24, false, &mut visible);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].cols, 10);
         assert_eq!(visible[0].rows, 4);

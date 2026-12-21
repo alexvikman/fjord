@@ -515,8 +515,16 @@ impl OscLengthGuard {
                         self.osc_bytes = 0;
                     } else if b == 0x1b {
                         self.osc_esc = true;
+                    } else if b == b']' {
+                        // A new `ESC ]` starts a fresh OSC sequence cleanly.
+                        self.in_osc = true;
+                        self.osc_bytes = 0;
                     } else {
-                        self.osc_bytes = self.osc_bytes.saturating_add(2);
+                        // In `vte::Parser`, any `ESC <non-\>` exits OSC and dispatches the new
+                        // escape sequence; mirror that here so malformed unterminated OSCs never
+                        // keep `OscLengthGuard` desynchronized into normal terminal output.
+                        self.in_osc = false;
+                        self.osc_bytes = 0;
                     }
                 } else if b == 0x07 || b == 0x18 || b == 0x1a || b == 0x9c {
                     self.in_osc = false;
@@ -684,7 +692,10 @@ fn semantic_escape_chars_for_mode(mode: &str) -> &'static str {
 
 #[derive(Debug, Clone, Copy)]
 struct CommandRange {
+    /// Grid line where `OSC 133;C` was observed (adjusted for scrollback).
     start_line: i32,
+    /// True when `OSC 133;C` arrived on the same line as `OSC 133;A` (shell emitted `C` before `\r\n`).
+    starts_on_prompt_line: bool,
     end_line: Option<i32>,
 }
 
@@ -952,6 +963,21 @@ impl Terminal {
                 send_budgeted_reply(reply);
             }
 
+            if scan.had_ris_reset {
+                *reader_graphics.lock() = graphics::GraphicsStore::new();
+                reader_prompts.lock().clear();
+                reader_cmd_ranges.lock().clear();
+                reader_cmd_running.store(false, Ordering::Release);
+                if has_active_progress {
+                    has_active_progress = false;
+                    (reader_on_event)(TerminalEvent::Progress(ProgressState::None));
+                }
+            }
+
+            if was_alt && !is_alt {
+                reader_graphics.lock().clear_alt_screen_placements();
+            }
+
             if scrolled_lines > 0 {
                 reader_graphics
                     .lock()
@@ -972,6 +998,7 @@ impl Terminal {
                         cell_w,
                         cell_h,
                         screen_cols,
+                        is_alt,
                     );
                     graphics_dirty |= g_out.dirty;
                     if let Some(reply) = g_out.reply {
@@ -1001,6 +1028,7 @@ impl Terminal {
                         cell_w,
                         cell_h,
                         screen_cols,
+                        is_alt,
                     );
                     graphics_dirty |= g_out.dirty;
                     if g_out.cursor_advance_rows > 0 {
@@ -1047,42 +1075,58 @@ impl Terminal {
                 let mut latest_cmd_finished: Option<(Option<i32>, u64)> = None;
                 let mut saw_prompt_start = false;
                 let mut saw_prompt_or_end = false;
+                let line_at_nl = |nl_before: usize| -> i32 {
+                    if is_alt {
+                        cursor_line
+                    } else {
+                        let remaining_nl = scan.total_newlines.saturating_sub(nl_before) as i32;
+                        (cursor_line - remaining_nl).max(min_history_line)
+                    }
+                };
                 for ev in scan.prompt_events {
                     match ev {
-                        protocol::PromptMarkEvent::PromptStart => {
+                        protocol::PromptMarkEvent::PromptStart { newlines_before } => {
+                            let ev_line = line_at_nl(newlines_before);
                             reader_cmd_running.store(false, Ordering::Release);
                             saw_prompt_start = true;
                             saw_prompt_or_end = true;
                             if let Some(last) = cmd_ranges.back_mut()
                                 && last.end_line.is_none()
                             {
-                                last.end_line = Some(cursor_line);
+                                last.end_line = Some(ev_line);
                             }
-                            if marks.back().copied() != Some(cursor_line) {
+                            if marks.back().copied() != Some(ev_line) {
                                 if marks.len() >= MAX_PROMPT_MARKS {
                                     marks.pop_front();
                                 }
-                                marks.push_back(cursor_line);
+                                marks.push_back(ev_line);
                             }
                         }
-                        protocol::PromptMarkEvent::CommandStart => {
+                        protocol::PromptMarkEvent::CommandStart { newlines_before } => {
+                            let ev_line = line_at_nl(newlines_before);
+                            let on_prompt_line = marks.back().copied() == Some(ev_line);
                             reader_cmd_running.store(true, Ordering::Release);
                             cmd_started_at = Some(std::time::Instant::now());
                             if cmd_ranges.len() >= MAX_PROMPT_MARKS {
                                 cmd_ranges.pop_front();
                             }
                             cmd_ranges.push_back(CommandRange {
-                                start_line: cursor_line,
+                                start_line: ev_line,
+                                starts_on_prompt_line: on_prompt_line,
                                 end_line: None,
                             });
                         }
-                        protocol::PromptMarkEvent::CommandEnd(exit_code) => {
+                        protocol::PromptMarkEvent::CommandEnd {
+                            exit_code,
+                            newlines_before,
+                        } => {
+                            let ev_line = line_at_nl(newlines_before);
                             reader_cmd_running.store(false, Ordering::Release);
                             saw_prompt_or_end = true;
                             if let Some(last) = cmd_ranges.back_mut()
                                 && last.end_line.is_none()
                             {
-                                last.end_line = Some(cursor_line);
+                                last.end_line = Some(ev_line);
                             }
                             let duration_secs = cmd_started_at
                                 .take()
@@ -1571,7 +1615,8 @@ impl Terminal {
         (self.on_event)(TerminalEvent::Wakeup);
     }
 
-    /// Export the entire scrollback history plus visible screen as plain UTF-8 text.
+    /// Export the entire scrollback history plus visible screen as plain UTF-8 text,
+    /// joining soft-wrapped (`WRAPLINE`) rows so long URLs and JSON lines stay intact.
     pub fn export_scrollback_text(&self) -> String {
         let term = self.term.lock();
         let grid = term.grid();
@@ -1583,20 +1628,26 @@ impl Terminal {
         let mut row_buf = String::with_capacity(cols);
 
         for line_idx in -history..screen_lines {
-            row_buf.clear();
             let row = &grid[Line(line_idx)];
+            let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
             for col in 0..cols {
                 let cell = &row[Column(col)];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     continue;
                 }
-                row_buf.push(cell.c);
+                row_buf.push(if cell.c == '\0' { ' ' } else { cell.c });
                 if let Some(zerowidth) = cell.zerowidth() {
                     for &zw in zerowidth {
                         row_buf.push(zw);
                     }
                 }
             }
+            if !wrapped {
+                lines.push(row_buf.trim_end().to_string());
+                row_buf.clear();
+            }
+        }
+        if !row_buf.is_empty() {
             lines.push(row_buf.trim_end().to_string());
         }
 
@@ -1827,11 +1878,23 @@ impl Terminal {
         let cols = grid.columns();
         let min_line = -(grid.history_size() as i32);
         let max_line = grid.screen_lines() as i32 - 1;
-        let start = (range.start_line + 1).clamp(min_line, max_line);
-        let end_exclusive = range
-            .end_line
-            .unwrap_or(grid.cursor.point.line.0)
-            .clamp(min_line, max_line + 1);
+        let raw_start = if range.starts_on_prompt_line {
+            range.start_line + 1
+        } else {
+            range.start_line
+        };
+        let raw_end = range.end_line.unwrap_or(grid.cursor.point.line.0);
+        if raw_end < min_line || raw_start > max_line {
+            return None;
+        }
+        let start = raw_start.clamp(min_line, max_line);
+        let end_exclusive = raw_end.clamp(min_line, max_line + 1);
+        let end_exclusive = if end_exclusive == start && !range.starts_on_prompt_line {
+            // Single-line output without a trailing newline (e.g. `printf "ok"` before `133;D`).
+            (start + 1).min(max_line + 1)
+        } else {
+            end_exclusive
+        };
         if start >= end_exclusive {
             return None;
         }
@@ -2097,6 +2160,7 @@ impl Terminal {
         }
         let min_contrast = *self.minimum_contrast.lock();
         let term = self.term.lock();
+        let in_alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
         build_render_snapshot_into(&term, palette, min_contrast, true, out);
         {
             let trig = self.triggers.lock();
@@ -2109,7 +2173,7 @@ impl Terminal {
         drop(term);
         self.graphics
             .lock()
-            .visible_placements(display_offset, rows, &mut out.images);
+            .visible_placements(display_offset, rows, in_alt_screen, &mut out.images);
     }
 
     /// Snapshot into `out` while controlling whether a focused blinking cursor is currently in its
@@ -2126,6 +2190,7 @@ impl Terminal {
         }
         let min_contrast = *self.minimum_contrast.lock();
         let term = self.term.lock();
+        let in_alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
         build_render_snapshot_into(&term, palette, min_contrast, cursor_visible, out);
         {
             let trig = self.triggers.lock();
@@ -2138,7 +2203,7 @@ impl Terminal {
         drop(term);
         self.graphics
             .lock()
-            .visible_placements(display_offset, rows, &mut out.images);
+            .visible_placements(display_offset, rows, in_alt_screen, &mut out.images);
     }
 
     /// Close the underlying session transport cleanly.
@@ -2545,43 +2610,70 @@ fn collect_visible_trigger_highlights<T: EventListener>(
     let grid = term.grid();
     let cols = grid.columns();
     let rows = grid.screen_lines();
+    if cols == 0 || rows == 0 {
+        return;
+    }
     let display_offset = grid.display_offset() as i32;
-    let mut row_text = String::with_capacity(cols);
-    let mut byte_to_col: Vec<usize> = Vec::with_capacity(cols + 1);
+    let mut logical_text = String::with_capacity(cols);
+    let mut byte_to_pos: Vec<(usize, usize, usize)> = Vec::with_capacity(cols + 1);
     let mut matches = Vec::new();
 
-    for vp_row in 0..rows {
-        let line_idx = vp_row as i32 - display_offset;
-        let row = &grid[Line(line_idx)];
-        row_text.clear();
-        byte_to_col.clear();
-        for col_idx in 0..cols {
-            let cell = &row[Column(col_idx)];
-            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                continue;
-            }
-            let ch = if cell.c == '\0' { ' ' } else { cell.c };
-            row_text.push(ch);
-            while byte_to_col.len() < row_text.len() {
-                byte_to_col.push(col_idx);
+    let mut vp_row = 0usize;
+    while vp_row < rows {
+        let group_start = vp_row;
+        let mut group_end = group_start;
+        while group_end + 1 < rows
+            && grid[Line(group_end as i32 - display_offset)][Column(cols - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        {
+            group_end += 1;
+        }
+        vp_row = group_end + 1;
+
+        logical_text.clear();
+        byte_to_pos.clear();
+        for r_idx in group_start..=group_end {
+            let row = &grid[Line(r_idx as i32 - display_offset)];
+            for col_idx in 0..cols {
+                let cell = &row[Column(col_idx)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                let span = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                logical_text.push(ch);
+                if let Some(zw) = cell.zerowidth() {
+                    for &z in zw {
+                        logical_text.push(z);
+                    }
+                }
+                while byte_to_pos.len() < logical_text.len() {
+                    byte_to_pos.push((r_idx, col_idx, span));
+                }
             }
         }
-        let trimmed = row_text.trim_end();
+        let trimmed = logical_text.trim_end();
         if trimmed.is_empty() {
             continue;
         }
         triggers.collect_row_highlights(trimmed, &mut matches);
         for &(start_b, end_b, color) in &matches {
-            if start_b < end_b && end_b <= byte_to_col.len() {
-                let start_col = byte_to_col[start_b];
-                let end_col = (byte_to_col[end_b - 1] + 1).min(cols);
-                if end_col > start_col {
-                    out.push(BgRect {
-                        row: vp_row,
-                        start_col,
-                        col_span: end_col - start_col,
-                        color,
-                    });
+            if start_b < end_b && end_b <= byte_to_pos.len() {
+                let (s_row, s_col, _) = byte_to_pos[start_b];
+                let (e_row, e_col_start, e_span) = byte_to_pos[end_b - 1];
+                let e_col = (e_col_start + e_span).min(cols);
+                for r_idx in s_row..=e_row {
+                    let seg_start = if r_idx == s_row { s_col } else { 0 };
+                    let seg_end = if r_idx == e_row { e_col } else { cols };
+                    if seg_end > seg_start {
+                        out.push(BgRect {
+                            row: r_idx,
+                            start_col: seg_start,
+                            col_span: seg_end - seg_start,
+                            color,
+                        });
+                    }
                 }
             }
         }
@@ -2672,45 +2764,100 @@ fn url_at_term_viewport<T>(term: &Term<T>, col: usize, row: usize) -> Option<Url
 
     let grid_row = &grid[Line(line_idx)];
 
-    // 1) First check explicit OSC 8 embedded hyperlinks on the hovered cell.
+    // 1) First check explicit OSC 8 embedded hyperlinks on the hovered cell (including wrapped links).
     if let Some(link) = grid_row[Column(col)].hyperlink() {
         let uri = link.uri();
         if is_safe_http_url(uri) {
-            let mut start_col = col;
-            while start_col > 0 {
-                let prev = &grid_row[Column(start_col - 1)];
-                if prev.hyperlink().is_some_and(|l| l.uri() == uri) {
-                    start_col -= 1;
-                } else {
+            const MAX_OSC8_WRAP: i32 = 16;
+            let mut s_line = line_idx;
+            let mut s_col = col;
+            loop {
+                if s_col > 0 {
+                    if grid[Line(s_line)][Column(s_col - 1)]
+                        .hyperlink()
+                        .is_some_and(|l| l.uri() == uri)
+                    {
+                        s_col -= 1;
+                        continue;
+                    }
                     break;
                 }
+                if s_line > min_line
+                    && line_idx - s_line < MAX_OSC8_WRAP
+                    && grid[Line(s_line - 1)][Column(cols - 1)]
+                        .flags
+                        .contains(Flags::WRAPLINE)
+                    && grid[Line(s_line - 1)][Column(cols - 1)]
+                        .hyperlink()
+                        .is_some_and(|l| l.uri() == uri)
+                {
+                    s_line -= 1;
+                    s_col = cols - 1;
+                    continue;
+                }
+                break;
             }
-            let mut end_col = col + 1;
-            while end_col < cols {
-                let next = &grid_row[Column(end_col)];
-                if next.hyperlink().is_some_and(|l| l.uri() == uri) {
-                    end_col += 1;
-                } else {
+
+            let mut e_line = line_idx;
+            let mut e_col = col + 1;
+            loop {
+                if e_col < cols {
+                    if grid[Line(e_line)][Column(e_col)]
+                        .hyperlink()
+                        .is_some_and(|l| l.uri() == uri)
+                    {
+                        e_col += 1;
+                        continue;
+                    }
                     break;
                 }
+                if e_line < max_line
+                    && e_line - line_idx < MAX_OSC8_WRAP
+                    && grid[Line(e_line)][Column(cols - 1)]
+                        .flags
+                        .contains(Flags::WRAPLINE)
+                    && grid[Line(e_line + 1)][Column(0)]
+                        .hyperlink()
+                        .is_some_and(|l| l.uri() == uri)
+                {
+                    e_line += 1;
+                    e_col = 1;
+                    continue;
+                }
+                break;
             }
-            let mut visible = String::with_capacity(end_col.saturating_sub(start_col));
-            for c_idx in start_col..end_col {
-                let cell = &grid_row[Column(c_idx)];
-                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) && cell.c != '\0' {
-                    visible.push(cell.c);
-                    if let Some(zw) = cell.zerowidth() {
-                        for &z in zw {
-                            visible.push(z);
+
+            let mut visible = String::new();
+            let mut spans = Vec::new();
+            let mut hover_span = (s_col, e_col);
+            for l_idx in s_line..=e_line {
+                let seg_start = if l_idx == s_line { s_col } else { 0 };
+                let seg_end = if l_idx == e_line { e_col } else { cols };
+                let r = &grid[Line(l_idx)];
+                for c_idx in seg_start..seg_end {
+                    let cell = &r[Column(c_idx)];
+                    if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) && cell.c != '\0' {
+                        visible.push(cell.c);
+                        if let Some(zw) = cell.zerowidth() {
+                            for &z in zw {
+                                visible.push(z);
+                            }
                         }
+                    }
+                }
+                let vp_row_i32 = l_idx + display_offset;
+                if vp_row_i32 >= 0 && vp_row_i32 < screen_lines as i32 {
+                    spans.push((vp_row_i32 as usize, seg_start, seg_end));
+                    if l_idx == line_idx {
+                        hover_span = (seg_start, seg_end);
                     }
                 }
             }
             return Some(UrlMatch {
                 row,
-                start_col,
-                end_col,
-                spans: vec![(row, start_col, end_col)],
+                start_col: hover_span.0,
+                end_col: hover_span.1,
+                spans,
                 url: uri.to_string(),
                 is_osc8: true,
                 visible_text: Some(visible),
@@ -3740,5 +3887,102 @@ mod tests {
         );
         assert_eq!(hits[0].line, 0);
         assert_eq!(hits[1].line, 1);
+    }
+
+    #[test]
+    fn osc_length_guard_resyncs_when_unterminated_osc_is_interrupted_by_csi() {
+        let mut guard = OscLengthGuard::default();
+        let mut scratch = Vec::new();
+        // Malformed OSC interrupted by `ESC [ 32 m` must NOT stay stuck inside `in_osc`.
+        let chunk1 = b"\x1b]0;unterminated\x1b[32mhello";
+        let out1 = guard.filter(chunk1, &mut scratch);
+        assert_eq!(out1, chunk1);
+        assert!(!guard.in_osc);
+        assert!(!guard.dropping_osc);
+
+        // Subsequent normal 200 KiB output must pass untouched with zero spurious CAN bytes.
+        let big = vec![b'x'; 200 * 1024];
+        let out2 = guard.filter(&big, &mut scratch);
+        assert_eq!(out2.len(), big.len());
+        assert!(!out2.contains(&0x18));
+    }
+
+    #[test]
+    fn captures_single_line_and_same_chunk_osc133_command_output() {
+        struct NoopTransport;
+        impl SessionTransport for NoopTransport {
+            fn write(&self, _data: &[u8]) -> Result<(), SessionError> {
+                Ok(())
+            }
+            fn resize(&self, _size: SessionSize) -> Result<(), SessionError> {
+                Ok(())
+            }
+            fn close(&self) {}
+            fn label(&self) -> String {
+                "zsh".to_string()
+            }
+        }
+
+        let output_sink: Arc<std::sync::Mutex<Option<OutputCallback>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let sink_slot = Arc::clone(&output_sink);
+        let term = Terminal::spawn_with(
+            SessionSize::new(40, 12),
+            None,
+            |_| {},
+            move |on_output, _on_exit| {
+                *sink_slot.lock().unwrap() = Some(on_output);
+                Ok((Arc::new(NoopTransport), "zsh".to_string()))
+            },
+        )
+        .expect("spawn mock terminal");
+
+        let emit = |bytes: &[u8]| {
+            let mut guard = output_sink.lock().unwrap();
+            (guard.as_mut().unwrap())(bytes);
+        };
+
+        // Prompt on row 0, user runs `pwd`, zsh moves to row 1, then preexec + output + precmd arrive in one chunk.
+        emit(b"\x1b]133;A\x1b\\$ pwd\r\n");
+        emit(b"\x1b]133;C\x1b\\/Users/alex/fjord\r\n\x1b]133;D;0\x1b\\\x1b]133;A\x1b\\$ ");
+        assert_eq!(
+            term.last_command_output_text().as_deref(),
+            Some("/Users/alex/fjord")
+        );
+
+        // Multi-line command split across chunks with soft-wrapped output.
+        emit(b"echo long\r\n\x1b]133;C\x1b\\");
+        emit(b"line-one\r\nline-two\r\n");
+        emit(b"\x1b]133;D;0\x1b\\\x1b]133;A\x1b\\$ ");
+        assert_eq!(
+            term.last_command_output_text().as_deref(),
+            Some("line-one\nline-two")
+        );
+    }
+
+    #[test]
+    fn detects_wrapped_osc8_hyperlinks_across_rows_and_unwraps_export() {
+        let dims = TermDimensions {
+            columns: 20,
+            screen_lines: 6,
+        };
+        let mut term = Term::new(
+            TermConfig::default(),
+            &dims,
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        // OSC 8 hyperlink whose visible label wraps across column 20.
+        let seq = b"\x1b]8;;https://github.com/alexvikman/fjord\x1b\\https://github.com/alexvikman/fjord\x1b]8;;\x1b\\";
+        parser.advance(&mut term, seq);
+
+        let m = url_at_term_viewport(&term, 3, 1).expect("wrapped OSC 8 match on row 1");
+        assert!(m.is_osc8);
+        assert_eq!(m.url, "https://github.com/alexvikman/fjord");
+        assert_eq!(m.spans.len(), 2);
+        assert_eq!(
+            m.visible_text.as_deref(),
+            Some("https://github.com/alexvikman/fjord")
+        );
     }
 }

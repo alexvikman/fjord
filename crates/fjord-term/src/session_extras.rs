@@ -76,6 +76,9 @@ enum StripState {
     #[default]
     Ground,
     Esc,
+    /// Consumes the final byte of 3-byte ISO-2022 charset / DEC line-attribute sequences
+    /// (e.g. `ESC ( B`, `ESC ) 0`, `ESC # 8`) so `'B'`/`'0'`/`'8'` never leak into logs/triggers.
+    EscIntermediate,
     Csi,
     Osc,
     OscEsc,
@@ -94,6 +97,11 @@ impl AnsiPlainTextFilter {
     pub(crate) fn filter(&mut self, input: &[u8], out: &mut Vec<u8>) {
         out.clear();
         for &b in input {
+            // CAN (0x18) / SUB (0x1A) abort any active escape/control sequence immediately.
+            if (b == 0x18 || b == 0x1a) && self.state != StripState::Ground {
+                self.state = StripState::Ground;
+                continue;
+            }
             match self.state {
                 StripState::Ground => match b {
                     0x1b => self.state = StripState::Esc,
@@ -109,14 +117,19 @@ impl AnsiPlainTextFilter {
                     b'[' => self.state = StripState::Csi,
                     b']' => self.state = StripState::Osc,
                     b'P' | b'X' | b'^' | b'_' => self.state = StripState::StringSeq,
-                    b'(' | b')' | b'*' | b'+' | b'#' | b'%' => {
-                        // Ignore 3-byte charset designator by staying one byte? Keep simple: next
-                        // byte is consumed as Ground if printable, or wait: handle standard 2-byte
-                        // ESC cleanly by transitioning to Ground.
-                        self.state = StripState::Ground;
-                    }
+                    0x20..=0x2f => self.state = StripState::EscIntermediate,
+                    0x1b => self.state = StripState::Esc,
                     _ => self.state = StripState::Ground,
                 },
+                StripState::EscIntermediate => {
+                    if (0x20..=0x2f).contains(&b) {
+                        // Additional intermediate bytes; remain in EscIntermediate.
+                    } else if b == 0x1b {
+                        self.state = StripState::Esc;
+                    } else {
+                        self.state = StripState::Ground;
+                    }
+                }
                 StripState::Csi => {
                     if (0x40..=0x7e).contains(&b) {
                         self.state = StripState::Ground;
@@ -372,7 +385,7 @@ mod tests {
 
         for chunk in [
             b"\x1b[1;31mERROR\x1b".as_slice(),
-            b"[0m: pod \x1b]0;title\x07crash".as_slice(),
+            b"[0m\x1b(B: pod \x1b]0;title\x07crash".as_slice(),
             b"ed\r\n".as_slice(),
         ] {
             filter.filter(chunk, &mut out);

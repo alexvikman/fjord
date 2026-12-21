@@ -121,15 +121,20 @@ pub struct TerminalNotification {
     pub body: String,
 }
 
-/// Semantic shell integration event parsed from `OSC 133`.
+/// Semantic shell integration event parsed from `OSC 133`, annotated with the number of
+/// Ground-state newlines seen earlier in the same chunk so line numbers remain exact even when
+/// `133;C`, command output, and `133;D` arrive in a single PTY read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PromptMarkEvent {
     /// `OSC 133;A` — prompt start.
-    PromptStart,
+    PromptStart { newlines_before: usize },
     /// `OSC 133;C` — command execution started.
-    CommandStart,
+    CommandStart { newlines_before: usize },
     /// `OSC 133;D[;<exit_code>]` — command finished with optional exit status.
-    CommandEnd(Option<i32>),
+    CommandEnd {
+        exit_code: Option<i32>,
+        newlines_before: usize,
+    },
 }
 
 /// Result produced after scanning one incoming PTY/SSH byte chunk.
@@ -149,6 +154,10 @@ pub(crate) struct ScanOutcome {
     pub(crate) had_redraw_csi: bool,
     /// True if this chunk cleared the full display (`CSI 2 J` / `CSI 3 J`).
     pub(crate) had_full_clear: bool,
+    /// True if this chunk contained a full VT reset (`RIS`, `ESC c`).
+    pub(crate) had_ris_reset: bool,
+    /// Total Ground-state `\n` bytes observed in this chunk (for exact intra-chunk `OSC 133` lines).
+    pub(crate) total_newlines: usize,
     /// Updated local current working directory from `OSC 7`, if reported in this chunk.
     pub cwd: Option<PathBuf>,
     /// Semantic prompt/command events from `OSC 133` observed in this chunk.
@@ -328,17 +337,30 @@ impl ProtocolInterceptor {
 
     /// Scan an incoming PTY/SSH output chunk.
     ///
-    /// Fast path: when in `Ground` state and the chunk contains no `ESC` (`0x1b`), this returns
-    /// in a single slice scan with zero allocations.
+    /// Fast path: when in `Ground` state and the chunk contains no `ESC` (`0x1b`) or 8-bit C1
+    /// introducers (`0x90`, `0x9b`, `0x9d`, `0x9f`), this returns in a single slice scan with zero
+    /// allocations.
     pub(crate) fn scan(&mut self, chunk: &[u8]) -> ScanOutcome {
         let now = Instant::now();
         let mut outcome = ScanOutcome::default();
         self.dectcem_hidden_in_chunk = false;
         self.dectcem_shown_in_chunk = false;
 
-        if self.state == ScanState::Ground && !chunk.contains(&0x1b) {
+        if self.state == ScanState::Ground
+            && !chunk
+                .iter()
+                .any(|&b| matches!(b, 0x1b | 0x90 | 0x9b | 0x9d | 0x9f))
+        {
+            let mut saw_cr = false;
+            for &b in chunk {
+                if b == b'\n' {
+                    outcome.total_newlines += 1;
+                } else if b == b'\r' {
+                    saw_cr = true;
+                }
+            }
             // Bare CR without LF (e.g. inline progress bar overwrite) often precedes a follow-up write.
-            if chunk.contains(&b'\r') && !chunk.contains(&b'\n') {
+            if saw_cr && outcome.total_newlines == 0 {
                 outcome.had_redraw_csi = true;
                 self.arm_redraw_coalesce(now, REDRAW_COALESCE_QUIET, REDRAW_COALESCE_MAX);
             }
@@ -349,25 +371,73 @@ impl ProtocolInterceptor {
             return outcome;
         }
 
+        let mut saw_ground_cr = false;
         for &b in chunk {
-            match self.state {
-                ScanState::Ground => {
-                    if b == 0x1b {
-                        self.state = ScanState::Esc;
-                    }
+            // Per ECMA-48, CAN (0x18) and SUB (0x1A) abort any in-progress control sequence immediately.
+            if (b == 0x18 || b == 0x1a) && self.state != ScanState::Ground {
+                self.csi_buf.clear();
+                self.reset_osc_buf();
+                self.dcs_buf.clear();
+                if !self.apc_buf.is_empty() {
+                    self.apc_buf = Vec::new();
                 }
+                self.state = ScanState::Ground;
+                continue;
+            }
+
+            match self.state {
+                ScanState::Ground => match b {
+                    0x1b => self.state = ScanState::Esc,
+                    0x9b => {
+                        self.csi_buf.clear();
+                        self.state = ScanState::Csi;
+                    }
+                    0x9d => {
+                        self.reset_osc_buf();
+                        self.state = ScanState::Osc;
+                    }
+                    0x90 => {
+                        self.dcs_buf.clear();
+                        self.state = ScanState::Dcs;
+                    }
+                    0x9f => {
+                        self.state = ScanState::ApcStart;
+                    }
+                    b'\n' => {
+                        outcome.total_newlines += 1;
+                    }
+                    b'\r' => {
+                        saw_ground_cr = true;
+                    }
+                    _ => {}
+                },
                 ScanState::Esc => {
                     if b == b'[' {
                         self.csi_buf.clear();
                         self.state = ScanState::Csi;
                     } else if b == b']' {
-                        self.osc_buf.clear();
+                        self.reset_osc_buf();
                         self.state = ScanState::Osc;
                     } else if b == b'P' {
                         self.dcs_buf.clear();
                         self.state = ScanState::Dcs;
                     } else if b == b'_' {
                         self.state = ScanState::ApcStart;
+                    } else if b == b'c' {
+                        // RIS (Reset to Initial State): clear sync/DECTCEM/reporting state so the
+                        // interceptor stays in lockstep with `alacritty_terminal`.
+                        self.sync_active = false;
+                        self.sync_started_at = None;
+                        self.cursor_hidden = false;
+                        self.dectcem_hidden_at = None;
+                        self.clear_redraw_coalesce();
+                        self.color_scheme_reporting.store(false, Ordering::Release);
+                        self.in_band_resize_reporting.store(false, Ordering::Release);
+                        self.pending_osc99 = None;
+                        outcome.had_ris_reset = true;
+                        outcome.had_full_clear = true;
+                        outcome.sync_ended = true;
+                        self.state = ScanState::Ground;
                     } else if b == 0x1b {
                         self.state = ScanState::Esc;
                     } else {
@@ -390,8 +460,8 @@ impl ProtocolInterceptor {
                     }
                 }
                 ScanState::Osc => {
-                    if b == 0x07 {
-                        // BEL terminates OSC.
+                    if b == 0x07 || b == 0x9c {
+                        // BEL or 8-bit ST terminates OSC.
                         self.handle_osc(&mut outcome);
                         self.reset_osc_buf();
                         self.state = ScanState::Ground;
@@ -429,6 +499,9 @@ impl ProtocolInterceptor {
                         self.reset_osc_buf();
                         self.dcs_buf.clear();
                         self.state = ScanState::Dcs;
+                    } else if b == b'_' {
+                        self.reset_osc_buf();
+                        self.state = ScanState::ApcStart;
                     } else {
                         self.reset_osc_buf();
                         self.state = ScanState::Ground;
@@ -437,6 +510,10 @@ impl ProtocolInterceptor {
                 ScanState::Dcs => {
                     if b == 0x1b {
                         self.state = ScanState::DcsEsc;
+                    } else if b == 0x9c {
+                        self.handle_dcs(&mut outcome);
+                        self.dcs_buf.clear();
+                        self.state = ScanState::Ground;
                     } else if self.dcs_buf.len() < MAX_DCS_BUF {
                         self.dcs_buf.push(b);
                     } else {
@@ -455,7 +532,7 @@ impl ProtocolInterceptor {
                         self.state = ScanState::Csi;
                     } else if b == b']' {
                         self.dcs_buf.clear();
-                        self.osc_buf.clear();
+                        self.reset_osc_buf();
                         self.state = ScanState::Osc;
                     } else if b == b'P' {
                         self.dcs_buf.clear();
@@ -481,6 +558,11 @@ impl ProtocolInterceptor {
                 ScanState::ApcG => {
                     if b == 0x1b {
                         self.state = ScanState::ApcEsc;
+                    } else if b == 0x9c {
+                        outcome
+                            .graphics_commands
+                            .push(std::mem::take(&mut self.apc_buf));
+                        self.state = ScanState::Ground;
                     } else if self.apc_buf.len() < MAX_APC_BUF {
                         self.apc_buf.push(b);
                     } else {
@@ -498,7 +580,7 @@ impl ProtocolInterceptor {
                         self.state = ScanState::Csi;
                     } else if b == b']' {
                         self.apc_buf = Vec::new();
-                        self.osc_buf.clear();
+                        self.reset_osc_buf();
                         self.state = ScanState::Osc;
                     } else if b == b'_' {
                         self.apc_buf = Vec::new();
@@ -509,6 +591,11 @@ impl ProtocolInterceptor {
                     }
                 }
             }
+        }
+
+        if saw_ground_cr && outcome.total_newlines == 0 && !outcome.sync_ended {
+            outcome.had_redraw_csi = true;
+            self.arm_redraw_coalesce(now, REDRAW_COALESCE_QUIET, REDRAW_COALESCE_MAX);
         }
 
         if !outcome.sync_ended
@@ -825,18 +912,24 @@ impl ProtocolInterceptor {
             // OSC 133: Semantic prompt / command marks (bounded per chunk)
             "133" => {
                 if outcome.prompt_events.len() < 64 {
+                    let nl = outcome.total_newlines;
                     let mut parts = body.split(';');
                     let kind = parts.next().unwrap_or("");
                     match kind {
-                        "A" => outcome.prompt_events.push(PromptMarkEvent::PromptStart),
-                        "C" => outcome.prompt_events.push(PromptMarkEvent::CommandStart),
+                        "A" => outcome
+                            .prompt_events
+                            .push(PromptMarkEvent::PromptStart { newlines_before: nl }),
+                        "C" => outcome
+                            .prompt_events
+                            .push(PromptMarkEvent::CommandStart { newlines_before: nl }),
                         "D" => {
                             let exit_code = parts
                                 .next()
                                 .and_then(|s| s.trim().parse::<i32>().ok());
-                            outcome
-                                .prompt_events
-                                .push(PromptMarkEvent::CommandEnd(exit_code));
+                            outcome.prompt_events.push(PromptMarkEvent::CommandEnd {
+                                exit_code,
+                                newlines_before: nl,
+                            });
                         }
                         _ => {}
                     }
@@ -1422,9 +1515,12 @@ mod tests {
         assert_eq!(
             r.prompt_events,
             vec![
-                PromptMarkEvent::PromptStart,
-                PromptMarkEvent::CommandStart,
-                PromptMarkEvent::CommandEnd(Some(0)),
+                PromptMarkEvent::PromptStart { newlines_before: 0 },
+                PromptMarkEvent::CommandStart { newlines_before: 0 },
+                PromptMarkEvent::CommandEnd {
+                    exit_code: Some(0),
+                    newlines_before: 0,
+                },
             ]
         );
 
@@ -1527,5 +1623,32 @@ mod tests {
                 body: "Done!".to_string(),
             }]
         );
+    }
+
+    #[test]
+    fn handles_can_sub_aborts_c1_controls_and_ris_reset() {
+        let (mut interceptor, color_rep, resize_rep) = make_interceptor(true);
+
+        // Unterminated OSC aborted by CAN (0x18) must not swallow subsequent CSI / OSC sequences.
+        let r1 = interceptor.scan(b"\x1b]0;broken-title\x18\x1b[?2031h\x1b[?2048h");
+        assert!(color_rep.load(Ordering::Acquire));
+        assert!(resize_rep.load(Ordering::Acquire));
+        assert!(!r1.replies.is_empty());
+
+        // 8-bit C1 OSC (0x9D) terminated by 8-bit ST (0x9C) parses OSC 133 marks cleanly.
+        let r2 = interceptor.scan(b"\x9d133;A\x9c");
+        assert_eq!(
+            r2.prompt_events,
+            vec![PromptMarkEvent::PromptStart { newlines_before: 0 }]
+        );
+
+        // RIS (`ESC c`) while inside DEC 2026 sync mode resets interceptor state cleanly.
+        let r3 = interceptor.scan(b"\x1b[?2026hhello");
+        assert!(r3.suppress_wakeup);
+        let r4 = interceptor.scan(b"\x1bc");
+        assert!(r4.had_ris_reset);
+        assert!(r4.sync_ended);
+        assert!(!color_rep.load(Ordering::Acquire));
+        assert!(!resize_rep.load(Ordering::Acquire));
     }
 }
