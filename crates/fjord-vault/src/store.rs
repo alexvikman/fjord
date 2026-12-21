@@ -276,49 +276,29 @@ impl VaultStore {
     pub fn delete_host(&mut self, id: Uuid) -> Result<(), VaultError> {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         if let Some(pos) = self.snapshot.hosts.iter().position(|h| h.id == id) {
-            let mut existing = self.snapshot.hosts.remove(pos);
+            let mut tombstone = self.snapshot.hosts[pos].clone();
             // Scrub and zeroize sensitive metadata before writing the sync tombstone.
             use zeroize::Zeroize as _;
-            existing.name.zeroize();
-            existing.hostname.zeroize();
-            existing.port = 0;
-            if let Some(ref mut u) = existing.username {
-                u.zeroize();
-            }
-            existing.username = None;
-            if let Some(ref mut p) = existing.password {
-                p.zeroize();
-            }
-            existing.password = None;
-            existing.group_id = None;
-            for tag in &mut existing.tags {
-                tag.zeroize();
-            }
-            existing.tags.clear();
-            if let Some(ref mut c) = existing.color {
-                c.zeroize();
-            }
-            existing.color = None;
-            existing.jump_host_id = None;
-            existing.forward_agent = false;
-            if let Some(ref mut fp) = existing.ssh_key_fingerprint {
-                fp.zeroize();
-            }
-            existing.ssh_key_fingerprint = None;
-            if let Some(ref mut lbl) = existing.ssh_key_label {
-                lbl.zeroize();
-            }
-            existing.ssh_key_label = None;
-            existing.notes.zeroize();
-            existing.deleted = true;
-            existing.updated_at = now_millis();
+            tombstone.zeroize();
+            tombstone.deleted = true;
+            tombstone.updated_at = now_millis();
+            // Write tombstone to disk first so a failed write never drops the host from memory.
             write_object(
                 &self.root.join(DIR_HOSTS),
                 DIR_HOSTS,
-                existing.id,
-                &existing,
+                tombstone.id,
+                &tombstone,
                 key,
             )?;
+            self.snapshot.hosts.remove(pos);
+            // Clear dangling ProxyJump references on any remaining hosts pointing at this bastion.
+            for host in &mut self.snapshot.hosts {
+                if host.jump_host_id == Some(id) {
+                    host.jump_host_id = None;
+                    host.updated_at = now_millis();
+                    write_object(&self.root.join(DIR_HOSTS), DIR_HOSTS, host.id, host, key)?;
+                }
+            }
         }
         Ok(())
     }
@@ -334,19 +314,19 @@ impl VaultStore {
     pub fn delete_group(&mut self, id: Uuid) -> Result<(), VaultError> {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         if let Some(pos) = self.snapshot.groups.iter().position(|g| g.id == id) {
-            let mut existing = self.snapshot.groups.remove(pos);
+            let mut tombstone = self.snapshot.groups[pos].clone();
             use zeroize::Zeroize as _;
-            existing.name.zeroize();
-            existing.parent_id = None;
-            existing.deleted = true;
-            existing.updated_at = now_millis();
+            tombstone.zeroize();
+            tombstone.deleted = true;
+            tombstone.updated_at = now_millis();
             write_object(
                 &self.root.join(DIR_GROUPS),
                 DIR_GROUPS,
-                existing.id,
-                &existing,
+                tombstone.id,
+                &tombstone,
                 key,
             )?;
+            self.snapshot.groups.remove(pos);
             // Ungroup hosts that belonged to the deleted group.
             for host in &mut self.snapshot.hosts {
                 if host.group_id == Some(id) {
@@ -376,20 +356,19 @@ impl VaultStore {
     pub fn delete_snippet(&mut self, id: Uuid) -> Result<(), VaultError> {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         if let Some(pos) = self.snapshot.snippets.iter().position(|s| s.id == id) {
-            let mut existing = self.snapshot.snippets.remove(pos);
+            let mut tombstone = self.snapshot.snippets[pos].clone();
             use zeroize::Zeroize as _;
-            existing.name.zeroize();
-            existing.command.zeroize();
-            existing.description.zeroize();
-            existing.deleted = true;
-            existing.updated_at = now_millis();
+            tombstone.zeroize();
+            tombstone.deleted = true;
+            tombstone.updated_at = now_millis();
             write_object(
                 &self.root.join(DIR_SNIPPETS),
                 DIR_SNIPPETS,
-                existing.id,
-                &existing,
+                tombstone.id,
+                &tombstone,
                 key,
             )?;
+            self.snapshot.snippets.remove(pos);
         }
         Ok(())
     }
@@ -411,24 +390,19 @@ impl VaultStore {
     pub fn delete_forward(&mut self, id: Uuid) -> Result<(), VaultError> {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         if let Some(pos) = self.snapshot.forwards.iter().position(|f| f.id == id) {
-            let mut existing = self.snapshot.forwards.remove(pos);
+            let mut tombstone = self.snapshot.forwards[pos].clone();
             use zeroize::Zeroize as _;
-            existing.name.zeroize();
-            existing.host_id = None;
-            existing.direction = crate::model::ForwardDirection::Local;
-            existing.bind_host.zeroize();
-            existing.bind_port = 0;
-            existing.target_host.zeroize();
-            existing.target_port = 0;
-            existing.deleted = true;
-            existing.updated_at = now_millis();
+            tombstone.zeroize();
+            tombstone.deleted = true;
+            tombstone.updated_at = now_millis();
             write_object(
                 &self.root.join(DIR_FORWARDS),
                 DIR_FORWARDS,
-                existing.id,
-                &existing,
+                tombstone.id,
+                &tombstone,
                 key,
             )?;
+            self.snapshot.forwards.remove(pos);
         }
         Ok(())
     }
@@ -467,23 +441,19 @@ impl VaultStore {
     pub fn delete_device_profile(&mut self, id: Uuid) -> Result<(), VaultError> {
         let key = self.key.as_ref().ok_or(VaultError::Locked)?;
         if let Some(pos) = self.snapshot.devices.iter().position(|d| d.id == id) {
-            let mut existing = self.snapshot.devices.remove(pos);
+            let mut tombstone = self.snapshot.devices[pos].clone();
             use zeroize::Zeroize as _;
-            existing.name.zeroize();
-            existing.os.zeroize();
-            if let Some(ref mut ws) = existing.window_state_json {
-                ws.zeroize();
-            }
-            existing.window_state_json = None;
-            existing.deleted = true;
-            existing.updated_at = now_millis();
+            tombstone.zeroize();
+            tombstone.deleted = true;
+            tombstone.updated_at = now_millis();
             write_object(
                 &self.root.join(DIR_DEVICES),
                 DIR_DEVICES,
-                existing.id,
-                &existing,
+                tombstone.id,
+                &tombstone,
                 key,
             )?;
+            self.snapshot.devices.remove(pos);
         }
         Ok(())
     }
@@ -496,28 +466,15 @@ impl VaultStore {
         ensure_vault_dirs(&self.root)?;
         let callback = Arc::new(on_change);
         let root_for_watch = self.root.clone();
+        // macOS FSEvents resolves symlinked ancestors (e.g. `~/Dropbox` ->
+        // `~/Library/CloudStorage/Dropbox`, `/var` -> `/private/var`), so match against both
+        // the canonical real path and the configured path.
+        let canonical_root = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        let watch_target = canonical_root.clone();
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             if let Ok(event) = res {
                 let is_relevant = event.paths.iter().any(|p| {
-                    let Ok(rel) = p.strip_prefix(&root_for_watch) else {
-                        return false;
-                    };
-                    let mut comps = rel.components();
-                    let Some(first) = comps.next().and_then(|c| c.as_os_str().to_str()) else {
-                        return false;
-                    };
-                    match (first, comps.next(), comps.next()) {
-                        (META_FILENAME, None, None) => true,
-                        (
-                            DIR_HOSTS | DIR_GROUPS | DIR_SNIPPETS | DIR_FORWARDS | DIR_DEVICES,
-                            Some(file_comp),
-                            None,
-                        ) => Path::new(file_comp.as_os_str())
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            == Some("fjord"),
-                        _ => false,
-                    }
+                    is_relevant_vault_event_path(p, &canonical_root, &root_for_watch)
                 });
                 if is_relevant {
                     debug!(kind = ?event.kind, "vault file change detected");
@@ -528,9 +485,38 @@ impl VaultStore {
         .map_err(|err| VaultError::Watch(err.to_string()))?;
 
         watcher
-            .watch(&self.root, RecursiveMode::Recursive)
+            .watch(&watch_target, RecursiveMode::Recursive)
             .map_err(|err| VaultError::Watch(err.to_string()))?;
         Ok(watcher)
+    }
+}
+
+fn is_relevant_vault_event_path(
+    event_path: &Path,
+    canonical_root: &Path,
+    configured_root: &Path,
+) -> bool {
+    let rel = event_path
+        .strip_prefix(canonical_root)
+        .or_else(|_| event_path.strip_prefix(configured_root));
+    let Ok(rel) = rel else {
+        return false;
+    };
+    let mut comps = rel.components();
+    let Some(first) = comps.next().and_then(|c| c.as_os_str().to_str()) else {
+        return false;
+    };
+    match (first, comps.next(), comps.next()) {
+        (META_FILENAME, None, None) => true,
+        (
+            DIR_HOSTS | DIR_GROUPS | DIR_SNIPPETS | DIR_FORWARDS | DIR_DEVICES,
+            Some(file_comp),
+            None,
+        ) => Path::new(file_comp.as_os_str())
+            .extension()
+            .and_then(|e| e.to_str())
+            == Some("fjord"),
+        _ => false,
     }
 }
 
@@ -1031,5 +1017,73 @@ mod tests {
         .unwrap();
         assert!(tomb.deleted);
         assert!(tomb.password.is_none());
+    }
+
+    #[test]
+    fn watcher_matches_canonical_symlinked_sync_paths_and_ignores_temp_files() {
+        let configured = Path::new("/Users/alex/Dropbox/Dotfiles/Fjord");
+        let canonical = Path::new("/Users/alex/Library/CloudStorage/Dropbox/Dotfiles/Fjord");
+
+        assert!(is_relevant_vault_event_path(
+            &canonical.join("hosts/11111111-2222-3333-4444-555555555555.fjord"),
+            canonical,
+            configured,
+        ));
+        assert!(is_relevant_vault_event_path(
+            &configured.join("vault.meta.json"),
+            canonical,
+            configured,
+        ));
+        assert!(!is_relevant_vault_event_path(
+            &canonical.join("hosts/.tmp-write.tmp"),
+            canonical,
+            configured,
+        ));
+        assert!(!is_relevant_vault_event_path(
+            &canonical.join("settings.json"),
+            canonical,
+            configured,
+        ));
+        assert!(!is_relevant_vault_event_path(
+            &canonical.join("hosts/nested/11111111-2222-3333-4444-555555555555.fjord"),
+            canonical,
+            configured,
+        ));
+    }
+
+    #[test]
+    fn deleting_bastion_host_clears_dangling_jump_host_references() {
+        let dir = tempdir().unwrap();
+        let mut store = VaultStore::open(dir.path());
+        store
+            .initialize_with_params("vault-master-passphrase", KdfParams::fast_for_tests(), false)
+            .unwrap();
+
+        let bastion = HostProfile::new("Bastion", "bastion.example.com", 22, None, None);
+        let bastion_id = bastion.id;
+        store.save_host(bastion).unwrap();
+
+        let mut internal = HostProfile::new("Internal DB", "10.0.0.5", 22, None, None);
+        internal.jump_host_id = Some(bastion_id);
+        let internal_id = internal.id;
+        store.save_host(internal).unwrap();
+
+        store.delete_host(bastion_id).unwrap();
+        let mem = store
+            .snapshot()
+            .hosts
+            .iter()
+            .find(|h| h.id == internal_id)
+            .expect("internal host kept");
+        assert_eq!(mem.jump_host_id, None);
+
+        store.reload().unwrap();
+        let reloaded = store
+            .snapshot()
+            .hosts
+            .iter()
+            .find(|h| h.id == internal_id)
+            .expect("internal host reloaded");
+        assert_eq!(reloaded.jump_host_id, None);
     }
 }

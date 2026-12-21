@@ -883,6 +883,7 @@ impl LocalAppConfig {
             _ => default_bell_mode(),
         };
         self.notify_command_min_secs = self.notify_command_min_secs.min(3600);
+        self.vault_auto_lock_mins = self.vault_auto_lock_mins.min(1440);
         self.output_triggers.truncate(64);
         self.output_triggers.retain_mut(|t| {
             t.name = t
@@ -1461,7 +1462,31 @@ pub(crate) fn atomic_write_private(dest: &Path, bytes: &[u8]) -> Result<(), Vaul
         return Err(VaultError::Io(err));
     }
 
-    if let Err(err) = fs::rename(&tmp_path, dest) {
+    // On Windows, cloud-sync clients (Dropbox/OneDrive) or antivirus scanners can transiently hold
+    // an open handle on `dest`, causing `rename` to fail with `PermissionDenied` / sharing
+    // violation. Retry briefly with exponential backoff before failing.
+    let mut rename_err = None;
+    let max_attempts = if cfg!(windows) { 6 } else { 1 };
+    for attempt in 0..max_attempts {
+        match fs::rename(&tmp_path, dest) {
+            Ok(()) => {
+                rename_err = None;
+                break;
+            }
+            Err(err) => {
+                let retryable = cfg!(windows)
+                    && (err.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32 | 33)));
+                if retryable && attempt + 1 < max_attempts {
+                    std::thread::sleep(std::time::Duration::from_millis(15 << attempt));
+                    continue;
+                }
+                rename_err = Some(err);
+                break;
+            }
+        }
+    }
+    if let Some(err) = rename_err {
         let _ = fs::remove_file(&tmp_path);
         return Err(VaultError::Io(err));
     }

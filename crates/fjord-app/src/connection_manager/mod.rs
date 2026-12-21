@@ -154,11 +154,37 @@ impl ConnectionManagerModal {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let unlocked = sidebar.read(cx).is_unlocked();
+        let remember_in_keychain = sidebar.read(cx).remember_in_keychain();
         let sidebar_obs = cx.observe(&sidebar, |this, sb, cx| {
-            if sb.read(cx).is_unlocked() && this.active_field == ActiveField::VaultPassphrase {
+            let is_unlocked = sb.read(cx).is_unlocked();
+            if is_unlocked && this.active_field == ActiveField::VaultPassphrase {
                 this.active_field = ActiveField::None;
                 this.passphrase_buf.zeroize();
                 this.error = None;
+            } else if !is_unlocked {
+                // Scrub any open host-editor credentials and return immediately to the lock screen
+                // when Auto-Lock or manual lock triggers while Connection Manager is open.
+                this.edit_password.zeroize();
+                this.edit_name.clear();
+                this.edit_hostname.clear();
+                this.edit_port.set_text("22");
+                this.edit_username.clear();
+                this.edit_notes.clear();
+                this.edit_tags.clear();
+                this.edit_tag_input.clear();
+                this.edit_group_id = None;
+                this.edit_color = None;
+                this.edit_jump_host_id = None;
+                this.edit_ssh_key_fp = None;
+                this.edit_ssh_key_label = None;
+                this.edit_forward_agent = false;
+                this.context_menu = None;
+                this.group_dialog = None;
+                this.open_dropdown = None;
+                this.confirm_delete_host = None;
+                this.confirm_delete_group = None;
+                this.view = ManagerView::List;
+                this.active_field = ActiveField::VaultPassphrase;
             }
             cx.notify();
         });
@@ -185,7 +211,7 @@ impl ConnectionManagerModal {
             _menu_task: None,
             open_dropdown: None,
             passphrase_buf: TextFieldState::new(),
-            remember_in_keychain: true,
+            remember_in_keychain,
             search_buf: TextFieldState::new(),
             new_group_buf: TextFieldState::new(),
             edit_name: TextFieldState::new(),

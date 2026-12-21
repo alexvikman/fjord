@@ -10,7 +10,7 @@ mod tabs;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use fjord_ssh::forward::PortForwardManager;
 use fjord_ssh::ssh::{
@@ -355,6 +355,7 @@ pub struct Workspace {
     dragging_tab: Option<Uuid>,
     last_notification_at: Option<Instant>,
     last_activity: Instant,
+    last_activity_wall: SystemTime,
     update_state: UpdateState,
     _update_task: Option<Task<()>>,
     _export_task: Option<Task<()>>,
@@ -421,13 +422,17 @@ impl Workspace {
                     this.run_snippet_text(&snippet.command, window, cx);
                 }
                 SidebarEvent::VaultChanged => {
-                    if let Some(ActiveOverlay::Tools { view, .. }) = &this.overlay {
+                    let unlocked = this.sidebar.read(cx).is_unlocked();
+                    if !unlocked && matches!(this.overlay, Some(ActiveOverlay::Tools { .. })) {
+                        this.overlay = None;
+                    } else if let Some(ActiveOverlay::Tools { view, .. }) = &this.overlay {
                         let snap = this.sidebar.read(cx).snapshot().clone();
                         view.update(cx, |tools, cx| tools.update_snapshot(snap, cx));
                     }
                     cx.notify();
                 }
                 SidebarEvent::VaultUnlocked => {
+                    this.record_activity();
                     if let Some(ActiveOverlay::Tools { view, .. }) = &this.overlay {
                         let snap = this.sidebar.read(cx).snapshot().clone();
                         view.update(cx, |tools, cx| tools.update_snapshot(snap, cx));
@@ -588,7 +593,11 @@ impl Workspace {
             cx.observe_window_activation(window, |this, window, cx| {
                 this.sync_secure_keyboard_entry(window, cx);
                 let active = window.is_window_active();
-                if !active && this.show_tab_numbers {
+                if active {
+                    // Check Auto-Lock immediately on wake/activation (wall-clock elapsed covers
+                    // macOS sleep where monotonic `Instant` pauses).
+                    this.check_vault_auto_lock(cx);
+                } else if this.show_tab_numbers {
                     this.show_tab_numbers = false;
                     cx.notify();
                 }
@@ -651,6 +660,7 @@ impl Workspace {
             dragging_tab: None,
             last_notification_at: None,
             last_activity: Instant::now(),
+            last_activity_wall: SystemTime::now(),
             update_state: UpdateState::Idle,
             _update_task: None,
             _export_task: None,
@@ -827,13 +837,13 @@ impl Render for Workspace {
                 el.border_1().border_color(window_border).overflow_hidden()
             })
             .on_mouse_move(cx.listener(|this, event, window, cx| {
-                this.last_activity = Instant::now();
+                this.record_activity();
                 this.on_split_mouse_move(event, window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.last_activity = Instant::now();
+                    this.record_activity();
                     if this.tab_context_menu.take().is_some() {
                         cx.notify();
                     }
@@ -854,7 +864,7 @@ impl Render for Workspace {
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                this.last_activity = Instant::now();
+                this.record_activity();
                 if event.keystroke.key == "escape" {
                     if this.tab_context_menu.take().is_some() {
                         cx.notify();

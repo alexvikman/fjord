@@ -600,14 +600,27 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn record_activity(&mut self) {
+        self.last_activity = Instant::now();
+        self.last_activity_wall = SystemTime::now();
+    }
+
     pub(super) fn check_vault_auto_lock(&mut self, cx: &mut Context<Self>) {
         let mins = self.config.vault_auto_lock_mins;
         if mins == 0 || !self.sidebar.read(cx).is_unlocked() {
             return;
         }
-        if self.last_activity.elapsed() >= Duration::from_secs(u64::from(mins) * 60) {
+        let timeout = Duration::from_secs(u64::from(mins) * 60);
+        let mono_expired = self.last_activity.elapsed() >= timeout;
+        // On macOS, monotonic `Instant` freezes while the Mac is asleep; checking wall-clock
+        // forward delta ensures closing the laptop lid still triggers Auto-Lock on wake.
+        let wall_expired = SystemTime::now()
+            .duration_since(self.last_activity_wall)
+            .is_ok_and(|d| d >= timeout);
+        if mono_expired || wall_expired {
             info!(
                 idle_mins = mins,
+                wall_expired,
                 "Auto-locking encrypted vault after inactivity timeout"
             );
             self.sidebar.update(cx, |sb, cx| sb.lock_vault(cx));

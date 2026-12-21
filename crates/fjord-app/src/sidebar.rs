@@ -259,6 +259,10 @@ impl VaultSidebar {
         self.store.root().to_path_buf()
     }
 
+    pub fn remember_in_keychain(&self) -> bool {
+        self.remember_in_keychain
+    }
+
     pub fn can_biometric_unlock(&self) -> bool {
         self.store.exists() && self.remember_in_keychain && self.biometrics_available
     }
@@ -616,8 +620,9 @@ impl VaultSidebar {
     fn submit_unlock_or_init(&mut self, cx: &mut Context<Self>) {
         let pass = Zeroizing::new(self.passphrase_buf.take_text());
         let remember = self.remember_in_keychain;
+        let existed = self.store.exists();
 
-        let result = if self.store.exists() {
+        let result = if existed {
             self.store.unlock_with_passphrase(&pass, remember)
         } else {
             self.store.initialize(&pass, remember)
@@ -626,6 +631,12 @@ impl VaultSidebar {
 
         match result {
             Ok(()) => {
+                self.persist_local_config(|cfg| {
+                    cfg.remember_in_keychain = remember;
+                    if !existed {
+                        cfg.onboarding_completed = true;
+                    }
+                });
                 self.error_message = None;
                 self.status_message = Some("Vault unlocked".to_string());
                 self.active_input = ActiveInput::None;
