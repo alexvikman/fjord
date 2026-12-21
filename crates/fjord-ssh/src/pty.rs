@@ -86,7 +86,11 @@ impl LocalPtySession {
             cmd.arg(arg);
         }
 
-        if let Some(cwd) = config.cwd.or_else(default_home_dir) {
+        if let Some(cwd) = config
+            .cwd
+            .filter(|p| p.is_dir())
+            .or_else(|| default_home_dir().filter(|p| p.is_dir()))
+        {
             cmd.cwd(cwd);
         }
 
@@ -148,6 +152,7 @@ impl LocalPtySession {
         let (exit_tx, exit_rx) = mpsc::channel::<Option<u32>>();
 
         let reader_closed = Arc::clone(&closed);
+        let reader_master = Arc::clone(&master);
         thread::Builder::new()
             .name(format!("fjord-pty-reader-{label}"))
             .spawn(move || {
@@ -170,6 +175,10 @@ impl LocalPtySession {
                     .recv_timeout(Duration::from_secs(2))
                     .ok()
                     .flatten();
+                // Release the PTY master FD once all buffered output has been drained so exited
+                // panes never hold PTY file descriptors open.
+                let master_to_drop = reader_master.lock().take();
+                drop(master_to_drop);
                 on_exit(SessionExit::from_code(code));
             })
             .map_err(|err| SessionError::OpenPty(err.to_string()))?;
@@ -250,8 +259,11 @@ impl SessionTransport for LocalPtySession {
 
     fn close(&self) {
         if !self.closed.swap(true, Ordering::SeqCst) {
-            // Drop writer first to send EOF, then terminate the child process.
+            // Drop writer to send EOF, drop master so the OS delivers SIGHUP to the PTY
+            // foreground process group (Unix) or closes ConPTY (Windows), then kill the child.
             let _ = self.writer.lock().take();
+            let master_to_drop = self.master.lock().take();
+            drop(master_to_drop);
             if let Err(err) = self.killer.lock().kill() {
                 debug!("PTY child kill returned: {err}");
             }
@@ -290,6 +302,24 @@ impl SessionTransport for LocalPtySession {
     }
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+fn is_multi_command_cli(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "cargo"
+            | "docker"
+            | "podman"
+            | "git"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "bun"
+            | "kubectl"
+            | "go"
+            | "uv"
+    )
+}
+
 /// Extract a concise, safe display label from a process command line (argv tokens).
 ///
 /// Only the executable basename is kept, plus an optional alphanumeric subcommand for
@@ -325,12 +355,7 @@ pub(crate) fn format_process_label(argv: &[&str]) -> Option<String> {
         return None;
     }
 
-    let lower = base_clean.to_ascii_lowercase();
-    let allows_subcommand = matches!(
-        lower.as_str(),
-        "cargo" | "docker" | "podman" | "git" | "npm" | "pnpm" | "yarn" | "bun" | "kubectl" | "go" | "uv"
-    );
-    if allows_subcommand
+    if is_multi_command_cli(&base_clean)
         && let Some(sub) = argv.get(1).map(|s| s.trim())
         && !sub.is_empty()
         && !sub.starts_with('-')
@@ -347,20 +372,37 @@ pub(crate) fn format_process_label(argv: &[&str]) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn query_foreground_process(pid: u32) -> Option<String> {
-    let out = std::process::Command::new("/bin/ps")
-        .args(["-o", "args=", "-p", &pid.to_string()])
+    // Query `comm=` first so executable paths containing spaces (e.g. `/Applications/Visual Studio Code.app/...`)
+    // resolve to the real binary name instead of being split on whitespace.
+    let comm_out = std::process::Command::new("/bin/ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
         .output()
         .ok()?;
-    if !out.status.success() {
+    if !comm_out.status.success() {
         return None;
     }
-    let text = String::from_utf8(out.stdout).ok()?;
-    let line = text.lines().next()?.trim();
-    if line.is_empty() {
-        return None;
+    let comm_text = String::from_utf8(comm_out.stdout).ok()?;
+    let comm_line = comm_text.lines().next()?.trim();
+    let label = format_process_label(&[comm_line])?;
+    if !is_multi_command_cli(&label) {
+        return Some(label);
     }
-    let parts: Vec<&str> = line.split_whitespace().take(3).collect();
-    format_process_label(&parts)
+
+    // For known multi-command CLIs (cargo, git, docker, ...), extract the safe subcommand token.
+    if let Ok(args_out) = std::process::Command::new("/bin/ps")
+        .args(["-o", "args=", "-p", &pid.to_string()])
+        .output()
+        && args_out.status.success()
+        && let Ok(args_text) = String::from_utf8(args_out.stdout)
+        && let Some(args_line) = args_text.lines().next().map(str::trim)
+        && !args_line.is_empty()
+    {
+        let parts: Vec<&str> = args_line.split_whitespace().take(3).collect();
+        if let Some(with_sub) = format_process_label(&parts) {
+            return Some(with_sub);
+        }
+    }
+    Some(label)
 }
 
 #[cfg(target_os = "linux")]
@@ -455,7 +497,10 @@ fn default_shell() -> (String, Vec<String>) {
         .ok()
         .filter(|s| {
             let t = s.trim();
-            !t.is_empty() && !t.contains('\0') && std::path::Path::new(t).is_absolute()
+            !t.is_empty()
+                && !t.contains('\0')
+                && std::path::Path::new(t).is_absolute()
+                && std::path::Path::new(t).is_file()
         })
         .unwrap_or_else(|| {
             if std::path::Path::new("/bin/zsh").exists() {
@@ -609,6 +654,8 @@ if [[ -z "${__FJORD_ZSH_INTEGRATION_LOADED:-}" ]]; then
   typeset -g __fjord_cmd_ran=0
 
   __fjord_osc7_cwd() {
+    emulate -L zsh
+    setopt nomultibyte
     local p="$PWD" out="" i ch hex
     local LC_ALL=C
     for (( i = 1; i <= ${#p}; i++ )); do
@@ -683,16 +730,18 @@ unset FJORD_BASH_LOGIN
 if [ -z "${__FJORD_BASH_INTEGRATION_LOADED:-}" ]; then
   __FJORD_BASH_INTEGRATION_LOADED=1
   __fjord_cmd_ran=0
-  __fjord_in_prompt=1
+  __fjord_in_prompt=0
+  __fjord_last_ec=0
 
   __fjord_osc7_cwd() {
-    local p="$PWD" out="" i=0 len=${#PWD} ch hex
     local LC_ALL=C
+    local p="$PWD" out="" i=0 len ch hex
+    len=${#p}
     while [ "$i" -lt "$len" ]; do
       ch="${p:$i:1}"
       case "$ch" in
         [A-Za-z0-9._~/-]) out="${out}${ch}" ;;
-        *) printf -v hex '%%%02X' "'$ch"; out="${out}${hex}" ;;
+        *) printf -v hex '%02X' "'$ch"; out="${out}%${hex:${#hex}-2:2}" ;;
       esac
       i=$((i + 1))
     done
@@ -700,29 +749,46 @@ if [ -z "${__FJORD_BASH_INTEGRATION_LOADED:-}" ]; then
   }
 
   __fjord_debug_trap() {
-    if [ "$__fjord_in_prompt" -eq 1 ] && [ "${BASH_COMMAND}" != "__fjord_prompt_cmd" ]; then
+    case "${BASH_COMMAND:-}" in
+      __fjord_prompt_start|__fjord_prompt_end) return ;;
+    esac
+    if [ "$__fjord_in_prompt" -eq 1 ]; then
       __fjord_in_prompt=0
       __fjord_cmd_ran=1
       printf '\033]133;C\033\\'
     fi
   }
 
-  __fjord_prompt_cmd() {
-    local ec=$?
-    __fjord_in_prompt=1
+  __fjord_prompt_start() {
+    __fjord_last_ec=$?
+    __fjord_in_prompt=0
+  }
+
+  __fjord_prompt_end() {
     if [ "$__fjord_cmd_ran" -eq 1 ]; then
-      printf '\033]133;D;%d\033\\' "$ec"
+      printf '\033]133;D;%d\033\\' "$__fjord_last_ec"
       __fjord_cmd_ran=0
     fi
     __fjord_osc7_cwd
     printf '\033]133;A\033\\'
+    __fjord_in_prompt=1
   }
 
   trap '__fjord_debug_trap' DEBUG
-  if [ -n "${PROMPT_COMMAND:-}" ]; then
-    PROMPT_COMMAND="__fjord_prompt_cmd;${PROMPT_COMMAND}"
+  if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    PROMPT_COMMAND=(__fjord_prompt_start "${PROMPT_COMMAND[@]}" __fjord_prompt_end)
+  elif [ -n "${PROMPT_COMMAND:-}" ]; then
+    __fjord_existing_pc="${PROMPT_COMMAND}"
+    __fjord_existing_pc="${__fjord_existing_pc#"${__fjord_existing_pc%%[![:space:];]*}"}"
+    __fjord_existing_pc="${__fjord_existing_pc%"${__fjord_existing_pc##*[![:space:];]}"}"
+    if [ -n "$__fjord_existing_pc" ]; then
+      PROMPT_COMMAND="__fjord_prompt_start;${__fjord_existing_pc};__fjord_prompt_end"
+    else
+      PROMPT_COMMAND="__fjord_prompt_start;__fjord_prompt_end"
+    fi
+    unset __fjord_existing_pc
   else
-    PROMPT_COMMAND="__fjord_prompt_cmd"
+    PROMPT_COMMAND="__fjord_prompt_start;__fjord_prompt_end"
   fi
 fi
 "#;
@@ -855,16 +921,19 @@ fn configure_unix_shell_integration(
 const POWERSHELL_INTEGRATION_SCRIPT: &str = concat!(
     "$global:__fjord_orig=(Get-Command prompt -ErrorAction SilentlyContinue).ScriptBlock;",
     "$global:__fjord_custom=$global:__fjord_orig -and ($global:__fjord_orig.ToString() -notmatch 'PS \\$\\(\\$executionContext\\.SessionState\\.Path\\.CurrentLocation\\)');",
+    "$global:__fjord_prompt_seen=$false;",
     "function global:prompt{",
     "$ok=$?;",
-    "$code=if($ok){0}elseif($LASTEXITCODE -and $LASTEXITCODE -ne 0){$LASTEXITCODE}else{1};",
+    "$origEc=$global:LASTEXITCODE;",
+    "$code=if($ok){0}elseif($origEc -and $origEc -ne 0){$origEc}else{1};",
     "$e=[char]27;",
     "$loc=$executionContext.SessionState.Path.CurrentLocation;",
     "$p=$loc.ProviderPath;",
     "$osc=if($loc.Provider.Name -eq 'FileSystem'){\"${e}]9;9;${p}${e}\\\"}else{''};",
-    "$mark=\"${e}]133;D;${code}${e}\\${osc}${e}]133;A${e}\\\";",
+    "$done=if($global:__fjord_prompt_seen){\"${e}]133;D;${code}${e}\\\"}else{$global:__fjord_prompt_seen=$true;''};",
+    "$mark=\"${done}${osc}${e}]133;A${e}\\\";",
     "$end=\"${e}]133;B${e}\\\";",
-    "if($global:__fjord_custom){return \"${mark}$(& $global:__fjord_orig)${end}\"}",
+    "if($global:__fjord_custom){$global:LASTEXITCODE=$origEc;$body=& $global:__fjord_orig;$global:LASTEXITCODE=$origEc;return \"${mark}${body}${end}\"}",
     "$short=$p;",
     "if($HOME){",
     "$h=$HOME.TrimEnd('\\','/');",
@@ -874,6 +943,7 @@ const POWERSHELL_INTEGRATION_SCRIPT: &str = concat!(
     "$parts=$short -split '[\\\\/]';",
     "if($parts.Length -gt 3){$short=$parts[0]+'\\...\\'+$parts[$parts.Length-2]+'\\'+$parts[$parts.Length-1]}",
     "$ac=if($ok){'32'}else{'31'};",
+    "$global:LASTEXITCODE=$origEc;",
     "return \"${mark}${e}[36m${short}${e}[0m`n${e}[${ac}m>${e}[0m ${end}\"",
     "}"
 );
@@ -909,15 +979,23 @@ fn encode_powershell_encoded_command(script: &str) -> String {
 }
 
 #[cfg(windows)]
-fn default_shell() -> (String, Vec<String>) {
-    // Prefer PowerShell 7 (`pwsh.exe`), falling back to Windows PowerShell, then `cmd.exe`.
+fn powershell_default_args() -> Vec<String> {
+    if std::env::var_os("FJORD_NO_SHELL_INTEGRATION").is_some() {
+        return vec!["-NoLogo".to_string()];
+    }
     let encoded = encode_powershell_encoded_command(POWERSHELL_INTEGRATION_SCRIPT);
-    let ps_args = vec![
+    vec![
         "-NoLogo".to_string(),
         "-NoExit".to_string(),
         "-EncodedCommand".to_string(),
         encoded,
-    ];
+    ]
+}
+
+#[cfg(windows)]
+fn default_shell() -> (String, Vec<String>) {
+    // Prefer PowerShell 7 (`pwsh.exe`), falling back to Windows PowerShell, then `cmd.exe`.
+    let ps_args = powershell_default_args();
     if let Some(pwsh) = find_in_path("pwsh.exe") {
         (pwsh, ps_args)
     } else if let Some(ps) = find_in_path("powershell.exe") {
@@ -936,13 +1014,7 @@ fn default_shell() -> (String, Vec<String>) {
 #[cfg(windows)]
 fn resolve_configured_shell(spec: &str) -> (String, Vec<String>) {
     let trimmed = spec.trim();
-    let encoded = encode_powershell_encoded_command(POWERSHELL_INTEGRATION_SCRIPT);
-    let ps_args = vec![
-        "-NoLogo".to_string(),
-        "-NoExit".to_string(),
-        "-EncodedCommand".to_string(),
-        encoded,
-    ];
+    let ps_args = powershell_default_args();
     match trimmed.to_ascii_lowercase().as_str() {
         "pwsh" => {
             if let Some(p) = find_in_path("pwsh.exe") {
@@ -1079,11 +1151,18 @@ mod tests {
                 .as_deref(),
             Some("powershell")
         );
+        // Executable paths containing spaces must keep the real binary basename.
+        assert_eq!(
+            format_process_label(&["/Applications/Visual Studio Code.app/Contents/MacOS/Electron"])
+                .as_deref(),
+            Some("Electron")
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn unix_shell_integration_scripts_emit_osc7_and_osc133() {
+        assert!(super::ZSH_RC_SHIM.contains("setopt nomultibyte"));
         assert!(super::ZSH_RC_SHIM.contains("]7;file://"));
         assert!(super::ZSH_RC_SHIM.contains("]133;A"));
         assert!(super::ZSH_RC_SHIM.contains("]133;C"));
@@ -1092,9 +1171,104 @@ mod tests {
         assert!(super::FISH_INTEGRATION_SCRIPT.contains("]133;A"));
         assert!(super::FISH_INTEGRATION_SCRIPT.contains("]133;C"));
         assert!(super::FISH_INTEGRATION_SCRIPT.contains("]133;D;"));
+        assert!(super::BASH_RC_SHIM.contains("__fjord_prompt_start"));
+        assert!(super::BASH_RC_SHIM.contains("__fjord_prompt_end"));
         assert!(super::BASH_RC_SHIM.contains("]7;file://"));
         assert!(super::BASH_RC_SHIM.contains("]133;A"));
         assert!(super::BASH_RC_SHIM.contains("]133;C"));
         assert!(super::BASH_RC_SHIM.contains("]133;D;"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zsh_and_bash_osc7_percent_encode_utf8_paths_losslessly() {
+        // Verify Zsh (`nomultibyte`) encodes `/tmp/åäö dir` to valid UTF-8 percent escapes.
+        if std::path::Path::new("/bin/zsh").is_file() {
+            let script = r#"
+                __fjord_osc7_cwd() {
+                  emulate -L zsh
+                  setopt nomultibyte
+                  local p="$1" out="" i ch hex
+                  local LC_ALL=C
+                  for (( i = 1; i <= ${#p}; i++ )); do
+                    ch="${p[i]}"
+                    case "$ch" in
+                      [A-Za-z0-9._~/-]) out+="$ch" ;;
+                      *) printf -v hex '%%%02X' "'$ch"; out+="$hex" ;;
+                    esac
+                  done
+                  builtin printf '%s' "$out"
+                }
+                __fjord_osc7_cwd '/tmp/åäö dir'
+            "#;
+            let out = std::process::Command::new("/bin/zsh")
+                .args(["-f", "-c", script])
+                .output()
+                .expect("run zsh");
+            assert!(out.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "/tmp/%C3%A5%C3%A4%C3%B6%20dir"
+            );
+        }
+
+        // Verify Bash (`local LC_ALL=C` before `len=${#p}`) does not truncate UTF-8 paths.
+        if std::path::Path::new("/bin/bash").is_file() {
+            let script = r#"
+                __fjord_osc7_cwd() {
+                  local LC_ALL=C
+                  local p="$1" out="" i=0 len ch hex
+                  len=${#p}
+                  while [ "$i" -lt "$len" ]; do
+                    ch="${p:$i:1}"
+                    case "$ch" in
+                      [A-Za-z0-9._~/-]) out="${out}${ch}" ;;
+                      *) printf -v hex '%02X' "'$ch"; out="${out}%${hex:${#hex}-2:2}" ;;
+                    esac
+                    i=$((i + 1))
+                  done
+                  printf '%s' "$out"
+                }
+                __fjord_osc7_cwd '/tmp/åäö dir'
+            "#;
+            let out = std::process::Command::new("/bin/bash")
+                .args(["--norc", "--noprofile", "-c", script])
+                .output()
+                .expect("run bash");
+            assert!(out.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "/tmp/%C3%A5%C3%A4%C3%B6%20dir"
+            );
+        }
+    }
+
+    #[test]
+    fn pty_spawn_falls_back_cleanly_when_configured_cwd_is_missing() {
+        let missing = std::env::temp_dir().join(format!(
+            "fjord-nonexistent-cwd-{}",
+            std::process::id()
+        ));
+        let cfg = super::LocalPtyConfig {
+            program: if cfg!(unix) {
+                Some("/bin/sh".to_string())
+            } else {
+                None
+            },
+            args: if cfg!(unix) {
+                Some(vec!["-c".to_string(), "echo ok".to_string()])
+            } else {
+                None
+            },
+            cwd: Some(missing),
+            ..Default::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = super::LocalPtySession::spawn(cfg, |_| {}, move |exit| {
+            let _ = tx.send(exit);
+        })
+        .expect("spawn should fall back to home dir when cwd does not exist");
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(session);
     }
 }
