@@ -262,10 +262,13 @@ impl TextFieldState {
                 if let Some(item) = cx.read_from_clipboard()
                     && let Some(raw) = item.text()
                 {
-                    let sanitized = sanitize_single_line(&raw);
+                    let mut sanitized = sanitize_single_line(&raw);
                     if !sanitized.is_empty() {
                         self.replace_selection_with(&sanitized);
                         changed = true;
+                    }
+                    if masked {
+                        sanitized.zeroize();
                     }
                 }
                 return KeyEditOutcome {
@@ -366,6 +369,8 @@ impl TextFieldState {
             } else {
                 Some(cleaned)
             }
+        } else if !mods.alt && key == "space" {
+            Some(" ".to_string())
         } else if !mods.alt && key.len() == 1 {
             Some(if mods.shift {
                 key.to_ascii_uppercase()
@@ -863,7 +868,19 @@ fn ordered_range(a: usize, b: usize, len: usize) -> (usize, usize) {
 
 fn sanitize_single_line(s: &str) -> String {
     s.chars()
-        .filter(|&c| c != '\r' && c != '\n' && !c.is_control())
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\r' | '\n'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{061c}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            ) && !c.is_control()
+        })
         .collect()
 }
 
@@ -1024,5 +1041,11 @@ mod tests {
         field.zeroize();
         assert!(field.is_empty());
         assert_eq!(field.selection_range(), 0..0);
+
+        // Single-line paste sanitizer strips newlines, controls, and Unicode Bidi overrides.
+        assert_eq!(
+            sanitize_single_line("prod\r\n\u{202e}evil\u{2028}host\x1b[31m"),
+            "prodevilhost[31m"
+        );
     }
 }

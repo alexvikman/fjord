@@ -1406,17 +1406,22 @@ impl Terminal {
             .name("fjord-chunked-paste".to_string())
             .spawn(move || {
                 let _guard = write_lock.lock();
-                for (idx, chunk) in payload.chunks(CHUNKED_PASTE_SIZE).enumerate() {
+                let mut offset = 0usize;
+                let mut idx = 0usize;
+                while offset < payload.len() {
                     if exited.load(Ordering::Acquire) {
                         break;
                     }
+                    let end = next_safe_paste_chunk_end(&payload, offset, CHUNKED_PASTE_SIZE);
                     if idx > 0 {
                         std::thread::sleep(std::time::Duration::from_millis(CHUNKED_PASTE_DELAY_MS));
                     }
-                    if let Err(err) = transport.write(chunk) {
+                    if let Err(err) = transport.write(&payload[offset..end]) {
                         debug!("chunked paste aborted: {err}");
                         break;
                     }
+                    offset = end;
+                    idx += 1;
                 }
             });
     }
@@ -3155,7 +3160,7 @@ fn encode_paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
     let normalized = bounded
         .replace('\0', "")
         .replace("\r\n", "\r")
-        .replace('\n', "\r");
+        .replace(['\n', '\u{2028}', '\u{2029}'], "\r");
     if bracketed {
         // Strip all ESC (0x1B) and C1 control characters (U+0080..=U+009F) so neither
         // nested/split CSI 200~/201~ nor alternate CSI encodings (e.g. CSI 0201~) can
@@ -3172,6 +3177,39 @@ fn encode_paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
     } else {
         normalized.into_bytes()
     }
+}
+
+/// Choose the next end offset for a chunked paste write without splitting multi-byte UTF-8
+/// characters or bracketed-paste ESC delimiters (`\x1b[200~` / `\x1b[201~`).
+fn next_safe_paste_chunk_end(payload: &[u8], start: usize, max_chunk: usize) -> usize {
+    let remaining = payload.len().saturating_sub(start);
+    if remaining <= max_chunk {
+        return payload.len();
+    }
+    let mut end = start + max_chunk.max(1);
+    // Avoid splitting an ESC sequence (e.g., bracketed paste `\x1b[200~` / `\x1b[201~`) across chunks.
+    let esc_lookback_start = end.saturating_sub(6).max(start);
+    if let Some(rel_esc) = payload[esc_lookback_start..end]
+        .iter()
+        .rposition(|&b| b == 0x1b)
+    {
+        let esc_pos = esc_lookback_start + rel_esc;
+        if esc_pos > start {
+            return esc_pos;
+        }
+    }
+    // Back up past any UTF-8 continuation bytes (0b10xx_xxxx) so a multi-byte char is never split.
+    while end > start && (payload[end] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+    }
+    if end == start {
+        // Pathological tiny `max_chunk` smaller than a single UTF-8 char: advance past the full char.
+        end = (start + 1).min(payload.len());
+        while end < payload.len() && (payload[end] & 0b1100_0000) == 0b1000_0000 {
+            end += 1;
+        }
+    }
+    end
 }
 
 fn clamp_viewport_point<T>(
@@ -3327,6 +3365,34 @@ mod tests {
         let huge = "A".repeat(MAX_PASTE_BYTES + 1024);
         let capped = encode_paste_payload(&huge, false);
         assert_eq!(capped.len(), MAX_PASTE_BYTES);
+
+        // Unicode line/paragraph separators normalize to CR just like LF.
+        let unicode_sep = encode_paste_payload("a\u{2028}b\u{2029}c", false);
+        assert_eq!(unicode_sep, b"a\rb\rc");
+
+        // Chunked paste boundary selection never splits multi-byte UTF-8 chars or bracketed ESC.
+        let payload = encode_paste_payload("åäö🚀test", true);
+        let mut off = 0;
+        let mut reassembled = Vec::new();
+        while off < payload.len() {
+            let end = next_safe_paste_chunk_end(&payload, off, 7);
+            assert!(end > off);
+            let slice = &payload[off..end];
+            assert!(
+                std::str::from_utf8(slice).is_ok(),
+                "chunk split UTF-8 at {off}..{end}"
+            );
+            // If ESC appears, the full 6-byte bracketed-paste delimiter must stay intact.
+            if let Some(esc_pos) = slice.iter().position(|&b| b == 0x1b) {
+                assert!(
+                    slice.len() - esc_pos >= 6,
+                    "chunk split bracketed-paste ESC sequence at {off}..{end}"
+                );
+            }
+            reassembled.extend_from_slice(slice);
+            off = end;
+        }
+        assert_eq!(reassembled, payload);
     }
 
     #[test]

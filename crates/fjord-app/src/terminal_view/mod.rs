@@ -312,8 +312,12 @@ impl EntityInputHandler for TerminalView {
             cx.notify();
             return;
         }
-        let bytes = new_text.as_bytes().to_vec();
         self.reset_cursor_blink();
+        if new_text.contains('\n') || new_text.contains('\r') {
+            self.perform_paste(new_text.to_string(), cx);
+            return;
+        }
+        let bytes = new_text.as_bytes().to_vec();
         self.terminal.write_bytes(&bytes);
         if self.broadcast_enabled {
             cx.emit(TerminalViewEvent::BroadcastBytes(bytes));
@@ -1087,6 +1091,14 @@ impl TerminalView {
         if focus_changed {
             self.cursor_blink_visible = true;
         }
+        if !focused {
+            self.is_selecting = false;
+            self.drag_select_pos = None;
+            self._drag_scroll_task = None;
+            self.alt_click_pending = None;
+            self.mouse_reported_button = None;
+            self.last_mouse_cell = None;
+        }
         if (!focused && self.ime_marked_text.take().is_some()) || focus_changed {
             cx.notify();
         }
@@ -1212,6 +1224,9 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_drop(cx.listener(Self::on_drop_paths))
             .child(TerminalElement { view: entity })

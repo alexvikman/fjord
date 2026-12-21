@@ -359,17 +359,29 @@ impl TerminalView {
     pub(super) fn pixel_to_cell(&self, position: Point<Pixels>) -> (usize, usize, CellSide) {
         let cell_w = f32::from(self.cell_width).max(1.0);
         let cell_h = f32::from(self.line_height).max(1.0);
+        let term_size = self.terminal.size();
+        let max_col = usize::from(term_size.cols).saturating_sub(1);
+        let max_row = usize::from(term_size.rows).saturating_sub(1);
 
-        let rel_x = (f32::from(position.x) - f32::from(self.grid_origin.x)).max(0.0);
-        let rel_y = (f32::from(position.y) - f32::from(self.grid_origin.y)).max(0.0);
+        let raw_rel_x = f32::from(position.x) - f32::from(self.grid_origin.x);
+        let raw_rel_y = f32::from(position.y) - f32::from(self.grid_origin.y);
+        let rel_x = raw_rel_x.max(0.0);
+        let rel_y = raw_rel_y.max(0.0);
 
-        let col = (rel_x / cell_w).floor() as usize;
-        let row = (rel_y / cell_h).floor() as usize;
-        let frac_x = (rel_x / cell_w) - col as f32;
-        let side = if frac_x < 0.5 {
+        let raw_col = (rel_x / cell_w).floor() as usize;
+        let col = raw_col.min(max_col);
+        let row = ((rel_y / cell_h).floor() as usize).min(max_row);
+        let side = if raw_rel_x < 0.0 {
             CellSide::Left
-        } else {
+        } else if raw_col > max_col {
             CellSide::Right
+        } else {
+            let frac_x = (rel_x / cell_w) - col as f32;
+            if frac_x < 0.5 {
+                CellSide::Left
+            } else {
+                CellSide::Right
+            }
         };
 
         (col, row, side)
@@ -410,9 +422,15 @@ impl TerminalView {
 
         // While an IME / dead-key composition is active, let the OS input handler process the
         // keystroke (unless it's a platform shortcut like Cmd+Q/Cmd+W).
-        if self.ime_marked_text.is_some() && !event.keystroke.modifiers.platform {
+        if self
+            .ime_marked_text
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            && !event.keystroke.modifiers.platform
+        {
             return;
         }
+        self.ime_marked_text = None;
 
         let modifiers = KeyModifiers {
             shift: event.keystroke.modifiers.shift,
@@ -457,6 +475,7 @@ impl TerminalView {
         self.focus_handle.focus(window, cx);
         self.is_focused = true;
         self.terminal.set_focused(true);
+        self.ime_marked_text = None;
         self.context_menu = None;
         cx.emit(TerminalViewEvent::Focused);
 
@@ -551,6 +570,7 @@ impl TerminalView {
         self.focus_handle.focus(window, cx);
         self.is_focused = true;
         self.terminal.set_focused(true);
+        self.ime_marked_text = None;
         self.context_menu = None;
         cx.emit(TerminalViewEvent::Focused);
 
@@ -586,6 +606,7 @@ impl TerminalView {
         self.focus_handle.focus(window, cx);
         self.is_focused = true;
         self.terminal.set_focused(true);
+        self.ime_marked_text = None;
         cx.emit(TerminalViewEvent::Focused);
 
         // Forward right-click to mouse-aware TUIs unless Shift is held to open the context menu.
@@ -707,6 +728,17 @@ impl TerminalView {
 
         let (col, row, _) = self.pixel_to_cell(event.position);
 
+        // If a TUI drag button was held and released outside the window (so no mouse_up fired),
+        // synthesize the missing Release event before processing further motion.
+        if event.pressed_button.is_none()
+            && let Some(btn) = self.mouse_reported_button.take()
+        {
+            let mods = Self::gpui_modifiers_to_term(event.modifiers);
+            self.terminal
+                .send_mouse(btn, MouseEventKind::Release, col, row, mods);
+            self.last_mouse_cell = None;
+        }
+
         if self.terminal.mouse_reporting_active()
             && !event.modifiers.shift
             && self.last_mouse_cell != Some((col, row))
@@ -756,11 +788,18 @@ impl TerminalView {
         if let Some((click_col, click_row)) = alt_click {
             self.terminal.clear_selection();
             if let Some(delta) = self.terminal.prompt_cursor_delta_for_click(click_col, click_row) {
-                let seq: &[u8] = if delta > 0 { b"\x1b[C" } else { b"\x1b[D" };
+                let key = if delta > 0 { "right" } else { "left" };
+                let seq = fjord_term::input::encode_key(
+                    key,
+                    None,
+                    KeyModifiers::default(),
+                    self.terminal.mode(),
+                )
+                .unwrap_or_else(|| if delta > 0 { b"\x1b[C".to_vec() } else { b"\x1b[D".to_vec() });
                 let steps = delta.unsigned_abs().min(512);
                 let mut payload = Vec::with_capacity(seq.len() * steps);
                 for _ in 0..steps {
-                    payload.extend_from_slice(seq);
+                    payload.extend_from_slice(&seq);
                 }
                 self.reset_cursor_blink();
                 self.terminal.write_bytes(&payload);

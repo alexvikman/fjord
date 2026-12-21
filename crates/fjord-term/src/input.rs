@@ -245,6 +245,9 @@ pub fn encode_key_with_options(
             if csi_u_active && (report_all || modifiers.has_term_modifier()) {
                 return Some(encode_csi_u(127, mod_param));
             }
+            if modifiers.control && modifiers.alt {
+                return Some(vec![0x1b, 0x08]);
+            }
             if modifiers.control {
                 return Some(vec![0x08]);
             }
@@ -294,6 +297,19 @@ pub fn encode_key_with_options(
         "f11" => return Some(encode_tilde_key(23, mod_param)),
         "f12" => return Some(encode_tilde_key(24, mod_param)),
         _ => {}
+    }
+
+    // Handle AltGr (`Ctrl+Alt` producing a printable composed character such as `@`, `{`, `[`,
+    // `]`, `}`, `\`, `|`, `~`, `$`, `€` on Nordic/European Windows keyboards) BEFORE the generic
+    // Control/CSI-u branches intercept it.
+    if modifiers.control
+        && modifiers.alt
+        && let Some(text) = key_char
+        && !text.is_empty()
+        && !text.chars().any(|c| c.is_control())
+        && (cfg!(target_os = "windows") || option_as_alt != OptionAsAlt::Always)
+    {
+        return Some(text.as_bytes().to_vec());
     }
 
     // Handle Control + single ASCII character (CSI u when extended keyboard protocol is active).
@@ -438,7 +454,7 @@ fn encode_tilde_key(num: u8, mod_param: u8) -> Vec<u8> {
     }
 }
 
-fn encode_control_char(key: &str, shift: bool) -> Option<u8> {
+fn encode_control_char(key: &str, _shift: bool) -> Option<u8> {
     if key.len() != 1 {
         return None;
     }
@@ -446,7 +462,7 @@ fn encode_control_char(key: &str, shift: bool) -> Option<u8> {
     match ch {
         b'a'..=b'z' => Some(ch - b'a' + 1),
         b'A'..=b'Z' => Some(ch - b'A' + 1),
-        b'@' | b'2' if shift || ch == b'@' => Some(0x00),
+        b'@' | b'2' => Some(0x00),
         b'[' => Some(0x1b),
         b'\\' => Some(0x1c),
         b']' => Some(0x1d),
@@ -611,6 +627,51 @@ mod tests {
         assert_eq!(
             encode_key_with_options("b", None, alt, TermMode::default(), OptionAsAlt::Smart),
             Some(b"\x1bb".to_vec())
+        );
+    }
+
+    #[test]
+    fn preserves_altgr_composed_symbols_even_in_csi_u_mode() {
+        let altgr = KeyModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        // Nordic/European AltGr combinations (e.g. AltGr+e -> €, AltGr+7 -> {, AltGr+2 -> @)
+        // must produce the composed character rather than ESC+Ctrl or CSI u.
+        assert_eq!(
+            encode_key_with_options(
+                "e",
+                Some("€"),
+                altgr,
+                TermMode::DISAMBIGUATE_ESC_CODES,
+                OptionAsAlt::Smart,
+            ),
+            Some("€".as_bytes().to_vec())
+        );
+        assert_eq!(
+            encode_key_with_options(
+                "7",
+                Some("{"),
+                altgr,
+                TermMode::DISAMBIGUATE_ESC_CODES,
+                OptionAsAlt::Smart,
+            ),
+            Some(b"{".to_vec())
+        );
+        // Ctrl+Alt+Backspace preserves Meta prefix.
+        assert_eq!(
+            encode_key("backspace", None, altgr, TermMode::default()),
+            Some(vec![0x1b, 0x08])
+        );
+        // Plain Ctrl+2 sends NUL (0x00).
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            encode_key("2", None, ctrl, TermMode::default()),
+            Some(vec![0x00])
         );
     }
 }
