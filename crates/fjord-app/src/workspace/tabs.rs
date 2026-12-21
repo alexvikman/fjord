@@ -628,6 +628,11 @@ impl Workspace {
         };
         if let Some(next_id) = next_id {
             tab.active_pane = next_id;
+            // If a pane is currently zoomed, keep the zoom following the newly focused pane so
+            // the user never ends up typing blindly into a hidden background pane.
+            if tab.zoomed_pane.is_some() {
+                tab.zoomed_pane = Some(next_id);
+            }
             if let Some(entry) = root.find(next_id) {
                 entry.view.update(cx, |view, cx| view.focus(window, cx));
             }
@@ -980,7 +985,25 @@ impl Workspace {
             }
         }
 
-        self.tabs.remove(index);
+        let removed_tab = self.tabs.remove(index);
+        let removed_id = removed_tab.id;
+        if self
+            .renaming_tab
+            .as_ref()
+            .is_some_and(|(id, _)| *id == removed_id)
+        {
+            self.renaming_tab = None;
+        }
+        if self.dragging_tab == Some(removed_id) {
+            self.dragging_tab = None;
+        }
+        if self
+            .tab_context_menu
+            .as_ref()
+            .is_some_and(|(id, _)| *id == removed_id)
+        {
+            self.tab_context_menu = None;
+        }
 
         if self.tabs.is_empty() {
             self.persist_closing_window_state(window, cx);
@@ -1029,11 +1052,11 @@ impl Workspace {
         if let Some(tab) = self.tabs.get(self.active_tab) {
             if tab.is_settings() {
                 window.set_window_title("Settings — Fjord");
+            } else if let Some(custom) = &tab.custom_title {
+                window.set_window_title(&format!("{custom} — Fjord"));
             } else if let Some(sftp) = &tab.sftp {
                 let host = sftp.view.read(cx).display_host().to_string();
                 window.set_window_title(&format!("SFTP · {host} — Fjord"));
-            } else if let Some(custom) = &tab.custom_title {
-                window.set_window_title(&format!("{custom} — Fjord"));
             } else if let Some(view) = tab.active_view() {
                 let title = view.read(cx).default_tab_title();
                 window.set_window_title(&format!("{title} — Fjord"));
@@ -1386,46 +1409,70 @@ impl Workspace {
             .unwrap_or(0);
         let default_name = format!("fjord-session-{unix_secs}.log");
         let receiver = cx.prompt_for_new_path(&default_dir, Some(&default_name));
-        let task = window.spawn(cx, async move |_cx| {
+        let weak_view = view.downgrade();
+        let task = window.spawn(cx, async move |cx| {
             let Ok(Ok(Some(dest_path))) = receiver.await else {
                 return;
             };
-            if let Ok(meta) = std::fs::symlink_metadata(&dest_path)
-                && meta.file_type().is_symlink()
-            {
-                warn!("Refusing to export scrollback over a symlink");
-                return;
-            }
-            let write_res: std::io::Result<()> = (|| {
-                use std::io::Write as _;
-                let mut opts = std::fs::OpenOptions::new();
-                opts.write(true).create(true).truncate(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            let dest_for_write = dest_path.clone();
+            let write_res: Result<(), String> = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Ok(meta) = std::fs::symlink_metadata(&dest_for_write)
+                        && meta.file_type().is_symlink()
+                    {
+                        return Err("Refusing to export scrollback over a symlink".to_string());
+                    }
+                    use std::io::Write as _;
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.write(true).create(true).truncate(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+                    }
+                    let mut file = opts
+                        .open(&dest_for_write)
+                        .map_err(|e| format!("{e}"))?;
+                    if !file
+                        .metadata()
+                        .map_err(|e| format!("{e}"))?
+                        .file_type()
+                        .is_file()
+                    {
+                        return Err("Refusing non-regular export target".to_string());
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+                    }
+                    file.write_all(transcript.as_bytes())
+                        .map_err(|e| format!("{e}"))?;
+                    file.sync_all().map_err(|e| format!("{e}"))?;
+                    Ok(())
+                })
+                .await;
+            let _ = cx.update(|_window, cx| {
+                match write_res {
+                    Ok(()) => {
+                        info!(path = %dest_path.display(), "Exported terminal scrollback log");
+                        if let Some(target) = weak_view.upgrade() {
+                            target.update(cx, |v, cx| {
+                                v.show_toast("Scrollback exported".to_string(), cx);
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        warn!(path = %dest_path.display(), "Failed to write exported scrollback: {err}");
+                        if let Some(target) = weak_view.upgrade() {
+                            target.update(cx, |v, cx| {
+                                v.show_toast(format!("Export failed: {err}"), cx);
+                            });
+                        }
+                    }
                 }
-                let mut file = opts.open(&dest_path)?;
-                if !file.metadata()?.file_type().is_file() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "refusing non-regular export target",
-                    ));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-                }
-                file.write_all(transcript.as_bytes())?;
-                file.sync_all()?;
-                Ok(())
-            })();
-            if let Err(err) = write_res {
-                warn!(path = %dest_path.display(), "Failed to write exported scrollback: {err}");
-            } else {
-                info!(path = %dest_path.display(), "Exported terminal scrollback log");
-            }
+            });
         });
         self._export_task = Some(task);
     }

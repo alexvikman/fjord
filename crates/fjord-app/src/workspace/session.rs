@@ -536,7 +536,7 @@ impl Workspace {
             .cloned()
     }
 
-    pub(super) fn save_host_password_to_vault(
+    pub(crate) fn save_host_password_to_vault(
         &mut self,
         host: String,
         port: u16,
@@ -567,7 +567,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn show_mfa_prompt(
+    pub(crate) fn show_mfa_prompt(
         &mut self,
         prompt: KeyboardInteractivePrompt,
         window: &mut Window,

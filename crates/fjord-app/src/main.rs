@@ -24,8 +24,18 @@ mod tools_modal;
 mod updater;
 mod workspace;
 
+use std::sync::Arc;
+
+use fjord_ssh::ssh::{
+    HostKeyPrompt, KeyboardInteractivePrompt, set_host_key_prompt_handler,
+    set_keyboard_interactive_handler, set_password_save_handler,
+};
 use fjord_vault::{LocalAppConfig, VaultStore};
-use gpui::{App, Menu, MenuItem, QuitMode, TitlebarOptions, WindowOptions, point, prelude::*, px, size};
+use gpui::{
+    App, Menu, MenuItem, PromptButton, PromptLevel, QuitMode, TitlebarOptions, WindowHandle,
+    WindowOptions, point, prelude::*, px, size,
+};
+use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
@@ -36,8 +46,18 @@ use crate::actions::{
     ReopenClosedTab, ResetTerminal, SplitDown, SplitRight, SplitRightSsh, ToggleBroadcastInput,
     TogglePaneZoom, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
-use crate::ipc::{CliAction, DispatchedCommand, IpcServerHandle};
+use crate::ipc::{CliAction, DispatchedCommand};
 use crate::workspace::Workspace;
+
+fn target_workspace_window(cx: &App) -> Option<WindowHandle<Workspace>> {
+    cx.active_window()
+        .and_then(|w| w.downcast::<Workspace>())
+        .or_else(|| {
+            cx.windows()
+                .into_iter()
+                .find_map(|w| w.downcast::<Workspace>())
+        })
+}
 
 fn main() {
     tracing_subscriber::fmt()
@@ -114,11 +134,130 @@ fn main() {
             }
         });
         cx.on_action(|_: &NewWindow, cx| {
-            let (_tx, rx) = async_channel::bounded::<DispatchedCommand>(1);
             let hint = session_state::latest_live_window_state();
-            open_fjord_window(cx, None, rx, None, hint.as_ref(), None, true);
+            open_fjord_window(cx, None, hint.as_ref(), None, true);
         });
         configure_menus(cx);
+
+        // App-level IPC, `fjord://` URL, SSH host-key, MFA, and opt-in password-save routers.
+        // Keeping these at app scope ensures closing Window 1 never tears down the IPC socket or
+        // breaks SSH prompts in any remaining window, and always targets the active window.
+        cx.spawn(async move |cx| {
+            let _ipc_server = ipc_server;
+            while let Ok(cmd) = ipc_rx.recv().await {
+                cx.update(|cx| {
+                    if let Some(handle) = target_workspace_window(cx) {
+                        let _ = handle.update(cx, |ws, window, cx| {
+                            ws.handle_ipc_command(cmd, window, cx);
+                        });
+                    } else {
+                        let hint = session_state::latest_live_window_state();
+                        open_fjord_window(cx, Some(cmd), hint.as_ref(), None, false);
+                    }
+                });
+            }
+        })
+        .detach();
+
+        let (hk_tx, hk_rx) = async_channel::bounded::<HostKeyPrompt>(8);
+        set_host_key_prompt_handler(Some(Arc::new(move |prompt| {
+            if hk_tx.try_send(prompt).is_err() {
+                warn!("SSH host key prompt queue full; rejecting connection");
+            }
+        })));
+        cx.spawn(async move |cx| {
+            while let Ok(prompt) = hk_rx.recv().await {
+                let target = if prompt.port == 22 {
+                    prompt.host.clone()
+                } else {
+                    format!("{}:{}", prompt.host, prompt.port)
+                };
+                let detail = format!(
+                    "The authenticity of host `{target}` cannot be established.\n\n\
+                     Key type: {}\n\
+                     Fingerprint: {}\n\n\
+                     Trust this host key and add it to ~/.ssh/known_hosts?",
+                    prompt.algorithm, prompt.fingerprint
+                );
+                let answer_rx = cx.update(|cx| {
+                    let handle = target_workspace_window(cx)?;
+                    handle
+                        .update(cx, |_ws, window, cx| {
+                            cx.activate(true);
+                            window.activate_window();
+                            window.prompt(
+                                PromptLevel::Warning,
+                                "Trust new SSH host key?",
+                                Some(&detail),
+                                &[
+                                    PromptButton::ok("Trust & Save"),
+                                    PromptButton::cancel("Reject"),
+                                ],
+                                cx,
+                            )
+                        })
+                        .ok()
+                });
+                let accepted = match answer_rx {
+                    Some(rx) => matches!(rx.await, Ok(0)),
+                    None => false,
+                };
+                prompt.respond(accepted);
+            }
+        })
+        .detach();
+
+        let (mfa_tx, mfa_rx) = async_channel::bounded::<KeyboardInteractivePrompt>(8);
+        set_keyboard_interactive_handler(Some(Arc::new(move |prompt| {
+            if mfa_tx.try_send(prompt).is_err() {
+                warn!("SSH keyboard-interactive prompt queue full; rejecting challenge");
+            }
+        })));
+        cx.spawn(async move |cx| {
+            while let Ok(prompt) = mfa_rx.recv().await {
+                cx.update(|cx| {
+                    if let Some(handle) = target_workspace_window(cx) {
+                        let _ = handle.update(cx, |ws, window, cx| {
+                            cx.activate(true);
+                            window.activate_window();
+                            ws.show_mfa_prompt(prompt, window, cx);
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
+
+        let (save_pwd_tx, save_pwd_rx) =
+            async_channel::bounded::<(String, u16, String, zeroize::Zeroizing<String>)>(8);
+        set_password_save_handler(Some(Arc::new(move |host, port, username, password| {
+            if save_pwd_tx.try_send((host, port, username, password)).is_err() {
+                warn!("SSH password-save channel full; skipping vault update");
+            }
+        })));
+        cx.spawn(async move |cx| {
+            while let Ok((host, port, username, password)) = save_pwd_rx.recv().await {
+                cx.update(|cx| {
+                    let target = target_workspace_window(cx).filter(|h| {
+                        h.read_with(cx, |ws, cx| ws.is_vault_unlocked(cx))
+                            .unwrap_or(false)
+                    }).or_else(|| {
+                        cx.windows().into_iter().find_map(|w| {
+                            let h = w.downcast::<Workspace>()?;
+                            h.read_with(cx, |ws, cx| ws.is_vault_unlocked(cx))
+                                .unwrap_or(false)
+                                .then_some(h)
+                        })
+                    }).or_else(|| target_workspace_window(cx));
+                    if let Some(handle) = target {
+                        let _ = handle.update(cx, |ws, _window, cx| {
+                            ws.save_host_password_to_vault(host, port, username, password, cx);
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
 
         let needs_setup = !startup_config.onboarding_completed
             && !VaultStore::open(&startup_config.vault_dir).exists();
@@ -131,23 +270,18 @@ fn main() {
             open_fjord_window(
                 cx,
                 initial_command,
-                ipc_rx,
-                ipc_server,
                 Some(&primary_saved),
                 Some(primary_saved.clone()),
                 false,
             );
             for extra in saved_windows {
-                let (_tx, rx) = async_channel::bounded::<DispatchedCommand>(1);
-                open_fjord_window(cx, None, rx, None, Some(&extra), Some(extra.clone()), false);
+                open_fjord_window(cx, None, Some(&extra), Some(extra.clone()), false);
             }
         } else {
             let primary_hint = saved_windows.into_iter().next();
             open_fjord_window(
                 cx,
                 initial_command,
-                ipc_rx,
-                ipc_server,
                 primary_hint.as_ref(),
                 None,
                 false,
@@ -165,8 +299,6 @@ fn main() {
 pub fn open_fjord_window(
     cx: &mut App,
     initial_command: Option<DispatchedCommand>,
-    ipc_rx: async_channel::Receiver<DispatchedCommand>,
-    ipc_server: Option<IpcServerHandle>,
     placement_hint: Option<&session_state::SavedWindowState>,
     saved_session: Option<session_state::SavedWindowState>,
     offset_for_new_window: bool,
@@ -189,13 +321,11 @@ pub fn open_fjord_window(
     };
 
     let mut initial_cmd = initial_command;
-    let mut server_slot = ipc_server;
     let mut session_slot = saved_session;
     cx.open_window(options, move |window, cx| {
         let cmd = initial_cmd.take();
-        let server = server_slot.take();
         let session = session_slot.take();
-        cx.new(|cx| Workspace::new(window, cmd, ipc_rx, server, session, cx))
+        cx.new(|cx| Workspace::new(window, cmd, session, cx))
     })
     .detach_and_log_err(cx);
 }

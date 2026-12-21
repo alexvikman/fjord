@@ -3,7 +3,7 @@
 use super::*;
 
 impl Workspace {
-    pub(super) fn handle_ipc_command(
+    pub(crate) fn handle_ipc_command(
         &mut self,
         dispatched: DispatchedCommand,
         window: &mut Window,

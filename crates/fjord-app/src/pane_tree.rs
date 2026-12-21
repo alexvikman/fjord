@@ -273,6 +273,9 @@ impl<T> PaneNode<T> {
 
     /// Update the split ratio for `target_split_id`, clamped to `[MIN_SPLIT_RATIO, MAX_SPLIT_RATIO]`.
     pub fn set_ratio(&mut self, target_split_id: Uuid, new_ratio: f32) -> bool {
+        if !new_ratio.is_finite() {
+            return false;
+        }
         match self {
             Self::Leaf { .. } => false,
             Self::Split {
@@ -369,6 +372,10 @@ mod tests {
         assert!(tree.set_ratio(root_split_id, 0.99));
         assert!((tree.split_ratio(root_split_id).unwrap() - MAX_SPLIT_RATIO).abs() < 1e-6);
         assert!(tree.set_ratio(root_split_id, 0.01));
+        assert!((tree.split_ratio(root_split_id).unwrap() - MIN_SPLIT_RATIO).abs() < 1e-6);
+        // Non-finite ratios (NaN / Inf) must be rejected without corrupting tree layout.
+        assert!(!tree.set_ratio(root_split_id, f32::NAN));
+        assert!(!tree.set_ratio(root_split_id, f32::INFINITY));
         assert!((tree.split_ratio(root_split_id).unwrap() - MIN_SPLIT_RATIO).abs() < 1e-6);
         assert!(tree.equalize_ratios());
         assert!((tree.split_ratio(root_split_id).unwrap() - 0.5).abs() < 1e-6);

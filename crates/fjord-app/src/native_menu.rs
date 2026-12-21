@@ -294,14 +294,31 @@ pub fn open_with_apps_for_file(local_path: Option<&Path>, file_name: &str) -> Ve
                 .extension()
                 .and_then(|e| e.to_str())
                 .filter(|e| !e.is_empty() && e.len() <= 16 && e.chars().all(|c| c.is_ascii_alphanumeric()));
-            let dir = std::env::temp_dir().join("fjord-openwith-probe");
+            let dir = std::env::temp_dir().join(format!("fjord-openwith-probe-{}", std::process::id()));
+            if let Ok(meta) = std::fs::symlink_metadata(&dir)
+                && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+            {
+                return Vec::new();
+            }
             let _ = std::fs::create_dir_all(&dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
             let probe = match ext {
                 Some(e) => dir.join(format!("sample.{e}")),
                 None => dir.join("sample.txt"),
             };
-            if !probe.exists() {
-                let _ = std::fs::File::create(&probe);
+            if std::fs::symlink_metadata(&probe).is_err() {
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let _ = opts.open(&probe);
             }
             probe
         }
@@ -375,10 +392,15 @@ pub fn open_path_with_os(path: &Path, app: Option<&Path>) {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = app;
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
+        // Invoke `explorer.exe` directly instead of `cmd /C start` so shell metacharacters
+        // (`&`, `|`, `^`, `%VAR%`) in downloaded filenames can never execute commands and no
+        // console window flashes.
+        let _ = std::process::Command::new("explorer.exe")
             .arg(path)
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -413,6 +435,11 @@ pub fn quick_look_path(path: &Path) {
 /// Quick Looking remote SFTP files without touching the local pane directory.
 pub fn remote_preview_temp_dir() -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join(format!("fjord-sftp-preview-{}", std::process::id()));
+    if let Ok(meta) = std::fs::symlink_metadata(&dir)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+    {
+        return Err("Refusing symlinked or non-directory temp preview path".to_string());
+    }
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Could not create temp preview folder: {e}"))?;
     #[cfg(unix)]
