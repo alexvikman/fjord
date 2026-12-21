@@ -924,7 +924,7 @@ mod tests {
     fn batch_log_summary_coalesces_many_small_files() {
         let mut batch = BatchLogSummary::new();
         for _ in 0..2_500 {
-            batch.record_transfer(TransferDirection::Upload, 1_024);
+            batch.record_transfer(TransferDirection::Upload, 1_024, 2);
         }
         for _ in 0..50 {
             batch.record_skip();
@@ -935,7 +935,7 @@ mod tests {
         assert_eq!(batch.pending_events(), 0);
 
         for _ in 0..500 {
-            batch.record_transfer(TransferDirection::Upload, 2_048);
+            batch.record_transfer(TransferDirection::Upload, 2_048, 2);
         }
         let final_line = batch.format_final_line().expect("final summary");
         assert!(final_line.contains("3000 uploaded"));

@@ -371,7 +371,6 @@ impl SftpBrowserView {
             transferred: 0,
             total,
             source_mtime,
-            started_at: None,
             speed_bps: 0.0,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             conflict_override: None,
@@ -406,7 +405,6 @@ impl SftpBrowserView {
 
             self.set_item_status(idx, TransferStatus::Running);
             let item = &mut self.queue[idx];
-            item.started_at = Some(Instant::now());
             item.speed_bps = 0.0;
             item.detail = None;
             item.cancel_flag = Arc::new(AtomicBool::new(false));
@@ -580,11 +578,9 @@ impl SftpBrowserView {
                         if progress.total.is_some() {
                             item.total = progress.total;
                         }
-                        if let Some(started) = item.started_at {
-                            let secs = started.elapsed().as_secs_f64();
-                            if secs > 0.05 {
-                                item.speed_bps = item.transferred as f64 / secs;
-                            }
+                        let secs = progress.elapsed_ms as f64 / 1000.0;
+                        if secs > 0.05 && progress.session_transferred > 0 {
+                            item.speed_bps = progress.session_transferred as f64 / secs;
                         }
                     }
                 }
@@ -618,10 +614,7 @@ impl SftpBrowserView {
                     {
                         let dir = self.queue[idx].direction;
                         let name = self.queue[idx].display_name.clone();
-                        let elapsed = self.queue[idx]
-                            .started_at
-                            .map(|t| t.elapsed().as_secs_f64())
-                            .unwrap_or(0.0);
+                        let elapsed = outcome.elapsed_ms as f64 / 1000.0;
                         if outcome.skipped {
                             let reason = outcome
                                 .skip_reason
@@ -668,7 +661,11 @@ impl SftpBrowserView {
                                 elapsed.max(0.1)
                             ));
                             if let Some(batch) = self.batch_log.as_mut() {
-                                batch.record_transfer(dir, outcome.bytes_transferred);
+                                batch.record_transfer(
+                                    dir,
+                                    outcome.bytes_transferred,
+                                    outcome.elapsed_ms,
+                                );
                             } else {
                                 let verb = match dir {
                                     TransferDirection::Upload => "UPLOAD",

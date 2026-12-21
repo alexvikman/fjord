@@ -24,6 +24,8 @@ pub struct MfaModal {
     prompt: Option<KeyboardInteractivePrompt>,
     answers: Vec<TextFieldState>,
     active_field: usize,
+    save_password_label: Option<String>,
+    save_password: bool,
 }
 
 impl EventEmitter<MfaModalEvent> for MfaModal {}
@@ -39,6 +41,7 @@ impl MfaModal {
         theme: Theme,
         ui_font_family: SharedString,
         prompt: KeyboardInteractivePrompt,
+        save_password_label: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -47,6 +50,11 @@ impl MfaModal {
         let answers = (0..prompt.fields.len())
             .map(|_| TextFieldState::new())
             .collect();
+        let save_password_label = if prompt.is_password_prompt {
+            save_password_label
+        } else {
+            None
+        };
         Self {
             theme,
             ui_font_family,
@@ -55,6 +63,8 @@ impl MfaModal {
             prompt: Some(prompt),
             answers,
             active_field: 0,
+            save_password_label,
+            save_password: false,
         }
     }
 
@@ -68,8 +78,9 @@ impl MfaModal {
     fn submit(&mut self, cx: &mut Context<Self>) {
         if let Some(prompt) = self.prompt.take() {
             let plain: Vec<String> = self.answers.iter().map(|f| f.take_text()).collect();
+            let save = self.save_password && self.save_password_label.is_some();
             self.clear_answers();
-            prompt.respond(Some(plain));
+            prompt.respond_with_save(Some(plain), save);
         }
         cx.emit(MfaModalEvent::Closed);
     }
@@ -274,6 +285,7 @@ impl Render for MfaModal {
                             .justify_between()
                             .px(px(16.0))
                             .py(px(12.0))
+                            .rounded_t(px(9.0))
                             .bg(theme.chrome_bg)
                             .border_b_1()
                             .border_color(theme.chrome_border)
@@ -344,7 +356,57 @@ impl Render for MfaModal {
                                         .child(instructions.trim().to_string()),
                                 )
                             })
-                            .children(field_els),
+                            .children(field_els)
+                            .when_some(self.save_password_label.clone(), |el, save_label| {
+                                let checked = self.save_password;
+                                el.child(
+                                    div()
+                                        .id("mfa-save-password-toggle")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .pt(px(2.0))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.save_password = !this.save_password;
+                                                this.focus_handle.focus(window, cx);
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(15.0))
+                                                .h(px(15.0))
+                                                .rounded(px(4.0))
+                                                .border_1()
+                                                .border_color(if checked {
+                                                    theme.accent
+                                                } else {
+                                                    theme.chrome_border
+                                                })
+                                                .bg(if checked {
+                                                    theme.accent
+                                                } else {
+                                                    theme.chrome_bg
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.5))
+                                                .text_color(gpui::rgb(0x0f1218))
+                                                .child(if checked { "✓" } else { "" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.text_primary)
+                                                .child(save_label),
+                                        ),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -354,6 +416,7 @@ impl Render for MfaModal {
                             .gap(px(8.0))
                             .px(px(16.0))
                             .py(px(10.0))
+                            .rounded_b(px(9.0))
                             .bg(theme.chrome_bg)
                             .border_t_1()
                             .border_color(theme.chrome_border)

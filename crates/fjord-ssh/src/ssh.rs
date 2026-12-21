@@ -90,7 +90,12 @@ type KeyHintMap = HashMap<KeyHintKey, String>;
 static SSH_POOL: OnceLock<Mutex<HashMap<PoolKey, PooledEntry>>> = OnceLock::new();
 static POOL_REAPER_STARTED: OnceLock<()> = OnceLock::new();
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
+static AUTH_CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
 static LAST_KEY_CACHE: OnceLock<Mutex<KeyHintMap>> = OnceLock::new();
+
+pub(crate) fn auth_cache_epoch() -> u64 {
+    AUTH_CACHE_EPOCH.load(Ordering::Acquire)
+}
 
 /// Interactive host-key verification prompt dispatched to the UI when connecting to an
 /// unseen SSH server under `HostKeyPolicy::TrustOnFirstUse`.
@@ -137,6 +142,12 @@ pub struct AuthPromptField {
     pub echo: bool,
 }
 
+/// Response submitted from the UI for an RFC 4256 `keyboard-interactive` prompt.
+struct KeyboardInteractiveReply {
+    answers: Vec<Zeroizing<String>>,
+    save_password: bool,
+}
+
 /// Interactive MFA / PAM challenge (`keyboard-interactive`, RFC 4256) dispatched to the UI.
 pub struct KeyboardInteractivePrompt {
     pub host: String,
@@ -145,15 +156,27 @@ pub struct KeyboardInteractivePrompt {
     pub name: String,
     pub instructions: String,
     pub fields: Vec<AuthPromptField>,
-    responder: Option<oneshot::Sender<Option<Vec<Zeroizing<String>>>>>,
+    /// `true` only when this is a single masked password prompt (never an OTP/2FA/MFA challenge),
+    /// indicating the UI may offer an opt-in "Save password to vault" checkbox.
+    pub is_password_prompt: bool,
+    responder: Option<oneshot::Sender<Option<KeyboardInteractiveReply>>>,
 }
 
 impl KeyboardInteractivePrompt {
-    /// Submit user-entered answers, or `None` to cancel authentication.
-    pub fn respond(mut self, answers: Option<Vec<String>>) {
+    /// Submit user-entered answers without saving to the vault, or `None` to cancel authentication.
+    pub fn respond(self, answers: Option<Vec<String>>) {
+        self.respond_with_save(answers, false);
+    }
+
+    /// Submit user-entered answers along with whether the user opted in to saving the password
+    /// to the encrypted vault once authentication succeeds.
+    pub fn respond_with_save(mut self, answers: Option<Vec<String>>, save_password: bool) {
         if let Some(tx) = self.responder.take() {
-            let wrapped = answers.map(|list| list.into_iter().map(Zeroizing::new).collect());
-            let _ = tx.send(wrapped);
+            let reply = answers.map(|list| KeyboardInteractiveReply {
+                answers: list.into_iter().map(Zeroizing::new).collect(),
+                save_password: save_password && self.is_password_prompt,
+            });
+            let _ = tx.send(reply);
         }
     }
 }
@@ -178,6 +201,28 @@ pub fn set_keyboard_interactive_handler(handler: Option<KeyboardInteractiveHandl
         .lock() = handler;
 }
 
+/// Callback invoked after interactive password authentication succeeds when the user opted in
+/// to saving the password in the encrypted vault.
+pub type PasswordSaveHandler = Arc<dyn Fn(String, u16, String, Zeroizing<String>) + Send + Sync>;
+
+static PASSWORD_SAVE_HANDLER: OnceLock<Mutex<Option<PasswordSaveHandler>>> = OnceLock::new();
+
+/// Register a UI callback to persist an interactively entered password after auth succeeds.
+pub fn set_password_save_handler(handler: Option<PasswordSaveHandler>) {
+    *PASSWORD_SAVE_HANDLER
+        .get_or_init(|| Mutex::new(None))
+        .lock() = handler;
+}
+
+fn notify_password_save(host: &str, port: u16, username: &str, password: Zeroizing<String>) {
+    if let Some(handler) = PASSWORD_SAVE_HANDLER
+        .get()
+        .and_then(|slot| slot.lock().clone())
+    {
+        handler(host.to_string(), port, username.to_string(), password);
+    }
+}
+
 async fn prompt_keyboard_interactive_ui(
     host: &str,
     port: u16,
@@ -185,7 +230,8 @@ async fn prompt_keyboard_interactive_ui(
     name: String,
     instructions: String,
     fields: Vec<AuthPromptField>,
-) -> Option<Vec<Zeroizing<String>>> {
+    is_password_prompt: bool,
+) -> Option<KeyboardInteractiveReply> {
     let handler = KEYBOARD_INTERACTIVE_HANDLER
         .get()
         .and_then(|slot| slot.lock().clone())?;
@@ -197,10 +243,11 @@ async fn prompt_keyboard_interactive_ui(
         name,
         instructions,
         fields,
+        is_password_prompt,
         responder: Some(tx),
     });
     match tokio::time::timeout(KEYBOARD_INTERACTIVE_TIMEOUT, rx).await {
-        Ok(Ok(answers)) => answers,
+        Ok(Ok(reply)) => reply,
         _ => None,
     }
 }
@@ -418,6 +465,7 @@ pub(crate) fn evict_pooled_handle(key: &PoolKey, expected_id: u64) {
 /// Active terminal/SFTP/forward channels continue running until closed, while idle handles are
 /// disconnected immediately and no future connection can reuse them without re-authenticating.
 pub fn clear_pooled_sessions() {
+    AUTH_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
     let drained: Vec<Arc<Handle<FjordClientHandler>>> = {
         let mut pool = ssh_pool().lock();
         pool.drain().map(|(_, entry)| entry.handle).collect()
@@ -445,10 +493,10 @@ pub(crate) struct AcquiredSession {
 }
 
 impl AcquiredSession {
-    /// Disconnect dedicated (non-pooled) sessions cleanly. Pooled sessions stay warm
-    /// for sibling channels (split panes, SFTP, port forwards).
+    /// Disconnect dedicated (non-pooled) sessions cleanly. Pooled or shared sessions stay warm
+    /// for sibling channels (split panes, SFTP workers, port forwards).
     pub(crate) async fn release(self) {
-        if self.pool_ref.is_none() {
+        if self.pool_ref.is_none() && Arc::strong_count(&self.handle) == 1 {
             let _ = self
                 .handle
                 .disconnect(Disconnect::ByApplication, "", "en")
@@ -1487,7 +1535,7 @@ async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> Result<TcpStream, 
 async fn connect_fresh_and_authenticate<F>(
     config: &SshConfig,
     on_output: &mut F,
-) -> Result<(Handle<FjordClientHandler>, bool), String>
+) -> Result<(Handle<FjordClientHandler>, bool, Option<Zeroizing<String>>), String>
 where
     F: FnMut(&[u8]),
 {
@@ -1501,7 +1549,7 @@ pub(crate) async fn connect_dedicated_for_remote_forward(
     registry: Arc<RemoteForwardRegistry>,
 ) -> Result<Handle<FjordClientHandler>, String> {
     let mut sink = |_bytes: &[u8]| {};
-    let (handle, _) = connect_fresh_with_options(config, Some(registry), &mut sink).await?;
+    let (handle, _, _) = connect_fresh_with_options(config, Some(registry), &mut sink).await?;
     Ok(handle)
 }
 
@@ -1509,7 +1557,7 @@ async fn connect_fresh_with_options<F>(
     config: &SshConfig,
     remote_forward: Option<Arc<RemoteForwardRegistry>>,
     on_output: &mut F,
-) -> Result<(Handle<FjordClientHandler>, bool), String>
+) -> Result<(Handle<FjordClientHandler>, bool, Option<Zeroizing<String>>), String>
 where
     F: FnMut(&[u8]),
 {
@@ -1526,6 +1574,7 @@ where
 
     let mut current_session: Option<Handle<FjordClientHandler>> = None;
     let mut all_used_agent = true;
+    let mut final_captured_password: Option<Zeroizing<String>> = None;
 
     for (idx, hop) in chain.iter().enumerate() {
         let is_final = idx + 1 == chain.len();
@@ -1666,8 +1715,8 @@ where
             emit_line(on_output, &msg);
         }
 
-        let used_agent = match auth_result {
-            Ok(used_agent) => used_agent,
+        let (used_agent, hop_password) = match auth_result {
+            Ok(res) => res,
             Err(err) => {
                 let _ = session
                     .disconnect(Disconnect::ByApplication, "", "en")
@@ -1676,12 +1725,15 @@ where
             }
         };
         all_used_agent &= used_agent;
+        if is_final {
+            final_captured_password = hop_password;
+        }
         current_session = Some(session);
     }
 
     let final_session =
         current_session.ok_or_else(|| "Empty SSH connection chain".to_string())?;
-    Ok((final_session, all_used_agent))
+    Ok((final_session, all_used_agent, final_captured_password))
 }
 
 /// Acquire a shared (multiplexed) SSH transport handle when eligible, or open a fresh one.
@@ -1704,7 +1756,7 @@ where
         });
     }
 
-    let (handle, used_agent) = connect_fresh_and_authenticate(config, on_output).await?;
+    let (handle, used_agent, _) = connect_fresh_and_authenticate(config, on_output).await?;
     let handle = Arc::new(handle);
     let pool_ref = if used_agent {
         pool_key.map(|key| {
@@ -1731,7 +1783,60 @@ pub(crate) async fn open_pooled_session_channel<F>(
 where
     F: FnMut(&[u8]),
 {
+    let (acquired, channel, _) = open_sftp_session_channel(config, None, on_output).await?;
+    Ok((acquired, channel))
+}
+
+/// Open an SSH session channel for SFTP, first attempting to multiplex over `shared_handle`
+/// (the SFTP tab's own authenticated transport, even when authenticated with password or MFA),
+/// then over the global SSH agent pool, and finally establishing a fresh connection.
+///
+/// Returns `(acquired_session, channel, captured_interactive_password)`.
+pub(crate) async fn open_sftp_session_channel<F>(
+    config: &SshConfig,
+    shared_handle: Option<&Arc<Handle<FjordClientHandler>>>,
+    on_output: &mut F,
+) -> Result<(AcquiredSession, Channel<client::Msg>, Option<Zeroizing<String>>), String>
+where
+    F: FnMut(&[u8]),
+{
     config.validate()?;
+
+    if let Some(handle) = shared_handle
+        && !handle.is_closed()
+    {
+        match tokio::time::timeout(Duration::from_secs(10), handle.channel_open_session()).await {
+            Ok(Ok(channel)) => {
+                debug!(
+                    host = %config.host,
+                    port = config.port,
+                    "multiplexed channel over SFTP tab shared SSH transport"
+                );
+                return Ok((
+                    AcquiredSession {
+                        handle: Arc::clone(handle),
+                        pool_ref: None,
+                        reused: true,
+                    },
+                    channel,
+                    None,
+                ));
+            }
+            Ok(Err(err)) => {
+                debug!(
+                    host = %config.host,
+                    "shared SFTP SSH channel_open_session failed ({err}); falling back"
+                );
+            }
+            Err(_) => {
+                debug!(
+                    host = %config.host,
+                    "shared SFTP SSH channel_open_session timed out; falling back"
+                );
+            }
+        }
+    }
+
     let pool_key = pool_key_for(config);
     if let Some(ref key) = pool_key
         && let Some((id, handle)) = lookup_pooled_handle(key)
@@ -1746,6 +1851,7 @@ where
                         reused: true,
                     },
                     channel,
+                    None,
                 ));
             }
             Ok(Err(err)) => {
@@ -1761,7 +1867,8 @@ where
         }
     }
 
-    let (handle, used_agent) = connect_fresh_and_authenticate(config, on_output).await?;
+    let (handle, used_agent, captured_password) =
+        connect_fresh_and_authenticate(config, on_output).await?;
     let handle = Arc::new(handle);
     let channel = tokio::time::timeout(Duration::from_secs(15), handle.channel_open_session())
         .await
@@ -1784,6 +1891,7 @@ where
             reused: false,
         },
         channel,
+        captured_password,
     ))
 }
 
@@ -2080,14 +2188,14 @@ fn prioritize_by_fingerprint<T>(items: &mut [T], preferred_fp: Option<&str>, fp_
     }
 }
 
-/// Returns `Ok(true)` if authenticated via SSH agent alone (eligible for connection pooling),
-/// or `Ok(false)` if password or interactive MFA was used.
+/// Returns `Ok((true, None))` if authenticated via SSH agent alone (eligible for connection pooling),
+/// or `Ok((false, captured_password))` if password or interactive MFA was used.
 async fn authenticate<F>(
     session: &mut Handle<FjordClientHandler>,
     config: &SshConfig,
     status_rx: &mut mpsc::Receiver<String>,
     on_output: &mut F,
-) -> Result<bool, String>
+) -> Result<(bool, Option<Zeroizing<String>>), String>
 where
     F: FnMut(&[u8]),
 {
@@ -2242,7 +2350,7 @@ where
                     match result {
                         Ok(AuthResult::Success) => {
                             cache_key_hint(&config.host, config.port, &config.username, fp);
-                            return Ok(true);
+                            return Ok((true, None));
                         }
                         Ok(AuthResult::Failure {
                             remaining_methods,
@@ -2293,7 +2401,7 @@ where
         )
         .await
         {
-            Ok(Ok(AuthResult::Success)) => return Ok(false),
+            Ok(Ok(AuthResult::Success)) => return Ok((false, None)),
             Ok(Ok(AuthResult::Failure {
                 remaining_methods,
                 partial_success: true,
@@ -2303,7 +2411,7 @@ where
                     "\x1b[2mPassword accepted; server requires additional authentication...\x1b[0m\r\n",
                 );
                 if remaining_methods.contains(&MethodKind::KeyboardInteractive)
-                    && try_keyboard_interactive(
+                    && let Some(captured) = try_keyboard_interactive(
                         session,
                         config,
                         None,
@@ -2313,7 +2421,7 @@ where
                     )
                     .await
                 {
-                    return Ok(false);
+                    return Ok((false, captured));
                 }
                 return Err("Server rejected second-factor authentication".to_string());
             }
@@ -2323,7 +2431,7 @@ where
             })) => {
                 // Some servers (e.g. PAM-backed OpenSSH) require keyboard-interactive instead of password.
                 if allow_kbd_int
-                    && try_keyboard_interactive(
+                    && let Some(captured) = try_keyboard_interactive(
                         session,
                         config,
                         Some(pwd),
@@ -2333,7 +2441,7 @@ where
                     )
                     .await
                 {
-                    return Ok(false);
+                    return Ok((false, captured));
                 }
                 return Err("Server rejected password authentication".to_string());
             }
@@ -2350,7 +2458,7 @@ where
                 .get()
                 .is_some_and(|slot| slot.lock().is_some()))
     {
-        if try_keyboard_interactive(
+        if let Some(captured) = try_keyboard_interactive(
             session,
             config,
             password.filter(|_| !is_mfa_second_factor),
@@ -2360,7 +2468,7 @@ where
         )
         .await
         {
-            return Ok(false);
+            return Ok((false, captured));
         }
         if is_mfa_second_factor {
             return Err("Additional authentication (keyboard-interactive / MFA) failed or was cancelled".to_string());
@@ -2417,7 +2525,7 @@ async fn try_keyboard_interactive<F>(
     is_mfa_second_factor: bool,
     status_rx: &mut mpsc::Receiver<String>,
     on_output: &mut F,
-) -> bool
+) -> Option<Option<Zeroizing<String>>>
 where
     F: FnMut(&[u8]),
 {
@@ -2428,25 +2536,39 @@ where
     .await
     {
         Ok(Ok(res)) => res,
-        _ => return false,
+        _ => return None,
     };
 
     let mut used_saved_password = false;
+    let mut entered_password: Option<(Zeroizing<String>, bool)> = None;
 
     for _ in 0..6 {
         while let Ok(msg) = status_rx.try_recv() {
             emit_line(on_output, &msg);
         }
         match response {
-            client::KeyboardInteractiveAuthResponse::Success => return true,
-            client::KeyboardInteractiveAuthResponse::Failure { .. } => return false,
+            client::KeyboardInteractiveAuthResponse::Success => {
+                let captured = entered_password.take().map(|(pwd, save)| {
+                    if save {
+                        notify_password_save(
+                            &config.host,
+                            config.port,
+                            &config.username,
+                            pwd.clone(),
+                        );
+                    }
+                    pwd
+                });
+                return Some(captured);
+            }
+            client::KeyboardInteractiveAuthResponse::Failure { .. } => return None,
             client::KeyboardInteractiveAuthResponse::InfoRequest {
                 name,
                 instructions,
                 prompts,
             } => {
                 if prompts.len() > 8 {
-                    return false;
+                    return None;
                 }
                 let safe_name =
                     truncate_utf8_bytes(&sanitize_terminal_text(&name), MAX_KBD_INT_NAME_BYTES);
@@ -2470,18 +2592,20 @@ where
                             response = next;
                             continue;
                         }
-                        _ => return false,
+                        _ => return None,
                     }
                 }
 
-                // Auto-answer a single non-echo prompt once only when it explicitly asks for a
-                // password (allowlist) and never looks like an OTP/PIN/MFA challenge.
-                let can_auto_answer = !is_mfa_second_factor
-                    && !used_saved_password
-                    && saved_password.is_some()
+                // Allowlist: true only for a single masked password prompt (never an OTP/2FA challenge).
+                let is_password_prompt = !is_mfa_second_factor
                     && prompts.len() == 1
                     && !prompts[0].echo
                     && looks_like_password_prompt(&prompts[0].prompt);
+
+                // Auto-answer a single non-echo prompt once only when it explicitly asks for a
+                // password (allowlist) and never looks like an OTP/PIN/MFA challenge.
+                let can_auto_answer =
+                    is_password_prompt && !used_saved_password && saved_password.is_some();
 
                 let answers: Vec<String> = if can_auto_answer {
                     used_saved_password = true;
@@ -2497,22 +2621,26 @@ where
                             echo: p.echo,
                         })
                         .collect();
-                    let Some(ui_answers) = prompt_keyboard_interactive_ui(
+                    let reply = prompt_keyboard_interactive_ui(
                         &config.host,
                         config.port,
                         &config.username,
                         safe_name,
                         safe_instructions.replace("\r\n", "\n"),
                         fields,
+                        is_password_prompt,
                     )
-                    .await
-                    else {
-                        return false;
-                    };
-                    if ui_answers.len() != prompts.len() {
-                        return false;
+                    .await?;
+                    if reply.answers.len() != prompts.len() {
+                        return None;
                     }
-                    ui_answers.into_iter().map(|z| z.to_string()).collect()
+                    if is_password_prompt
+                        && let Some(first) = reply.answers.first()
+                        && !first.is_empty()
+                    {
+                        entered_password = Some((first.clone(), reply.save_password));
+                    }
+                    reply.answers.into_iter().map(|z| z.to_string()).collect()
                 };
 
                 match session
@@ -2520,13 +2648,13 @@ where
                     .await
                 {
                     Ok(next) => response = next,
-                    Err(_) => return false,
+                    Err(_) => return None,
                 }
             }
         }
     }
 
-    false
+    None
 }
 
 fn emit_line<F: FnMut(&[u8])>(on_output: &mut F, text: &str) {

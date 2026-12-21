@@ -220,7 +220,6 @@ struct TransferItem {
     transferred: u64,
     total: Option<u64>,
     source_mtime: Option<u64>,
-    started_at: Option<Instant>,
     speed_bps: f64,
     cancel_flag: Arc<AtomicBool>,
     conflict_override: Option<TransferConflictPolicy>,
@@ -293,7 +292,7 @@ struct BatchLogSummary {
     total_downloads: usize,
     total_bytes: u64,
     total_skipped: usize,
-    started_at: Instant,
+    active_elapsed_ms: u64,
     last_flushed: Instant,
 }
 
@@ -309,12 +308,12 @@ impl BatchLogSummary {
             total_downloads: 0,
             total_bytes: 0,
             total_skipped: 0,
-            started_at: now,
+            active_elapsed_ms: 0,
             last_flushed: now,
         }
     }
 
-    fn record_transfer(&mut self, direction: TransferDirection, bytes: u64) {
+    fn record_transfer(&mut self, direction: TransferDirection, bytes: u64, elapsed_ms: u64) {
         match direction {
             TransferDirection::Upload => {
                 self.uploads += 1;
@@ -327,6 +326,7 @@ impl BatchLogSummary {
         }
         self.bytes = self.bytes.saturating_add(bytes);
         self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.active_elapsed_ms = self.active_elapsed_ms.saturating_add(elapsed_ms);
     }
 
     fn record_skip(&mut self) {
@@ -374,7 +374,7 @@ impl BatchLogSummary {
         if count == 0 && self.total_skipped == 0 {
             return None;
         }
-        let elapsed = self.started_at.elapsed().as_secs_f64().max(0.05);
+        let elapsed = (self.active_elapsed_ms as f64 / 1000.0).max(0.05);
         let rate = (count as f64 / elapsed).round() as usize;
         let mut parts = Vec::new();
         if self.total_uploads > 0 {

@@ -96,6 +96,7 @@ impl Workspace {
                     .gap(px(10.0))
                     .h(px(PANE_HEADER_HEIGHT_PX))
                     .px(px(11.0))
+                    .rounded_t(px(9.0))
                     .bg(header_bg)
                     .border_b_1()
                     .border_color(header_border)

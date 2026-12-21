@@ -34,6 +34,9 @@ pub struct HostProfile {
     pub hostname: String,
     pub port: u16,
     pub username: Option<String>,
+    /// Optional password stored encrypted inside `hosts/<id>.fjord` (SSH agent keys are still tried first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
     pub group_id: Option<Uuid>,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -74,6 +77,7 @@ impl HostProfile {
             hostname: hostname.into(),
             port,
             username,
+            password: None,
             group_id,
             tags: Vec::new(),
             color: None,
@@ -111,6 +115,10 @@ impl fmt::Debug for HostProfile {
             .field("hostname", &"[REDACTED]")
             .field("port", &self.port)
             .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "has_password",
+                &self.password.as_deref().is_some_and(|p| !p.is_empty()),
+            )
             .field("forward_agent", &self.forward_agent)
             .field("deleted", &self.deleted)
             .finish()
@@ -126,6 +134,10 @@ impl Zeroize for HostProfile {
             u.zeroize();
         }
         self.username = None;
+        if let Some(ref mut p) = self.password {
+            p.zeroize();
+        }
+        self.password = None;
         for tag in &mut self.tags {
             tag.zeroize();
         }

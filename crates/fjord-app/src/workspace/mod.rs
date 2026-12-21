@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use fjord_ssh::forward::PortForwardManager;
 use fjord_ssh::ssh::{
     HostKeyPolicy, HostKeyPrompt, KeyboardInteractivePrompt, SshAuth, SshConfig,
-    set_host_key_prompt_handler, set_keyboard_interactive_handler,
+    set_host_key_prompt_handler, set_keyboard_interactive_handler, set_password_save_handler,
 };
 use fjord_ssh::ssh_config::{ImportedSshHost, load_default_ssh_config};
 use fjord_term::input::OptionAsAlt;
@@ -362,6 +362,7 @@ pub struct Workspace {
     _ipc_task: Task<()>,
     _host_key_task: Task<()>,
     _mfa_task: Task<()>,
+    _password_save_task: Task<()>,
     _auto_lock_task: Task<()>,
     window_id: Uuid,
     window_secure_id: u64,
@@ -531,6 +532,35 @@ impl Workspace {
             }
         });
 
+        // Persist interactively entered SSH passwords to the encrypted vault ONLY after auth
+        // succeeds and the user explicitly opted in via the checkbox in `MfaModal`.
+        let (save_pwd_tx, save_pwd_rx) =
+            async_channel::bounded::<(String, u16, String, zeroize::Zeroizing<String>)>(8);
+        set_password_save_handler(Some(Arc::new(move |host, port, username, password| {
+            if save_pwd_tx.try_send((host, port, username, password)).is_err() {
+                warn!("SSH password-save channel full; skipping vault update");
+            }
+        })));
+        let weak_save_pwd = cx.entity().downgrade();
+        let password_save_task = window.spawn(cx, async move |cx| {
+            while let Ok((host, port, username, password)) = save_pwd_rx.recv().await {
+                let updated = cx
+                    .update(|_window, cx| {
+                        let Some(entity) = weak_save_pwd.upgrade() else {
+                            return false;
+                        };
+                        entity.update(cx, |this, cx| {
+                            this.save_host_password_to_vault(host, port, username, password, cx);
+                        });
+                        true
+                    })
+                    .unwrap_or(false);
+                if !updated {
+                    break;
+                }
+            }
+        });
+
         // Idle auto-lock background check every 30s.
         let weak_lock = cx.entity().downgrade();
         let auto_lock_task = cx.spawn(async move |_weak, cx| {
@@ -628,6 +658,7 @@ impl Workspace {
             _ipc_task: ipc_task,
             _host_key_task: host_key_task,
             _mfa_task: mfa_task,
+            _password_save_task: password_save_task,
             _auto_lock_task: auto_lock_task,
             window_id: Uuid::new_v4(),
             window_secure_id: Uuid::new_v4().as_u128() as u64,

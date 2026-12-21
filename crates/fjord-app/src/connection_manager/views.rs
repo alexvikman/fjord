@@ -14,7 +14,10 @@ impl ConnectionManagerModal {
     ) -> AnyElement {
         let theme = &self.theme;
         let active = self.active_field == field;
-        let masked = field == ActiveField::VaultPassphrase;
+        let masked = matches!(
+            field,
+            ActiveField::VaultPassphrase | ActiveField::EditPassword
+        );
         let weak = cx.entity().downgrade();
 
         div()
@@ -293,13 +296,13 @@ impl ConnectionManagerModal {
                 };
                 let _ = weak.update_in(cx, |this, window, cx| match (&target, choice) {
                     (ContextMenuTarget::Host(host), 1) => {
-                        cx.emit(ConnectionManagerEvent::Connect(host.clone()));
+                        cx.emit(ConnectionManagerEvent::Connect((**host).clone()));
                     }
                     (ContextMenuTarget::Host(host), 2) => {
-                        cx.emit(ConnectionManagerEvent::SplitRight(host.clone()));
+                        cx.emit(ConnectionManagerEvent::SplitRight((**host).clone()));
                     }
                     (ContextMenuTarget::Host(host), 3) => {
-                        cx.emit(ConnectionManagerEvent::OpenSftp(host.clone()));
+                        cx.emit(ConnectionManagerEvent::OpenSftp((**host).clone()));
                     }
                     (ContextMenuTarget::Host(host), 4) => {
                         this.open_edit_editor(host, cx);
@@ -411,10 +414,10 @@ impl ConnectionManagerModal {
 
         let menu = match target {
             ContextMenuTarget::Host(host) => {
-                let host_connect = host.clone();
-                let host_split = host.clone();
-                let host_sftp = host.clone();
-                let host_edit = host.clone();
+                let host_connect = (*host).clone();
+                let host_split = (*host).clone();
+                let host_sftp = (*host).clone();
+                let host_edit = (*host).clone();
                 let host_id = host.id;
                 menu.child(menu_row("conn-ctx-connect", "Connect", false).on_mouse_down(
                     MouseButton::Left,
@@ -788,6 +791,7 @@ impl Render for ConnectionManagerModal {
                 .h_full()
                 .flex()
                 .flex_col()
+                .rounded_bl(px(9.0))
                 .border_r_1()
                 .border_color(theme.modal_border())
                 .bg(theme.modal_sidebar_bg())
@@ -920,7 +924,7 @@ impl Render for ConnectionManagerModal {
                                         this.confirm_delete_host = None;
                                         this.confirm_delete_group = None;
                                         this.open_context_menu(
-                                            ContextMenuTarget::Host(host_ctx.clone()),
+                                            ContextMenuTarget::Host(Box::new(host_ctx.clone())),
                                             ev.position,
                                             window,
                                             cx,
@@ -1335,6 +1339,7 @@ impl Render for ConnectionManagerModal {
                                         .items_center()
                                         .px(px(14.0))
                                         .py(px(8.0))
+                                        .rounded_br(px(9.0))
                                         .border_t_1()
                                         .border_color(theme.modal_border())
                                         .text_size(px(11.0))
@@ -1448,6 +1453,7 @@ impl Render for ConnectionManagerModal {
                             .justify_between()
                             .px(px(16.0))
                             .py(px(11.0))
+                            .rounded_t(px(9.0))
                             .border_b_1()
                             .border_color(theme.modal_border())
                             .bg(theme.modal_sidebar_bg())

@@ -612,6 +612,7 @@ impl Render for CommandPalette {
                         div()
                             .px(px(14.0))
                             .py(px(8.0))
+                            .rounded_b(px(9.0))
                             .border_t_1()
                             .border_color(theme.chrome_border)
                             .bg(theme.chrome_bg)

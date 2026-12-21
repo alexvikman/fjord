@@ -8,12 +8,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex as SyncMutex;
+use russh::client::Handle;
+use russh::Disconnect;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::Mutex as AsyncMutex;
+use zeroize::Zeroizing;
 
 use crate::ssh::{
-    AcquiredSession, SshConfig, is_bidi_override, open_pooled_session_channel, runtime,
-    sanitize_terminal_text,
+    AcquiredSession, FjordClientHandler, SshAuth, SshConfig, auth_cache_epoch, is_bidi_override,
+    open_sftp_session_channel, runtime, sanitize_terminal_text,
 };
 
 // SFTP v3 packet types (draft-ietf-secsh-filexfer-02).
@@ -124,6 +128,10 @@ pub fn should_skip_by_policy(
 pub struct TransferProgress {
     pub transferred: u64,
     pub total: Option<u64>,
+    /// Bytes transferred during this transfer operation (excluding resumed prefix).
+    pub session_transferred: u64,
+    /// Active byte-transfer elapsed milliseconds (excludes connection, auth prompts, conflicts, and retry backoff).
+    pub elapsed_ms: u64,
 }
 
 /// Outcome of a completed streaming file transfer.
@@ -135,6 +143,8 @@ pub struct TransferOutcome {
     pub resumed_from: u64,
     pub retries: u8,
     pub skip_reason: Option<String>,
+    /// Active byte-transfer elapsed milliseconds (excludes connection, auth prompts, conflicts, and retry backoff).
+    pub elapsed_ms: u64,
 }
 
 /// A remote file discovered during recursive directory traversal.
@@ -287,8 +297,114 @@ pub struct SftpSession {
     inner: Arc<SftpSessionInner>,
 }
 
+/// Shared SSH transport and RAM-only session password scoped to one SFTP browser tab and
+/// all of its background transfer queue workers.
+///
+/// Multiplexing SFTP worker channels over the browser's already-authenticated SSH transport
+/// avoids re-prompting for passwords or 2FA when starting downloads/uploads. If a server hits
+/// `MaxSessions` or drops mid-transfer, the zeroized RAM-only session password lets worker
+/// connections authenticate without nagging the user — and is wiped on tab close or vault lock.
+struct SftpSharedTransport {
+    handle: AsyncMutex<Option<(u64, Arc<Handle<FjordClientHandler>>)>>,
+    session_password: SyncMutex<Option<(u64, Zeroizing<String>)>>,
+}
+
+impl SftpSharedTransport {
+    fn new() -> Self {
+        Self {
+            handle: AsyncMutex::new(None),
+            session_password: SyncMutex::new(None),
+        }
+    }
+
+    async fn live_handle(&self) -> Option<Arc<Handle<FjordClientHandler>>> {
+        let epoch = auth_cache_epoch();
+        let mut guard = self.handle.lock().await;
+        match guard.as_ref() {
+            Some((saved_epoch, h)) if *saved_epoch == epoch && !h.is_closed() => {
+                Some(Arc::clone(h))
+            }
+            Some(_) => {
+                *guard = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    async fn store_handle_if_needed(&self, handle: Arc<Handle<FjordClientHandler>>) {
+        let epoch = auth_cache_epoch();
+        let mut guard = self.handle.lock().await;
+        let replace = match guard.as_ref() {
+            Some((saved_epoch, existing)) => *saved_epoch != epoch || existing.is_closed(),
+            None => true,
+        };
+        if replace {
+            *guard = Some((epoch, handle));
+        }
+    }
+
+    async fn invalidate_handle(&self, broken: &Arc<Handle<FjordClientHandler>>) {
+        let mut guard = self.handle.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|(_, existing)| Arc::ptr_eq(existing, broken) || existing.is_closed())
+        {
+            *guard = None;
+        }
+    }
+
+    fn effective_config(&self, base: &SshConfig) -> SshConfig {
+        if !matches!(base.auth, SshAuth::Agent) {
+            return base.clone();
+        }
+        let epoch = auth_cache_epoch();
+        let mut guard = self.session_password.lock();
+        let cached = match guard.as_ref() {
+            Some((saved_epoch, pwd)) if *saved_epoch == epoch && !pwd.is_empty() => {
+                Some(pwd.clone())
+            }
+            Some(_) => {
+                *guard = None;
+                None
+            }
+            None => None,
+        };
+        drop(guard);
+        let mut cfg = base.clone();
+        if let Some(pwd) = cached {
+            cfg.auth = SshAuth::AgentOrPassword(pwd);
+        }
+        cfg
+    }
+
+    fn store_session_password(&self, password: Zeroizing<String>) {
+        if password.is_empty() {
+            return;
+        }
+        let epoch = auth_cache_epoch();
+        *self.session_password.lock() = Some((epoch, password));
+    }
+}
+
+impl Drop for SftpSharedTransport {
+    fn drop(&mut self) {
+        self.session_password.get_mut().take();
+        if let Some((_, handle)) = self.handle.get_mut().take() {
+            runtime().spawn(async move {
+                if Arc::strong_count(&handle) == 1 && !handle.is_closed() {
+                    let _ = handle
+                        .disconnect(Disconnect::ByApplication, "", "en")
+                        .await;
+                }
+            });
+        }
+    }
+}
+
 struct SftpSessionInner {
     config: SshConfig,
+    shared: Arc<SftpSharedTransport>,
     client: AsyncMutex<Option<SftpClient>>,
 }
 
@@ -310,15 +426,23 @@ impl SftpSession {
         Self {
             inner: Arc::new(SftpSessionInner {
                 config,
+                shared: Arc::new(SftpSharedTransport::new()),
                 client: AsyncMutex::new(None),
             }),
         }
     }
 
-    /// Create an independent `SftpSession` sharing the same SSH configuration (for background
-    /// transfer queue workers so bulk transfers never block interactive directory browsing).
+    /// Create an independent `SftpSession` sharing the same SSH configuration and tab-scoped
+    /// authenticated transport (for background transfer queue workers so bulk transfers never
+    /// block interactive directory browsing and never re-prompt for credentials).
     pub fn clone_for_worker(&self) -> Self {
-        Self::new(self.inner.config.clone())
+        Self {
+            inner: Arc::new(SftpSessionInner {
+                config: self.inner.config.clone(),
+                shared: Arc::clone(&self.inner.shared),
+                client: AsyncMutex::new(None),
+            }),
+        }
     }
 
     /// Explicitly drop the cached SFTP channel so the next operation establishes a fresh one.
@@ -328,6 +452,7 @@ impl SftpSession {
             let mut slot = this.inner.client.lock().await;
             if let Some(old) = slot.take() {
                 old.acquired.mark_broken();
+                this.inner.shared.invalidate_handle(&old.acquired.handle).await;
             }
         });
     }
@@ -341,9 +466,21 @@ impl SftpSession {
             && let Some(old) = slot.take()
         {
             old.acquired.mark_broken();
+            self.inner.shared.invalidate_handle(&old.acquired.handle).await;
         }
         if slot.is_none() {
-            *slot = Some(open_sftp(&self.inner.config).await?);
+            let shared_handle = self.inner.shared.live_handle().await;
+            let effective_cfg = self.inner.shared.effective_config(&self.inner.config);
+            let (client, captured_password) =
+                open_sftp_with_shared(&effective_cfg, shared_handle.as_ref()).await?;
+            self.inner
+                .shared
+                .store_handle_if_needed(Arc::clone(&client.acquired.handle))
+                .await;
+            if let Some(pwd) = captured_password {
+                self.inner.shared.store_session_password(pwd);
+            }
+            *slot = Some(client);
         }
         Ok(slot.as_mut().expect("SFTP client initialized"))
     }
@@ -884,6 +1021,7 @@ struct DownloadStaging {
     final_path: Option<PathBuf>,
     staged_rename: bool,
     initial_start_offset: u64,
+    active_elapsed: Duration,
 }
 
 impl DownloadStaging {
@@ -901,6 +1039,7 @@ struct UploadStaging {
     target_remote: Option<String>,
     remote_part_path: Option<String>,
     initial_start_offset: u64,
+    active_elapsed: Duration,
 }
 
 fn is_transport_error(err: &str) -> bool {
@@ -1106,8 +1245,17 @@ pub fn sanitize_download_name(remote_path: &str) -> Result<String, String> {
 }
 
 async fn open_sftp(config: &SshConfig) -> Result<SftpClient, String> {
+    let (client, _) = open_sftp_with_shared(config, None).await?;
+    Ok(client)
+}
+
+async fn open_sftp_with_shared(
+    config: &SshConfig,
+    shared_handle: Option<&Arc<Handle<FjordClientHandler>>>,
+) -> Result<(SftpClient, Option<Zeroizing<String>>), String> {
     let mut sink = |_bytes: &[u8]| {};
-    let (acquired, channel) = open_pooled_session_channel(config, &mut sink).await?;
+    let (acquired, channel, captured_password) =
+        open_sftp_session_channel(config, shared_handle, &mut sink).await?;
     tokio::time::timeout(SFTP_OP_TIMEOUT, channel.request_subsystem(true, "sftp"))
         .await
         .map_err(|_| "Timed out starting SFTP subsystem".to_string())?
@@ -1146,7 +1294,7 @@ async fn open_sftp(config: &SshConfig) -> Result<SftpClient, String> {
             client.supports_posix_rename = true;
         }
     }
-    Ok(client)
+    Ok((client, captured_password))
 }
 
 pub async fn list_directory(config: SshConfig, remote_path: &str) -> Result<SftpListing, String> {
@@ -1472,6 +1620,7 @@ where
                         resumed_from: 0,
                         retries: attempt,
                         skip_reason: Some(reason.to_string()),
+                        elapsed_ms: 0,
                     });
                 }
                 match policy {
@@ -1491,6 +1640,8 @@ where
                             on_progress(TransferProgress {
                                 transferred: total,
                                 total: Some(total),
+                                session_transferred: 0,
+                                elapsed_ms: 0,
                             });
                             return Ok(TransferOutcome {
                                 bytes_transferred: 0,
@@ -1499,6 +1650,7 @@ where
                                 resumed_from: existing_len,
                                 retries: attempt,
                                 skip_reason: None,
+                                elapsed_ms: 0,
                             });
                         }
                         let mut opts = tokio::fs::OpenOptions::new();
@@ -1543,9 +1695,15 @@ where
     let handle = client.open_file(remote_path, SSH_FXF_READ).await?;
     let mut writer = BufWriter::with_capacity(LOCAL_IO_BUF_BYTES, file);
 
+    // Measure elapsed transfer time starting strictly when active file streaming begins
+    // (after SSH/SFTP connection, password/MFA prompts, conflict checks, and remote open).
+    let attempt_start = Instant::now();
+
     on_progress(TransferProgress {
         transferred: start_offset,
         total: total_size,
+        session_transferred: start_offset.saturating_sub(staging.initial_start_offset),
+        elapsed_ms: staging.active_elapsed.as_millis() as u64,
     });
 
     const MAX_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -1618,9 +1776,15 @@ where
 
                         if last_report.elapsed() >= Duration::from_millis(60) {
                             last_report = Instant::now();
+                            let active_ms =
+                                (staging.active_elapsed + attempt_start.elapsed()).as_millis()
+                                    as u64;
                             on_progress(TransferProgress {
                                 transferred: written_offset,
                                 total: total_size,
+                                session_transferred: written_offset
+                                    .saturating_sub(staging.initial_start_offset),
+                                elapsed_ms: active_ms,
                             });
                         }
 
@@ -1648,6 +1812,8 @@ where
         writer.flush().await.map_err(|e| format!("Flush failed: {e}"))
     }
     .await;
+
+    staging.active_elapsed += attempt_start.elapsed();
 
     let skip_close = copy_res.as_ref().is_err_and(|e| is_transport_error(e))
         || cancel.load(Ordering::Acquire);
@@ -1689,18 +1855,23 @@ where
     // Clear staging tracker now that the final destination is committed.
     staging.write_path = None;
 
+    let elapsed_ms = staging.active_elapsed.as_millis() as u64;
+    let session_bytes = written_offset.saturating_sub(staging.initial_start_offset);
     on_progress(TransferProgress {
         transferred: written_offset,
         total: total_size.or(Some(written_offset)),
+        session_transferred: session_bytes,
+        elapsed_ms,
     });
 
     Ok(TransferOutcome {
-        bytes_transferred: written_offset.saturating_sub(staging.initial_start_offset),
+        bytes_transferred: session_bytes,
         dest_path: final_path.display().to_string(),
         skipped: false,
         resumed_from: staging.initial_start_offset,
         retries: attempt,
         skip_reason: None,
+        elapsed_ms,
     })
 }
 
@@ -1777,6 +1948,7 @@ where
                     resumed_from: 0,
                     retries: attempt,
                     skip_reason: Some(reason.to_string()),
+                    elapsed_ms: 0,
                 });
             }
             match policy {
@@ -1816,6 +1988,8 @@ where
                         on_progress(TransferProgress {
                             transferred: local_size,
                             total: Some(local_size),
+                            session_transferred: 0,
+                            elapsed_ms: 0,
                         });
                         return Ok(TransferOutcome {
                             bytes_transferred: 0,
@@ -1824,6 +1998,7 @@ where
                             resumed_from: existing.size,
                             retries: attempt,
                             skip_reason: None,
+                            elapsed_ms: 0,
                         });
                     }
                 }
@@ -1922,9 +2097,14 @@ where
 
     let mut reader = BufReader::with_capacity(LOCAL_IO_BUF_BYTES, file);
 
+    // Measure elapsed transfer time starting strictly when active file streaming begins.
+    let attempt_start = Instant::now();
+
     on_progress(TransferProgress {
         transferred: start_offset,
         total: Some(local_size),
+        session_transferred: start_offset.saturating_sub(staging.initial_start_offset),
+        elapsed_ms: staging.active_elapsed.as_millis() as u64,
     });
 
     // Reuse the client's 32 KiB scratch buffer instead of heap-allocating per file.
@@ -1974,9 +2154,14 @@ where
                 }
                 if last_report.elapsed() >= Duration::from_millis(60) {
                     last_report = Instant::now();
+                    let active_ms =
+                        (staging.active_elapsed + attempt_start.elapsed()).as_millis() as u64;
                     on_progress(TransferProgress {
                         transferred: acked_offset,
                         total: Some(local_size),
+                        session_transferred: acked_offset
+                            .saturating_sub(staging.initial_start_offset),
+                        elapsed_ms: active_ms,
                     });
                 }
             }
@@ -2032,6 +2217,7 @@ where
     }
     .await;
 
+    staging.active_elapsed += attempt_start.elapsed();
     client.io_buf = buf;
 
     let skip_close = close_sent
@@ -2050,18 +2236,23 @@ where
         staging.remote_part_path = None;
     }
 
+    let elapsed_ms = staging.active_elapsed.as_millis() as u64;
+    let session_bytes = acked_offset.saturating_sub(staging.initial_start_offset);
     on_progress(TransferProgress {
         transferred: acked_offset,
         total: Some(local_size),
+        session_transferred: session_bytes,
+        elapsed_ms,
     });
 
     Ok(TransferOutcome {
-        bytes_transferred: acked_offset.saturating_sub(staging.initial_start_offset),
+        bytes_transferred: session_bytes,
         dest_path: target_remote,
         skipped: false,
         resumed_from: staging.initial_start_offset,
         retries: attempt,
         skip_reason: None,
+        elapsed_ms,
     })
 }
 
@@ -3121,5 +3312,29 @@ mod tests {
             100,
             Some(1_000),
         ));
+    }
+
+    #[test]
+    fn sftp_workers_share_tab_session_password_and_clear_on_vault_lock() {
+        let cfg = SshConfig::parse_target("alice@127.0.0.1").unwrap();
+        let browse = SftpSession::new(cfg.clone());
+        let worker = browse.clone_for_worker();
+
+        assert!(Arc::ptr_eq(&browse.inner.shared, &worker.inner.shared));
+
+        browse
+            .inner
+            .shared
+            .store_session_password(Zeroizing::new("s3cr3t-pass".to_string()));
+        let effective = worker.inner.shared.effective_config(&cfg);
+        match effective.auth {
+            SshAuth::AgentOrPassword(pwd) => assert_eq!(pwd.as_str(), "s3cr3t-pass"),
+            other => panic!("expected AgentOrPassword from shared session cache, got {other:?}"),
+        }
+
+        // Clearing pooled sessions (e.g., vault lock) invalidates RAM-cached session passwords.
+        crate::ssh::clear_pooled_sessions();
+        let after_lock = worker.inner.shared.effective_config(&cfg);
+        assert!(matches!(after_lock.auth, SshAuth::Agent));
     }
 }

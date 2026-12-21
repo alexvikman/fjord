@@ -286,6 +286,10 @@ impl VaultStore {
                 u.zeroize();
             }
             existing.username = None;
+            if let Some(ref mut p) = existing.password {
+                p.zeroize();
+            }
+            existing.password = None;
             existing.group_id = None;
             for tag in &mut existing.tags {
                 tag.zeroize();
@@ -297,6 +301,14 @@ impl VaultStore {
             existing.color = None;
             existing.jump_host_id = None;
             existing.forward_agent = false;
+            if let Some(ref mut fp) = existing.ssh_key_fingerprint {
+                fp.zeroize();
+            }
+            existing.ssh_key_fingerprint = None;
+            if let Some(ref mut lbl) = existing.ssh_key_label {
+                lbl.zeroize();
+            }
+            existing.ssh_key_label = None;
             existing.notes.zeroize();
             existing.deleted = true;
             existing.updated_at = now_millis();
@@ -968,5 +980,56 @@ mod tests {
         assert!(tomb.deleted);
         assert!(tomb.name.is_empty());
         assert!(tomb.window_state_json.is_none());
+    }
+
+    #[test]
+    fn roundtrips_encrypted_host_password_redacts_debug_and_scrubs_tombstone() {
+        let dir = tempdir().unwrap();
+        let mut store = VaultStore::open(dir.path());
+        store
+            .initialize_with_params("vault-master-passphrase", KdfParams::fast_for_tests(), false)
+            .unwrap();
+
+        let mut host = HostProfile::new(
+            "MacMini",
+            "172.16.12.34",
+            22,
+            Some("alice".to_string()),
+            None,
+        );
+        host.password = Some("super-secret-ssh-pw".to_string());
+        let host_id = host.id;
+
+        let dbg = format!("{host:?}");
+        assert!(!dbg.contains("super-secret-ssh-pw"));
+        assert!(dbg.contains("has_password: true"));
+
+        store.save_host(host).unwrap();
+
+        // Reload from encrypted vault on disk and verify password round-trips intact.
+        let mut store2 = VaultStore::open(dir.path());
+        store2
+            .unlock_with_passphrase("vault-master-passphrase", false)
+            .unwrap();
+        let loaded = store2
+            .snapshot()
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .expect("host loaded");
+        assert_eq!(loaded.password.as_deref(), Some("super-secret-ssh-pw"));
+
+        // Deleting the host must scrub the password from the persisted tombstone.
+        store2.delete_host(host_id).unwrap();
+        let key = store2.key.as_ref().unwrap();
+        let tomb: HostProfile = load_single(
+            &dir.path().join(DIR_HOSTS).join(format!("{host_id}.fjord")),
+            &object_aad(DIR_HOSTS, host_id),
+            key,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(tomb.deleted);
+        assert!(tomb.password.is_none());
     }
 }

@@ -919,11 +919,15 @@ impl Workspace {
         } else {
             None
         };
+        let auth = match profile.password.as_deref().filter(|p| !p.is_empty()) {
+            Some(pwd) => SshAuth::AgentOrPassword(zeroize::Zeroizing::new(pwd.to_string())),
+            None => SshAuth::Agent,
+        };
         SshConfig {
             host: profile.hostname.clone(),
             port: profile.port,
             username,
-            auth: SshAuth::Agent,
+            auth,
             host_key_policy: if self.config.host_key_policy == "strict" {
                 HostKeyPolicy::Strict
             } else {

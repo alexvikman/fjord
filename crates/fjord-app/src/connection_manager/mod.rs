@@ -36,7 +36,7 @@ enum GroupDialog {
 
 #[derive(Debug, Clone)]
 enum ContextMenuTarget {
-    Host(HostProfile),
+    Host(Box<HostProfile>),
     Group(HostGroup),
 }
 
@@ -70,6 +70,7 @@ enum ActiveField {
     EditHostname,
     EditPort,
     EditUsername,
+    EditPassword,
     EditTags,
     EditNotes,
 }
@@ -107,6 +108,7 @@ pub struct ConnectionManagerModal {
     edit_hostname: TextFieldState,
     edit_port: TextFieldState,
     edit_username: TextFieldState,
+    edit_password: TextFieldState,
     edit_group_id: Option<Uuid>,
     edit_color: Option<String>,
     edit_jump_host_id: Option<Uuid>,
@@ -137,6 +139,7 @@ impl Focusable for ConnectionManagerModal {
 impl Drop for ConnectionManagerModal {
     fn drop(&mut self) {
         self.passphrase_buf.zeroize();
+        self.edit_password.zeroize();
     }
 }
 
@@ -189,6 +192,7 @@ impl ConnectionManagerModal {
             edit_hostname: TextFieldState::new(),
             edit_port: TextFieldState::with_text("22"),
             edit_username: TextFieldState::new(),
+            edit_password: TextFieldState::new(),
             edit_group_id: None,
             edit_color: None,
             edit_jump_host_id: None,
@@ -286,6 +290,7 @@ impl ConnectionManagerModal {
         self.edit_hostname.clear();
         self.edit_port.set_text("22");
         self.edit_username.clear();
+        self.edit_password.zeroize();
         self.edit_group_id = match self.group_filter {
             GroupFilter::Group(gid) => Some(gid),
             _ => None,
@@ -317,6 +322,10 @@ impl ConnectionManagerModal {
         self.edit_port.set_text(host.port.to_string());
         self.edit_username
             .set_text(host.username.clone().unwrap_or_default());
+        self.edit_password.zeroize();
+        if let Some(pwd) = host.password.as_deref().filter(|p| !p.is_empty()) {
+            self.edit_password.set_text(pwd.to_string());
+        }
         self.edit_group_id = host.group_id;
         self.edit_color = host.color.clone();
         self.edit_jump_host_id = host.jump_host_id;
@@ -412,12 +421,20 @@ impl ConnectionManagerModal {
 
         let profile_id = editing_id.unwrap_or_else(Uuid::new_v4);
         let jump_host_id = self.edit_jump_host_id.filter(|&jid| jid != profile_id);
+        let password_raw = zeroize::Zeroizing::new(self.edit_password.text());
+        let password = if password_raw.is_empty() {
+            None
+        } else {
+            Some(password_raw.to_string())
+        };
+        drop(password_raw);
         let profile = HostProfile {
             id: profile_id,
             name: name.clone(),
             hostname,
             port,
             username,
+            password,
             group_id: self.edit_group_id,
             tags,
             color: self.edit_color.clone(),
@@ -435,6 +452,7 @@ impl ConnectionManagerModal {
             .update(cx, |sb, cx| sb.save_host(profile.clone(), cx));
         match res {
             Ok(()) => {
+                self.edit_password.zeroize();
                 self.error = None;
                 self.view = ManagerView::List;
                 self.active_field = ActiveField::None;
@@ -554,17 +572,19 @@ impl ConnectionManagerModal {
             ActiveField::EditHostname => Some((&self.edit_hostname, false)),
             ActiveField::EditPort => Some((&self.edit_port, false)),
             ActiveField::EditUsername => Some((&self.edit_username, false)),
+            ActiveField::EditPassword => Some((&self.edit_password, true)),
             ActiveField::EditTags => Some((&self.edit_tag_input, false)),
             ActiveField::EditNotes => Some((&self.edit_notes, false)),
         }
     }
 
     fn cycle_editor_field(&mut self, forward: bool) {
-        const ORDER: [ActiveField; 6] = [
+        const ORDER: [ActiveField; 7] = [
             ActiveField::EditName,
             ActiveField::EditHostname,
             ActiveField::EditPort,
             ActiveField::EditUsername,
+            ActiveField::EditPassword,
             ActiveField::EditTags,
             ActiveField::EditNotes,
         ];
@@ -600,6 +620,7 @@ impl ConnectionManagerModal {
                 } else if self.open_dropdown.take().is_some() {
                     cx.notify();
                 } else if matches!(self.view, ManagerView::Editor { .. }) {
+                    self.edit_password.zeroize();
                     self.view = ManagerView::List;
                     self.active_field = ActiveField::None;
                     self.error = None;

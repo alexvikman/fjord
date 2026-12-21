@@ -100,6 +100,7 @@ impl ConnectionManagerModal {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
+                                    this.edit_password.zeroize();
                                     this.view = ManagerView::List;
                                     this.active_field = ActiveField::None;
                                     this.open_dropdown = None;
@@ -1100,6 +1101,77 @@ impl ConnectionManagerModal {
                             )
                             .child(chips_row)
                     })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_secondary)
+                                            .child("Password (optional — stored encrypted in vault)"),
+                                    )
+                                    .when(!self.edit_password.is_empty(), |r| {
+                                        r.child(
+                                            div()
+                                                .id("conn-edit-password-clear")
+                                                .text_size(px(10.5))
+                                                .text_color(theme.text_muted)
+                                                .cursor_pointer()
+                                                .hover(|h| h.text_color(theme.text_primary))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.edit_password.zeroize();
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Clear"),
+                                        )
+                                    }),
+                            )
+                            .child(render_text_field(
+                                "conn-edit-password",
+                                &self.edit_password,
+                                "Leave empty to use SSH agent or prompt on connect",
+                                self.active_field == ActiveField::EditPassword,
+                                TextFieldStyle {
+                                    font_family: self.ui_font_family.clone(),
+                                    font_size: px(12.5),
+                                    height: px(32.0),
+                                    padding_x: px(10.0),
+                                    radius: px(6.0),
+                                    bg: theme.modal_input_bg(),
+                                    border: theme.modal_border(),
+                                    focused_border: theme.accent,
+                                    text_color: theme.text_primary,
+                                    placeholder_color: theme.text_muted,
+                                    caret_color: theme.accent,
+                                    selection_bg: theme.accent.opacity(0.32),
+                                    masked: true,
+                                },
+                                {
+                                    let weak = cx.entity().downgrade();
+                                    move |window, cx| {
+                                        if let Some(entity) = weak.upgrade() {
+                                            entity.update(cx, |this, cx| {
+                                                this.active_field = ActiveField::EditPassword;
+                                                this.open_dropdown = None;
+                                                this.focus_handle.focus(window, cx);
+                                                cx.notify();
+                                            });
+                                        }
+                                    }
+                                },
+                            )),
+                    )
                     .child(self.render_input_field(
                         "conn-edit-notes",
                         "Notes",
@@ -1208,6 +1280,7 @@ impl ConnectionManagerModal {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
+                                            this.edit_password.zeroize();
                                             this.view = ManagerView::List;
                                             this.active_field = ActiveField::None;
                                             this.error = None;

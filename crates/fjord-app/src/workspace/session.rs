@@ -501,6 +501,72 @@ impl Workspace {
         );
     }
 
+    fn effective_profile_username(&self, profile: &HostProfile) -> String {
+        profile
+            .username
+            .clone()
+            .filter(|u| !u.is_empty())
+            .or_else(|| self.config.default_ssh_user.clone())
+            .unwrap_or_else(|| {
+                std::env::var("USER")
+                    .or_else(|_| std::env::var("USERNAME"))
+                    .unwrap_or_else(|_| "root".to_string())
+            })
+    }
+
+    fn find_matching_saved_host(
+        &self,
+        host: &str,
+        port: u16,
+        username: &str,
+        cx: &App,
+    ) -> Option<HostProfile> {
+        let sb = self.sidebar.read(cx);
+        if !sb.is_unlocked() {
+            return None;
+        }
+        sb.snapshot()
+            .hosts
+            .iter()
+            .find(|h| {
+                h.hostname.eq_ignore_ascii_case(host)
+                    && h.port == port
+                    && self.effective_profile_username(h) == username
+            })
+            .cloned()
+    }
+
+    pub(super) fn save_host_password_to_vault(
+        &mut self,
+        host: String,
+        port: u16,
+        username: String,
+        password: zeroize::Zeroizing<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if password.is_empty() || !self.sidebar.read(cx).is_unlocked() {
+            return;
+        }
+        let mut profile = match self.find_matching_saved_host(&host, port, &username, cx) {
+            Some(existing) => existing,
+            None => HostProfile::new(
+                host.clone(),
+                host,
+                port,
+                if username.is_empty() {
+                    None
+                } else {
+                    Some(username)
+                },
+                None,
+            ),
+        };
+        profile.password = Some(password.to_string());
+        if let Err(err) = self.sidebar.update(cx, |sb, cx| sb.save_host(profile, cx)) {
+            warn!("Could not save SSH password to vault: {err}");
+        }
+    }
+
     pub(super) fn show_mfa_prompt(
         &mut self,
         prompt: KeyboardInteractivePrompt,
@@ -509,7 +575,18 @@ impl Workspace {
     ) {
         let theme = self.theme.clone();
         let ui_font = self.ui_font_family.clone();
-        let view = cx.new(|cx| MfaModal::new(theme, ui_font, prompt, window, cx));
+        let save_password_label = if prompt.is_password_prompt && self.sidebar.read(cx).is_unlocked()
+        {
+            match self.find_matching_saved_host(&prompt.host, prompt.port, &prompt.username, cx) {
+                Some(existing) => Some(format!("Save password for {} in vault", existing.name)),
+                None => Some("Save host & password to vault".to_string()),
+            }
+        } else {
+            None
+        };
+        let view = cx.new(|cx| {
+            MfaModal::new(theme, ui_font, prompt, save_password_label, window, cx)
+        });
         let sub = cx.subscribe_in(&view, window, |this, _view, event: &MfaModalEvent, window, cx| {
             match event {
                 MfaModalEvent::Closed => {

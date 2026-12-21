@@ -1064,6 +1064,7 @@ impl SftpBrowserView {
                 .flex_none()
                 .h(px(36.0))
                 .px(px(10.0))
+                .rounded_t(px(7.0))
                 .bg(theme.chrome_bg)
                 .border_b_1()
                 .border_color(theme.chrome_border)

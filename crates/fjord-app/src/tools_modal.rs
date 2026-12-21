@@ -985,6 +985,7 @@ impl Render for ToolsModal {
                         div()
                             .px(px(14.0))
                             .py(px(8.0))
+                            .rounded_b(px(9.0))
                             .bg(theme.chrome_bg)
                             .border_t_1()
                             .border_color(theme.chrome_border)
