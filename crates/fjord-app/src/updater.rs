@@ -347,7 +347,7 @@ pub enum InstallTarget {
 impl InstallTarget {
     /// Detect whether the currently running Fjord executable supports in-place self-updates.
     pub fn detect() -> Option<Self> {
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
             // .../Fjord.app/Contents/MacOS/fjord-app
@@ -376,7 +376,10 @@ impl InstallTarget {
                 Some(Self::WindowsMsi { exe, staging_msi })
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            target_os = "windows"
+        )))]
         {
             None
         }
@@ -392,27 +395,75 @@ impl InstallTarget {
         }
     }
 
-    /// Remove leftover `.old` / staging artifacts left behind after a previous self-update.
+    /// Remove leftover `.old` / staging artifacts left behind after a previous self-update
+    /// (including nonce-suffixed macOS staging directories and old-PID Windows `.msi` installers).
     pub fn cleanup_previous_update(&self) {
         match self {
             Self::MacApp(app) => {
-                if let Ok(old) = sibling_hidden(app, "old") {
-                    let _ = fs::remove_dir_all(old);
-                }
-                if let Ok(staging) = sibling_hidden(app, "update") {
-                    let _ = fs::remove_dir_all(staging);
-                }
-                if let Ok(zip_tmp) = sibling_hidden(app, "update.zip") {
-                    let _ = fs::remove_file(zip_tmp);
+                if let Some(parent) = app.parent()
+                    && let Some(app_name) = app.file_name().and_then(|n| n.to_str())
+                    && let Ok(entries) = fs::read_dir(parent)
+                {
+                    let old_name = format!(".{app_name}.old");
+                    let update_prefix = format!(".{app_name}.update");
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let Some(name_str) = name.to_str() else {
+                            continue;
+                        };
+                        if name_str == old_name
+                            || name_str == update_prefix
+                            || name_str.starts_with(&format!("{update_prefix}-"))
+                            || name_str.starts_with(&format!("{update_prefix}."))
+                        {
+                            let path = entry.path();
+                            let Ok(meta) = fs::symlink_metadata(&path) else {
+                                continue;
+                            };
+                            if meta.file_type().is_symlink() {
+                                continue;
+                            }
+                            if meta.is_dir() {
+                                let _ = fs::remove_dir_all(&path);
+                            } else {
+                                let _ = fs::remove_file(&path);
+                            }
+                        }
+                    }
                 }
             }
             Self::WindowsPortableExe(exe) => {
-                if let Ok(old) = sibling_hidden(exe, "old") {
+                if let Ok(old) = sibling_hidden(exe, "old")
+                    && fs::symlink_metadata(&old).is_ok_and(|m| m.file_type().is_file())
+                {
                     let _ = fs::remove_file(old);
+                }
+                if let Some(parent) = exe.parent() {
+                    for name in WINDOWS_ZIP_ALLOWLIST {
+                        let tmp = parent.join(format!(".{name}.new"));
+                        if fs::symlink_metadata(&tmp).is_ok_and(|m| m.file_type().is_file()) {
+                            let _ = fs::remove_file(tmp);
+                        }
+                    }
                 }
             }
             Self::WindowsMsi { staging_msi, .. } => {
-                let _ = fs::remove_file(staging_msi);
+                if let Some(updates_dir) = staging_msi.parent()
+                    && let Ok(entries) = fs::read_dir(updates_dir)
+                {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let Some(name_str) = name.to_str() else {
+                            continue;
+                        };
+                        if name_str.starts_with("Fjord-update-") && name_str.ends_with(".msi") {
+                            let path = entry.path();
+                            if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                                let _ = fs::remove_file(&path);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -881,13 +932,15 @@ fn verify_anti_rollback(
     running_nightly_seq: Option<u64>,
 ) -> Result<()> {
     if release.is_nightly() {
-        if let (Some(running_seq), Some(signed_seq)) =
-            (running_nightly_seq, parse_signed_nightly_seq(sums_text))
-            && signed_seq <= running_seq
-        {
-            bail!(
-                "refusing nightly rollback/replay (signed build seq {signed_seq} <= running seq {running_seq})"
-            );
+        if let Some(running_seq) = running_nightly_seq {
+            let signed_seq = parse_signed_nightly_seq(sums_text).context(
+                "refusing nightly update: signed SHA256SUMS.txt is missing monotonic build sequence metadata",
+            )?;
+            if signed_seq <= running_seq {
+                bail!(
+                    "refusing nightly rollback/replay (signed build seq {signed_seq} <= running seq {running_seq})"
+                );
+            }
         }
     } else {
         let candidate_ver = release.asset_version();
@@ -1021,7 +1074,17 @@ fn can_write_dir(dir: &Path) -> bool {
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
+        if let Ok(meta) = fs::symlink_metadata(parent)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+        {
+            bail!("refusing symlinked or non-directory update parent path");
+        }
         fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        bail!("refusing to overwrite symlink at {}", path.display());
     }
     let _ = fs::remove_file(path);
     let mut opts = OpenOptions::new();
@@ -1118,7 +1181,7 @@ fn install_mac_app(app: &Path, release: &ReleaseInfo, zip_bytes: &[u8]) -> Resul
     let nonce = format!("update-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
     let staging = sibling_hidden(app, &nonce)?;
     let old = sibling_hidden(app, "old")?;
-    let archive = sibling_hidden(app, "update.zip")?;
+    let archive = sibling_hidden(app, &format!("{nonce}.zip"))?;
 
     let _ = fs::remove_dir_all(&staging);
     let _ = fs::remove_dir_all(&old);
@@ -1252,8 +1315,17 @@ fn install_windows_portable_zip(exe: &Path, zip_bytes: &[u8]) -> Result<()> {
                 return Err(err).context("failed to move updated fjord.exe into place");
             }
         } else {
+            if let Ok(meta) = fs::symlink_metadata(&dest)
+                && meta.file_type().is_symlink()
+            {
+                let _ = fs::remove_file(&tmp);
+                bail!("refusing to overwrite symlink at {}", dest.display());
+            }
             let _ = fs::remove_file(&dest);
-            fs::rename(&tmp, &dest)?;
+            if let Err(err) = fs::rename(&tmp, &dest) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.into());
+            }
         }
     }
     Ok(())
@@ -1301,19 +1373,25 @@ fn launch_windows_msi_upgrade(exe: &Path, staging_msi: &Path) -> Result<()> {
     // PowerShell's `Start-Process -ArgumentList @(...)` joins array elements with spaces without
     // quoting paths that contain spaces (e.g. `C:\Users\Alexander Vikman\...`), causing
     // `msiexec.exe` to fail with its usage dialog. Explicitly wrap `$env:FJORD_UPDATE_MSI` in
-    // double quotes after rejecting embedded quotes above.
+    // double quotes after rejecting embedded quotes above, and delete the staged MSI in `finally`.
     const UPGRADE_SCRIPT: &str = "\
         $ErrorActionPreference='Stop'; \
-        try { Wait-Process -Id ([int]$env:FJORD_UPDATE_PID) -Timeout 30 } catch {}; \
-        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $env:FJORD_UPDATE_MSI).Hash.ToLowerInvariant(); \
-        if ($actual -ne $env:FJORD_UPDATE_SHA256) { exit 2 }; \
-        $msiexec = Join-Path $env:SystemRoot 'System32\\msiexec.exe'; \
-        $quotedMsi = '\"' + $env:FJORD_UPDATE_MSI + '\"'; \
-        $p = Start-Process -FilePath $msiexec -ArgumentList @('/i', $quotedMsi, '/passive', '/norestart', 'INSTALLDESKTOPSHORTCUT=0') -Wait -PassThru; \
-        if ($p -and $p.ExitCode -eq 0 -and (Test-Path -LiteralPath $env:FJORD_UPDATE_EXE)) { \
-            Start-Process -FilePath $env:FJORD_UPDATE_EXE \
+        try { \
+            try { Wait-Process -Id ([int]$env:FJORD_UPDATE_PID) -Timeout 30 } catch {}; \
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $env:FJORD_UPDATE_MSI).Hash.ToLowerInvariant(); \
+            if ($actual -ne $env:FJORD_UPDATE_SHA256) { exit 2 }; \
+            $msiexec = Join-Path $env:SystemRoot 'System32\\msiexec.exe'; \
+            $quotedMsi = '\"' + $env:FJORD_UPDATE_MSI + '\"'; \
+            $p = Start-Process -FilePath $msiexec -ArgumentList @('/i', $quotedMsi, '/passive', '/norestart', 'INSTALLDESKTOPSHORTCUT=0') -Wait -PassThru; \
+            if ($p -and $p.ExitCode -eq 0 -and (Test-Path -LiteralPath $env:FJORD_UPDATE_EXE)) { \
+                Start-Process -FilePath $env:FJORD_UPDATE_EXE \
+            } \
+        } finally { \
+            Remove-Item -LiteralPath $env:FJORD_UPDATE_MSI -Force -ErrorAction SilentlyContinue \
         }";
 
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     Command::new(&powershell_exe)
         .args([
             "-NoProfile",
@@ -1330,6 +1408,7 @@ fn launch_windows_msi_upgrade(exe: &Path, staging_msi: &Path) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .context("failed to launch Windows Installer upgrade helper")?;
     Ok(())
@@ -1726,11 +1805,60 @@ mod tests {
         // Equal or older signed build seq is rejected even if tag timestamp looked newer.
         assert!(verify_anti_rollback(&nightly_rel, sums, "0.1.0", Some("1111111"), Some(42)).is_err());
         assert!(verify_anti_rollback(&nightly_rel, sums, "0.1.0", Some("1111111"), Some(50)).is_err());
+        // Missing seq metadata must fail closed when running a build with a known monotonic seq.
+        let sums_no_seq = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Fjord-nightly-abcdef1-macos-arm64.app.zip\n";
+        assert!(
+            verify_anti_rollback(&nightly_rel, sums_no_seq, "0.1.0", Some("1111111"), Some(42))
+                .is_err()
+        );
 
         // Switching Nightly -> Stable refuses ancient stable below running base semver.
         let old_stable = fake_release("v0.0.9", "main", false, "2026-01-01T00:00:00Z");
         assert!(verify_anti_rollback(&old_stable, "", "0.1.0", Some("1111111"), Some(42)).is_err());
         let same_stable = fake_release("v0.1.0", "main", false, "2026-04-01T00:00:00Z");
         assert!(verify_anti_rollback(&same_stable, "", "0.1.0", Some("1111111"), Some(42)).is_ok());
+    }
+
+    #[test]
+    fn cleanup_previous_update_removes_stale_nonce_dirs_and_old_pid_msis() {
+        let root = std::env::temp_dir().join(format!("fjord-upd-clean-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+
+        // macOS nonce-suffixed staging dir, archive, and `.old` bundle are all swept.
+        let app = root.join("Fjord.app");
+        let stale_old = root.join(".Fjord.app.old");
+        let stale_stage = root.join(".Fjord.app.update-99999-abcdef");
+        let stale_zip = root.join(".Fjord.app.update-99999-abcdef.zip");
+        let unrelated = root.join("Other.app");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&stale_old).unwrap();
+        fs::create_dir_all(&stale_stage).unwrap();
+        fs::write(&stale_zip, b"zip").unwrap();
+        fs::create_dir_all(&unrelated).unwrap();
+
+        InstallTarget::MacApp(app.clone()).cleanup_previous_update();
+        assert!(!stale_old.exists());
+        assert!(!stale_stage.exists());
+        assert!(!stale_zip.exists());
+        assert!(app.exists());
+        assert!(unrelated.exists());
+
+        // Windows MSI old-PID installers in updates/ are swept while unrelated files stay intact.
+        let updates_dir = root.join("updates");
+        fs::create_dir_all(&updates_dir).unwrap();
+        let old_msi = updates_dir.join("Fjord-update-12345.msi");
+        let keep_file = updates_dir.join("keep.txt");
+        fs::write(&old_msi, b"msi").unwrap();
+        fs::write(&keep_file, b"ok").unwrap();
+
+        InstallTarget::WindowsMsi {
+            exe: root.join("fjord.exe"),
+            staging_msi: updates_dir.join("Fjord-update-99999.msi"),
+        }
+        .cleanup_previous_update();
+        assert!(!old_msi.exists());
+        assert!(keep_file.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

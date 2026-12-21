@@ -450,6 +450,73 @@ pub fn remote_preview_temp_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Remove stale `fjord-sftp-preview-<pid>` and `fjord-openwith-probe-<pid>` temporary directories
+/// left behind by exited Fjord processes so sensitive remote file previews do not accumulate.
+pub fn cleanup_stale_temp_dirs() {
+    cleanup_stale_temp_dirs_in(&std::env::temp_dir(), std::process::id());
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn is_process_dead(pid: u32) -> bool {
+    let Ok(pid_i32) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid_i32 <= 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` performs a standard POSIX existence check without sending a signal.
+    let rc = unsafe { libc::kill(pid_i32, 0) };
+    if rc == 0 {
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+fn cleanup_stale_temp_dirs_in(base_dir: &Path, current_pid: u32) {
+    let Ok(entries) = std::fs::read_dir(base_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let pid_str = name_str
+            .strip_prefix("fjord-sftp-preview-")
+            .or_else(|| name_str.strip_prefix("fjord-openwith-probe-"));
+        let Some(pid_str) = pid_str else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == current_pid {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        let should_remove = is_process_dead(pid);
+        #[cfg(not(unix))]
+        let should_remove = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= std::time::Duration::from_secs(15 * 60));
+        let _ = &now;
+        if should_remove {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
 /// Convert a Unix epoch timestamp (seconds) into local calendar components:
 /// `(year, month 1..=12, day 1..=31, hour 0..=23, minute 0..=59)`.
 ///
@@ -538,4 +605,53 @@ pub fn utc_calendar_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
     let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
     let year = if m <= 2 { y + 1 } else { y };
     (year, m, d, hour, minute)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_stale_temp_dirs_sweeps_dead_pids_and_keeps_active_and_unrelated() {
+        let root = std::env::temp_dir().join(format!(
+            "fjord-temp-sweep-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let current_pid = std::process::id();
+        let own_preview = root.join(format!("fjord-sftp-preview-{current_pid}"));
+        let unrelated = root.join("other-app-temp");
+        std::fs::create_dir_all(&own_preview).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+
+        #[cfg(unix)]
+        {
+            // Spawn and reap a short-lived child process so we have a guaranteed-dead PID.
+            let mut child = std::process::Command::new("/usr/bin/true")
+                .spawn()
+                .expect("spawn /usr/bin/true");
+            let dead_pid = child.id();
+            let _ = child.wait();
+
+            let dead_preview = root.join(format!("fjord-sftp-preview-{dead_pid}"));
+            let dead_probe = root.join(format!("fjord-openwith-probe-{dead_pid}"));
+            std::fs::create_dir_all(&dead_preview).unwrap();
+            std::fs::create_dir_all(&dead_probe).unwrap();
+            std::fs::write(dead_preview.join("secret.env"), b"KEY=1").unwrap();
+
+            cleanup_stale_temp_dirs_in(&root, current_pid);
+            assert!(!dead_preview.exists());
+            assert!(!dead_probe.exists());
+        }
+
+        #[cfg(not(unix))]
+        {
+            cleanup_stale_temp_dirs_in(&root, current_pid);
+        }
+
+        assert!(own_preview.exists());
+        assert!(unrelated.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

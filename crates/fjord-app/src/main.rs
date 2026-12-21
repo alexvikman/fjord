@@ -91,6 +91,7 @@ fn main() {
     };
 
     updater::cleanup_stale_update_files();
+    native_menu::cleanup_stale_temp_dirs();
 
     let (ipc_tx, ipc_rx) = async_channel::bounded::<DispatchedCommand>(64);
     let ipc_server = match ipc::start_ipc_server(ipc_tx.clone()) {

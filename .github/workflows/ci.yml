@@ -186,7 +186,9 @@ jobs:
           $Short = $env:FJORD_NIGHTLY_COMMIT.Substring(0, 7).ToLowerInvariant()
           $CargoToml = Get-Content Cargo.toml -Raw
           $BaseVer = if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "0.1.0" }
-          $MsiVer = "$BaseVer.$env:RUN_NUMBER"
+          $MsiRev = ([int]$env:RUN_NUMBER) % 65535
+          if ($MsiRev -eq 0) { $MsiRev = 1 }
+          $MsiVer = "$BaseVer.$MsiRev"
           New-Item -ItemType Directory -Force -Path nightly-artifacts | Out-Null
           .\scripts\package-windows.ps1 `
             -BuildMsi `
