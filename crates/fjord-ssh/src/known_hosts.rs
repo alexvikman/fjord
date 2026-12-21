@@ -256,19 +256,40 @@ pub fn learn_known_hosts_in_path(
     }
 
     let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
+    opts.create(true).read(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = opts.open(path)?;
-    if !file.metadata()?.file_type().is_file() {
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "refusing non-regular known_hosts target",
         ));
     }
+
+    // Deduplicate concurrent TOFU learns for the same `(host, port, key)`.
+    if matches!(
+        check_known_host_key_in_path(host, port, key, path),
+        Ok(KnownHostCheck::Matched)
+    ) {
+        return Ok(());
+    }
+
+    // If the existing file is non-empty and lacks a trailing newline, insert one first so we
+    // never concatenate onto (and corrupt) the previous host's key line.
+    let needs_leading_newline = if meta.len() > 0 {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut last_byte = [0u8; 1];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last_byte)?;
+        last_byte[0] != b'\n'
+    } else {
+        false
+    };
 
     let host_entry = if port == 22 {
         host.to_ascii_lowercase()
@@ -278,7 +299,11 @@ pub fn learn_known_hosts_in_path(
     let pubkey_str = key
         .to_openssh()
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-    writeln!(file, "{host_entry} {pubkey_str}")?;
+    if needs_leading_newline {
+        writeln!(file, "\n{host_entry} {pubkey_str}")?;
+    } else {
+        writeln!(file, "{host_entry} {pubkey_str}")?;
+    }
     file.sync_all()?;
     Ok(())
 }
@@ -1010,5 +1035,39 @@ mod tests {
             hash: None,
         }));
         assert!(!is_allowed_ca_signature_algorithm(&Algorithm::Dsa));
+    }
+
+    #[test]
+    fn learn_known_hosts_handles_missing_trailing_newline_and_deduplicates() {
+        let key_a = test_ed25519_key(21);
+        let key_b = test_ed25519_key(22);
+
+        let dir = std::env::temp_dir().join(format!("fjord-kh-nl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let kh = dir.join("known_hosts");
+
+        // Write an existing entry WITHOUT a trailing newline.
+        let line_a = format!("alpha.example.com {}", key_a.public_key().to_openssh().unwrap());
+        std::fs::write(&kh, line_a.as_bytes()).unwrap();
+
+        // Learning a second host must prepend '\n' so alpha's entry stays intact.
+        learn_known_hosts_in_path("beta.example.com", 2222, key_b.public_key(), &kh).unwrap();
+        // Learning the same host a second time must deduplicate without appending a third line.
+        learn_known_hosts_in_path("beta.example.com", 2222, key_b.public_key(), &kh).unwrap();
+
+        assert_eq!(
+            check_known_host_key_in_path("alpha.example.com", 22, key_a.public_key(), &kh).unwrap(),
+            KnownHostCheck::Matched
+        );
+        assert_eq!(
+            check_known_host_key_in_path("beta.example.com", 2222, key_b.public_key(), &kh)
+                .unwrap(),
+            KnownHostCheck::Matched
+        );
+        let contents = std::fs::read_to_string(&kh).unwrap();
+        assert_eq!(contents.lines().count(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

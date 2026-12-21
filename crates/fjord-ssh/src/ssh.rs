@@ -59,6 +59,8 @@ const MAX_AUTH_BANNERS: u8 = 16;
 const MAX_KBD_INT_NAME_BYTES: usize = 256;
 const MAX_KBD_INT_PROMPT_BYTES: usize = 512;
 const SSH_AUTH_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const SSH_AGENT_SIGN_TIMEOUT: Duration = Duration::from_secs(90);
+const SSH_DATA_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const AGENT_FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const AGENT_FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const AGENT_FORWARD_MAX_LIFETIME: Duration = Duration::from_secs(600);
@@ -1919,11 +1921,41 @@ where
         &format!("\x1b[36m[Fjord]\x1b[0m Connecting to \x1b[1m{target}\x1b[0m...\r\n"),
     );
 
-    let open_res = open_pooled_session_channel(&config, on_output).await;
+    let mut initial_size = config.size;
+    let mut pending_writes: Vec<Vec<u8>> = Vec::new();
+    let mut cancelled_while_connecting = false;
+
+    // Race connection + authentication against `SshCommand::Close` so closing a tab that is
+    // connecting to an unreachable host cancels immediately instead of hanging until timeout.
+    let open_res = {
+        let open_fut = open_pooled_session_channel(&config, on_output);
+        tokio::pin!(open_fut);
+        loop {
+            tokio::select! {
+                res = &mut open_fut => break Some(res),
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(SshCommand::Resize(sz)) => initial_size = sz,
+                    Some(SshCommand::Write(bytes)) => {
+                        if pending_writes.len() < 64 {
+                            pending_writes.push(bytes);
+                        }
+                    }
+                    Some(SshCommand::Close) | None => {
+                        cancelled_while_connecting = true;
+                        break None;
+                    }
+                }
+            }
+        }
+    };
     // Immediately drop & zeroize any password material (including jump-host passwords).
     config = config.without_password();
 
-    let (acquired, mut channel) = match open_res {
+    if cancelled_while_connecting || closed.load(Ordering::Relaxed) {
+        return SessionExit::from_code(Some(0));
+    }
+
+    let (acquired, mut channel) = match open_res.expect("connect future resolved") {
         Ok(pair) => pair,
         Err(err) => {
             let safe_err = sanitize_terminal_text(&err);
@@ -1938,13 +1970,15 @@ where
         "SSH channel open; starting interactive shell"
     );
 
-    // Use the latest queued resize if the UI resized while connecting.
-    let mut initial_size = config.size;
-    let mut pending_writes: Vec<Vec<u8>> = Vec::new();
+    // Drain any queued resize/write/close that arrived right as the handshake finished.
     while let Ok(cmd) = cmd_rx.try_recv() {
         match cmd {
             SshCommand::Resize(sz) => initial_size = sz,
-            SshCommand::Write(bytes) => pending_writes.push(bytes),
+            SshCommand::Write(bytes) => {
+                if pending_writes.len() < 64 {
+                    pending_writes.push(bytes);
+                }
+            }
             SshCommand::Close => {
                 let _ = channel.close().await;
                 acquired.release().await;
@@ -1956,8 +1990,9 @@ where
     // Pipeline RFC 4254 §8 / RFC 8160 PTY allocation (`IUTF8 = 1` for multibyte UTF-8 erase)
     // and RFC 4254 §6.4 environment hints (`COLORTERM`, UTF-8 `LANG`) with `want_reply=false`
     // before `request_shell(true)` so we add zero extra network RTTs.
-    if let Err(err) = channel
-        .request_pty(
+    match tokio::time::timeout(
+        SSH_AUTH_RPC_TIMEOUT,
+        channel.request_pty(
             false,
             &config.term,
             initial_size.cols.max(2) as u32,
@@ -1965,38 +2000,78 @@ where
             initial_size.pixel_width as u32,
             initial_size.pixel_height as u32,
             &[(Pty::IUTF8, 1)],
-        )
-        .await
+        ),
+    )
+    .await
     {
-        let safe_err = sanitize_terminal_text(&err.to_string());
-        emit_line(
-            on_output,
-            &format!("\x1b[31mFailed to allocate remote PTY:\x1b[0m {safe_err}\r\n"),
-        );
-        acquired.release().await;
-        return SessionExit::from_code(Some(255));
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            let safe_err = sanitize_terminal_text(&err.to_string());
+            emit_line(
+                on_output,
+                &format!("\x1b[31mFailed to allocate remote PTY:\x1b[0m {safe_err}\r\n"),
+            );
+            acquired.mark_broken();
+            acquired.release().await;
+            return SessionExit::from_code(Some(255));
+        }
+        Err(_) => {
+            emit_line(
+                on_output,
+                "\x1b[31mTimed out allocating remote PTY.\x1b[0m\r\n",
+            );
+            acquired.mark_broken();
+            acquired.release().await;
+            return SessionExit::from_code(Some(255));
+        }
     }
 
-    let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
+    let _ = tokio::time::timeout(
+        SSH_AUTH_RPC_TIMEOUT,
+        channel.set_env(false, "COLORTERM", "truecolor"),
+    )
+    .await;
     if let Some(locale) = detect_utf8_locale_env() {
-        let _ = channel.set_env(false, "LANG", locale).await;
+        let _ = tokio::time::timeout(
+            SSH_AUTH_RPC_TIMEOUT,
+            channel.set_env(false, "LANG", locale),
+        )
+        .await;
     }
     if config.forward_agent {
-        let _ = channel.agent_forward(false).await;
+        let _ = tokio::time::timeout(SSH_AUTH_RPC_TIMEOUT, channel.agent_forward(false)).await;
     }
 
-    if let Err(err) = channel.request_shell(true).await {
-        let safe_err = sanitize_terminal_text(&err.to_string());
-        emit_line(
-            on_output,
-            &format!("\x1b[31mFailed to start remote shell:\x1b[0m {safe_err}\r\n"),
-        );
-        acquired.release().await;
-        return SessionExit::from_code(Some(255));
+    match tokio::time::timeout(SSH_AUTH_RPC_TIMEOUT, channel.request_shell(true)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            let safe_err = sanitize_terminal_text(&err.to_string());
+            emit_line(
+                on_output,
+                &format!("\x1b[31mFailed to start remote shell:\x1b[0m {safe_err}\r\n"),
+            );
+            acquired.mark_broken();
+            acquired.release().await;
+            return SessionExit::from_code(Some(255));
+        }
+        Err(_) => {
+            emit_line(
+                on_output,
+                "\x1b[31mTimed out starting remote shell.\x1b[0m\r\n",
+            );
+            acquired.mark_broken();
+            acquired.release().await;
+            return SessionExit::from_code(Some(255));
+        }
     }
 
     for bytes in pending_writes {
-        let _ = channel.data(bytes.as_slice()).await;
+        if !matches!(
+            tokio::time::timeout(SSH_DATA_WRITE_TIMEOUT, channel.data(bytes.as_slice())).await,
+            Ok(Ok(()))
+        ) {
+            break;
+        }
     }
 
     let mut exit_code: Option<u32> = None;
@@ -2060,7 +2135,14 @@ where
                                 Err(_) => break,
                             }
                         }
-                        if channel.data(bytes.as_slice()).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(
+                                SSH_DATA_WRITE_TIMEOUT,
+                                channel.data(bytes.as_slice()),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                         if let Some(sz) = deferred_resize {
@@ -2105,6 +2187,12 @@ where
 
     if acquired.handle.is_closed() {
         acquired.mark_broken();
+        if exit_code.is_none() && exit_signal.is_none() && !closed.load(Ordering::Relaxed) {
+            emit_line(
+                on_output,
+                "\r\n\x1b[33m[Connection closed by remote host or network interrupted]\x1b[0m\r\n",
+            );
+        }
     }
     acquired.release().await;
 
@@ -2208,6 +2296,7 @@ where
     let mut agent_notes: Vec<String> = Vec::new();
     let preferred_fp = lookup_key_hint(&config.host, config.port, &config.username);
     let mut partial_remaining: Option<MethodSet> = None;
+    let mut last_remaining: Option<MethodSet> = None;
 
     if try_agent {
         let endpoints = discover_agent_endpoints();
@@ -2225,11 +2314,6 @@ where
             .flatten();
 
             'agent_loop: for endpoint in &endpoints {
-                emit_line(
-                    on_output,
-                    &format!("\x1b[2mAuthenticating via {}...\x1b[0m\r\n", endpoint),
-                );
-
                 let mut agent = match tokio::time::timeout(
                     AGENT_FORWARD_CONNECT_TIMEOUT,
                     connect_agent(endpoint),
@@ -2295,6 +2379,11 @@ where
                     );
                 }
 
+                emit_line(
+                    on_output,
+                    &format!("\x1b[2mTrying {endpoint}...\x1b[0m\r\n"),
+                );
+
                 for identity in identities {
                     let fp = identity_fingerprint(&identity);
                     let result = match identity {
@@ -2309,14 +2398,16 @@ where
                             } else {
                                 None
                             };
-                            session
-                                .authenticate_publickey_with(
+                            tokio::time::timeout(
+                                SSH_AGENT_SIGN_TIMEOUT,
+                                session.authenticate_publickey_with(
                                     &config.username,
                                     key,
                                     hash_alg,
                                     &mut agent,
-                                )
-                                .await
+                                ),
+                            )
+                            .await
                         }
                         AgentIdentity::Certificate {
                             certificate,
@@ -2332,14 +2423,16 @@ where
                             } else {
                                 None
                             };
-                            session
-                                .authenticate_certificate_with(
+                            tokio::time::timeout(
+                                SSH_AGENT_SIGN_TIMEOUT,
+                                session.authenticate_certificate_with(
                                     &config.username,
                                     certificate,
                                     hash_alg,
                                     &mut agent,
-                                )
-                                .await
+                                ),
+                            )
+                            .await
                         }
                     };
 
@@ -2348,14 +2441,14 @@ where
                     }
 
                     match result {
-                        Ok(AuthResult::Success) => {
+                        Ok(Ok(AuthResult::Success)) => {
                             cache_key_hint(&config.host, config.port, &config.username, fp);
                             return Ok((true, None));
                         }
-                        Ok(AuthResult::Failure {
+                        Ok(Ok(AuthResult::Failure {
                             remaining_methods,
                             partial_success: true,
-                        }) => {
+                        })) => {
                             // RFC 4252 §5.1 partial success: public key accepted, server requires a
                             // second authentication factor (e.g. keyboard-interactive TOTP/MFA).
                             cache_key_hint(&config.host, config.port, &config.username, fp);
@@ -2366,13 +2459,31 @@ where
                             partial_remaining = Some(remaining_methods);
                             break 'agent_loop;
                         }
-                        Ok(AuthResult::Failure {
+                        Ok(Ok(AuthResult::Failure {
+                            remaining_methods,
                             partial_success: false,
-                            ..
-                        }) => continue,
-                        Err(err) => {
+                        })) => {
+                            let still_allows_pubkey =
+                                remaining_methods.contains(&MethodKind::PublicKey);
+                            last_remaining = Some(remaining_methods);
+                            // If the server does not allow publickey auth at all, stop immediately
+                            // so we do not burn MaxAuthTries before password/MFA auth runs.
+                            if !still_allows_pubkey {
+                                break 'agent_loop;
+                            }
+                            continue;
+                        }
+                        Ok(Err(err)) => {
                             debug!("agent signing declined or failed: {err}");
                             agent_notes.push(format!("{endpoint}: {err}"));
+                            if session.is_closed() {
+                                break 'agent_loop;
+                            }
+                        }
+                        Err(_) => {
+                            debug!("agent publickey authentication timed out");
+                            agent_notes.push(format!("{endpoint}: signing timed out"));
+                            break 'agent_loop;
                         }
                     }
                 }
@@ -2381,12 +2492,13 @@ where
     }
 
     let is_mfa_second_factor = partial_remaining.is_some();
-    let allow_password = partial_remaining
-        .as_ref()
-        .is_none_or(|methods| methods.contains(&MethodKind::Password));
-    let allow_kbd_int = partial_remaining
-        .as_ref()
-        .is_none_or(|methods| methods.contains(&MethodKind::KeyboardInteractive));
+    let advertised = partial_remaining.as_ref().or(last_remaining.as_ref());
+    let allow_password = advertised.is_none_or(|methods| methods.contains(&MethodKind::Password));
+    let allow_kbd_int =
+        advertised.is_none_or(|methods| methods.contains(&MethodKind::KeyboardInteractive));
+    let has_ui_prompt = KEYBOARD_INTERACTIVE_HANDLER
+        .get()
+        .is_some_and(|slot| slot.lock().is_some());
 
     if allow_password
         && let Some(pwd) = password
@@ -2452,12 +2564,7 @@ where
 
     // Handle RFC 4256 keyboard-interactive MFA (either after publickey partial success or standalone
     // when an interactive UI handler is registered).
-    if allow_kbd_int
-        && (is_mfa_second_factor
-            || KEYBOARD_INTERACTIVE_HANDLER
-                .get()
-                .is_some_and(|slot| slot.lock().is_some()))
-    {
+    if allow_kbd_int && (is_mfa_second_factor || has_ui_prompt) && !session.is_closed() {
         if let Some(captured) = try_keyboard_interactive(
             session,
             config,
@@ -2473,6 +2580,107 @@ where
         if is_mfa_second_factor {
             return Err("Additional authentication (keyboard-interactive / MFA) failed or was cancelled".to_string());
         }
+    }
+
+    // Handle servers that allow plain SSH `password` authentication while disabling
+    // `keyboard-interactive` (common on Ubuntu, Debian, Alpine, and container OpenSSH setups).
+    if allow_password
+        && password.is_none()
+        && has_ui_prompt
+        && !session.is_closed()
+    {
+        emit_line(
+            on_output,
+            "\x1b[2mAuthenticating with password...\x1b[0m\r\n",
+        );
+        for attempt in 0..3u8 {
+            let instructions = if attempt == 0 {
+                String::new()
+            } else {
+                "Permission denied, please try again.".to_string()
+            };
+            let Some(reply) = prompt_keyboard_interactive_ui(
+                &config.host,
+                config.port,
+                &config.username,
+                String::new(),
+                instructions,
+                vec![AuthPromptField {
+                    prompt: "Password:".to_string(),
+                    echo: false,
+                }],
+                true,
+            )
+            .await
+            else {
+                return Err("Password authentication cancelled".to_string());
+            };
+            let Some(entered_pwd) = reply.answers.into_iter().next() else {
+                return Err("Password authentication cancelled".to_string());
+            };
+            match tokio::time::timeout(
+                SSH_AUTH_RPC_TIMEOUT,
+                session.authenticate_password(&config.username, entered_pwd.as_str()),
+            )
+            .await
+            {
+                Ok(Ok(AuthResult::Success)) => {
+                    if reply.save_password && !entered_pwd.is_empty() {
+                        notify_password_save(
+                            &config.host,
+                            config.port,
+                            &config.username,
+                            entered_pwd.clone(),
+                        );
+                    }
+                    return Ok((false, Some(entered_pwd)));
+                }
+                Ok(Ok(AuthResult::Failure {
+                    remaining_methods,
+                    partial_success: true,
+                })) => {
+                    if reply.save_password && !entered_pwd.is_empty() {
+                        notify_password_save(
+                            &config.host,
+                            config.port,
+                            &config.username,
+                            entered_pwd.clone(),
+                        );
+                    }
+                    emit_line(
+                        on_output,
+                        "\x1b[2mPassword accepted; server requires additional authentication...\x1b[0m\r\n",
+                    );
+                    if remaining_methods.contains(&MethodKind::KeyboardInteractive)
+                        && try_keyboard_interactive(
+                            session,
+                            config,
+                            None,
+                            true,
+                            status_rx,
+                            on_output,
+                        )
+                        .await
+                        .is_some()
+                    {
+                        return Ok((false, Some(entered_pwd)));
+                    }
+                    return Err("Server rejected second-factor authentication".to_string());
+                }
+                Ok(Ok(AuthResult::Failure {
+                    remaining_methods,
+                    partial_success: false,
+                })) => {
+                    if !remaining_methods.contains(&MethodKind::Password) || session.is_closed() {
+                        return Err("Server rejected password authentication".to_string());
+                    }
+                    continue;
+                }
+                Ok(Err(err)) => return Err(err.to_string()),
+                Err(_) => return Err("Password authentication timed out".to_string()),
+            }
+        }
+        return Err("Server rejected password authentication".to_string());
     }
 
     if agent_notes.is_empty() {
@@ -2621,6 +2829,14 @@ where
                             echo: p.echo,
                         })
                         .collect();
+                    emit_line(
+                        on_output,
+                        if is_password_prompt {
+                            "\x1b[2mAuthenticating with password...\x1b[0m\r\n"
+                        } else {
+                            "\x1b[2mAuthenticating via server challenge...\x1b[0m\r\n"
+                        },
+                    );
                     let reply = prompt_keyboard_interactive_ui(
                         &config.host,
                         config.port,
@@ -2643,12 +2859,14 @@ where
                     reply.answers.into_iter().map(|z| z.to_string()).collect()
                 };
 
-                match session
-                    .authenticate_keyboard_interactive_respond(answers)
-                    .await
+                match tokio::time::timeout(
+                    SSH_AUTH_RPC_TIMEOUT,
+                    session.authenticate_keyboard_interactive_respond(answers),
+                )
+                .await
                 {
-                    Ok(next) => response = next,
-                    Err(_) => return None,
+                    Ok(Ok(next)) => response = next,
+                    _ => return None,
                 }
             }
         }

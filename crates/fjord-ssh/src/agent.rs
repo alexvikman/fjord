@@ -119,11 +119,7 @@ pub fn agent_identity_fingerprint(identity: &AgentIdentity) -> String {
 /// Synchronously query all discovered local SSH agents (1Password first) and return deduplicated
 /// public key metadata. Safe to invoke on a background worker thread.
 pub fn list_agent_keys_blocking() -> Result<Vec<AgentKeyInfo>, String> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|err| format!("Could not initialize SSH agent runtime: {err}"))?;
-    rt.block_on(list_agent_keys())
+    crate::ssh::runtime().block_on(list_agent_keys())
 }
 
 /// Query all discovered local SSH agents (1Password first) and return deduplicated public keys.
