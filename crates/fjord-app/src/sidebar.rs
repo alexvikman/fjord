@@ -24,7 +24,12 @@ use crate::theme::Theme;
 pub enum SidebarEvent {
     ConnectHost(HostProfile),
     RunSnippet(Snippet),
+    /// Emitted when vault objects (hosts, groups, snippets, forwards, devices) changed
+    /// via local CRUD or the background sync-folder watcher.
     VaultChanged,
+    /// Emitted when the encrypted vault transitions to unlocked (passphrase, biometrics,
+    /// new vault creation, or switching to an auto-unlocked vault directory).
+    VaultUnlocked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +54,7 @@ pub struct VaultSidebar {
     theme: Theme,
     ui_font_family: SharedString,
     focus_handle: FocusHandle,
-    config: LocalAppConfig,
+    remember_in_keychain: bool,
     store: VaultStore,
     _watcher: Option<VaultWatcher>,
     _watch_task: Option<Task<()>>,
@@ -114,11 +119,12 @@ impl VaultSidebar {
         }
 
         let focus_handle = cx.focus_handle();
+        let remember_in_keychain = config.remember_in_keychain;
         let mut sidebar = Self {
             theme,
             ui_font_family,
             focus_handle,
-            config,
+            remember_in_keychain,
             store,
             _watcher: None,
             _watch_task: None,
@@ -254,7 +260,7 @@ impl VaultSidebar {
     }
 
     pub fn can_biometric_unlock(&self) -> bool {
-        self.store.exists() && self.config.remember_in_keychain && self.biometrics_available
+        self.store.exists() && self.remember_in_keychain && self.biometrics_available
     }
 
     pub fn biometric_verifying(&self) -> bool {
@@ -268,12 +274,17 @@ impl VaultSidebar {
     pub fn sync_config_flags(
         &mut self,
         remember_in_keychain: bool,
-        require_biometric_unlock: bool,
         cx: &mut Context<Self>,
     ) {
-        self.config.remember_in_keychain = remember_in_keychain;
-        self.config.require_biometric_unlock = require_biometric_unlock;
+        self.remember_in_keychain = remember_in_keychain;
         cx.notify();
+    }
+
+    /// Persist a targeted machine-local config mutation (`config.json` only).
+    fn persist_local_config(&mut self, mutate: impl Fn(&mut LocalAppConfig)) {
+        let mut on_disk = LocalAppConfig::load();
+        mutate(&mut on_disk);
+        let _ = on_disk.save_local();
     }
 
     /// Trigger OS-native Touch ID (macOS) / Windows Hello (Windows) verification on a background
@@ -324,7 +335,7 @@ impl VaultSidebar {
                                 this.error_message = None;
                                 this.status_message = None;
                                 this.start_watcher(cx);
-                                cx.emit(SidebarEvent::VaultChanged);
+                                cx.emit(SidebarEvent::VaultUnlocked);
                             }
                             Ok(false) => {
                                 this.error_message = Some(format!(
@@ -355,10 +366,12 @@ impl VaultSidebar {
         self.store
             .unlock_with_passphrase(passphrase, remember_in_keychain)
             .map_err(|e| e.to_string())?;
-        self.config.remember_in_keychain = remember_in_keychain;
-        let _ = self.config.save();
+        self.remember_in_keychain = remember_in_keychain;
+        self.persist_local_config(|cfg| {
+            cfg.remember_in_keychain = remember_in_keychain;
+        });
         self.start_watcher(cx);
-        cx.emit(SidebarEvent::VaultChanged);
+        cx.emit(SidebarEvent::VaultUnlocked);
         cx.notify();
         Ok(())
     }
@@ -388,16 +401,18 @@ impl VaultSidebar {
         self._watcher = None;
         self._watch_task = None;
         self.store = next_store;
-        self.config.vault_dir = dir;
-        self.config.remember_in_keychain = remember_in_keychain;
-        self.config.require_biometric_unlock = require_biometric_unlock;
-        self.config.onboarding_completed = true;
-        let _ = self.config.save();
+        self.remember_in_keychain = remember_in_keychain;
+        let _ = require_biometric_unlock;
+        self.persist_local_config(|cfg| {
+            cfg.vault_dir = dir.clone();
+            cfg.remember_in_keychain = remember_in_keychain;
+            cfg.onboarding_completed = true;
+        });
         self.start_watcher(cx);
         self.mode = SidebarMode::Browse;
         self.active_input = ActiveInput::None;
         self.error_message = None;
-        cx.emit(SidebarEvent::VaultChanged);
+        cx.emit(SidebarEvent::VaultUnlocked);
         cx.notify();
         Ok(existed)
     }
@@ -411,11 +426,13 @@ impl VaultSidebar {
         self.store
             .initialize(passphrase, remember_in_keychain)
             .map_err(|e| e.to_string())?;
-        self.config.remember_in_keychain = remember_in_keychain;
-        self.config.onboarding_completed = true;
-        let _ = self.config.save();
+        self.remember_in_keychain = remember_in_keychain;
+        self.persist_local_config(|cfg| {
+            cfg.remember_in_keychain = remember_in_keychain;
+            cfg.onboarding_completed = true;
+        });
         self.start_watcher(cx);
-        cx.emit(SidebarEvent::VaultChanged);
+        cx.emit(SidebarEvent::VaultUnlocked);
         cx.notify();
         Ok(())
     }
@@ -455,43 +472,16 @@ impl VaultSidebar {
         if self.store.is_unlocked() {
             self.start_watcher(cx);
         }
-        self.config = config;
+        self.remember_in_keychain = config.remember_in_keychain;
         self.mode = SidebarMode::Browse;
         self.active_input = ActiveInput::None;
         self.error_message = None;
-        cx.emit(SidebarEvent::VaultChanged);
+        if self.store.is_unlocked() {
+            cx.emit(SidebarEvent::VaultUnlocked);
+        } else {
+            cx.emit(SidebarEvent::VaultChanged);
+        }
         cx.notify();
-    }
-
-    pub fn save_vault_settings(
-        &mut self,
-        settings: fjord_vault::VaultSettings,
-        cx: &mut Context<Self>,
-    ) -> Option<u64> {
-        if self.store.is_unlocked() && self.store.save_settings(settings).is_ok() {
-            let ts = self.store.snapshot().settings.updated_at;
-            cx.notify();
-            return Some(ts);
-        }
-        None
-    }
-
-    pub fn save_os_profile(
-        &mut self,
-        profile: fjord_vault::OsProfile,
-        cx: &mut Context<Self>,
-    ) -> Option<u64> {
-        if self.store.is_unlocked() && self.store.save_os_profile(profile).is_ok() {
-            let ts = self
-                .store
-                .snapshot()
-                .os_profile
-                .as_ref()
-                .map(|p| p.updated_at)?;
-            cx.notify();
-            return Some(ts);
-        }
-        None
     }
 
     pub fn save_device_profile(
@@ -625,7 +615,7 @@ impl VaultSidebar {
 
     fn submit_unlock_or_init(&mut self, cx: &mut Context<Self>) {
         let pass = Zeroizing::new(self.passphrase_buf.take_text());
-        let remember = self.config.remember_in_keychain;
+        let remember = self.remember_in_keychain;
 
         let result = if self.store.exists() {
             self.store.unlock_with_passphrase(&pass, remember)
@@ -640,7 +630,7 @@ impl VaultSidebar {
                 self.status_message = Some("Vault unlocked".to_string());
                 self.active_input = ActiveInput::None;
                 self.start_watcher(cx);
-                cx.emit(SidebarEvent::VaultChanged);
+                cx.emit(SidebarEvent::VaultUnlocked);
                 cx.notify();
             }
             Err(err) => {
@@ -881,7 +871,7 @@ impl VaultSidebar {
         } else {
             "Remember key in OS Keyring"
         };
-        let remember = self.config.remember_in_keychain;
+        let remember = self.remember_in_keychain;
 
         div()
             .flex()
@@ -920,8 +910,11 @@ impl VaultSidebar {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            this.config.remember_in_keychain = !this.config.remember_in_keychain;
-                            let _ = this.config.save();
+                            let next = !this.remember_in_keychain;
+                            this.remember_in_keychain = next;
+                            this.persist_local_config(|cfg| {
+                                cfg.remember_in_keychain = next;
+                            });
                             cx.notify();
                             cx.stop_propagation();
                         }),

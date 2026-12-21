@@ -295,14 +295,17 @@ impl Workspace {
                 } => {
                     this.config.ui_theme = ui_theme_id.clone();
                     this.config.color_scheme = color_scheme_id.clone();
-                    this.apply_config_live(window, cx);
+                    this.apply_config_to_views(window, cx);
                 }
                 SetupEvent::Complete { config } => {
                     this.config = (**config).clone();
+                    this.config.reload_synced_dotfiles();
                     this.setup_screen = None;
-                    this.apply_config_live(window, cx);
+                    bind_keys_with_overrides(cx, &this.config.keybindings);
+                    this.apply_config_to_views(window, cx);
+                    let cfg_for_sidebar = this.config.clone();
                     this.sidebar.update(cx, |sb, cx| {
-                        sb.reload_from_config((**config).clone(), cx);
+                        sb.reload_from_config(cfg_for_sidebar, cx);
                     });
                     this.sidebar_open = false;
                     if this.tabs.is_empty() {
@@ -330,65 +333,20 @@ impl Workspace {
         }
     }
 
-    pub(super) fn push_vault_settings(&mut self, cx: &mut Context<Self>) {
-        let global_payload = self.config.to_vault_settings();
-        let os_payload = self.config.to_os_profile();
-        let (saved_global, saved_os) = self.sidebar.update(cx, |sb, cx| {
-            let g = sb.save_vault_settings(global_payload, cx);
-            let o = sb.save_os_profile(os_payload, cx);
-            (g, o)
-        });
-        let mut changed = false;
-        if let Some(ts) = saved_global {
-            self.config.last_synced_settings_at = ts;
-            changed = true;
-        }
-        if let Some(ts) = saved_os {
-            self.config.last_synced_os_at = ts;
-            changed = true;
-        }
-        if changed {
-            let _ = self.config.save();
-        }
-    }
-
-    /// Pull newer synced global (`settings.fjord`) and per-OS (`os/<os>.fjord`) preferences from
-    /// an unlocked vault, backfill missing OS/extended profiles once, and ensure this device is
-    /// registered under `devices/<device-id>.fjord`.
-    pub(super) fn sync_settings_from_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (unlocked, vs, os_prof, has_own_device) = {
+    /// Ensure this machine has an encrypted session backup registered under `devices/<id>.fjord`
+    /// once the vault is unlocked.
+    pub(super) fn ensure_device_backup_registered(&mut self, cx: &mut Context<Self>) {
+        let (unlocked, has_own_device) = {
             let sb = self.sidebar.read(cx);
-            let snap = sb.snapshot();
-            let own = snap.devices.iter().any(|d| d.id == self.config.device_id);
-            (
-                sb.is_unlocked(),
-                snap.settings.clone(),
-                snap.os_profile.clone(),
-                own,
-            )
+            let own = sb
+                .snapshot()
+                .devices
+                .iter()
+                .any(|d| d.id == self.config.device_id);
+            (sb.is_unlocked(), own)
         };
-        if !unlocked {
-            return;
-        }
-        let needs_global_backfill = self.config.needs_sftp_prefs_backfill(&vs);
-        let needs_os_backfill = os_prof.is_none();
-        let pulled_global = self.config.merge_vault_settings(&vs);
-        let pulled_os = os_prof
-            .as_ref()
-            .is_some_and(|p| self.config.merge_os_profile(p));
-
-        if needs_global_backfill || needs_os_backfill {
-            self.push_vault_settings(cx);
-        }
-        if !has_own_device {
+        if unlocked && !has_own_device {
             self.backup_device_profile(true, cx);
-        }
-        if pulled_global || pulled_os {
-            let _ = self.config.save();
-            if pulled_os {
-                bind_keys_with_overrides(cx, &self.config.keybindings);
-            }
-            self.apply_config_to_views(window, cx);
         }
     }
 
@@ -425,11 +383,6 @@ impl Workspace {
             }
             self.schedule_persist_window_state(window, cx);
         }
-    }
-
-    pub(super) fn apply_config_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.apply_config_to_views(window, cx);
-        self.push_vault_settings(cx);
     }
 
     pub(super) fn apply_config_to_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {

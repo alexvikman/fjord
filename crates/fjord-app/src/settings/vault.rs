@@ -707,7 +707,7 @@ impl SettingsModal {
                                         .text_size(px(10.5))
                                         .text_color(theme.text_muted)
                                         .child(format!(
-                                            "Global settings (settings.fjord) and {} preferences (os/{this_os}.fjord) sync automatically. Each computer backs up its own window & tab layout under devices/.",
+                                            "Global settings (settings.json) and {} preferences (os/{this_os}.json) live in your sync folder and load immediately on launch. Hosts, snippets, and per-device tab layouts (devices/) stay end-to-end encrypted.",
                                             os_label(this_os)
                                         )),
                                 ),

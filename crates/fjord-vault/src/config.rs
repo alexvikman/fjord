@@ -1,8 +1,11 @@
-//! Local-only machine configuration pointing to the user's chosen vault sync directory.
+//! Application configuration split cleanly across three single-source-of-truth files:
 //!
-//! Keeping the vault folder path per-machine allows macOS (e.g. `~/Library/Mobile Documents/...`
-//! or `~/Dropbox/Fjord`) and Windows (e.g. `C:\Users\...\Dropbox\Fjord`) to sync the same
-//! encrypted vault folder seamlessly.
+//! - Machine-local `<config_dir>/Fjord/config.json`: `vault_dir`, `device_id`, `device_name`,
+//!   `remember_in_keychain`, and `onboarding_completed`.
+//! - Synced `<vault_dir>/settings.json`: cross-platform preferences (themes, colors, SFTP layout,
+//!   terminal/SSH behavior, update channel) read directly on launch without unlocking the vault.
+//! - Synced `<vault_dir>/os/<os>.json`: per-OS preferences (font family/size, keybindings,
+//!   macOS Option/Secure Keyboard flags, biometric unlock preference) isolated per operating system.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -12,9 +15,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{OsProfile, VaultError, VaultSettings, current_os_id};
+use crate::{VaultError, current_os_id};
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+const GLOBAL_SETTINGS_FILENAME: &str = "settings.json";
+const OS_SETTINGS_DIR: &str = "os";
 
 /// Current local `config.json` schema version.
 ///
@@ -156,18 +161,101 @@ pub struct LocalAppConfig {
     /// Automatically check GitHub Releases for updates in the background on startup.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
-    /// Timestamp (`updated_at` millis) of the last encrypted `settings.fjord` synced to or from this machine.
-    #[serde(default)]
-    pub last_synced_settings_at: u64,
     /// Stable per-machine UUID identifying this computer's encrypted backup in `devices/<id>.fjord`.
     #[serde(default = "Uuid::new_v4")]
     pub device_id: Uuid,
     /// Human-readable label for this machine shown in Settings → Vault & Sync → Synced Devices.
     #[serde(default = "default_device_name")]
     pub device_name: String,
-    /// Timestamp (`updated_at` millis) of the last encrypted `os/<os>.fjord` synced to or from this machine.
+}
+
+/// Cross-platform settings stored in plaintext `<vault_dir>/settings.json` (single source of truth).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncedGlobalSettings {
+    #[serde(default = "default_ui_theme")]
+    pub ui_theme: String,
+    #[serde(default = "default_color_scheme")]
+    pub color_scheme: String,
     #[serde(default)]
-    pub last_synced_os_at: u64,
+    pub sftp_theme: Option<String>,
+    #[serde(default)]
+    pub settings_theme: Option<String>,
+    #[serde(default = "default_sftp_date_format")]
+    pub sftp_date_format: String,
+    #[serde(default)]
+    pub sftp_folders_first: bool,
+    #[serde(default = "default_true")]
+    pub sftp_col_size: bool,
+    #[serde(default = "default_true")]
+    pub sftp_col_date: bool,
+    #[serde(default)]
+    pub sftp_col_kind: bool,
+    #[serde(default)]
+    pub sftp_col_permissions: bool,
+    #[serde(default = "default_line_height")]
+    pub line_height: f32,
+    #[serde(default = "default_font_weight")]
+    pub font_weight: String,
+    #[serde(default)]
+    pub font_ligatures: bool,
+    #[serde(default = "default_scrollback_lines")]
+    pub scrollback_lines: usize,
+    #[serde(default = "default_cursor_style")]
+    pub cursor_style: String,
+    #[serde(default)]
+    pub default_ssh_user: Option<String>,
+    #[serde(default = "default_true")]
+    pub open_new_tab_in_cwd: bool,
+    #[serde(default = "default_true")]
+    pub restore_session_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub highlight_tab_activity: bool,
+    #[serde(default = "default_true")]
+    pub confirm_before_quit: bool,
+    #[serde(default)]
+    pub confirm_quit_always: bool,
+    #[serde(default = "default_true")]
+    pub confirm_multiline_paste: bool,
+    #[serde(default)]
+    pub copy_on_select: bool,
+    #[serde(default = "default_host_key_policy")]
+    pub host_key_policy: String,
+    #[serde(default = "default_ssh_keepalive_secs")]
+    pub ssh_keepalive_secs: u16,
+    #[serde(default = "default_vault_auto_lock_mins")]
+    pub vault_auto_lock_mins: u16,
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+}
+
+/// Per-OS settings stored in plaintext `<vault_dir>/os/<os>.json` (e.g. `os/macos.json`, `os/windows.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncedOsSettings {
+    #[serde(default)]
+    pub font_family: Option<String>,
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
+    #[serde(default)]
+    pub keybindings: BTreeMap<String, String>,
+    #[serde(default = "default_option_as_alt")]
+    pub option_as_alt: String,
+    #[serde(default)]
+    pub secure_keyboard_entry: bool,
+    #[serde(default)]
+    pub require_biometric_unlock: bool,
+}
+
+/// Machine-local bootstrap file persisted to `<config_dir>/Fjord/config.json`.
+#[derive(Serialize)]
+struct LocalMachineFile<'a> {
+    config_version: u32,
+    vault_dir: &'a Path,
+    remember_in_keychain: bool,
+    onboarding_completed: bool,
+    device_id: Uuid,
+    device_name: &'a str,
 }
 
 /// Persisted display & sorting preferences for SFTP file panes.
@@ -340,10 +428,8 @@ impl Default for LocalAppConfig {
             keybindings: BTreeMap::new(),
             update_channel: default_update_channel(),
             auto_check_updates: true,
-            last_synced_settings_at: 0,
             device_id: Uuid::new_v4(),
             device_name: default_device_name(),
-            last_synced_os_at: 0,
         }
     }
 }
@@ -374,15 +460,9 @@ impl LocalAppConfig {
         self.sftp_col_permissions = prefs.show_permissions;
     }
 
-    /// Build a synced `VaultSettings` payload from this machine's cross-platform preferences.
-    pub fn to_vault_settings(&self) -> VaultSettings {
-        VaultSettings {
-            font_size: self.font_size.clamp(8.0, 48.0),
-            line_height: self.line_height.clamp(1.0, 1.8),
-            font_weight: self.font_weight.clone(),
-            font_ligatures: self.font_ligatures,
-            scrollback_lines: self.scrollback_lines.clamp(500, 100_000),
-            default_username: self.default_ssh_user.clone(),
+    /// Extract the cross-platform preferences stored in `<vault_dir>/settings.json`.
+    pub fn to_global_settings(&self) -> SyncedGlobalSettings {
+        SyncedGlobalSettings {
             ui_theme: self.ui_theme.clone(),
             color_scheme: self.color_scheme.clone(),
             sftp_theme: self.sftp_theme.clone(),
@@ -393,7 +473,12 @@ impl LocalAppConfig {
             sftp_col_date: self.sftp_col_date,
             sftp_col_kind: self.sftp_col_kind,
             sftp_col_permissions: self.sftp_col_permissions,
-            sftp_prefs_synced: true,
+            line_height: self.line_height.clamp(1.0, 1.8),
+            font_weight: self.font_weight.clone(),
+            font_ligatures: self.font_ligatures,
+            scrollback_lines: self.scrollback_lines.clamp(500, 100_000),
+            cursor_style: self.cursor_style.clone(),
+            default_ssh_user: self.default_ssh_user.clone(),
             open_new_tab_in_cwd: self.open_new_tab_in_cwd,
             restore_session_on_startup: self.restore_session_on_startup,
             highlight_tab_activity: self.highlight_tab_activity,
@@ -406,108 +491,189 @@ impl LocalAppConfig {
             vault_auto_lock_mins: self.vault_auto_lock_mins,
             update_channel: self.update_channel.clone(),
             auto_check_updates: self.auto_check_updates,
-            extended_prefs_synced: true,
-            cursor_style: self.cursor_style.clone(),
-            updated_at: 0,
         }
     }
 
-    /// Build this OS's encrypted per-OS profile (`os/<os>.fjord`).
-    pub fn to_os_profile(&self) -> OsProfile {
-        OsProfile {
-            os: current_os_id().to_string(),
+    /// Apply cross-platform preferences loaded from `<vault_dir>/settings.json`.
+    pub fn apply_global_settings(&mut self, gs: SyncedGlobalSettings) {
+        self.ui_theme = gs.ui_theme;
+        self.color_scheme = gs.color_scheme;
+        self.sftp_theme = gs.sftp_theme;
+        self.settings_theme = gs.settings_theme;
+        self.sftp_date_format = gs.sftp_date_format;
+        self.sftp_folders_first = gs.sftp_folders_first;
+        self.sftp_col_size = gs.sftp_col_size;
+        self.sftp_col_date = gs.sftp_col_date;
+        self.sftp_col_kind = gs.sftp_col_kind;
+        self.sftp_col_permissions = gs.sftp_col_permissions;
+        self.line_height = gs.line_height;
+        self.font_weight = gs.font_weight;
+        self.font_ligatures = gs.font_ligatures;
+        self.scrollback_lines = gs.scrollback_lines;
+        self.cursor_style = gs.cursor_style;
+        self.default_ssh_user = gs.default_ssh_user;
+        self.open_new_tab_in_cwd = gs.open_new_tab_in_cwd;
+        self.restore_session_on_startup = gs.restore_session_on_startup;
+        self.highlight_tab_activity = gs.highlight_tab_activity;
+        self.confirm_before_quit = gs.confirm_before_quit;
+        self.confirm_quit_always = gs.confirm_quit_always;
+        self.confirm_multiline_paste = gs.confirm_multiline_paste;
+        self.copy_on_select = gs.copy_on_select;
+        self.host_key_policy = gs.host_key_policy;
+        self.ssh_keepalive_secs = gs.ssh_keepalive_secs;
+        self.vault_auto_lock_mins = gs.vault_auto_lock_mins;
+        self.update_channel = gs.update_channel;
+        self.auto_check_updates = gs.auto_check_updates;
+    }
+
+    /// Extract the per-OS preferences stored in `<vault_dir>/os/<os>.json`.
+    pub fn to_os_settings(&self) -> SyncedOsSettings {
+        SyncedOsSettings {
             font_family: self.font_family.clone(),
             font_size: self.font_size.clamp(8.0, 48.0),
             keybindings: self.keybindings.clone(),
             option_as_alt: self.option_as_alt.clone(),
             secure_keyboard_entry: self.secure_keyboard_entry,
             require_biometric_unlock: self.require_biometric_unlock,
-            updated_at: 0,
         }
     }
 
-    /// Pull newer synced global preferences from an unlocked vault's `settings.fjord`.
+    /// Apply per-OS preferences loaded from `<vault_dir>/os/<os>.json`.
+    pub fn apply_os_settings(&mut self, os: SyncedOsSettings) {
+        self.font_family = os.font_family;
+        self.font_size = os.font_size;
+        self.keybindings = os.keybindings;
+        self.option_as_alt = os.option_as_alt;
+        self.secure_keyboard_entry = os.secure_keyboard_entry;
+        self.require_biometric_unlock = os.require_biometric_unlock;
+    }
+
+    /// True if all cross-platform global settings (`settings.json`) match `other`.
+    pub fn same_global_settings(&self, other: &Self) -> bool {
+        self.to_global_settings() == other.to_global_settings()
+    }
+
+    /// True if all per-OS settings (`os/<os>.json`) match `other`.
+    pub fn same_os_profile(&self, other: &Self) -> bool {
+        self.to_os_settings() == other.to_os_settings()
+    }
+
+    /// Copy all cross-platform global settings from `other` into `self`.
+    pub fn apply_global_settings_from(&mut self, other: &Self) {
+        self.apply_global_settings(other.to_global_settings());
+    }
+
+    /// Copy all per-OS settings from `other` into `self`.
+    pub fn apply_os_profile_from(&mut self, other: &Self) {
+        self.apply_os_settings(other.to_os_settings());
+    }
+
+    /// Copy machine-local Settings form fields (`vault_dir`, `remember_in_keychain`, `device_name`)
+    /// from `other` into `self` without touching global or per-OS preferences.
+    pub fn apply_local_settings_from(&mut self, other: &Self) {
+        self.vault_dir = other.vault_dir.clone();
+        self.remember_in_keychain = other.remember_in_keychain;
+        self.device_name = other.device_name.clone();
+    }
+
+    /// Path to the synced cross-platform settings file (`<vault_dir>/settings.json`).
+    pub fn global_settings_path(&self) -> PathBuf {
+        self.vault_dir.join(GLOBAL_SETTINGS_FILENAME)
+    }
+
+    /// Path to this OS's synced settings file (`<vault_dir>/os/<os>.json`).
+    pub fn os_settings_path(&self) -> PathBuf {
+        self.vault_dir
+            .join(OS_SETTINGS_DIR)
+            .join(format!("{}.json", current_os_id()))
+    }
+
+    /// Load `<vault_dir>/settings.json` and `<vault_dir>/os/<os>.json` directly from the sync folder.
     ///
-    /// Returns `true` if newer settings were applied (and `last_synced_settings_at` advanced).
-    /// Note: `font_size` is now owned per-OS by `OsProfile` once `os/<os>.fjord` exists; it is
-    /// only pulled from global `settings.fjord` if this machine has not yet synced an `OsProfile`.
-    pub fn merge_vault_settings(&mut self, vs: &VaultSettings) -> bool {
-        if vs.updated_at == 0 || vs.updated_at <= self.last_synced_settings_at {
+    /// When `migrate_if_missing` is `true` and `vault_dir` already exists on disk, any missing
+    /// dotfile is seeded once from `self` so existing users upgrading from monolithic `config.json`
+    /// migrate seamlessly without losing preferences. Returns `true` if at least one existing
+    /// dotfile was loaded.
+    pub fn load_synced_dotfiles(&mut self, migrate_if_missing: bool) -> bool {
+        if !is_real_dir(&self.vault_dir) {
             return false;
         }
-        self.ui_theme = vs.ui_theme.clone();
-        self.color_scheme = vs.color_scheme.clone();
-        if self.last_synced_os_at == 0 {
-            self.font_size = vs.font_size;
+        let mut loaded_any = false;
+
+        let global_path = self.global_settings_path();
+        match read_bounded_regular_file(&global_path, MAX_CONFIG_BYTES) {
+            Ok(bytes) => match serde_json::from_slice::<SyncedGlobalSettings>(&bytes) {
+                Ok(gs) => {
+                    self.apply_global_settings(gs);
+                    loaded_any = true;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        ?global_path,
+                        "failed to parse synced settings.json ({err}); keeping current values"
+                    );
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if migrate_if_missing
+                    && let Err(write_err) = self.save_global_settings()
+                {
+                    tracing::warn!(
+                        ?global_path,
+                        "failed to seed settings.json during migration: {write_err}"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(?global_path, "failed to read settings.json: {err}");
+            }
         }
-        self.line_height = vs.line_height;
-        self.font_weight = vs.font_weight.clone();
-        self.font_ligatures = vs.font_ligatures;
-        self.scrollback_lines = vs.scrollback_lines;
-        self.cursor_style = vs.cursor_style.clone();
-        self.default_ssh_user = vs.default_username.clone();
-        if vs.sftp_prefs_synced {
-            self.sftp_theme = vs.sftp_theme.clone();
-            self.settings_theme = vs.settings_theme.clone();
-            self.sftp_date_format = vs.sftp_date_format.clone();
-            self.sftp_folders_first = vs.sftp_folders_first;
-            self.sftp_col_size = vs.sftp_col_size;
-            self.sftp_col_date = vs.sftp_col_date;
-            self.sftp_col_kind = vs.sftp_col_kind;
-            self.sftp_col_permissions = vs.sftp_col_permissions;
+
+        let os_dir = self.vault_dir.join(OS_SETTINGS_DIR);
+        let os_path = self.os_settings_path();
+        let os_dir_symlink = fs::symlink_metadata(&os_dir)
+            .is_ok_and(|m| m.file_type().is_symlink() || !m.file_type().is_dir());
+        if os_dir_symlink {
+            tracing::warn!(?os_dir, "refusing symlinked or non-directory os/ settings path");
+        } else {
+            match read_bounded_regular_file(&os_path, MAX_CONFIG_BYTES) {
+                Ok(bytes) => match serde_json::from_slice::<SyncedOsSettings>(&bytes) {
+                    Ok(os) => {
+                        self.apply_os_settings(os);
+                        loaded_any = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            ?os_path,
+                            "failed to parse synced OS settings ({err}); keeping current values"
+                        );
+                    }
+                },
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    if migrate_if_missing
+                        && let Err(write_err) = self.save_os_settings()
+                    {
+                        tracing::warn!(
+                            ?os_path,
+                            "failed to seed OS settings during migration: {write_err}"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(?os_path, "failed to read OS settings: {err}");
+                }
+            }
         }
-        if vs.extended_prefs_synced {
-            self.open_new_tab_in_cwd = vs.open_new_tab_in_cwd;
-            self.restore_session_on_startup = vs.restore_session_on_startup;
-            self.highlight_tab_activity = vs.highlight_tab_activity;
-            self.confirm_before_quit = vs.confirm_before_quit;
-            self.confirm_quit_always = vs.confirm_quit_always;
-            self.confirm_multiline_paste = vs.confirm_multiline_paste;
-            self.copy_on_select = vs.copy_on_select;
-            self.host_key_policy = vs.host_key_policy.clone();
-            self.ssh_keepalive_secs = vs.ssh_keepalive_secs;
-            self.vault_auto_lock_mins = vs.vault_auto_lock_mins;
-            self.update_channel = vs.update_channel.clone();
-            self.auto_check_updates = vs.auto_check_updates;
-        }
-        self.last_synced_settings_at = vs.updated_at;
+
         self.sanitize();
-        true
+        loaded_any
     }
 
-    /// Pull newer OS-specific settings (keybindings, font family/size, OS flags) from `os/<os>.fjord`.
-    /// Never applies a profile targeting a different OS.
-    pub fn merge_os_profile(&mut self, prof: &OsProfile) -> bool {
-        if prof.os != current_os_id()
-            || prof.updated_at == 0
-            || prof.updated_at <= self.last_synced_os_at
-        {
-            return false;
-        }
-        self.font_family = prof.font_family.clone();
-        self.font_size = prof.font_size;
-        self.keybindings = prof.keybindings.clone();
-        self.option_as_alt = prof.option_as_alt.clone();
-        self.secure_keyboard_entry = prof.secure_keyboard_entry;
-        self.require_biometric_unlock = prof.require_biometric_unlock;
-        self.last_synced_os_at = prof.updated_at;
-        self.sanitize();
-        true
-    }
-
-    /// True if `settings.fjord` predates synced per-surface themes / SFTP prefs / extended prefs
-    /// while this machine has customized local preferences to backfill once.
-    pub fn needs_sftp_prefs_backfill(&self, vs: &VaultSettings) -> bool {
-        (!vs.sftp_prefs_synced
-            && (self.sftp_theme.is_some()
-                || self.settings_theme.is_some()
-                || self.sftp_date_format != "readable"
-                || self.sftp_folders_first
-                || !self.sftp_col_size
-                || !self.sftp_col_date
-                || self.sftp_col_kind
-                || self.sftp_col_permissions))
-            || !vs.extended_prefs_synced
+    /// Reload `settings.json` and `os/<os>.json` from `self.vault_dir` (e.g. after switching the
+    /// sync folder). Existing dotfiles in the target folder are loaded rather than overwritten;
+    /// missing dotfiles are seeded from `self` once the folder exists.
+    pub fn reload_synced_dotfiles(&mut self) -> bool {
+        self.load_synced_dotfiles(true)
     }
 
     /// Validate and clamp loaded configuration values so malformed or tampered `config.json`
@@ -636,8 +802,10 @@ impl LocalAppConfig {
         let bytes = match read_bounded_regular_file(path, MAX_CONFIG_BYTES) {
             Ok(b) => b,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut cfg = Self::default();
+                cfg.load_synced_dotfiles(false);
                 return ConfigLoadResult {
-                    config: Self::default(),
+                    config: cfg,
                     notice: None,
                 };
             }
@@ -710,6 +878,7 @@ impl LocalAppConfig {
             let mut cfg = serde_json::from_value::<Self>(raw).unwrap_or_default();
             cfg.config_version = target_version;
             cfg.sanitize();
+            cfg.load_synced_dotfiles(false);
             return ConfigLoadResult {
                 config: cfg,
                 notice: Some(ConfigLoadNotice::NewerVersion {
@@ -729,7 +898,8 @@ impl LocalAppConfig {
                 Ok(mut cfg) => {
                     cfg.config_version = target_version;
                     cfg.sanitize();
-                    if let Err(err) = cfg.save_to_path(path) {
+                    cfg.load_synced_dotfiles(true);
+                    if let Err(err) = cfg.save_local_to_path(path) {
                         tracing::warn!(
                             ?path,
                             "migrated config.json in memory, but failed to persist: {err}"
@@ -774,6 +944,7 @@ impl LocalAppConfig {
             Ok(mut cfg) => {
                 cfg.config_version = target_version;
                 cfg.sanitize();
+                cfg.load_synced_dotfiles(true);
                 ConfigLoadResult {
                     config: cfg,
                     notice: None,
@@ -797,20 +968,91 @@ impl LocalAppConfig {
         }
     }
 
-    /// Persist local config atomically with private (`0o600`) permissions to the OS config directory.
+    /// Persist machine-local bootstrap state (`config.json`) plus synced global (`settings.json`)
+    /// and per-OS (`os/<os>.json`) dotfiles in `vault_dir`.
     pub fn save(&self) -> Result<(), VaultError> {
-        let path = config_file_path();
-        self.save_to_path(&path)
+        self.save_local()?;
+        if let Err(err) = self.save_global_settings() {
+            tracing::warn!(
+                vault_dir = %self.vault_dir.display(),
+                "failed to save synced settings.json: {err}"
+            );
+        }
+        if let Err(err) = self.save_os_settings() {
+            tracing::warn!(
+                vault_dir = %self.vault_dir.display(),
+                "failed to save synced OS settings: {err}"
+            );
+        }
+        Ok(())
     }
 
-    /// Persist local config atomically with private (`0o600`) permissions to `path`.
-    pub fn save_to_path(&self, path: &Path) -> Result<(), VaultError> {
-        let mut to_save = self.clone();
-        to_save.config_version = CURRENT_CONFIG_VERSION;
-        let json = serde_json::to_vec_pretty(&to_save)
+    /// Persist only the machine-local bootstrap fields (`vault_dir`, `device_id`, `device_name`,
+    /// `remember_in_keychain`, `onboarding_completed`) to `<config_dir>/Fjord/config.json`.
+    pub fn save_local(&self) -> Result<(), VaultError> {
+        let path = config_file_path();
+        self.save_local_to_path(&path)
+    }
+
+    /// Persist only the machine-local bootstrap fields atomically (`0o600`) to `path`.
+    pub fn save_local_to_path(&self, path: &Path) -> Result<(), VaultError> {
+        let file = LocalMachineFile {
+            config_version: CURRENT_CONFIG_VERSION,
+            vault_dir: &self.vault_dir,
+            remember_in_keychain: self.remember_in_keychain,
+            onboarding_completed: self.onboarding_completed,
+            device_id: self.device_id,
+            device_name: &self.device_name,
+        };
+        let json = serde_json::to_vec_pretty(&file)
             .map_err(|err| VaultError::Serialization(err.to_string()))?;
         atomic_write_private(path, &json)
     }
+
+    /// Persist cross-platform settings atomically (`0o600`, symlink-refusing) to
+    /// `<vault_dir>/settings.json`.
+    pub fn save_global_settings(&self) -> Result<(), VaultError> {
+        ensure_real_dir_for_dotfiles(&self.vault_dir)?;
+        let global = self.to_global_settings();
+        let json = serde_json::to_vec_pretty(&global)
+            .map_err(|err| VaultError::Serialization(err.to_string()))?;
+        atomic_write_private(&self.global_settings_path(), &json)
+    }
+
+    /// Persist per-OS settings atomically (`0o600`, symlink-refusing) to
+    /// `<vault_dir>/os/<os>.json`.
+    pub fn save_os_settings(&self) -> Result<(), VaultError> {
+        ensure_real_dir_for_dotfiles(&self.vault_dir)?;
+        let os_dir = self.vault_dir.join(OS_SETTINGS_DIR);
+        ensure_real_dir_for_dotfiles(&os_dir)?;
+        let os = self.to_os_settings();
+        let json = serde_json::to_vec_pretty(&os)
+            .map_err(|err| VaultError::Serialization(err.to_string()))?;
+        atomic_write_private(&self.os_settings_path(), &json)
+    }
+}
+
+fn is_real_dir(dir: &Path) -> bool {
+    fs::symlink_metadata(dir).is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+}
+
+fn ensure_real_dir_for_dotfiles(dir: &Path) -> Result<(), VaultError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(VaultError::Corrupted(format!(
+                    "refusing symlinked or non-directory settings path: {}",
+                    dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+        }
+        Err(err) => return Err(VaultError::Io(err)),
+    }
+    set_dir_permissions(dir);
+    Ok(())
 }
 
 /// Apply ordered, deterministic schema migrations to a raw JSON `config.json` object.
@@ -1183,79 +1425,124 @@ mod tests {
     }
 
     #[test]
-    fn syncs_surface_themes_and_sftp_prefs_through_vault_settings() {
-        // Machine A (macOS) configures light SFTP + Settings themes and custom SFTP columns.
-        let mac_cfg = LocalAppConfig {
+    fn syncs_global_and_os_dotfiles_directly_on_load_with_os_isolation() {
+        let root = std::env::temp_dir().join(format!("fjord-dotfiles-test-{}", Uuid::new_v4()));
+        let sync_dir = root.join("DropboxFjord");
+        fs::create_dir_all(&sync_dir).unwrap();
+
+        // Machine A configures light SFTP + Settings themes and custom OS font/keybinding.
+        let mut machine_a = LocalAppConfig {
+            vault_dir: sync_dir.clone(),
             ui_theme: "slate".to_string(),
             sftp_theme: Some("daylight".to_string()),
-            settings_theme: Some("daylight".to_string()),
+            settings_theme: Some("paper".to_string()),
             sftp_date_format: "iso".to_string(),
             sftp_folders_first: true,
             sftp_col_kind: true,
             sftp_col_permissions: true,
+            font_family: Some("JetBrains Mono".to_string()),
+            font_size: 14.0,
             ..LocalAppConfig::default()
         };
-
-        let mut synced = mac_cfg.to_vault_settings();
-        synced.updated_at = 1_700_000_000_000;
-        assert!(synced.sftp_prefs_synced);
-
-        // Machine B (Windows) receives the synced settings.fjord and merges it.
-        let mut win_cfg = LocalAppConfig::default();
-        assert!(win_cfg.merge_vault_settings(&synced));
-        assert_eq!(win_cfg.sftp_theme.as_deref(), Some("daylight"));
-        assert_eq!(win_cfg.settings_theme.as_deref(), Some("daylight"));
-        assert_eq!(win_cfg.sftp_date_format, "iso");
-        assert!(win_cfg.sftp_folders_first);
-        assert!(win_cfg.sftp_col_kind);
-        assert!(win_cfg.sftp_col_permissions);
-        assert_eq!(win_cfg.last_synced_settings_at, 1_700_000_000_000);
-
-        // Re-merging the same or older timestamp is a no-op (prevents sync loops).
-        assert!(!win_cfg.merge_vault_settings(&synced));
-
-        // Legacy settings.fjord (sftp_prefs_synced == false) preserves local surface themes
-        // and signals backfill so existing macOS themes upload into the vault automatically.
-        let mut legacy_vs = VaultSettings::default();
-        legacy_vs.updated_at = 1_600_000_000_000;
-        legacy_vs.sftp_prefs_synced = false;
-        let mut existing_mac = LocalAppConfig {
-            sftp_theme: Some("daylight".to_string()),
-            settings_theme: Some("paper".to_string()),
-            ..LocalAppConfig::default()
-        };
-        assert!(existing_mac.needs_sftp_prefs_backfill(&legacy_vs));
-        assert!(existing_mac.merge_vault_settings(&legacy_vs));
-        assert_eq!(existing_mac.sftp_theme.as_deref(), Some("daylight"));
-        assert_eq!(existing_mac.settings_theme.as_deref(), Some("paper"));
-
-        // Per-OS profile syncs keybindings and font only for the matching OS.
-        let mut os_prof = mac_cfg.to_os_profile();
-        os_prof.font_family = Some("JetBrains Mono".to_string());
-        os_prof.font_size = 13.5;
-        os_prof
+        machine_a
             .keybindings
             .insert("new_tab".to_string(), "cmd-shift-t".to_string());
-        os_prof.updated_at = 1_700_000_001_000;
+        machine_a.save_global_settings().unwrap();
+        machine_a.save_os_settings().unwrap();
 
-        let mut fresh_same_os = LocalAppConfig::default();
-        assert!(fresh_same_os.merge_os_profile(&os_prof));
-        assert_eq!(fresh_same_os.font_family.as_deref(), Some("JetBrains Mono"));
-        assert!((fresh_same_os.font_size - 13.5).abs() < 0.01);
+        // Machine A's local config.json stores only machine-local bootstrap fields.
+        let cfg_a_path = root.join("machine_a_config.json");
+        machine_a.save_local_to_path(&cfg_a_path).unwrap();
+        let raw_local: serde_json::Value =
+            serde_json::from_slice(&fs::read(&cfg_a_path).unwrap()).unwrap();
+        assert!(raw_local.get("vault_dir").is_some());
+        assert!(raw_local.get("device_id").is_some());
+        assert!(raw_local.get("sftp_theme").is_none());
+        assert!(raw_local.get("ui_theme").is_none());
+
+        // Machine B points at the same sync folder and loads settings immediately on launch (no vault unlock).
+        let cfg_b_path = root.join("machine_b_config.json");
+        let machine_b_seed = LocalAppConfig {
+            vault_dir: sync_dir.clone(),
+            device_name: "Second Machine".to_string(),
+            ..LocalAppConfig::default()
+        };
+        machine_b_seed.save_local_to_path(&cfg_b_path).unwrap();
+
+        let loaded_b = LocalAppConfig::load_from_path_with_report(&cfg_b_path).config;
+        assert_eq!(loaded_b.sftp_theme.as_deref(), Some("daylight"));
+        assert_eq!(loaded_b.settings_theme.as_deref(), Some("paper"));
+        assert_eq!(loaded_b.sftp_date_format, "iso");
+        assert!(loaded_b.sftp_folders_first);
+        assert!(loaded_b.sftp_col_kind);
+        assert!(loaded_b.sftp_col_permissions);
+        assert_eq!(loaded_b.font_family.as_deref(), Some("JetBrains Mono"));
+        assert!((loaded_b.font_size - 14.0).abs() < 0.01);
         assert_eq!(
-            fresh_same_os.keybindings.get("new_tab").map(String::as_str),
+            loaded_b.keybindings.get("new_tab").map(String::as_str),
             Some("cmd-shift-t")
         );
-        // Re-merging same timestamp is a no-op.
-        assert!(!fresh_same_os.merge_os_profile(&os_prof));
+        assert_eq!(loaded_b.device_name, "Second Machine");
 
-        // A profile from a different OS is never merged.
-        os_prof.os = if current_os_id() == "macos" {
-            "windows".to_string()
+        // Writing an OS file for a different OS does not affect the current OS.
+        let other_os = if current_os_id() == "macos" {
+            "windows"
         } else {
-            "macos".to_string()
+            "macos"
         };
-        os_prof.updated_at = 1_700_000_002_000;
-        assert!(!fresh_same_os.merge_os_profile(&os_prof));
+        let other_os_path = sync_dir.join("os").join(format!("{other_os}.json"));
+        fs::write(
+            &other_os_path,
+            r#"{"font_family":"Cascadia Mono","font_size":11.0}"#,
+        )
+        .unwrap();
+        let reloaded_b = LocalAppConfig::load_from_path_with_report(&cfg_b_path).config;
+        assert_eq!(reloaded_b.font_family.as_deref(), Some("JetBrains Mono"));
+        assert!((reloaded_b.font_size - 14.0).abs() < 0.01);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrates_legacy_monolithic_config_into_sync_folder_dotfiles_once() {
+        let root = std::env::temp_dir().join(format!("fjord-migrate-dot-{}", Uuid::new_v4()));
+        let sync_dir = root.join("SyncVault");
+        fs::create_dir_all(&sync_dir).unwrap();
+        let cfg_path = root.join("config.json");
+
+        let legacy = serde_json::json!({
+            "config_version": 1,
+            "vault_dir": sync_dir,
+            "sftp_theme": "daylight",
+            "settings_theme": "paper",
+            "font_size": 15.0
+        });
+        fs::write(&cfg_path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        let loaded = LocalAppConfig::load_from_path_with_report(&cfg_path).config;
+        assert_eq!(loaded.sftp_theme.as_deref(), Some("daylight"));
+        assert_eq!(loaded.settings_theme.as_deref(), Some("paper"));
+        assert!((loaded.font_size - 15.0).abs() < 0.01);
+        assert!(sync_dir.join("settings.json").is_file());
+        assert!(
+            sync_dir
+                .join("os")
+                .join(format!("{}.json", current_os_id()))
+                .is_file()
+        );
+
+        // Changing font_size (OS-layer) does not count as a global settings edit, and vice versa.
+        let base = LocalAppConfig::default();
+        let mut font_only = base.clone();
+        font_only.font_size = 16.0;
+        assert!(base.same_global_settings(&font_only));
+        assert!(!base.same_os_profile(&font_only));
+
+        let mut theme_only = base.clone();
+        theme_only.sftp_theme = Some("daylight".to_string());
+        assert!(!base.same_global_settings(&theme_only));
+        assert!(base.same_os_profile(&theme_only));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

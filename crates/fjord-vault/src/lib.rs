@@ -1,8 +1,9 @@
-//! Encrypted file-per-object vault for hosts, groups, snippets, port forwards, and settings.
+//! Encrypted file-per-object vault for hosts, groups, snippets, port forwards, and device
+//! session backups, paired with plaintext sync-folder dotfiles for global and per-OS settings.
 //!
 //! Uses `Argon2id` for master key derivation and `XChaCha20-Poly1305` (with per-file random
-//! 192-bit nonces and UUID-bound AEAD associated data) so each object lives in its own encrypted
-//! file for conflict-free folder syncing (Dropbox, iCloud Drive, OneDrive, Syncthing, Git).
+//! 192-bit nonces and UUID-bound AEAD associated data) so each sensitive object lives in its own
+//! encrypted file for conflict-free folder syncing (Dropbox, iCloud Drive, OneDrive, Syncthing, Git).
 
 #![forbid(unsafe_code)]
 
@@ -16,13 +17,13 @@ use thiserror::Error;
 
 pub use config::{
     CURRENT_CONFIG_VERSION, ConfigLoadNotice, ConfigLoadResult, LocalAppConfig, SftpViewPrefs,
-    custom_themes_dir, default_vault_dir, expand_user_path, read_bounded_regular_file,
-    window_state_file_path, write_private_file_atomic,
+    SyncedGlobalSettings, SyncedOsSettings, custom_themes_dir, default_vault_dir, expand_user_path,
+    read_bounded_regular_file, window_state_file_path, write_private_file_atomic,
 };
 pub use crypto::KdfParams;
 pub use model::{
-    DeviceProfile, ForwardDirection, HostGroup, HostProfile, OsProfile, PortForwardRule, Snippet,
-    VaultSettings, VaultSnapshot, current_os_id,
+    DeviceProfile, ForwardDirection, HostGroup, HostProfile, PortForwardRule, Snippet,
+    VaultSnapshot, current_os_id,
 };
 pub use notify::RecommendedWatcher as VaultWatcher;
 pub use store::VaultStore;

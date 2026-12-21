@@ -407,7 +407,14 @@ impl Workspace {
                         let snap = this.sidebar.read(cx).snapshot().clone();
                         view.update(cx, |tools, cx| tools.update_snapshot(snap, cx));
                     }
-                    this.sync_settings_from_vault(window, cx);
+                    cx.notify();
+                }
+                SidebarEvent::VaultUnlocked => {
+                    if let Some(ActiveOverlay::Tools { view, .. }) = &this.overlay {
+                        let snap = this.sidebar.read(cx).snapshot().clone();
+                        view.update(cx, |tools, cx| tools.update_snapshot(snap, cx));
+                    }
+                    this.ensure_device_backup_registered(cx);
                     cx.notify();
                 }
             },
@@ -625,7 +632,7 @@ impl Workspace {
 
         sync_native_window_appearance(window, workspace.theme.is_ui_dark());
         workspace.sync_secure_keyboard_entry(window, cx);
-        workspace.sync_settings_from_vault(window, cx);
+        workspace.ensure_device_backup_registered(cx);
 
         if needs_setup {
             workspace.show_setup_screen(window, cx);

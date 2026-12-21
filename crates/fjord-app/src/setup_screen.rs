@@ -163,7 +163,8 @@ impl SetupScreen {
         let remember = self.config.remember_in_keychain;
 
         let mut store = VaultStore::open(&expanded);
-        let result = if store.exists() {
+        let existed = store.exists();
+        let result = if existed {
             store.unlock_with_passphrase(&pass, remember)
         } else {
             store.initialize(&pass, remember)
@@ -174,7 +175,12 @@ impl SetupScreen {
             Ok(()) => {
                 self.config.vault_dir = expanded;
                 self.config.onboarding_completed = true;
-                let _ = self.config.save();
+                if existed {
+                    // Preserve existing dotfiles in the sync folder; Workspace will load them.
+                    let _ = self.config.save_local();
+                } else {
+                    let _ = self.config.save();
+                }
                 self.error = None;
                 cx.emit(SetupEvent::Complete {
                     config: Box::new(self.config.clone()),

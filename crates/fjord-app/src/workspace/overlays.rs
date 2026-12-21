@@ -239,10 +239,34 @@ impl Workspace {
                 SettingsEvent::Save {
                     config,
                     sync_folder_changed,
+                    global_settings_edited,
+                    os_profile_edited,
                 } => {
-                    this.config = (**config).clone();
-                    bind_keys_with_overrides(cx, &this.config.keybindings);
-                    this.apply_config_live(window, cx);
+                    this.config.apply_local_settings_from(config);
+                    if *sync_folder_changed {
+                        // Load existing dotfiles from the newly selected sync folder (or seed them
+                        // if none exist yet) before applying any explicit edits from this Save.
+                        this.config.reload_synced_dotfiles();
+                    }
+                    if *global_settings_edited {
+                        this.config.apply_global_settings_from(config);
+                    }
+                    if *os_profile_edited {
+                        this.config.apply_os_profile_from(config);
+                    }
+                    this.config.sanitize();
+                    let _ = this.config.save_local();
+                    if *global_settings_edited {
+                        let _ = this.config.save_global_settings();
+                    }
+                    if *os_profile_edited {
+                        let _ = this.config.save_os_settings();
+                    }
+                    if *sync_folder_changed || *os_profile_edited {
+                        bind_keys_with_overrides(cx, &this.config.keybindings);
+                    }
+                    this.apply_config_to_views(window, cx);
+
                     let mut needs_vault_unlock = false;
                     if *sync_folder_changed {
                         let cfg = this.config.clone();
@@ -253,9 +277,8 @@ impl Workspace {
                         needs_vault_unlock = !sb.is_unlocked() && sb.vault_exists();
                     } else {
                         let remember = this.config.remember_in_keychain;
-                        let require_bio = this.config.require_biometric_unlock;
                         this.sidebar.update(cx, |sb, cx| {
-                            sb.sync_config_flags(remember, require_bio, cx);
+                            sb.sync_config_flags(remember, cx);
                         });
                     }
                     this.close_settings_tab(false, window, cx);
@@ -265,9 +288,14 @@ impl Workspace {
                     }
                 }
                 SettingsEvent::VaultDirUpdated(cfg) => {
+                    let dir_changed = this.config.vault_dir != cfg.vault_dir;
                     this.config.vault_dir = cfg.vault_dir.clone();
                     this.config.remember_in_keychain = cfg.remember_in_keychain;
-                    this.config.require_biometric_unlock = cfg.require_biometric_unlock;
+                    let _ = this.config.save_local();
+                    if dir_changed && this.config.reload_synced_dotfiles() {
+                        bind_keys_with_overrides(cx, &this.config.keybindings);
+                        this.apply_config_to_views(window, cx);
+                    }
                     cx.notify();
                 }
                 SettingsEvent::SchemesReloaded(new_schemes) => {
@@ -413,7 +441,7 @@ impl Workspace {
         let target = channel.as_str();
         if self.config.update_channel != target {
             self.config.update_channel = target.to_string();
-            if let Err(err) = self.config.save() {
+            if let Err(err) = self.config.save_global_settings() {
                 warn!("failed to persist update channel `{target}`: {err:#}");
             }
         }
@@ -605,8 +633,7 @@ impl Workspace {
                 SftpViewEvent::StateChanged => cx.notify(),
                 SftpViewEvent::PrefsChanged(prefs) => {
                     this.config.apply_sftp_view_prefs(prefs);
-                    let _ = this.config.save();
-                    this.push_vault_settings(cx);
+                    let _ = this.config.save_global_settings();
                     for tab in &this.tabs {
                         if let Some(sftp) = &tab.sftp
                             && sftp.view.entity_id() != sender.entity_id()

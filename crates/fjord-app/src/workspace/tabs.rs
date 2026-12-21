@@ -723,7 +723,7 @@ impl Workspace {
         }
         self.font_size = clamped;
         self.config.font_size = clamped;
-        let _ = self.config.save();
+        let _ = self.config.save_os_settings();
         for tab in &self.tabs {
             tab.for_each_view(&mut |view_entity| {
                 view_entity.update(cx, |view, cx| {

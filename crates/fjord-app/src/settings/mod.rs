@@ -49,6 +49,8 @@ pub enum SettingsEvent {
     Save {
         config: Box<LocalAppConfig>,
         sync_folder_changed: bool,
+        global_settings_edited: bool,
+        os_profile_edited: bool,
     },
     /// User unlocked or initialized a vault directly from Vault & Sync settings.
     VaultDirUpdated(Box<LocalAppConfig>),
@@ -101,6 +103,7 @@ pub struct SettingsModal {
     appearance_target: AppearanceTarget,
     active_field: ActiveField,
     initial_vault_dir: PathBuf,
+    initial_config: LocalAppConfig,
     draft: LocalAppConfig,
     dirty: bool,
     schemes: Vec<ColorScheme>,
@@ -161,7 +164,7 @@ impl SettingsModal {
         let initial_vault_dir = config.vault_dir.clone();
         let vault_unlocked = sidebar.read(cx).is_unlocked();
         let sidebar_sub = cx.subscribe(&sidebar, |this, sb, ev: &SidebarEvent, cx| {
-            if matches!(ev, SidebarEvent::VaultChanged) {
+            if matches!(ev, SidebarEvent::VaultChanged | SidebarEvent::VaultUnlocked) {
                 this.vault_unlocked = sb.read(cx).is_unlocked();
                 if this.vault_unlocked {
                     this.vault_error = None;
@@ -187,6 +190,7 @@ impl SettingsModal {
             appearance_target: AppearanceTarget::MainWindow,
             active_field: ActiveField::None,
             initial_vault_dir,
+            initial_config: config.clone(),
             draft: config,
             dirty: false,
             schemes,
@@ -317,12 +321,15 @@ impl SettingsModal {
         };
 
         let sync_folder_changed = self.draft.vault_dir != self.initial_vault_dir;
-        let _ = self.draft.save();
+        let global_settings_edited = !self.draft.same_global_settings(&self.initial_config);
+        let os_profile_edited = !self.draft.same_os_profile(&self.initial_config);
         self.dirty = false;
 
         cx.emit(SettingsEvent::Save {
             config: Box::new(self.draft.clone()),
             sync_folder_changed,
+            global_settings_edited,
+            os_profile_edited,
         });
     }
 
