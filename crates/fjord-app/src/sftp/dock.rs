@@ -808,6 +808,28 @@ impl SftpBrowserView {
             }
         };
 
+        let queue_eta = self.queue_eta_summary();
+        let eta_progress_ratio = queue_eta.map(|(done, total, _, _)| {
+            if total == 0 {
+                0.0f32
+            } else {
+                (done as f64 / total as f64).clamp(0.0, 1.0) as f32
+            }
+        });
+        let eta_label = queue_eta.map(|(done, total, speed_bps, eta_secs)| {
+            let mut parts = Vec::new();
+            if total > 0 {
+                parts.push(format!("{} / {}", format_bytes(done), format_bytes(total)));
+            }
+            if speed_bps > 1.0 {
+                parts.push(format!("{}/s", format_bytes(speed_bps as u64)));
+            }
+            if let Some(secs) = eta_secs {
+                parts.push(format!("{} left", format_eta_seconds(secs)));
+            }
+            parts.join(" · ")
+        });
+
         div()
             .flex_none()
             .h(px(190.0))
@@ -820,6 +842,7 @@ impl SftpBrowserView {
             .child(
                 div()
                     .flex_none()
+                    .relative()
                     .h(px(32.0))
                     .px(px(10.0))
                     .bg(theme.chrome_bg)
@@ -848,8 +871,35 @@ impl SftpBrowserView {
                                 format!("Activity Log ({})", self.log_entries.len()),
                                 self.dock_tab == DockTab::Log,
                                 DockTab::Log,
-                            )),
+                            ))
+                            .when_some(eta_label.filter(|s| !s.is_empty()), |bar, summary| {
+                                bar.child(
+                                    div()
+                                        .pl(px(8.0))
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .whitespace_nowrap()
+                                        .child(summary),
+                                )
+                            }),
                     )
+                    .when_some(eta_progress_ratio, |hdr, ratio| {
+                        hdr.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .h(px(2.0))
+                                .bg(theme.tab_hover_bg)
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(ratio))
+                                        .bg(theme.accent),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .flex()

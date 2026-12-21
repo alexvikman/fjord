@@ -9,9 +9,11 @@ impl SftpBrowserView {
         app: Option<PathBuf>,
         quick_look: bool,
         windows_open_with: bool,
+        auto_upload_on_save: bool,
         cx: &mut Context<Self>,
     ) {
         let remote_path = join_remote_path(&self.remote_path, &entry_name);
+        let remote_path_for_watch = remote_path.clone();
         let entry_meta = self
             .remote_entries
             .iter()
@@ -23,7 +25,13 @@ impl SftpBrowserView {
         };
         let session = self.browse_session.clone_for_worker();
         let display = sanitize_terminal_text(&entry_name);
-        let verb = if quick_look { "Quick Look" } else { "Opening" };
+        let verb = if quick_look {
+            "Quick Look"
+        } else if auto_upload_on_save {
+            "Editing (auto-upload)"
+        } else {
+            "Opening"
+        };
         self.push_log(LogLevel::Info, format!("{verb} remote file \"{display}\"…"));
         cx.notify();
 
@@ -51,6 +59,15 @@ impl SftpBrowserView {
                     entity.update(cx, |this, cx| {
                         match res {
                             Ok(local_tmp) => {
+                                if !quick_look {
+                                    this.register_watched_edit(
+                                        local_tmp.clone(),
+                                        remote_path_for_watch.clone(),
+                                        display.clone(),
+                                        auto_upload_on_save,
+                                        cx,
+                                    );
+                                }
                                 if quick_look {
                                     #[cfg(target_os = "macos")]
                                     native_menu::quick_look_path(&local_tmp);
@@ -491,6 +508,7 @@ impl SftpBrowserView {
         enum SftpMenuAction {
             Transfer,
             Open,
+            EditAutoUpload,
             OpenWith(PathBuf),
             #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
             QuickLook,
@@ -551,6 +569,14 @@ impl SftpBrowserView {
                 SftpMenuAction::Open,
             );
             if !entry_is_dir {
+                if is_remote {
+                    push_sftp_act(
+                        &mut items,
+                        &mut actions,
+                        "Edit & Auto-Upload".to_string(),
+                        SftpMenuAction::EditAutoUpload,
+                    );
+                }
                 let local_probe = (!is_remote).then(|| self.local_path.join(name));
                 let apps = native_menu::open_with_apps_for_file(local_probe.as_deref(), name);
                 if !apps.is_empty() {
@@ -684,12 +710,21 @@ impl SftpBrowserView {
                                                 }
                                             } else if is_remote {
                                                 this.open_remote_file_in_os(
-                                                    name, None, false, false, cx,
+                                                    name, None, false, false, false, cx,
                                                 );
                                             } else {
                                                 let target = this.local_path.join(&name);
                                                 native_menu::open_path_with_os(&target, None);
                                             }
+                                        }
+                                    }
+                                    SftpMenuAction::EditAutoUpload => {
+                                        if let Some(name) = entry_name_owned.clone()
+                                            && is_remote
+                                        {
+                                            this.open_remote_file_in_os(
+                                                name, None, false, false, true, cx,
+                                            );
                                         }
                                     }
                                     SftpMenuAction::OpenWith(app_path) => {
@@ -698,6 +733,7 @@ impl SftpBrowserView {
                                                 this.open_remote_file_in_os(
                                                     name,
                                                     Some(app_path),
+                                                    false,
                                                     false,
                                                     false,
                                                     cx,
@@ -715,7 +751,7 @@ impl SftpBrowserView {
                                         if let Some(name) = entry_name_owned.clone() {
                                             if is_remote {
                                                 this.open_remote_file_in_os(
-                                                    name, None, true, false, cx,
+                                                    name, None, true, false, false, cx,
                                                 );
                                             } else {
                                                 #[cfg(target_os = "macos")]
@@ -960,6 +996,7 @@ impl SftpBrowserView {
                                             None,
                                             false,
                                             false,
+                                            false,
                                             cx,
                                         );
                                     }
@@ -968,22 +1005,43 @@ impl SftpBrowserView {
                             ),
                         );
                     if !is_dir {
-                        card = card.child(
-                            menu_row("sftp-ctx-open-with", "Open With…", false).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.open_remote_file_in_os(
-                                        open_with_name.clone(),
-                                        None,
-                                        false,
-                                        true,
-                                        cx,
-                                    );
-                                    cx.stop_propagation();
-                                }),
-                            ),
-                        );
+                        let edit_auto_name = open_with_name.clone();
+                        card = card
+                            .child(
+                                menu_row("sftp-ctx-edit-auto", "Edit & Auto-Upload", false)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.context_menu = None;
+                                            this.open_remote_file_in_os(
+                                                edit_auto_name.clone(),
+                                                None,
+                                                false,
+                                                false,
+                                                true,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                menu_row("sftp-ctx-open-with", "Open With…", false).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        this.open_remote_file_in_os(
+                                            open_with_name.clone(),
+                                            None,
+                                            false,
+                                            true,
+                                            false,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }),
+                                ),
+                            );
                     }
                     card = card
                         .child(sep())

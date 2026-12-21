@@ -11,6 +11,7 @@ impl SettingsModal {
         let col_date = self.draft.sftp_col_date;
         let col_kind = self.draft.sftp_col_kind;
         let col_perms = self.draft.sftp_col_permissions;
+        let max_concurrent = self.draft.sftp_max_concurrent.clamp(1, 8);
 
         let date_card = |id: &'static str,
                          title: &'static str,
@@ -294,6 +295,93 @@ impl SettingsModal {
                                     }),
                                 ),
                             ),
+                    ),
+            )
+            // Simultaneous transfers
+            .child(
+                div()
+                    .p(px(14.0))
+                    .rounded(px(8.0))
+                    .bg(theme.modal_card_bg())
+                    .border_1()
+                    .border_color(theme.modal_border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_primary)
+                                    .child("Simultaneous Transfers"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Parallel SFTP channels multiplexed over the shared SSH session. Higher values speed up batches of small files; lower values help on servers with strict session limits."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .children([1u8, 2, 4, 6, 8].into_iter().map(|count| {
+                                let active = max_concurrent == count;
+                                div()
+                                    .id(("sftp-max-concurrent", usize::from(count)))
+                                    .px(px(14.0))
+                                    .h(px(30.0))
+                                    .rounded(px(6.0))
+                                    .bg(if active {
+                                        theme.accent
+                                    } else {
+                                        theme.tab_hover_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        theme.accent
+                                    } else {
+                                        theme.modal_border()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.0))
+                                    .text_color(if active {
+                                        theme.accent_fg
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|h| {
+                                        if active {
+                                            h.opacity(0.92)
+                                        } else {
+                                            h.bg(theme.button_hover_bg)
+                                                .text_color(theme.text_primary)
+                                        }
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.draft.sftp_max_concurrent = count;
+                                            this.dirty = true;
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(if count == 4 {
+                                        "4 (Default)".to_string()
+                                    } else {
+                                        count.to_string()
+                                    })
+                            })),
                     ),
             )
             .into_any_element()

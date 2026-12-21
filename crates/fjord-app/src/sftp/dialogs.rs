@@ -896,6 +896,8 @@ impl SftpBrowserView {
             .dest_size
             .map(format_bytes)
             .unwrap_or_else(|| "unknown".to_string());
+        let src_date = format_sftp_mtime(info.source_mtime, &self.prefs.date_format);
+        let dst_date = format_sftp_mtime(info.dest_mtime, &self.prefs.date_format);
 
         let action_btn = |id: &'static str,
                           label: &'static str,
@@ -903,8 +905,8 @@ impl SftpBrowserView {
                           primary: bool| {
             div()
                 .id(id)
-                .px(px(12.0))
-                .h(px(30.0))
+                .px(px(10.0))
+                .h(px(28.0))
                 .rounded(px(6.0))
                 .bg(if primary {
                     theme.accent
@@ -913,7 +915,7 @@ impl SftpBrowserView {
                 })
                 .flex()
                 .items_center()
-                .text_size(px(12.0))
+                .text_size(px(11.5))
                 .text_color(if primary {
                     theme.accent_fg
                 } else {
@@ -949,7 +951,7 @@ impl SftpBrowserView {
             .child(
                 div()
                     .id("sftp-conflict-card")
-                    .w(px(440.0))
+                    .w(px(500.0))
                     .p(px(18.0))
                     .rounded(px(10.0))
                     .bg(theme.modal_bg())
@@ -987,21 +989,39 @@ impl SftpBrowserView {
                             .border_color(theme.modal_border())
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(5.0))
                             .text_size(px(11.5))
                             .child(
                                 div()
                                     .flex()
+                                    .items_center()
                                     .justify_between()
+                                    .gap(px(10.0))
                                     .child(div().text_color(theme.text_muted).child(src_label))
-                                    .child(div().text_color(theme.text_primary).child(src_size)),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(div().text_color(theme.text_primary).child(src_size))
+                                            .child(div().text_color(theme.text_muted).child(src_date)),
+                                    ),
                             )
                             .child(
                                 div()
                                     .flex()
+                                    .items_center()
                                     .justify_between()
+                                    .gap(px(10.0))
                                     .child(div().text_color(theme.text_muted).child(dst_label))
-                                    .child(div().text_color(theme.text_primary).child(dst_size)),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(div().text_color(theme.text_primary).child(dst_size))
+                                            .child(div().text_color(theme.text_muted).child(dst_date)),
+                                    ),
                             ),
                     )
                     .child(
@@ -1052,9 +1072,10 @@ impl SftpBrowserView {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_end()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
                             .pt(px(2.0))
                             .child(action_btn(
                                 "sftp-conflict-skip",
@@ -1066,6 +1087,18 @@ impl SftpBrowserView {
                                 "sftp-conflict-rename",
                                 "Keep Both",
                                 TransferConflictPolicy::Rename,
+                                false,
+                            ))
+                            .child(action_btn(
+                                "sftp-conflict-if-newer",
+                                "If Newer",
+                                TransferConflictPolicy::OverwriteIfNewer,
+                                false,
+                            ))
+                            .child(action_btn(
+                                "sftp-conflict-if-diff",
+                                "If Diff / Newer",
+                                TransferConflictPolicy::OverwriteIfDifferentSizeOrNewer,
                                 false,
                             ))
                             .when(info.can_resume, |row| {

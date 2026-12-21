@@ -124,20 +124,51 @@ pub(super) fn current_hms() -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
+pub(super) fn file_mtime_size(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
+}
+
+pub(super) fn format_eta_seconds(secs: u64) -> String {
+    if secs < 60 {
+        format!("~{}s", secs.max(1))
+    } else if secs < 3600 {
+        let m = secs / 60;
+        let s = secs % 60;
+        if s == 0 {
+            format!("~{m}m")
+        } else {
+            format!("~{m}m {s:02}s")
+        }
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        format!("~{h}h {m:02}m")
+    }
+}
+
 pub(super) fn collect_local_tree(
     dir: &Path,
     rel_prefix: &[String],
     depth: usize,
-    out: &mut Vec<(PathBuf, Vec<String>, u64)>,
+    out_files: &mut Vec<(PathBuf, Vec<String>, u64, Option<u64>)>,
+    out_dirs: &mut Vec<Vec<String>>,
 ) {
-    if depth > MAX_LOCAL_WALK_DEPTH || out.len() >= MAX_LOCAL_WALK_ENTRIES {
+    if depth > MAX_LOCAL_WALK_DEPTH || out_files.len() >= MAX_LOCAL_WALK_ENTRIES {
         return;
+    }
+    if out_dirs.len() < MAX_LOCAL_WALK_ENTRIES {
+        out_dirs.push(rel_prefix.to_vec());
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in rd.flatten() {
-        if out.len() >= MAX_LOCAL_WALK_ENTRIES {
+        if out_files.len() >= MAX_LOCAL_WALK_ENTRIES {
             break;
         }
         let path = entry.path();
@@ -156,9 +187,14 @@ pub(super) fn collect_local_tree(
         let mut rel = rel_prefix.to_vec();
         rel.push(safe);
         if lmeta.is_dir() {
-            collect_local_tree(&path, &rel, depth + 1, out);
+            collect_local_tree(&path, &rel, depth + 1, out_files, out_dirs);
         } else if lmeta.is_file() {
-            out.push((path, rel, lmeta.len()));
+            let mtime = lmeta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            out_files.push((path, rel, lmeta.len(), mtime));
         }
     }
 }
@@ -1067,5 +1103,31 @@ mod tests {
             grouped_names,
             vec!["mid-folder", "older-folder", "newest.csv"]
         );
+    }
+
+    #[test]
+    fn formats_eta_and_collects_empty_directories_in_local_tree() {
+        assert_eq!(format_eta_seconds(0), "~1s");
+        assert_eq!(format_eta_seconds(45), "~45s");
+        assert_eq!(format_eta_seconds(120), "~2m");
+        assert_eq!(format_eta_seconds(125), "~2m 05s");
+        assert_eq!(format_eta_seconds(3720), "~1h 02m");
+
+        let root = std::env::temp_dir().join(format!("fjord-tree-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("empty-sub")).unwrap();
+        std::fs::create_dir_all(root.join("nested/deep")).unwrap();
+        std::fs::write(root.join("nested/file.txt"), b"hello").unwrap();
+
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        collect_local_tree(&root, &["project".to_string()], 0, &mut files, &mut dirs);
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].1, vec!["project", "nested", "file.txt"]);
+        assert!(dirs.contains(&vec!["project".to_string()]));
+        assert!(dirs.contains(&vec!["project".to_string(), "empty-sub".to_string()]));
+        assert!(dirs.contains(&vec!["project".to_string(), "nested".to_string(), "deep".to_string()]));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

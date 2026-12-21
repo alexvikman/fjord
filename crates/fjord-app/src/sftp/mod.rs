@@ -38,7 +38,7 @@ use crate::native_menu::{self, NativeMenuItem};
 use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::Theme;
 
-const MAX_CONCURRENT_TRANSFERS: usize = 4;
+const MAX_WORKER_POOL_CAP: usize = 8;
 const MAX_ACTIVITY_LOG_ENTRIES: usize = 2_000;
 const MAX_LOCAL_WALK_ENTRIES: usize = 50_000;
 const MAX_LOCAL_WALK_DEPTH: usize = 32;
@@ -188,12 +188,24 @@ enum TransferStatus {
 }
 
 #[derive(Debug, Clone)]
+struct WatchedRemoteEdit {
+    local_path: PathBuf,
+    remote_path: String,
+    display_name: String,
+    last_seen_sig: Option<(std::time::SystemTime, u64)>,
+    auto_upload: bool,
+    pending_upload: bool,
+}
+
+#[derive(Debug, Clone)]
 struct ConflictInfo {
     item_id: Uuid,
     direction: TransferDirection,
     file_name: String,
     source_size: Option<u64>,
     dest_size: Option<u64>,
+    source_mtime: Option<u64>,
+    dest_mtime: Option<u64>,
     can_resume: bool,
 }
 
@@ -555,7 +567,9 @@ pub struct SftpBrowserView {
     path_menu: Option<PathMenuState>,
     column_menu: Option<Point<Pixels>>,
 
-    // Background browse / mutation / tree walk / preview / native menu tasks
+    // Background browse / mutation / tree walk / preview / native menu / remote edit watch tasks
+    watched_edits: Vec<WatchedRemoteEdit>,
+    _edit_watch_task: Option<Task<()>>,
     _remote_task: Option<Task<()>>,
     _tree_task: Option<Task<()>>,
     _local_walk_task: Option<Task<()>>,
@@ -599,10 +613,10 @@ impl SftpBrowserView {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| ssh_config.display_target());
         let browse_session = SftpSession::new(ssh_config.clone());
-        let worker_sessions: Vec<SftpSession> = (0..MAX_CONCURRENT_TRANSFERS)
+        let worker_sessions: Vec<SftpSession> = (0..MAX_WORKER_POOL_CAP)
             .map(|_| browse_session.clone_for_worker())
             .collect();
-        let worker_busy = vec![false; MAX_CONCURRENT_TRANSFERS];
+        let worker_busy = vec![false; MAX_WORKER_POOL_CAP];
         let local_home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
 
         // Coalesce high-frequency progress/completion bursts to ~30 Hz so thousands of tiny files
@@ -733,6 +747,8 @@ impl SftpBrowserView {
             context_menu: None,
             path_menu: None,
             column_menu: None,
+            watched_edits: Vec::new(),
+            _edit_watch_task: None,
             _remote_task: None,
             _tree_task: None,
             _local_walk_task: None,
@@ -756,10 +772,14 @@ impl SftpBrowserView {
 
     pub fn set_prefs(&mut self, prefs: SftpViewPrefs, cx: &mut Context<Self>) {
         let sort_changed = self.prefs.folders_first != prefs.folders_first;
+        let concurrency_increased = prefs.max_concurrent > self.prefs.max_concurrent;
         self.prefs = prefs;
         if sort_changed {
             self.remote_view_dirty = true;
             self.local_view_dirty = true;
+        }
+        if concurrency_increased {
+            self.pump_queue(cx);
         }
         cx.notify();
     }
@@ -793,6 +813,466 @@ impl SftpBrowserView {
     /// Number of running + queued + awaiting-conflict transfers (O(1), used by Workspace tab indicator).
     pub fn active_transfer_count(&self) -> usize {
         self.queue_counts.active()
+    }
+
+    pub fn has_active_transfers(&self) -> bool {
+        self.queue_counts.active() > 0
+    }
+
+    pub(super) fn max_concurrent_transfers(&self) -> usize {
+        (self.prefs.max_concurrent as usize).clamp(1, MAX_WORKER_POOL_CAP)
+    }
+
+    /// Aggregate transferred/total bytes, combined throughput, and estimated remaining time
+    /// across all non-failed/non-cancelled transfers currently in the queue.
+    pub(super) fn queue_eta_summary(&self) -> Option<(u64, u64, f64, Option<u64>)> {
+        if self.queue_counts.active() == 0 {
+            return None;
+        }
+        let mut transferred = 0u64;
+        let mut total = 0u64;
+        let mut speed_bps = 0.0f64;
+        for item in &self.queue {
+            match item.status {
+                TransferStatus::Completed => {
+                    let sz = item.total.unwrap_or(item.transferred);
+                    transferred = transferred.saturating_add(sz);
+                    total = total.saturating_add(sz);
+                }
+                TransferStatus::Running => {
+                    let sz = item.total.unwrap_or(item.transferred);
+                    transferred = transferred.saturating_add(item.transferred.min(sz));
+                    total = total.saturating_add(sz);
+                    if item.speed_bps.is_finite() && item.speed_bps > 0.0 {
+                        speed_bps += item.speed_bps;
+                    }
+                }
+                TransferStatus::Queued | TransferStatus::AwaitingConflict => {
+                    if let Some(sz) = item.total {
+                        total = total.saturating_add(sz);
+                    }
+                }
+                TransferStatus::Skipped | TransferStatus::Cancelled | TransferStatus::Failed(_) => {}
+            }
+        }
+        let remaining = total.saturating_sub(transferred);
+        let eta_secs = if speed_bps > 64.0 && remaining > 0 {
+            Some((remaining as f64 / speed_bps).ceil() as u64)
+        } else {
+            None
+        };
+        Some((transferred, total, speed_bps, eta_secs))
+    }
+
+    pub(super) fn register_watched_edit(
+        &mut self,
+        local_path: PathBuf,
+        remote_path: String,
+        display_name: String,
+        auto_upload: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let sig = file_mtime_size(&local_path);
+        if let Some(existing) = self
+            .watched_edits
+            .iter_mut()
+            .find(|e| e.local_path == local_path && e.remote_path == remote_path)
+        {
+            existing.last_seen_sig = sig;
+            existing.auto_upload = existing.auto_upload || auto_upload;
+            existing.pending_upload = false;
+        } else {
+            if self.watched_edits.len() >= 16 {
+                self.watched_edits.remove(0);
+            }
+            self.watched_edits.push(WatchedRemoteEdit {
+                local_path,
+                remote_path,
+                display_name,
+                last_seen_sig: sig,
+                auto_upload,
+                pending_upload: false,
+            });
+        }
+        self.ensure_edit_watcher(cx);
+        cx.notify();
+    }
+
+    fn ensure_edit_watcher(&mut self, cx: &mut Context<Self>) {
+        if self._edit_watch_task.is_some() || self.watched_edits.is_empty() {
+            return;
+        }
+        let task = cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(750))
+                    .await;
+
+                type FileSig = (std::time::SystemTime, u64);
+                let probes: Option<Vec<(PathBuf, Option<FileSig>)>> = cx.update(|cx| {
+                    let entity = weak.upgrade()?;
+                    let list = entity
+                        .read(cx)
+                        .watched_edits
+                        .iter()
+                        .map(|e| (e.local_path.clone(), e.last_seen_sig))
+                        .collect::<Vec<_>>();
+                    if list.is_empty() { None } else { Some(list) }
+                });
+                let Some(probes) = probes else {
+                    cx.update(|cx| {
+                        if let Some(entity) = weak.upgrade() {
+                            entity.update(cx, |this, _| {
+                                this._edit_watch_task = None;
+                            });
+                        }
+                    });
+                    break;
+                };
+
+                let changed_paths: Vec<(PathBuf, (std::time::SystemTime, u64))> = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut changed = Vec::new();
+                        for (path, prev_sig) in probes {
+                            if let Some(cur) = file_mtime_size(&path)
+                                && Some(cur) != prev_sig
+                            {
+                                changed.push((path, cur));
+                            }
+                        }
+                        changed
+                    })
+                    .await;
+
+                if changed_paths.is_empty() {
+                    continue;
+                }
+
+                // Short settle wait so editors performing atomic saves finish flushing.
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+
+                let alive = cx.update(|cx| {
+                    let Some(entity) = weak.upgrade() else {
+                        return false;
+                    };
+                    entity.update(cx, |this, cx| {
+                        let mut to_upload: Vec<(PathBuf, String, String)> = Vec::new();
+                        let mut pending_logs: Vec<String> = Vec::new();
+                        let mut notified = false;
+                        for (path, _) in changed_paths {
+                            let latest_sig = file_mtime_size(&path);
+                            if let Some(entry) = this
+                                .watched_edits
+                                .iter_mut()
+                                .find(|e| e.local_path == path)
+                            {
+                                if latest_sig.is_none() || latest_sig == entry.last_seen_sig {
+                                    continue;
+                                }
+                                entry.last_seen_sig = latest_sig;
+                                if entry.auto_upload {
+                                    entry.pending_upload = false;
+                                    to_upload.push((
+                                        entry.local_path.clone(),
+                                        entry.remote_path.clone(),
+                                        entry.display_name.clone(),
+                                    ));
+                                } else {
+                                    entry.pending_upload = true;
+                                    notified = true;
+                                    pending_logs.push(format!(
+                                        "Local edit detected for \"{}\" — ready to upload",
+                                        entry.display_name
+                                    ));
+                                }
+                            }
+                        }
+                        for msg in pending_logs {
+                            this.push_log(LogLevel::Info, msg);
+                        }
+                        for (local_path, remote_path, display_name) in to_upload {
+                            this.enqueue_watched_edit_upload(
+                                local_path,
+                                remote_path,
+                                display_name,
+                                true,
+                                cx,
+                            );
+                            notified = true;
+                        }
+                        if notified {
+                            cx.notify();
+                        }
+                    });
+                    true
+                });
+                if !alive {
+                    break;
+                }
+            }
+        });
+        self._edit_watch_task = Some(task);
+    }
+
+    pub(super) fn enqueue_watched_edit_upload(
+        &mut self,
+        local_path: PathBuf,
+        remote_path: String,
+        display_name: String,
+        is_auto: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let meta = std::fs::symlink_metadata(&local_path).ok();
+        let size = meta.as_ref().map(|m| m.len());
+        let mtime = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        self.push_transfer(
+            TransferDirection::Upload,
+            local_path,
+            remote_path,
+            display_name.clone(),
+            size,
+            mtime,
+        );
+        if let Some(last) = self.queue.last_mut() {
+            last.conflict_override = Some(TransferConflictPolicy::Overwrite);
+        }
+        let prefix = if is_auto { "AUTO-UPLOAD" } else { "UPLOAD EDIT" };
+        self.push_log(
+            LogLevel::Info,
+            format!("{prefix} \"{display_name}\" (local save detected)"),
+        );
+        self.pump_queue(cx);
+        cx.emit(SftpViewEvent::StateChanged);
+        cx.notify();
+    }
+
+    fn render_edit_watch_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = self.theme.clone();
+        if let Some(pending) = self.watched_edits.iter().find(|e| e.pending_upload) {
+            let local_path = pending.local_path.clone();
+            let remote_path = pending.remote_path.clone();
+            let display_name = pending.display_name.clone();
+            let local_path_auto = local_path.clone();
+            let remote_path_auto = remote_path.clone();
+            let display_name_auto = display_name.clone();
+            let local_path_dismiss = local_path.clone();
+            return Some(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .bg(theme.tab_active_bg)
+                    .border_b_1()
+                    .border_color(theme.accent.opacity(0.45))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_primary)
+                            .child(format!(
+                                "Local changes saved to \"{display_name}\" — upload back to server?"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("sftp-edit-upload-once")
+                                    .px(px(10.0))
+                                    .h(px(24.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.accent)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.accent_fg)
+                                    .cursor_pointer()
+                                    .hover(|h| h.opacity(0.9))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(e) = this
+                                                .watched_edits
+                                                .iter_mut()
+                                                .find(|w| w.local_path == local_path)
+                                            {
+                                                e.pending_upload = false;
+                                            }
+                                            this.enqueue_watched_edit_upload(
+                                                local_path.clone(),
+                                                remote_path.clone(),
+                                                display_name.clone(),
+                                                false,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Upload Changes"),
+                            )
+                            .child(
+                                div()
+                                    .id("sftp-edit-enable-auto")
+                                    .px(px(10.0))
+                                    .h(px(24.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.tab_hover_bg)
+                                    .border_1()
+                                    .border_color(theme.chrome_border)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .hover(|h| h.bg(theme.button_hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(e) = this
+                                                .watched_edits
+                                                .iter_mut()
+                                                .find(|w| w.local_path == local_path_auto)
+                                            {
+                                                e.auto_upload = true;
+                                                e.pending_upload = false;
+                                            }
+                                            this.enqueue_watched_edit_upload(
+                                                local_path_auto.clone(),
+                                                remote_path_auto.clone(),
+                                                display_name_auto.clone(),
+                                                true,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Auto-Upload on Save"),
+                            )
+                            .child(
+                                div()
+                                    .id("sftp-edit-dismiss")
+                                    .px(px(8.0))
+                                    .h(px(24.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .cursor_pointer()
+                                    .hover(|h| {
+                                        h.bg(theme.button_hover_bg)
+                                            .text_color(theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(e) = this
+                                                .watched_edits
+                                                .iter_mut()
+                                                .find(|w| w.local_path == local_path_dismiss)
+                                            {
+                                                e.pending_upload = false;
+                                            }
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Dismiss"),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let auto_count = self.watched_edits.iter().filter(|e| e.auto_upload).count();
+        if auto_count > 0 {
+            let names: Vec<&str> = self
+                .watched_edits
+                .iter()
+                .filter(|e| e.auto_upload)
+                .map(|e| e.display_name.as_str())
+                .take(2)
+                .collect();
+            let label = if auto_count == 1 {
+                format!("Auto-uploading \"{}\" whenever saved locally", names[0])
+            } else {
+                format!("Auto-uploading {auto_count} remote files whenever saved locally")
+            };
+            return Some(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .bg(theme.chrome_bg)
+                    .border_b_1()
+                    .border_color(theme.chrome_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded(px(3.0))
+                                    .bg(theme.status_active),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("sftp-edit-stop-all")
+                            .px(px(8.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .cursor_pointer()
+                            .hover(|h| {
+                                h.bg(theme.button_hover_bg)
+                                    .text_color(theme.text_primary)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.watched_edits.clear();
+                                    this._edit_watch_task = None;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Stop Watching"),
+                    )
+                    .into_any_element(),
+            );
+        }
+        None
     }
 
     fn set_item_status(&mut self, idx: usize, new_status: TransferStatus) {
@@ -1751,6 +2231,10 @@ impl Render for SftpBrowserView {
                             ),
                     ),
             )
+            // Optional local-edit watch / auto-upload banner
+            .when_some(self.render_edit_watch_banner(cx), |root, banner| {
+                root.child(banner)
+            })
             // Dual-pane file browser canvas
             .child(
                 div()

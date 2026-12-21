@@ -98,6 +98,9 @@ pub struct LocalAppConfig {
     /// Show the Permissions column in SFTP file panes.
     #[serde(default)]
     pub sftp_col_permissions: bool,
+    /// Maximum number of concurrent SFTP transfers (1–8, multiplexed over the shared SSH session).
+    #[serde(default = "default_sftp_max_concurrent")]
+    pub sftp_max_concurrent: u8,
     /// Optional UI theme override for Settings (`None` = match Main Window theme).
     #[serde(default)]
     pub settings_theme: Option<String>,
@@ -192,6 +195,8 @@ pub struct SyncedGlobalSettings {
     pub sftp_col_kind: bool,
     #[serde(default)]
     pub sftp_col_permissions: bool,
+    #[serde(default = "default_sftp_max_concurrent")]
+    pub sftp_max_concurrent: u8,
     #[serde(default = "default_line_height")]
     pub line_height: f32,
     #[serde(default = "default_font_weight")]
@@ -269,6 +274,7 @@ pub struct SftpViewPrefs {
     pub show_date: bool,
     pub show_kind: bool,
     pub show_permissions: bool,
+    pub max_concurrent: u8,
 }
 
 impl Default for SftpViewPrefs {
@@ -280,8 +286,13 @@ impl Default for SftpViewPrefs {
             show_date: true,
             show_kind: false,
             show_permissions: false,
+            max_concurrent: default_sftp_max_concurrent(),
         }
     }
+}
+
+fn default_sftp_max_concurrent() -> u8 {
+    4
 }
 
 fn default_sftp_date_format() -> String {
@@ -404,6 +415,7 @@ impl Default for LocalAppConfig {
             sftp_col_date: true,
             sftp_col_kind: false,
             sftp_col_permissions: false,
+            sftp_max_concurrent: default_sftp_max_concurrent(),
             settings_theme: None,
             font_size: default_font_size(),
             font_family: None,
@@ -444,6 +456,7 @@ impl LocalAppConfig {
             show_date: self.sftp_col_date,
             show_kind: self.sftp_col_kind,
             show_permissions: self.sftp_col_permissions,
+            max_concurrent: self.sftp_max_concurrent.clamp(1, 8),
         }
     }
 
@@ -458,6 +471,7 @@ impl LocalAppConfig {
         self.sftp_col_date = prefs.show_date;
         self.sftp_col_kind = prefs.show_kind;
         self.sftp_col_permissions = prefs.show_permissions;
+        self.sftp_max_concurrent = prefs.max_concurrent.clamp(1, 8);
     }
 
     /// Extract the cross-platform preferences stored in `<vault_dir>/settings.json`.
@@ -473,6 +487,7 @@ impl LocalAppConfig {
             sftp_col_date: self.sftp_col_date,
             sftp_col_kind: self.sftp_col_kind,
             sftp_col_permissions: self.sftp_col_permissions,
+            sftp_max_concurrent: self.sftp_max_concurrent.clamp(1, 8),
             line_height: self.line_height.clamp(1.0, 1.8),
             font_weight: self.font_weight.clone(),
             font_ligatures: self.font_ligatures,
@@ -506,6 +521,7 @@ impl LocalAppConfig {
         self.sftp_col_date = gs.sftp_col_date;
         self.sftp_col_kind = gs.sftp_col_kind;
         self.sftp_col_permissions = gs.sftp_col_permissions;
+        self.sftp_max_concurrent = gs.sftp_max_concurrent;
         self.line_height = gs.line_height;
         self.font_weight = gs.font_weight;
         self.font_ligatures = gs.font_ligatures;
@@ -726,6 +742,7 @@ impl LocalAppConfig {
             "iso" => "iso".to_string(),
             _ => default_sftp_date_format(),
         };
+        self.sftp_max_concurrent = self.sftp_max_concurrent.clamp(1, 8);
         if let Some(ref mut settings_t) = self.settings_theme {
             let clean = settings_t.trim().to_ascii_lowercase();
             if clean.is_empty() || clean.len() > 32 {

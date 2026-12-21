@@ -534,6 +534,11 @@ impl Workspace {
         let confirm_always = self.config.confirm_quit_always;
         let mut active = false;
         for tab in &self.tabs {
+            if let Some(sftp) = &tab.sftp
+                && sftp.view.read(cx).has_active_transfers()
+            {
+                return true;
+            }
             tab.for_each_view(&mut |view| {
                 let v = view.read(cx);
                 if v.is_exited() {
@@ -548,6 +553,14 @@ impl Workspace {
             }
         }
         false
+    }
+
+    fn active_sftp_transfer_count(&self, cx: &App) -> usize {
+        self.tabs
+            .iter()
+            .filter_map(|t| t.sftp.as_ref())
+            .map(|s| s.view.read(cx).active_transfer_count())
+            .sum()
     }
 
     pub(super) fn handle_window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -573,10 +586,20 @@ impl Workspace {
         }
         self.quit_prompt_open = true;
 
+        let sftp_active = self.active_sftp_transfer_count(cx);
+        let detail = if sftp_active > 0 {
+            format!(
+                "All sessions and {sftp_active} active SFTP transfer{} will be cancelled.",
+                if sftp_active == 1 { "" } else { "s" }
+            )
+        } else {
+            "All sessions will be closed.".to_string()
+        };
+
         let rx = window.prompt(
             PromptLevel::Warning,
             "Quit Fjord?",
-            Some("All sessions will be closed."),
+            Some(&detail),
             &[PromptButton::ok("OK"), PromptButton::cancel("Cancel")],
             cx,
         );
@@ -638,6 +661,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_tab_at_inner(index, confirm_if_last, false, window, cx);
+    }
+
+    fn close_tab_at_inner(
+        &mut self,
+        index: usize,
+        confirm_if_last: bool,
+        force_close_sftp: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if index >= self.tabs.len() {
             return;
         }
@@ -649,6 +683,41 @@ impl Workspace {
         {
             self.prompt_confirm_quit(false, window, cx);
             return;
+        }
+
+        if !force_close_sftp
+            && let Some(sftp) = &self.tabs[index].sftp
+        {
+            let active = sftp.view.read(cx).active_transfer_count();
+            if active > 0 {
+                let tab_id = self.tabs[index].id;
+                let detail = format!(
+                    "{active} SFTP transfer{} still running in this tab will be cancelled.",
+                    if active == 1 { " is" } else { "s are" }
+                );
+                let rx = window.prompt(
+                    PromptLevel::Warning,
+                    "Close SFTP tab?",
+                    Some(&detail),
+                    &[
+                        PromptButton::ok("Cancel Transfers & Close"),
+                        PromptButton::cancel("Keep Open"),
+                    ],
+                    cx,
+                );
+                cx.spawn_in(window, async move |weak, cx| {
+                    let answer = rx.await;
+                    let _ = weak.update_in(cx, |this, window, cx| {
+                        if matches!(answer, Ok(0))
+                            && let Some(idx) = this.tabs.iter().position(|t| t.id == tab_id)
+                        {
+                            this.close_tab_at_inner(idx, confirm_if_last, true, window, cx);
+                        }
+                    });
+                })
+                .detach();
+                return;
+            }
         }
 
         if self.tabs[index].is_settings() {

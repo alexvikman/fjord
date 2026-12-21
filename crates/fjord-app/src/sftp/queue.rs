@@ -33,13 +33,18 @@ impl SftpBrowserView {
             };
             if lmeta.is_file() {
                 let remote_dest = join_remote_path(&remote_base, &safe_root);
+                let local_mtime = lmeta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs());
                 self.push_transfer(
                     TransferDirection::Upload,
                     path,
                     remote_dest,
                     safe_root,
                     Some(lmeta.len()),
-                    None,
+                    local_mtime,
                 );
                 added += 1;
             } else if lmeta.is_dir() {
@@ -74,24 +79,55 @@ impl SftpBrowserView {
             );
             cx.notify();
 
+            let dir_session = self.browse_session.clone_for_worker();
+            let remote_base_bg = remote_base.clone();
             let task = cx.spawn(async move |weak, cx| {
-                let collected = cx
+                let (collected_files, created_dirs, dir_err) = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut out = Vec::new();
+                        let mut out_files = Vec::new();
+                        let mut out_dirs = Vec::new();
                         for (dir_path, safe_root) in dirs_to_walk {
-                            collect_local_tree(&dir_path, &[safe_root], 0, &mut out);
+                            collect_local_tree(
+                                &dir_path,
+                                &[safe_root],
+                                0,
+                                &mut out_files,
+                                &mut out_dirs,
+                            );
                         }
-                        out
+                        // Preserve empty directories by ensuring every walked folder exists remotely.
+                        let remote_dirs: Vec<String> = out_dirs
+                            .iter()
+                            .map(|segs| {
+                                let mut dst = remote_base_bg.clone();
+                                for seg in segs {
+                                    dst = join_remote_path(&dst, seg);
+                                }
+                                dst
+                            })
+                            .collect();
+                        let (created, err) = match dir_session.ensure_remote_dirs_blocking(remote_dirs)
+                        {
+                            Ok(n) => (n, None),
+                            Err(e) => (0, Some(e)),
+                        };
+                        (out_files, created, err)
                     })
                     .await;
                 cx.update(|cx| {
                     if let Some(entity) = weak.upgrade() {
                         entity.update(cx, |this, cx| {
-                            let count = collected.len();
+                            if let Some(err) = dir_err {
+                                this.push_log(
+                                    LogLevel::Warn,
+                                    format!("Could not pre-create some remote folders: {err}"),
+                                );
+                            }
+                            let count = collected_files.len();
                             this.queue.reserve(count);
                             this.queue_index.reserve(count);
-                            for (local_file, rel_segs, size) in collected {
+                            for (local_file, rel_segs, size, mtime) in collected_files {
                                 let mut remote_dest = remote_base.clone();
                                 for seg in &rel_segs {
                                     remote_dest = join_remote_path(&remote_dest, seg);
@@ -103,7 +139,7 @@ impl SftpBrowserView {
                                     remote_dest,
                                     label,
                                     Some(size),
-                                    None,
+                                    mtime,
                                 );
                             }
                             if count > 0 {
@@ -115,6 +151,16 @@ impl SftpBrowserView {
                                     ),
                                 );
                                 this.pump_queue(cx);
+                            } else if created_dirs > 0 {
+                                this.push_log(
+                                    LogLevel::Success,
+                                    format!(
+                                        "Created {created_dirs} empty remote folder{} under {remote_base}",
+                                        if created_dirs == 1 { "" } else { "s" }
+                                    ),
+                                );
+                                let path = this.remote_path.clone();
+                                this.navigate_remote(path, cx);
                             } else {
                                 this.push_log(
                                     LogLevel::Info,
@@ -204,18 +250,32 @@ impl SftpBrowserView {
                     .background_executor()
                     .spawn(async move {
                         let mut files = Vec::new();
+                        let mut created_dirs = 0usize;
                         for dir_name in dirs_to_walk {
                             let Ok(safe_root) = sanitize_download_name(&dir_name) else {
                                 continue;
                             };
+                            let local_root_dir = local_base.join(&safe_root);
+                            if !local_root_dir.exists()
+                                && std::fs::create_dir_all(&local_root_dir).is_ok()
+                            {
+                                created_dirs += 1;
+                            }
                             let remote_dir = join_remote_path(&remote_base, &dir_name);
                             let tree = session.collect_remote_tree_blocking(remote_dir)?;
                             for node in tree {
-                                if !node.is_dir {
-                                    let mut local_dest = local_base.join(&safe_root);
-                                    for seg in &node.rel_components {
-                                        local_dest.push(seg);
+                                let mut local_dest = local_base.join(&safe_root);
+                                for seg in &node.rel_components {
+                                    local_dest.push(seg);
+                                }
+                                if node.is_dir {
+                                    // Preserve empty directories locally during recursive download.
+                                    if !local_dest.exists()
+                                        && std::fs::create_dir_all(&local_dest).is_ok()
+                                    {
+                                        created_dirs += 1;
                                     }
+                                } else {
                                     let label = format!(
                                         "{safe_root}/{}",
                                         node.rel_components.join("/")
@@ -230,7 +290,7 @@ impl SftpBrowserView {
                                 }
                             }
                         }
-                        Ok::<_, String>(files)
+                        Ok::<_, String>((files, created_dirs))
                     })
                     .await;
 
@@ -238,7 +298,7 @@ impl SftpBrowserView {
                     if let Some(entity) = weak.upgrade() {
                         entity.update(cx, |this, cx| {
                             match walked {
-                                Ok(files) => {
+                                Ok((files, created_dirs)) => {
                                     let count = files.len();
                                     for (local_dest, remote_src, label, size, mtime) in files {
                                         this.push_transfer(
@@ -250,14 +310,28 @@ impl SftpBrowserView {
                                             mtime,
                                         );
                                     }
-                                    this.push_log(
-                                        LogLevel::Info,
-                                        format!(
-                                            "Queued {count} file{} from remote folder(s)",
-                                            if count == 1 { "" } else { "s" }
-                                        ),
-                                    );
-                                    this.pump_queue(cx);
+                                    if count > 0 {
+                                        this.push_log(
+                                            LogLevel::Info,
+                                            format!(
+                                                "Queued {count} file{} from remote folder(s)",
+                                                if count == 1 { "" } else { "s" }
+                                            ),
+                                        );
+                                        this.pump_queue(cx);
+                                    } else if created_dirs > 0 {
+                                        this.push_log(
+                                            LogLevel::Success,
+                                            format!(
+                                                "Created {created_dirs} empty local folder{}",
+                                                if created_dirs == 1 { "" } else { "s" }
+                                            ),
+                                        );
+                                        this.refresh_local();
+                                    }
+                                    if created_dirs > 0 && count > 0 {
+                                        this.pending_local_refresh = true;
+                                    }
                                 }
                                 Err(err) => {
                                     this.push_log(
@@ -311,7 +385,13 @@ impl SftpBrowserView {
         if self.queue_paused {
             return;
         }
-        while let Some(worker_slot) = self.worker_busy.iter().position(|busy| !*busy) {
+        let limit = self.max_concurrent_transfers();
+        while let Some(worker_slot) = self
+            .worker_busy
+            .iter()
+            .take(limit)
+            .position(|busy| !*busy)
+        {
             // Advance O(1) amortized cursor to the next Queued item.
             while self.next_queued_cursor < self.queue.len()
                 && self.queue[self.next_queued_cursor].status != TransferStatus::Queued
@@ -354,6 +434,11 @@ impl SftpBrowserView {
                             TransferDirection::Download => {
                                 if let Ok(meta) = std::fs::symlink_metadata(&local_path) {
                                     let dest_size = Some(meta.len());
+                                    let dest_mtime = meta
+                                        .modified()
+                                        .ok()
+                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                        .map(|d| d.as_secs());
                                     let can_resume = meta.is_file()
                                         && source_size.is_some_and(|s| meta.len() < s);
                                     let _ = tx
@@ -365,6 +450,8 @@ impl SftpBrowserView {
                                                 file_name: display_name,
                                                 source_size,
                                                 dest_size,
+                                                source_mtime,
+                                                dest_mtime,
                                                 can_resume,
                                             },
                                         })
@@ -387,6 +474,8 @@ impl SftpBrowserView {
                                                     file_name: display_name,
                                                     source_size,
                                                     dest_size: Some(stat.size),
+                                                    source_mtime,
+                                                    dest_mtime: stat.mtime,
                                                     can_resume,
                                                 },
                                             })
@@ -534,14 +623,17 @@ impl SftpBrowserView {
                             .map(|t| t.elapsed().as_secs_f64())
                             .unwrap_or(0.0);
                         if outcome.skipped {
+                            let reason = outcome
+                                .skip_reason
+                                .unwrap_or_else(|| "already exists".to_string());
                             self.set_item_status(idx, TransferStatus::Skipped);
-                            self.queue[idx].detail = Some("Skipped (already exists)".to_string());
+                            self.queue[idx].detail = Some(format!("Skipped ({reason})"));
                             if let Some(batch) = self.batch_log.as_mut() {
                                 batch.record_skip();
                             } else {
                                 self.push_log(
                                     LogLevel::Warn,
-                                    format!("SKIP {name} (already exists)"),
+                                    format!("SKIP {name} ({reason})"),
                                 );
                             }
                         } else {
@@ -552,13 +644,26 @@ impl SftpBrowserView {
                                 self.queue[idx].transferred =
                                     outcome.bytes_transferred + outcome.resumed_from;
                             }
-                            let resumed = if outcome.resumed_from > 0 {
-                                format!(" (resumed from {})", format_bytes(outcome.resumed_from))
-                            } else {
+                            let mut notes = Vec::new();
+                            if outcome.resumed_from > 0 {
+                                notes.push(format!(
+                                    "resumed from {}",
+                                    format_bytes(outcome.resumed_from)
+                                ));
+                            }
+                            if outcome.retries > 0 {
+                                notes.push(format!(
+                                    "reconnected ×{}",
+                                    outcome.retries
+                                ));
+                            }
+                            let suffix = if notes.is_empty() {
                                 String::new()
+                            } else {
+                                format!(" ({})", notes.join(", "))
                             };
                             self.queue[idx].detail = Some(format!(
-                                "{} in {:.1}s{resumed}",
+                                "{} in {:.1}s{suffix}",
                                 format_bytes(outcome.bytes_transferred),
                                 elapsed.max(0.1)
                             ));
@@ -572,7 +677,7 @@ impl SftpBrowserView {
                                 self.push_log(
                                     LogLevel::Success,
                                     format!(
-                                        "{verb} {name} -> {} ({} in {:.1}s){resumed}",
+                                        "{verb} {name} -> {} ({} in {:.1}s){suffix}",
                                         outcome.dest_path,
                                         format_bytes(outcome.bytes_transferred),
                                         elapsed.max(0.1)
