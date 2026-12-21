@@ -52,6 +52,7 @@ use crate::setup_screen::{SetupEvent, SetupScreen};
 use crate::sftp_modal::{SftpModal, SftpModalEvent};
 use crate::sidebar::{SidebarEvent, VaultSidebar};
 use crate::terminal_view::{SessionKind, TerminalFontConfig, TerminalView, TerminalViewEvent};
+use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::{
     ColorScheme, Theme, all_installed_fonts, available_mono_fonts, host_color_hex,
     load_all_color_schemes, resolve_mono_font_family, resolve_startup_mono_font_family,
@@ -244,7 +245,7 @@ pub struct Workspace {
     quick_connect_split: Option<SplitAxis>,
     quit_prompt_open: bool,
     confirmed_close: bool,
-    renaming_tab: Option<(Uuid, String)>,
+    renaming_tab: Option<(Uuid, TextFieldState)>,
     rename_focus_handle: FocusHandle,
     dragging_tab: Option<Uuid>,
     last_notification_at: Option<Instant>,
@@ -3017,7 +3018,9 @@ impl Workspace {
             .or_else(|| tab.active_view().map(|v| v.read(cx).default_tab_title().to_string()))
             .unwrap_or_default();
         self.tab_context_menu = None;
-        self.renaming_tab = Some((tab_id, initial));
+        let field = TextFieldState::with_text(initial);
+        field.select_all();
+        self.renaming_tab = Some((tab_id, field));
         self.rename_focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -3080,7 +3083,8 @@ impl Workspace {
     }
 
     fn commit_rename_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((tab_id, raw)) = self.renaming_tab.take() {
+        if let Some((tab_id, field)) = self.renaming_tab.take() {
+            let raw = field.text();
             let trimmed = raw.trim().to_string();
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                 tab.custom_title = if trimmed.is_empty() {
@@ -3103,60 +3107,30 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
-        let accel = if cfg!(target_os = "macos") {
-            event.keystroke.modifiers.platform
-        } else {
-            event.keystroke.modifiers.control
-        };
-        if accel && key == "v" {
-            if let Some(item) = cx.read_from_clipboard()
-                && let Some(text) = item.text()
-                && let Some((_, ref mut buf)) = self.renaming_tab
-            {
-                let clean: String = text
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(64usize.saturating_sub(buf.chars().count()))
-                    .collect();
-                buf.push_str(&clean);
-                cx.notify();
-            }
-            cx.stop_propagation();
-            return;
-        }
         match key {
             "enter" => {
                 self.commit_rename_tab(window, cx);
                 cx.stop_propagation();
+                return;
             }
             "escape" => {
                 self.cancel_rename_tab(window, cx);
                 cx.stop_propagation();
+                return;
             }
-            "backspace" => {
-                if let Some((_, ref mut buf)) = self.renaming_tab {
-                    if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
-                        buf.clear();
-                    } else {
-                        buf.pop();
-                    }
-                    cx.notify();
+            _ => {}
+        }
+
+        if let Some((_, field)) = &self.renaming_tab {
+            let field = field.clone();
+            let outcome = field.handle_key_down(event, false, cx);
+            if outcome.handled {
+                if outcome.text_changed && field.text().chars().count() > 64 {
+                    let truncated: String = field.text().chars().take(64).collect();
+                    field.set_text(truncated);
                 }
+                cx.notify();
                 cx.stop_propagation();
-            }
-            _ => {
-                if !event.keystroke.modifiers.platform
-                    && !event.keystroke.modifiers.control
-                    && let Some(ch) = event.keystroke.key_char.as_deref()
-                    && !ch.is_empty()
-                    && !ch.chars().all(|c| c.is_control())
-                    && let Some((_, ref mut buf)) = self.renaming_tab
-                    && buf.chars().count() < 64
-                {
-                    buf.push_str(ch);
-                    cx.notify();
-                    cx.stop_propagation();
-                }
             }
         }
     }
@@ -5438,9 +5412,9 @@ impl Workspace {
     }
 
     fn render_rename_tab_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (_, buf) = self.renaming_tab.as_ref()?;
+        let (_, field) = self.renaming_tab.as_ref()?;
         let theme = self.theme.clone();
-        let display_buf = buf.clone();
+        let rename_weak = cx.entity().downgrade();
 
         Some(
             div()
@@ -5532,53 +5506,38 @@ impl Workspace {
                                 )
                                 .child(
                                     div()
-                                        .id("rename-tab-input")
                                         .track_focus(&self.rename_focus_handle)
                                         .on_key_down(cx.listener(Self::on_rename_key_down))
                                         .w_full()
-                                        .h(px(34.0))
-                                        .px(px(10.0))
-                                        .rounded(px(6.0))
-                                        .bg(theme.modal_input_bg())
-                                        .border_1()
-                                        .border_color(theme.pane_border(true, true))
-                                        .flex()
-                                        .items_center()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_size(px(12.5))
-                                        .text_color(theme.text_primary)
-                                        .child(if display_buf.is_empty() {
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .w(px(1.5))
-                                                        .h(px(14.0))
-                                                        .bg(theme.text_primary),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .ml(px(2.0))
-                                                        .text_color(theme.text_muted)
-                                                        .child("Automatic tab name"),
-                                                )
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .child(display_buf)
-                                                .child(
-                                                    div()
-                                                        .w(px(1.5))
-                                                        .h(px(14.0))
-                                                        .ml(px(1.0))
-                                                        .bg(theme.text_primary),
-                                                )
-                                                .into_any_element()
-                                        }),
+                                        .child(render_text_field(
+                                            "rename-tab-input",
+                                            field,
+                                            "Automatic tab name",
+                                            true,
+                                            TextFieldStyle {
+                                                font_family: self.ui_font_family.clone(),
+                                                font_size: px(12.5),
+                                                height: px(34.0),
+                                                padding_x: px(10.0),
+                                                radius: px(6.0),
+                                                bg: theme.modal_input_bg(),
+                                                border: theme.pane_border(true, true),
+                                                focused_border: theme.pane_border(true, true),
+                                                text_color: theme.text_primary,
+                                                placeholder_color: theme.text_muted,
+                                                caret_color: theme.text_primary,
+                                                selection_bg: theme.accent.opacity(0.32),
+                                                masked: false,
+                                            },
+                                            move |window, cx| {
+                                                if let Some(entity) = rename_weak.upgrade() {
+                                                    entity.update(cx, |this, cx| {
+                                                        this.rename_focus_handle.focus(window, cx);
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            },
+                                        )),
                                 )
                                 .child(
                                     div()

@@ -11,6 +11,7 @@ use gpui::{
     prelude::*, px, rgb, rgba, uniform_list,
 };
 
+use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::Theme;
 
 /// Events emitted by `SftpModal`.
@@ -19,11 +20,11 @@ pub enum SftpModalEvent {
     Close,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum InlineAction {
     None,
-    NewFolder { input: String },
-    Rename { old_name: String, input: String },
+    NewFolder { input: TextFieldState },
+    Rename { old_name: String, input: TextFieldState },
     ConfirmDelete { name: String, is_dir: bool },
 }
 
@@ -261,7 +262,7 @@ impl SftpModal {
         match self.inline_action.clone() {
             InlineAction::None => {}
             InlineAction::NewFolder { input } => {
-                let safe_name = match validate_remote_entry_name(&input) {
+                let safe_name = match validate_remote_entry_name(&input.text()) {
                     Ok(n) => n,
                     Err(err) => {
                         self.error = Some(err);
@@ -309,7 +310,7 @@ impl SftpModal {
                 self._task = Some(task);
             }
             InlineAction::Rename { old_name, input } => {
-                let safe_new = match validate_remote_entry_name(&input) {
+                let safe_new = match validate_remote_entry_name(&input.text()) {
                     Ok(n) => n,
                     Err(err) => {
                         self.error = Some(err);
@@ -415,8 +416,8 @@ impl SftpModal {
         self.navigate_to(parent, cx);
     }
 
-    fn active_inline_input_mut(&mut self) -> Option<&mut String> {
-        match &mut self.inline_action {
+    fn active_inline_input(&self) -> Option<&TextFieldState> {
+        match &self.inline_action {
             InlineAction::NewFolder { input } | InlineAction::Rename { input, .. } => Some(input),
             InlineAction::None | InlineAction::ConfirmDelete { .. } => None,
         }
@@ -424,7 +425,6 @@ impl SftpModal {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
 
         match key {
             "escape" => {
@@ -438,57 +438,23 @@ impl SftpModal {
                 cx.stop_propagation();
                 return;
             }
-            "enter" => {
-                if !matches!(self.inline_action, InlineAction::None) {
-                    self.submit_inline_action(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-            }
-            "backspace" => {
-                if let Some(buf) = self.active_inline_input_mut() {
-                    if mods.platform || mods.control {
-                        buf.clear();
-                    } else {
-                        buf.pop();
-                    }
-                    self.error = None;
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
+            "enter" if !matches!(self.inline_action, InlineAction::None) => {
+                self.submit_inline_action(cx);
+                cx.stop_propagation();
+                return;
             }
             _ => {}
         }
 
-        let is_paste = key == "v"
-            && ((cfg!(target_os = "macos") && mods.platform)
-                || (!cfg!(target_os = "macos") && mods.control));
-        if is_paste {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-                && let Some(buf) = self.active_inline_input_mut()
-            {
-                buf.push_str(&text.replace(['\r', '\n'], ""));
-                self.error = None;
+        if let Some(field) = self.active_inline_input().cloned() {
+            let outcome = field.handle_key_down(event, false, cx);
+            if outcome.handled {
+                if outcome.text_changed {
+                    self.error = None;
+                }
                 cx.notify();
+                cx.stop_propagation();
             }
-            cx.stop_propagation();
-            return;
-        }
-
-        if mods.platform || mods.control {
-            return;
-        }
-
-        if let Some(ch) = event.keystroke.key_char.as_deref()
-            && !ch.is_empty()
-            && !ch.chars().all(|c| c.is_control())
-            && let Some(buf) = self.active_inline_input_mut()
-        {
-            buf.push_str(ch);
-            self.error = None;
-            cx.notify();
-            cx.stop_propagation();
         }
     }
 
@@ -502,12 +468,7 @@ impl SftpModal {
                     InlineAction::Rename { .. } => ("Rename", "Save", "new-name"),
                     _ => unreachable!(),
                 };
-                let empty = input.is_empty();
-                let value_display: SharedString = if empty {
-                    placeholder.into()
-                } else {
-                    fjord_ssh::sanitize_terminal_text(input).into()
-                };
+                let weak = cx.entity().downgrade();
 
                 Some(
                     div()
@@ -526,42 +487,35 @@ impl SftpModal {
                                 .text_color(theme.text_secondary)
                                 .child(label),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(26.0))
-                                .px(px(8.0))
-                                .rounded(px(5.0))
-                                .bg(theme.tab_active_bg)
-                                .border_1()
-                                .border_color(theme.accent)
-                                .flex()
-                                .items_center()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(px(12.0))
-                                .when(empty, |el| {
-                                    el.child(div().w(px(1.5)).h(px(12.0)).mr(px(2.0)).bg(theme.accent))
-                                })
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_color(if empty {
-                                            theme.text_muted
-                                        } else {
-                                            theme.text_primary
-                                        })
-                                        .child(value_display),
-                                )
-                                .when(!empty, |el| {
-                                    el.child(div().w(px(1.5)).h(px(12.0)).ml(px(1.0)).bg(theme.accent))
-                                }),
-                        )
+                        .child(div().flex_1().min_w_0().child(render_text_field(
+                            "sftp-inline-input",
+                            input,
+                            placeholder,
+                            true,
+                            TextFieldStyle {
+                                font_family: self.ui_font_family.clone(),
+                                font_size: px(12.0),
+                                height: px(26.0),
+                                padding_x: px(8.0),
+                                radius: px(5.0),
+                                bg: theme.tab_active_bg,
+                                border: theme.accent,
+                                focused_border: theme.accent,
+                                text_color: theme.text_primary,
+                                placeholder_color: theme.text_muted,
+                                caret_color: theme.accent,
+                                selection_bg: theme.accent.opacity(0.32),
+                                masked: false,
+                            },
+                            move |window, cx| {
+                                if let Some(entity) = weak.upgrade() {
+                                    entity.update(cx, |this, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                    });
+                                }
+                            },
+                        )))
                         .child(
                             div()
                                 .id("sftp-inline-submit")
@@ -795,9 +749,11 @@ impl SftpModal {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
+                                    let input_field = TextFieldState::with_text(rename_name.clone());
+                                    input_field.select_all();
                                     this.inline_action = InlineAction::Rename {
                                         old_name: rename_name.clone(),
-                                        input: rename_name.clone(),
+                                        input: input_field,
                                     };
                                     this.error = None;
                                     this.focus_handle.focus(window, cx);
@@ -1020,7 +976,7 @@ impl Render for SftpModal {
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, window, cx| {
                                                     this.inline_action = InlineAction::NewFolder {
-                                                        input: String::new(),
+                                                        input: TextFieldState::new(),
                                                     };
                                                     this.error = None;
                                                     this.focus_handle.focus(window, cx);

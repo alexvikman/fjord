@@ -13,6 +13,7 @@ use gpui::{
 };
 use uuid::Uuid;
 
+use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::Theme;
 
 /// Events emitted by `ToolsModal` up to `Workspace`.
@@ -54,12 +55,12 @@ pub struct ToolsModal {
     active_ssh: Option<SshConfig>,
     forwards: Arc<PortForwardManager>,
 
-    snippet_name: String,
-    snippet_cmd: String,
+    snippet_name: TextFieldState,
+    snippet_cmd: TextFieldState,
     fwd_direction: ForwardDirection,
-    fwd_name: String,
-    fwd_local_port: String,
-    fwd_target: String,
+    fwd_name: TextFieldState,
+    fwd_local_port: TextFieldState,
+    fwd_target: TextFieldState,
     status: Option<String>,
     error: Option<String>,
     _tunnel_task: Option<Task<()>>,
@@ -96,12 +97,12 @@ impl ToolsModal {
             snapshot,
             active_ssh,
             forwards,
-            snippet_name: String::new(),
-            snippet_cmd: String::new(),
+            snippet_name: TextFieldState::new(),
+            snippet_cmd: TextFieldState::new(),
             fwd_direction: ForwardDirection::Local,
-            fwd_name: String::new(),
-            fwd_local_port: "8080".to_string(),
-            fwd_target: "127.0.0.1:80".to_string(),
+            fwd_name: TextFieldState::new(),
+            fwd_local_port: TextFieldState::with_text("8080"),
+            fwd_target: TextFieldState::with_text("127.0.0.1:80"),
             status: None,
             error: None,
             _tunnel_task: None,
@@ -113,19 +114,19 @@ impl ToolsModal {
         cx.notify();
     }
 
-    fn active_buffer_mut(&mut self) -> &mut String {
+    fn active_field_state(&self) -> &TextFieldState {
         match self.active_input {
-            ActiveInput::SnippetName => &mut self.snippet_name,
-            ActiveInput::SnippetCmd => &mut self.snippet_cmd,
-            ActiveInput::FwdName => &mut self.fwd_name,
-            ActiveInput::FwdLocalPort => &mut self.fwd_local_port,
-            ActiveInput::FwdTarget => &mut self.fwd_target,
+            ActiveInput::SnippetName => &self.snippet_name,
+            ActiveInput::SnippetCmd => &self.snippet_cmd,
+            ActiveInput::FwdName => &self.fwd_name,
+            ActiveInput::FwdLocalPort => &self.fwd_local_port,
+            ActiveInput::FwdTarget => &self.fwd_target,
         }
     }
 
     fn submit_snippet(&mut self, cx: &mut Context<Self>) {
-        let name = self.snippet_name.trim().to_string();
-        let cmd = self.snippet_cmd.trim().to_string();
+        let name = self.snippet_name.text().trim().to_string();
+        let cmd = self.snippet_cmd.text().trim().to_string();
         if name.is_empty() || cmd.is_empty() {
             self.error = Some("Enter both a snippet name and command".to_string());
             cx.notify();
@@ -141,7 +142,7 @@ impl ToolsModal {
     }
 
     fn submit_forward(&mut self, cx: &mut Context<Self>) {
-        let port: u16 = match self.fwd_local_port.trim().parse() {
+        let port: u16 = match self.fwd_local_port.text().trim().parse() {
             Ok(p) if p > 0 => p,
             _ => {
                 self.error = Some("Invalid bind port".to_string());
@@ -149,15 +150,17 @@ impl ToolsModal {
                 return;
             }
         };
+        let fwd_name_raw = self.fwd_name.text();
+        let fwd_target_raw = self.fwd_target.text();
         let rule = if self.fwd_direction == ForwardDirection::Dynamic {
-            let name = if self.fwd_name.trim().is_empty() {
+            let name = if fwd_name_raw.trim().is_empty() {
                 format!("SOCKS5 127.0.0.1:{port}")
             } else {
-                self.fwd_name.trim().to_string()
+                fwd_name_raw.trim().to_string()
             };
             PortForwardRule::new_dynamic(name, None, port)
         } else {
-            let Some((target_host, target_port_str)) = self.fwd_target.trim().rsplit_once(':')
+            let Some((target_host, target_port_str)) = fwd_target_raw.trim().rsplit_once(':')
             else {
                 self.error = Some("Target must be host:port (e.g. 127.0.0.1:5432)".to_string());
                 cx.notify();
@@ -171,7 +174,7 @@ impl ToolsModal {
                     return;
                 }
             };
-            let name = if self.fwd_name.trim().is_empty() {
+            let name = if fwd_name_raw.trim().is_empty() {
                 let prefix = match self.fwd_direction {
                     ForwardDirection::Local => "Local",
                     ForwardDirection::Remote => "Remote",
@@ -179,7 +182,7 @@ impl ToolsModal {
                 };
                 format!("{prefix} {port} -> {target_host}:{target_port}")
             } else {
-                self.fwd_name.trim().to_string()
+                fwd_name_raw.trim().to_string()
             };
             match self.fwd_direction {
                 ForwardDirection::Local => {
@@ -282,7 +285,6 @@ impl ToolsModal {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
 
         match key {
             "escape" => {
@@ -310,92 +312,61 @@ impl ToolsModal {
                 cx.stop_propagation();
                 return;
             }
-            "backspace" => {
-                let buf = self.active_buffer_mut();
-                if mods.platform || mods.control {
-                    buf.clear();
-                } else {
-                    buf.pop();
-                }
-                self.error = None;
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
             _ => {}
         }
 
-        if mods.platform || mods.control {
-            return;
-        }
-
-        if let Some(ch) = event.keystroke.key_char.as_deref()
-            && !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
-                self.active_buffer_mut().push_str(ch);
+        let field = self.active_field_state().clone();
+        let outcome = field.handle_key_down(event, false, cx);
+        if outcome.handled {
+            if outcome.text_changed {
                 self.error = None;
-                cx.notify();
-                cx.stop_propagation();
             }
+            cx.notify();
+            cx.stop_propagation();
+        }
     }
 
     fn render_field(
         &self,
         id: &'static str,
-        value: &str,
+        field_state: &TextFieldState,
         placeholder: &'static str,
         kind: ActiveInput,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = self.theme.clone();
+        let theme = &self.theme;
         let focused = self.active_input == kind;
-        let empty = value.is_empty();
-        let text: SharedString = if empty {
-            placeholder.into()
-        } else {
-            value.to_string().into()
-        };
-
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .h(px(30.0))
-            .px(px(9.0))
-            .rounded(px(6.0))
-            .bg(theme.chrome_bg)
-            .border_1()
-            .border_color(if focused {
-                theme.accent
-            } else {
-                theme.tab_border
-            })
-            .text_size(px(12.0))
-            .cursor_text()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.active_input = kind;
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
-                    cx.stop_propagation();
-                }),
-            )
-            .when(focused && empty, |el| {
-                el.child(div().w(px(1.5)).h(px(13.0)).mr(px(2.0)).bg(theme.accent))
-            })
-            .child(
-                div()
-                    .text_color(if empty {
-                        theme.text_muted
-                    } else {
-                        theme.text_primary
-                    })
-                    .child(text),
-            )
-            .when(focused && !empty, |el| {
-                el.child(div().w(px(1.5)).h(px(13.0)).ml(px(1.0)).bg(theme.accent))
-            })
-            .into_any_element()
+        let weak = cx.entity().downgrade();
+        render_text_field(
+            id,
+            field_state,
+            placeholder,
+            focused,
+            TextFieldStyle {
+                font_family: self.ui_font_family.clone(),
+                font_size: px(12.0),
+                height: px(30.0),
+                padding_x: px(9.0),
+                radius: px(6.0),
+                bg: theme.chrome_bg,
+                border: theme.tab_border,
+                focused_border: theme.accent,
+                text_color: theme.text_primary,
+                placeholder_color: theme.text_muted,
+                caret_color: theme.accent,
+                selection_bg: theme.accent.opacity(0.32),
+                masked: false,
+            },
+            move |window, cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.active_input = kind;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    });
+                }
+            },
+        )
     }
 }
 
@@ -947,9 +918,8 @@ impl Render for ToolsModal {
                                                     cx.listener(|this, _, _, cx| {
                                                         this.fwd_direction =
                                                             ForwardDirection::Dynamic;
-                                                        if this.fwd_local_port == "8080" {
-                                                            this.fwd_local_port =
-                                                                "1080".to_string();
+                                                        if this.fwd_local_port.text() == "8080" {
+                                                            this.fwd_local_port.set_text("1080");
                                                         }
                                                         cx.notify();
                                                         cx.stop_propagation();

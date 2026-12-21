@@ -197,6 +197,7 @@ pub(crate) struct ProtocolInterceptor {
     cursor_hidden: bool,
     dectcem_hidden_at: Option<Instant>,
     dectcem_hidden_in_chunk: bool,
+    dectcem_shown_in_chunk: bool,
     redraw_coalesce_started_at: Option<Instant>,
     redraw_coalesce_until: Option<Instant>,
     redraw_coalesce_cap: Option<Instant>,
@@ -228,6 +229,7 @@ impl ProtocolInterceptor {
             cursor_hidden: false,
             dectcem_hidden_at: None,
             dectcem_hidden_in_chunk: false,
+            dectcem_shown_in_chunk: false,
             redraw_coalesce_started_at: None,
             redraw_coalesce_until: None,
             redraw_coalesce_cap: None,
@@ -327,6 +329,7 @@ impl ProtocolInterceptor {
         let now = Instant::now();
         let mut outcome = ScanOutcome::default();
         self.dectcem_hidden_in_chunk = false;
+        self.dectcem_shown_in_chunk = false;
 
         if self.state == ScanState::Ground && !chunk.contains(&0x1b) {
             // Bare CR without LF (e.g. inline progress bar overwrite) often precedes a follow-up write.
@@ -552,6 +555,11 @@ impl ProtocolInterceptor {
                 // hold until it returns to `prev_cursor_line` or the quiet timer expires.
                 self.redraw_return_row = Some(prev_cursor_line);
                 self.arm_redraw_coalesce(now, UPWARD_JUMP_QUIET, UPWARD_JUMP_MAX);
+            } else if !self.cursor_hidden && !self.sync_active && self.dectcem_shown_in_chunk {
+                // Same-row (or downward) ConPTY / PSReadLine update that completed with `CSI ? 25 h`
+                // (e.g. holding `a`, `Backspace`, or `Delete` at the prompt): cursor did not jump
+                // upward and is already visible, so paint immediately with zero key-repeat lag.
+                self.clear_redraw_coalesce();
             }
         }
 
@@ -589,6 +597,7 @@ impl ProtocolInterceptor {
                     (b"25", true) => {
                         let was_transient = self.dectcem_hidden_at.take().is_some();
                         self.cursor_hidden = false;
+                        self.dectcem_shown_in_chunk = true;
                         // Only treat `CSI ? 25 h` as an explicit immediate flush when the cursor
                         // was hidden in an *earlier* chunk and no in-place/upward redraw is active.
                         // Windows ConPTY wraps every micro-flush in a same-chunk `?25l ... ?25h`
@@ -694,10 +703,12 @@ impl ProtocolInterceptor {
                 outcome.had_full_clear = true;
                 self.clear_redraw_coalesce();
             }
-            // Cursor vertical/absolute repositioning or line/screen erase: coalesce split
+            // Vertical/absolute cursor repositioning or screen erase: coalesce split
             // ConPTY / progress-bar redraws into one atomic frame so the cursor never visibly
-            // jumps between rows mid-update.
-            (params, b'A' | b'B' | b'E' | b'F' | b'G' | b'H' | b'f' | b'd' | b'J' | b'K' | b's' | b'u')
+            // jumps between rows mid-update. Same-row horizontal `CSI G` / `CSI K` erases
+            // (used by shells during rapid `Backspace`/`Delete` repeat) are excluded so key
+            // repeat stays zero-latency.
+            (params, b'A' | b'B' | b'E' | b'F' | b'H' | b'f' | b'd' | b'J' | b's' | b'u')
                 if !params.starts_with(b"?") && !params.starts_with(b">") =>
             {
                 outcome.had_redraw_csi = true;
@@ -1295,6 +1306,16 @@ mod tests {
         interceptor.finalize_chunk(&mut c5, 6, 0, false, false, 0);
         assert!(interceptor.redraw_return_row.is_none());
         assert!(!c5.suppress_wakeup);
+
+        // Same-row PowerShell/ConPTY key repeat (`a` and `Backspace`/`Delete` wrapped in
+        // `?25l ... CUP/EL ... ?25h` without jumping upward) must flush immediately (0 ms lag).
+        let (mut typing, _, _) = make_interceptor(true);
+        let mut t1 = typing.scan(b"\x1b[?25l\x1b[2;15Ha\x1b[?25h");
+        typing.finalize_chunk(&mut t1, 2, 2, false, false, 0);
+        assert!(!t1.suppress_wakeup);
+        let mut t2 = typing.scan(b"\x1b[?25l\x1b[2;14H\x1b[K\x1b[?25h");
+        typing.finalize_chunk(&mut t2, 2, 2, false, false, 0);
+        assert!(!t2.suppress_wakeup);
     }
 
     #[test]

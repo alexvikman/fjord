@@ -33,6 +33,7 @@ use crate::actions::{
     ScrollPageUp, ScrollToBottom,
 };
 use crate::security::unsafe_paste_summary;
+use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::{Theme, rgb_to_hsla};
 
 /// Typography & crisp rendering configuration for a terminal view.
@@ -167,7 +168,7 @@ pub struct TerminalView {
     last_cursor_bounds: Bounds<Pixels>,
     search_open: bool,
     search_focus_handle: FocusHandle,
-    search_query: String,
+    search_query: TextFieldState,
     search_case_sensitive: bool,
     search_regex: bool,
     search_matches: Vec<SearchMatch>,
@@ -658,7 +659,7 @@ impl TerminalView {
             search_open: false,
             is_focused: false,
             search_focus_handle,
-            search_query: String::new(),
+            search_query: TextFieldState::new(),
             search_case_sensitive: false,
             search_regex: false,
             search_matches: Vec::new(),
@@ -930,7 +931,8 @@ impl TerminalView {
         if let Some(selected) = self.terminal.selection_text() {
             let trimmed = selected.trim();
             if !trimmed.is_empty() && !trimmed.contains('\n') && trimmed.chars().count() <= 200 {
-                self.search_query = trimmed.to_string();
+                self.search_query.set_text(trimmed.to_string());
+                self.search_query.select_all();
             }
         }
         self.search_focus_handle.focus(window, cx);
@@ -956,8 +958,9 @@ impl TerminalView {
             self.search_error = None;
             return;
         }
+        let query = self.search_query.text();
         match self.terminal.search(
-            &self.search_query,
+            &query,
             self.search_case_sensitive,
             self.search_regex,
         ) {
@@ -1023,31 +1026,7 @@ impl TerminalView {
                 cx.stop_propagation();
                 return;
             }
-            "backspace" => {
-                if mods.platform || mods.control {
-                    self.search_query.clear();
-                } else {
-                    self.search_query.pop();
-                }
-                self.run_search(true);
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
             _ => {}
-        }
-
-        let is_paste = key == "v"
-            && ((cfg!(target_os = "macos") && mods.platform)
-                || (!cfg!(target_os = "macos") && mods.control));
-        if is_paste {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.search_query.push_str(&text.replace(['\r', '\n'], ""));
-                self.run_search(true);
-                cx.notify();
-            }
-            cx.stop_propagation();
-            return;
         }
 
         if mods.control && key == "u" {
@@ -1058,16 +1037,11 @@ impl TerminalView {
             return;
         }
 
-        if mods.platform || mods.control {
-            return;
-        }
-
-        if let Some(ch) = event.keystroke.key_char.as_deref()
-            && !ch.is_empty()
-            && !ch.chars().all(|c| c.is_control())
-        {
-            self.search_query.push_str(ch);
-            self.run_search(true);
+        let outcome = self.search_query.handle_key_down(event, false, cx);
+        if outcome.handled {
+            if outcome.text_changed {
+                self.run_search(true);
+            }
             cx.notify();
             cx.stop_propagation();
         }
@@ -1087,6 +1061,7 @@ impl TerminalView {
         };
         let case_on = self.search_case_sensitive;
         let regex_on = self.search_regex;
+        let search_weak = cx.entity().downgrade();
 
         div()
             .id(("term-search-bar", self.id.as_u128() as usize))
@@ -1119,47 +1094,35 @@ impl TerminalView {
             .gap(px(5.0))
             .cursor_default()
             // Search input field
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(24.0))
-                    .px(px(7.0))
-                    .rounded(px(5.0))
-                    .bg(theme.chrome_bg)
-                    .border_1()
-                    .border_color(theme.tab_border)
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(12.0))
-                    .cursor_text()
-                    .when(query_empty, |el| {
-                        el.child(div().w(px(1.5)).h(px(12.0)).mr(px(2.0)).bg(theme.accent))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_color(if query_empty {
-                                theme.text_muted
-                            } else {
-                                theme.text_primary
-                            })
-                            .child(if query_empty {
-                                SharedString::from("Find in scrollback…")
-                            } else {
-                                SharedString::from(self.search_query.clone())
-                            }),
-                    )
-                    .when(!query_empty, |el| {
-                        el.child(div().w(px(1.5)).h(px(12.0)).ml(px(1.0)).bg(theme.accent))
-                    }),
-            )
+            .child(div().flex_1().min_w_0().child(render_text_field(
+                ("term-search-input", self.id.as_u128() as usize),
+                &self.search_query,
+                "Find in scrollback…",
+                true,
+                TextFieldStyle {
+                    font_family: self.font_config.family.clone(),
+                    font_size: px(12.0),
+                    height: px(24.0),
+                    padding_x: px(7.0),
+                    radius: px(5.0),
+                    bg: theme.chrome_bg,
+                    border: theme.tab_border,
+                    focused_border: theme.tab_border,
+                    text_color: theme.text_primary,
+                    placeholder_color: theme.text_muted,
+                    caret_color: theme.accent,
+                    selection_bg: theme.accent.opacity(0.32),
+                    masked: false,
+                },
+                move |window, cx| {
+                    if let Some(entity) = search_weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.search_focus_handle.focus(window, cx);
+                            cx.notify();
+                        });
+                    }
+                },
+            )))
             // Match count
             .when(!count_text.is_empty(), |el| {
                 el.child(

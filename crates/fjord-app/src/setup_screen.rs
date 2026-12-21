@@ -6,8 +6,9 @@ use gpui::{
     AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     PathPromptOptions, ScrollHandle, SharedString, Task, Window, div, prelude::*, px, rgb,
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
+use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::{ColorScheme, Theme, UI_THEMES};
 
 /// Events emitted by `SetupScreen` up to `Workspace`.
@@ -41,8 +42,8 @@ pub struct SetupScreen {
 
     config: LocalAppConfig,
     agent_status: AgentStatus,
-    sync_path_buf: String,
-    passphrase_buf: String,
+    sync_path_buf: TextFieldState,
+    passphrase_buf: TextFieldState,
     active_input: ActiveInput,
     error: Option<String>,
     _browse_task: Option<Task<()>>,
@@ -73,7 +74,8 @@ impl SetupScreen {
         let theme = Theme::compose(&config.ui_theme, &config.color_scheme, &schemes);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        let sync_path_buf = config.vault_dir.to_string_lossy().into_owned();
+        let sync_path_buf =
+            TextFieldState::with_text(config.vault_dir.to_string_lossy().into_owned());
         let agent_status = detect_agent_status();
 
         Self {
@@ -86,7 +88,7 @@ impl SetupScreen {
             config,
             agent_status,
             sync_path_buf,
-            passphrase_buf: String::new(),
+            passphrase_buf: TextFieldState::new(),
             active_input: ActiveInput::Passphrase,
             error: None,
             _browse_task: None,
@@ -94,14 +96,14 @@ impl SetupScreen {
     }
 
     fn target_vault_exists(&self) -> bool {
-        let dir = expand_user_path(&self.sync_path_buf);
+        let dir = expand_user_path(&self.sync_path_buf.text());
         VaultStore::open(dir).exists()
     }
 
-    fn active_buffer_mut(&mut self) -> &mut String {
+    fn active_field_state(&self) -> (&TextFieldState, bool) {
         match self.active_input {
-            ActiveInput::SyncFolder => &mut self.sync_path_buf,
-            ActiveInput::Passphrase => &mut self.passphrase_buf,
+            ActiveInput::SyncFolder => (&self.sync_path_buf, false),
+            ActiveInput::Passphrase => (&self.passphrase_buf, true),
         }
     }
 
@@ -136,7 +138,8 @@ impl SetupScreen {
                 cx.update(|cx| {
                     if let Some(entity) = weak.upgrade() {
                         entity.update(cx, |this, cx| {
-                            this.sync_path_buf = chosen.to_string_lossy().into_owned();
+                            this.sync_path_buf
+                                .set_text(chosen.to_string_lossy().into_owned());
                             this.error = None;
                             cx.notify();
                         });
@@ -148,14 +151,14 @@ impl SetupScreen {
     }
 
     fn submit_vault(&mut self, cx: &mut Context<Self>) {
-        let expanded = expand_user_path(&self.sync_path_buf);
+        let expanded = expand_user_path(&self.sync_path_buf.text());
         if expanded.as_os_str().is_empty() {
             self.error = Some("Enter or browse for a vault folder".to_string());
             cx.notify();
             return;
         }
 
-        let pass = Zeroizing::new(std::mem::take(&mut self.passphrase_buf));
+        let pass = Zeroizing::new(self.passphrase_buf.take_text());
         let remember = self.config.remember_in_keychain;
 
         let mut store = VaultStore::open(&expanded);
@@ -195,7 +198,6 @@ impl SetupScreen {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
 
         match key {
             "enter" => {
@@ -212,45 +214,16 @@ impl SetupScreen {
                 cx.stop_propagation();
                 return;
             }
-            "backspace" => {
-                let buf = self.active_buffer_mut();
-                if mods.platform || mods.control {
-                    buf.zeroize();
-                } else {
-                    buf.pop();
-                }
-                self.error = None;
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
             _ => {}
         }
 
-        let is_paste = key == "v"
-            && ((cfg!(target_os = "macos") && mods.platform)
-                || (!cfg!(target_os = "macos") && mods.control));
-        if is_paste {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let clean = text.replace(['\r', '\n'], "");
-                self.active_buffer_mut().push_str(&clean);
+        let (field, masked) = self.active_field_state();
+        let field = field.clone();
+        let outcome = field.handle_key_down(event, masked, cx);
+        if outcome.handled {
+            if outcome.text_changed {
                 self.error = None;
-                cx.notify();
             }
-            cx.stop_propagation();
-            return;
-        }
-
-        if mods.platform || mods.control {
-            return;
-        }
-
-        if let Some(ch) = event.keystroke.key_char.as_deref()
-            && !ch.is_empty()
-            && !ch.chars().all(|c| c.is_control())
-        {
-            self.active_buffer_mut().push_str(ch);
-            self.error = None;
             cx.notify();
             cx.stop_propagation();
         }
@@ -259,80 +232,45 @@ impl SetupScreen {
     fn render_input(
         &self,
         id: &'static str,
-        value: &str,
+        field_state: &TextFieldState,
         placeholder: &'static str,
         masked: bool,
         kind: ActiveInput,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = self.theme.clone();
+        let theme = &self.theme;
         let focused = self.active_input == kind;
-        let empty = value.is_empty();
-        let display: SharedString = if empty {
-            placeholder.into()
-        } else if masked {
-            "•".repeat(value.chars().count()).into()
-        } else {
-            value.to_string().into()
-        };
-
-        div()
-            .id(id)
-            .relative()
-            .flex()
-            .items_center()
-            .w_full()
-            .h(px(34.0))
-            .px(px(10.0))
-            .rounded(px(7.0))
-            .bg(theme.chrome_bg)
-            .border_1()
-            .border_color(if focused {
-                theme.accent
-            } else {
-                theme.tab_border
-            })
-            .text_size(px(12.5))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .cursor_text()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.active_input = kind;
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
-                    cx.stop_propagation();
-                }),
-            )
-            .when(focused && empty, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .left(px(8.0))
-                        .top(px(9.0))
-                        .w(px(1.5))
-                        .h(px(14.0))
-                        .bg(theme.accent),
-                )
-            })
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(if empty {
-                        theme.text_muted
-                    } else {
-                        theme.text_primary
-                    })
-                    .child(display),
-            )
-            .when(focused && !empty, |el| {
-                el.child(div().flex_none().w(px(1.5)).h(px(14.0)).ml(px(1.0)).bg(theme.accent))
-            })
-            .into_any_element()
+        let weak = cx.entity().downgrade();
+        render_text_field(
+            id,
+            field_state,
+            placeholder,
+            focused,
+            TextFieldStyle {
+                font_family: self.ui_font_family.clone(),
+                font_size: px(12.5),
+                height: px(34.0),
+                padding_x: px(10.0),
+                radius: px(7.0),
+                bg: theme.chrome_bg,
+                border: theme.tab_border,
+                focused_border: theme.accent,
+                text_color: theme.text_primary,
+                placeholder_color: theme.text_muted,
+                caret_color: theme.accent,
+                selection_bg: theme.accent.opacity(0.32),
+                masked,
+            },
+            move |window, cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.active_input = kind;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    });
+                }
+            },
+        )
     }
 
     fn render_ui_theme_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {

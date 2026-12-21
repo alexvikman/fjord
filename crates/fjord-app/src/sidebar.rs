@@ -6,16 +6,17 @@ use std::time::Duration;
 use fjord_ssh::ssh::SshConfig;
 use fjord_vault::{
     HostGroup, HostProfile, LocalAppConfig, PortForwardRule, Snippet, VaultSnapshot, VaultStore,
-    VaultWatcher, expand_user_path,
+    VaultWatcher,
 };
 use gpui::{
     AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    PathPromptOptions, SharedString, Task, Window, div, prelude::*, px,
+    SharedString, Task, Window, div, prelude::*, px,
 };
 use tracing::{debug, warn};
 use uuid::Uuid;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
+use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::Theme;
 
 /// Events emitted by the sidebar up to `Workspace`.
@@ -31,7 +32,6 @@ enum SidebarMode {
     Browse,
     AddHost,
     AddGroup,
-    SyncFolder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +42,6 @@ enum ActiveInput {
     HostName,
     HostTarget,
     GroupName,
-    SyncPath,
 }
 
 /// Sidebar view managing encrypted hosts, groups, and sync-folder watching.
@@ -54,7 +53,6 @@ pub struct VaultSidebar {
     store: VaultStore,
     _watcher: Option<VaultWatcher>,
     _watch_task: Option<Task<()>>,
-    _browse_task: Option<Task<()>>,
     _biometric_probe_task: Option<Task<()>>,
     _biometric_task: Option<Task<()>>,
     biometrics_available: bool,
@@ -67,13 +65,12 @@ pub struct VaultSidebar {
     collapsed_groups: HashSet<Uuid>,
 
     // Form buffers
-    passphrase_buf: String,
-    search_buf: String,
-    host_name_buf: String,
-    host_target_buf: String,
+    passphrase_buf: TextFieldState,
+    search_buf: TextFieldState,
+    host_name_buf: TextFieldState,
+    host_target_buf: TextFieldState,
     host_group_idx: Option<usize>,
-    group_name_buf: String,
-    sync_path_buf: String,
+    group_name_buf: TextFieldState,
     status_message: Option<String>,
     error_message: Option<String>,
 }
@@ -95,7 +92,6 @@ impl Drop for VaultSidebar {
 impl VaultSidebar {
     pub fn new(theme: Theme, ui_font_family: SharedString, cx: &mut Context<Self>) -> Self {
         let config = LocalAppConfig::load();
-        let sync_path_buf = config.vault_dir.to_string_lossy().into_owned();
         let mut store = VaultStore::open(&config.vault_dir);
 
         if config.remember_in_keychain && !config.require_biometric_unlock && store.exists() {
@@ -115,7 +111,6 @@ impl VaultSidebar {
             store,
             _watcher: None,
             _watch_task: None,
-            _browse_task: None,
             _biometric_probe_task: None,
             _biometric_task: None,
             biometrics_available: false,
@@ -125,13 +120,12 @@ impl VaultSidebar {
             needs_focus_on_open: false,
             selected_host_idx: 0,
             collapsed_groups: HashSet::new(),
-            passphrase_buf: String::new(),
-            search_buf: String::new(),
-            host_name_buf: String::new(),
-            host_target_buf: String::new(),
+            passphrase_buf: TextFieldState::new(),
+            search_buf: TextFieldState::new(),
+            host_name_buf: TextFieldState::new(),
+            host_target_buf: TextFieldState::new(),
             host_group_idx: None,
-            group_name_buf: String::new(),
-            sync_path_buf,
+            group_name_buf: TextFieldState::new(),
             status_message: None,
             error_message: None,
         };
@@ -214,7 +208,7 @@ impl VaultSidebar {
             return Vec::new();
         }
         let snap = self.store.snapshot();
-        let query = self.search_buf.trim().to_lowercase();
+        let query = self.search_buf.text().trim().to_lowercase();
         let mut out = Vec::new();
 
         for group in &snap.groups {
@@ -387,7 +381,6 @@ impl VaultSidebar {
         self.clear_sensitive_inputs();
         self._watcher = None;
         self._watch_task = None;
-        self.sync_path_buf = config.vault_dir.to_string_lossy().into_owned();
         self.store = VaultStore::open(&config.vault_dir);
         if config.remember_in_keychain && !config.require_biometric_unlock && self.store.exists() {
             let _ = self.store.try_unlock_from_keychain();
@@ -511,20 +504,19 @@ impl VaultSidebar {
         }
     }
 
-    fn active_buffer_mut(&mut self) -> Option<&mut String> {
+    fn active_field_state(&self) -> Option<(&TextFieldState, bool)> {
         match self.active_input {
             ActiveInput::None => None,
-            ActiveInput::Passphrase => Some(&mut self.passphrase_buf),
-            ActiveInput::Search => Some(&mut self.search_buf),
-            ActiveInput::HostName => Some(&mut self.host_name_buf),
-            ActiveInput::HostTarget => Some(&mut self.host_target_buf),
-            ActiveInput::GroupName => Some(&mut self.group_name_buf),
-            ActiveInput::SyncPath => Some(&mut self.sync_path_buf),
+            ActiveInput::Passphrase => Some((&self.passphrase_buf, true)),
+            ActiveInput::Search => Some((&self.search_buf, false)),
+            ActiveInput::HostName => Some((&self.host_name_buf, false)),
+            ActiveInput::HostTarget => Some((&self.host_target_buf, false)),
+            ActiveInput::GroupName => Some((&self.group_name_buf, false)),
         }
     }
 
     fn submit_unlock_or_init(&mut self, cx: &mut Context<Self>) {
-        let pass = Zeroizing::new(std::mem::take(&mut self.passphrase_buf));
+        let pass = Zeroizing::new(self.passphrase_buf.take_text());
         let remember = self.config.remember_in_keychain;
 
         let result = if self.store.exists() {
@@ -551,7 +543,7 @@ impl VaultSidebar {
     }
 
     fn submit_add_host(&mut self, cx: &mut Context<Self>) {
-        let target = match SshConfig::parse_target(&self.host_target_buf) {
+        let target = match SshConfig::parse_target(&self.host_target_buf.text()) {
             Ok(cfg) => cfg,
             Err(err) => {
                 self.error_message = Some(err);
@@ -560,10 +552,11 @@ impl VaultSidebar {
             }
         };
 
-        let name = if self.host_name_buf.trim().is_empty() {
+        let host_name_raw = self.host_name_buf.text();
+        let name = if host_name_raw.trim().is_empty() {
             target.host.clone()
         } else {
-            self.host_name_buf.trim().to_string()
+            host_name_raw.trim().to_string()
         };
 
         let group_id = self
@@ -598,7 +591,7 @@ impl VaultSidebar {
     }
 
     fn submit_add_group(&mut self, cx: &mut Context<Self>) {
-        let name = self.group_name_buf.trim().to_string();
+        let name = self.group_name_buf.text().trim().to_string();
         if name.is_empty() {
             self.error_message = Some("Enter a group name".to_string());
             cx.notify();
@@ -621,75 +614,8 @@ impl VaultSidebar {
         }
     }
 
-    fn browse_sync_folder(&mut self, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Select Vault Sync Folder".into()),
-        });
-
-        let task = cx.spawn(async move |weak, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await
-                && let Some(chosen) = paths.into_iter().next()
-            {
-                cx.update(|cx| {
-                    if let Some(entity) = weak.upgrade() {
-                        entity.update(cx, |this, cx| {
-                            this.sync_path_buf = chosen.to_string_lossy().into_owned();
-                            this.submit_sync_folder(cx);
-                        });
-                    }
-                });
-            }
-        });
-        self._browse_task = Some(task);
-    }
-
-    fn submit_sync_folder(&mut self, cx: &mut Context<Self>) {
-        let expanded = expand_user_path(&self.sync_path_buf);
-        if expanded.as_os_str().is_empty() {
-            self.error_message = Some("Enter a folder path".to_string());
-            cx.notify();
-            return;
-        }
-
-        self.config.vault_dir = expanded.clone();
-        if let Err(err) = self.config.save() {
-            self.error_message = Some(format!("Failed to save config: {err}"));
-            cx.notify();
-            return;
-        }
-
-        self._watcher = None;
-        self._watch_task = None;
-        self.store = VaultStore::open(&expanded);
-        if self.config.remember_in_keychain
-            && !self.config.require_biometric_unlock
-            && self.store.exists()
-        {
-            let _ = self.store.try_unlock_from_keychain();
-        }
-        if self.store.is_unlocked() {
-            self.start_watcher(cx);
-        }
-
-        self.sync_path_buf = expanded.to_string_lossy().into_owned();
-        self.mode = SidebarMode::Browse;
-        self.active_input = if self.store.is_unlocked() {
-            ActiveInput::None
-        } else {
-            ActiveInput::Passphrase
-        };
-        self.error_message = None;
-        self.status_message = Some("Sync folder updated".to_string());
-        cx.emit(SidebarEvent::VaultChanged);
-        cx.notify();
-    }
-
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
 
         // Allow arrow-key host navigation and Enter-to-connect in Browse mode (both while
         // typing in Search and when the sidebar itself has focus).
@@ -753,155 +679,82 @@ impl VaultSidebar {
                     ActiveInput::Passphrase => self.submit_unlock_or_init(cx),
                     ActiveInput::HostName | ActiveInput::HostTarget => self.submit_add_host(cx),
                     ActiveInput::GroupName => self.submit_add_group(cx),
-                    ActiveInput::SyncPath => self.submit_sync_folder(cx),
                     ActiveInput::Search | ActiveInput::None => {}
                 }
                 cx.stop_propagation();
                 return;
             }
-            "tab" => {
-                if self.mode == SidebarMode::AddHost {
-                    self.active_input = match self.active_input {
-                        ActiveInput::HostName => ActiveInput::HostTarget,
-                        _ => ActiveInput::HostName,
-                    };
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-            }
-            "backspace" => {
-                let is_search = self.active_input == ActiveInput::Search;
-                if let Some(buf) = self.active_buffer_mut() {
-                    if mods.platform || mods.control {
-                        buf.zeroize();
-                    } else {
-                        buf.pop();
-                    }
-                    if is_search {
-                        self.selected_host_idx = 0;
-                    }
-                    self.error_message = None;
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
+            "tab" if self.mode == SidebarMode::AddHost => {
+                self.active_input = match self.active_input {
+                    ActiveInput::HostName => ActiveInput::HostTarget,
+                    _ => ActiveInput::HostName,
+                };
+                cx.notify();
+                cx.stop_propagation();
+                return;
             }
             _ => {}
         }
 
-        let is_paste = key == "v"
-            && ((cfg!(target_os = "macos") && mods.platform)
-                || (!cfg!(target_os = "macos") && mods.control));
-        if is_paste {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let single_line = text.replace(['\r', '\n'], "");
-                let is_search = self.active_input == ActiveInput::Search;
-                if let Some(buf) = self.active_buffer_mut() {
-                    buf.push_str(&single_line);
-                    if is_search {
-                        self.selected_host_idx = 0;
-                    }
-                    self.error_message = None;
-                    cx.notify();
-                }
-            }
-            cx.stop_propagation();
-            return;
-        }
-
-        if mods.platform || mods.control {
-            return;
-        }
-
         let is_search = self.active_input == ActiveInput::Search;
-        if let Some(ch) = event.keystroke.key_char.as_deref()
-            && !ch.is_empty() && !ch.chars().all(|c| c.is_control())
-                && let Some(buf) = self.active_buffer_mut() {
-                    buf.push_str(ch);
+        if let Some((field, masked)) = self.active_field_state() {
+            let field = field.clone();
+            let outcome = field.handle_key_down(event, masked, cx);
+            if outcome.handled {
+                if outcome.text_changed {
                     if is_search {
                         self.selected_host_idx = 0;
                     }
                     self.error_message = None;
-                    cx.notify();
-                    cx.stop_propagation();
                 }
+                cx.notify();
+                cx.stop_propagation();
+            }
+        }
     }
 
     fn render_input_box(
         &self,
         id: &'static str,
-        value: &str,
+        field_state: &TextFieldState,
         placeholder: &'static str,
         masked: bool,
         input_kind: ActiveInput,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let theme = self.theme.clone();
+        let theme = &self.theme;
         let focused = self.active_input == input_kind;
-        let empty = value.is_empty();
-        let display: SharedString = if empty {
-            placeholder.into()
-        } else if masked {
-            "•".repeat(value.chars().count()).into()
-        } else {
-            value.to_string().into()
-        };
-
-        div()
-            .id(id)
-            .relative()
-            .flex()
-            .items_center()
-            .h(px(30.0))
-            .px(px(8.0))
-            .rounded(px(6.0))
-            .bg(theme.chrome_bg)
-            .border_1()
-            .border_color(if focused {
-                theme.accent
-            } else {
-                theme.tab_border
-            })
-            .text_size(px(12.0))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .cursor_text()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.active_input = input_kind;
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
-                    cx.stop_propagation();
-                }),
-            )
-            .when(focused && empty, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .left(px(6.5))
-                        .top(px(7.5))
-                        .w(px(1.5))
-                        .h(px(13.0))
-                        .bg(theme.accent),
-                )
-            })
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_color(if empty {
-                        theme.text_muted
-                    } else {
-                        theme.text_primary
-                    })
-                    .child(display),
-            )
-            .when(focused && !empty, |el| {
-                el.child(div().flex_none().w(px(1.5)).h(px(13.0)).ml(px(1.0)).bg(theme.accent))
-            })
+        let weak = cx.entity().downgrade();
+        render_text_field(
+            id,
+            field_state,
+            placeholder,
+            focused,
+            TextFieldStyle {
+                font_family: self.ui_font_family.clone(),
+                font_size: px(12.0),
+                height: px(30.0),
+                padding_x: px(8.0),
+                radius: px(6.0),
+                bg: theme.chrome_bg,
+                border: theme.tab_border,
+                focused_border: theme.accent,
+                text_color: theme.text_primary,
+                placeholder_color: theme.text_muted,
+                caret_color: theme.accent,
+                selection_bg: theme.accent.opacity(0.32),
+                masked,
+            },
+            move |window, cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.active_input = input_kind;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    });
+                }
+            },
+        )
     }
 
     fn render_locked_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1057,90 +910,6 @@ impl VaultSidebar {
                         }),
                 )
             })
-            .child(
-                div()
-                    .pt(px(8.0))
-                    .border_t_1()
-                    .border_color(theme.chrome_border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_secondary)
-                            .child("Sync Folder (Dropbox / iCloud / OneDrive)"),
-                    )
-                    .child(self.render_input_box(
-                        "vault-locked-sync-path",
-                        &self.sync_path_buf,
-                        "~/Dropbox/Fjord",
-                        false,
-                        ActiveInput::SyncPath,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id("vault-locked-sync-browse")
-                                    .flex_1()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .h(px(26.0))
-                                    .rounded(px(5.0))
-                                    .bg(theme.tab_hover_bg)
-                                    .border_1()
-                                    .border_color(theme.tab_border)
-                                    .text_size(px(11.5))
-                                    .text_color(theme.text_secondary)
-                                    .cursor_pointer()
-                                    .hover(|h| {
-                                        h.bg(theme.button_hover_bg)
-                                            .text_color(theme.text_primary)
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.browse_sync_folder(cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child("Browse…"),
-                            )
-                            .child(
-                                div()
-                                    .id("vault-locked-sync-apply")
-                                    .flex_1()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .h(px(26.0))
-                                    .rounded(px(5.0))
-                                    .bg(theme.tab_hover_bg)
-                                    .border_1()
-                                    .border_color(theme.tab_border)
-                                    .text_size(px(11.5))
-                                    .text_color(theme.text_secondary)
-                                    .cursor_pointer()
-                                    .hover(|h| {
-                                        h.bg(theme.button_hover_bg)
-                                            .text_color(theme.text_primary)
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.submit_sync_folder(cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child("Use Folder"),
-                            ),
-                    ),
-            )
     }
 
     fn render_host_row(
@@ -1255,7 +1024,7 @@ impl VaultSidebar {
     fn render_unlocked_view(&self, is_focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
         let snap = self.store.snapshot();
-        let query = self.search_buf.trim().to_lowercase();
+        let query = self.search_buf.text().trim().to_lowercase();
         let visible_hosts = self.visible_hosts();
         let selected_host_id = if (is_focused || self.active_input == ActiveInput::Search)
             && self.mode == SidebarMode::Browse
@@ -1474,7 +1243,6 @@ impl VaultSidebar {
                             .gap(px(4.0))
                             .child(self.toolbar_pill("+ Host", SidebarMode::AddHost, ActiveInput::HostName, cx))
                             .child(self.toolbar_pill("+ Group", SidebarMode::AddGroup, ActiveInput::GroupName, cx))
-                            .child(self.toolbar_pill("Sync", SidebarMode::SyncFolder, ActiveInput::SyncPath, cx))
                             .child(
                                 div()
                                     .id("vault-lock-btn")
@@ -1630,94 +1398,6 @@ impl VaultSidebar {
                                     }),
                                 )
                                 .child("Create Group"),
-                        ),
-                )
-            })
-            .when(self.mode == SidebarMode::SyncFolder, |el| {
-                el.child(
-                    div()
-                        .p(px(10.0))
-                        .border_b_1()
-                        .border_color(theme.chrome_border)
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme.text_secondary)
-                                .child("Vault Sync Folder"),
-                        )
-                        .child(self.render_input_box(
-                            "sync-folder-input",
-                            &self.sync_path_buf,
-                            "~/Dropbox/Fjord",
-                            false,
-                            ActiveInput::SyncPath,
-                            cx,
-                        ))
-                        .when_some(self.error_message.clone(), |box_el, err| {
-                            box_el.child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(gpui::rgb(0xe06c75))
-                                    .child(err),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .id("browse-sync-folder-btn")
-                                        .flex_1()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .h(px(26.0))
-                                        .rounded(px(5.0))
-                                        .bg(theme.chrome_bg)
-                                        .border_1()
-                                        .border_color(theme.tab_border)
-                                        .text_size(px(11.5))
-                                        .text_color(theme.text_secondary)
-                                        .cursor_pointer()
-                                        .hover(|h| {
-                                            h.bg(theme.button_hover_bg)
-                                                .text_color(theme.text_primary)
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.browse_sync_folder(cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .child("Browse…"),
-                                )
-                                .child(
-                                    div()
-                                        .id("apply-sync-folder-btn")
-                                        .flex_1()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .h(px(26.0))
-                                        .rounded(px(5.0))
-                                        .bg(theme.accent)
-                                        .text_size(px(11.5))
-                                        .text_color(gpui::rgb(0x0f1218))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.submit_sync_folder(cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .child("Switch"),
-                                ),
                         ),
                 )
             })

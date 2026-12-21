@@ -5,8 +5,8 @@ use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, SharedString,
     Window, div, prelude::*, px, rgba,
 };
-use zeroize::Zeroizing;
 
+use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::Theme;
 
 /// Emitted when the user submits or cancels an SSH `keyboard-interactive` prompt.
@@ -22,7 +22,7 @@ pub struct MfaModal {
     focus_handle: FocusHandle,
     needs_initial_focus: bool,
     prompt: Option<KeyboardInteractivePrompt>,
-    answers: Vec<Zeroizing<String>>,
+    answers: Vec<TextFieldState>,
     active_field: usize,
 }
 
@@ -45,7 +45,7 @@ impl MfaModal {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let answers = (0..prompt.fields.len())
-            .map(|_| Zeroizing::new(String::new()))
+            .map(|_| TextFieldState::new())
             .collect();
         Self {
             theme,
@@ -58,17 +58,24 @@ impl MfaModal {
         }
     }
 
+    fn clear_answers(&mut self) {
+        for field in &self.answers {
+            field.zeroize();
+        }
+        self.answers.clear();
+    }
+
     fn submit(&mut self, cx: &mut Context<Self>) {
         if let Some(prompt) = self.prompt.take() {
-            let plain: Vec<String> = self.answers.iter().map(|z| z.to_string()).collect();
-            self.answers.clear();
+            let plain: Vec<String> = self.answers.iter().map(|f| f.take_text()).collect();
+            self.clear_answers();
             prompt.respond(Some(plain));
         }
         cx.emit(MfaModalEvent::Closed);
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        self.answers.clear();
+        self.clear_answers();
         if let Some(prompt) = self.prompt.take() {
             prompt.respond(None);
         }
@@ -108,52 +115,32 @@ impl MfaModal {
                 cx.stop_propagation();
                 return;
             }
-            "backspace" => {
-                if let Some(buf) = self.answers.get_mut(self.active_field) {
-                    buf.pop();
-                    cx.notify();
-                }
-                cx.stop_propagation();
-                return;
-            }
-            "v" if mods.platform || (cfg!(not(target_os = "macos")) && mods.control) => {
-                if let Some(item) = cx.read_from_clipboard()
-                    && let Some(text) = item.text()
-                    && let Some(buf) = self.answers.get_mut(self.active_field)
-                {
-                    let clean: String = text
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(256)
-                        .collect();
-                    buf.push_str(&clean);
-                    cx.notify();
-                }
-                cx.stop_propagation();
-                return;
-            }
             _ => {}
         }
 
-        if !mods.control
-            && !mods.platform
-            && !mods.alt
-            && let Some(ch) = &event.keystroke.key_char
-            && !ch.is_empty()
-            && !ch.chars().any(|c| c.is_control())
-            && let Some(buf) = self.answers.get_mut(self.active_field)
-            && buf.len() < 256
-        {
-            buf.push_str(ch);
-            cx.notify();
-            cx.stop_propagation();
+        let masked = self
+            .prompt
+            .as_ref()
+            .and_then(|p| p.fields.get(self.active_field))
+            .map(|f| !f.echo)
+            .unwrap_or(true);
+        if let Some(field) = self.answers.get(self.active_field).cloned() {
+            let outcome = field.handle_key_down(event, masked, cx);
+            if outcome.handled {
+                if outcome.text_changed && field.len() > 256 {
+                    let truncated: String = field.text().chars().take(256).collect();
+                    field.set_text(truncated);
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }
         }
     }
 }
 
 impl Drop for MfaModal {
     fn drop(&mut self) {
-        self.answers.clear();
+        self.clear_answers();
         if let Some(prompt) = self.prompt.take() {
             prompt.respond(None);
         }
@@ -185,21 +172,15 @@ impl Render for MfaModal {
         let mut field_els = Vec::with_capacity(fields.len());
         for (idx, field) in fields.iter().enumerate() {
             let is_active = idx == self.active_field;
-            let raw_val = self
-                .answers
-                .get(idx)
-                .map(|z| z.as_str())
-                .unwrap_or_default();
-            let display_val = if field.echo {
-                raw_val.to_string()
-            } else {
-                "•".repeat(raw_val.chars().count())
+            let Some(answer_state) = self.answers.get(idx) else {
+                continue;
             };
             let label = if field.prompt.trim().is_empty() {
                 "Verification code".to_string()
             } else {
                 field.prompt.trim().chars().take(160).collect()
             };
+            let weak = cx.entity().downgrade();
 
             field_els.push(
                 div()
@@ -212,62 +193,36 @@ impl Render for MfaModal {
                             .text_color(theme.text_muted)
                             .child(label),
                     )
-                    .child(
-                        div()
-                            .id(("mfa-field", idx))
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .h(px(32.0))
-                            .px(px(10.0))
-                            .rounded(px(6.0))
-                            .bg(theme.chrome_bg)
-                            .border_1()
-                            .border_color(if is_active {
-                                theme.accent
-                            } else {
-                                theme.chrome_border
-                            })
-                            .text_size(px(13.0))
-                            .text_color(if display_val.is_empty() {
-                                theme.text_muted
-                            } else {
-                                theme.text_primary
-                            })
-                            .cursor_text()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
+                    .child(render_text_field(
+                        ("mfa-field", idx),
+                        answer_state,
+                        "",
+                        is_active,
+                        TextFieldStyle {
+                            font_family: self.ui_font_family.clone(),
+                            font_size: px(13.0),
+                            height: px(32.0),
+                            padding_x: px(10.0),
+                            radius: px(6.0),
+                            bg: theme.chrome_bg,
+                            border: theme.chrome_border,
+                            focused_border: theme.accent,
+                            text_color: theme.text_primary,
+                            placeholder_color: theme.text_muted,
+                            caret_color: theme.accent,
+                            selection_bg: theme.accent.opacity(0.32),
+                            masked: !field.echo,
+                        },
+                        move |window, cx| {
+                            if let Some(entity) = weak.upgrade() {
+                                entity.update(cx, |this, cx| {
                                     this.active_field = idx;
                                     this.focus_handle.focus(window, cx);
                                     cx.notify();
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .when(is_active && display_val.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(8.0))
-                                        .top(px(8.0))
-                                        .w(px(1.5))
-                                        .h(px(14.0))
-                                        .bg(theme.accent),
-                                )
-                            })
-                            .when(!display_val.is_empty(), |el| {
-                                el.child(div().child(display_val)).when(is_active, |row| {
-                                    row.child(
-                                        div()
-                                            .flex_none()
-                                            .w(px(1.5))
-                                            .h(px(14.0))
-                                            .ml(px(1.0))
-                                            .bg(theme.accent),
-                                    )
-                                })
-                            }),
-                    ),
+                                });
+                            }
+                        },
+                    )),
             );
         }
 

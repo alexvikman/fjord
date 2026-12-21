@@ -6,8 +6,7 @@ use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, SharedString,
     Window, div, prelude::*, px, rgba,
 };
-use zeroize::Zeroize;
-
+use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::Theme;
 
 /// Events emitted by the Quick Connect modal.
@@ -34,11 +33,11 @@ pub struct QuickConnectModal {
     ui_font_family: SharedString,
     focus_handle: FocusHandle,
     needs_initial_focus: bool,
-    target: String,
-    password: String,
+    target: TextFieldState,
+    password: TextFieldState,
     can_save: bool,
     save_connection: bool,
-    save_name: String,
+    save_name: TextFieldState,
     active_field: ActiveField,
     agent_status: AgentStatus,
     error: Option<String>,
@@ -75,36 +74,37 @@ impl QuickConnectModal {
             ui_font_family,
             focus_handle,
             needs_initial_focus: true,
-            target: String::new(),
-            password: String::new(),
+            target: TextFieldState::new(),
+            password: TextFieldState::new(),
             can_save,
             save_connection: false,
-            save_name: String::new(),
+            save_name: TextFieldState::new(),
             active_field: ActiveField::Target,
             agent_status,
             error: None,
         }
     }
 
-    fn active_buffer_mut(&mut self) -> &mut String {
+    fn active_field_state(&self) -> (&TextFieldState, bool) {
         match self.active_field {
-            ActiveField::Target => &mut self.target,
-            ActiveField::Password => &mut self.password,
-            ActiveField::SaveName => &mut self.save_name,
+            ActiveField::Target => (&self.target, false),
+            ActiveField::Password => (&self.password, true),
+            ActiveField::SaveName => (&self.save_name, false),
         }
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        match SshConfig::parse_target(&self.target) {
+        match SshConfig::parse_target(&self.target.text()) {
             Ok(mut config) => {
                 if !self.password.is_empty() {
-                    let pwd = std::mem::take(&mut self.password);
+                    let pwd = self.password.take_text();
                     config.auth = SshAuth::agent_or_password(pwd);
                 } else {
                     config.auth = SshAuth::Agent;
                 }
                 let save_as = if self.can_save && self.save_connection {
-                    let trimmed = self.save_name.trim();
+                    let raw = self.save_name.text();
+                    let trimmed = raw.trim();
                     Some(if trimmed.is_empty() {
                         config.host.clone()
                     } else {
@@ -152,64 +152,25 @@ impl QuickConnectModal {
                 cx.stop_propagation();
                 return;
             }
-            "backspace" => {
-                if mods.platform || mods.control {
-                    self.active_buffer_mut().zeroize();
-                } else {
-                    self.active_buffer_mut().pop();
-                }
-                self.error = None;
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
             _ => {}
-        }
-
-        // Handle paste (Cmd+V on macOS, Ctrl+V on Windows/Linux).
-        let is_paste = key == "v"
-            && ((cfg!(target_os = "macos") && mods.platform)
-                || (!cfg!(target_os = "macos") && mods.control));
-        if is_paste {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let single_line = text.replace(['\r', '\n'], "");
-                self.active_buffer_mut().push_str(&single_line);
-                self.error = None;
-                cx.notify();
-            }
-            cx.stop_propagation();
-            return;
         }
 
         // Ctrl+U clears the active field.
         if mods.control && key == "u" {
-            self.active_buffer_mut().zeroize();
+            self.active_field_state().0.zeroize();
             self.error = None;
             cx.notify();
             cx.stop_propagation();
             return;
         }
 
-        // Ignore other platform/control shortcuts.
-        if mods.platform || mods.control {
-            return;
-        }
-
-        if let Some(ch) = event.keystroke.key_char.as_deref() {
-            if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
-                self.active_buffer_mut().push_str(ch);
+        let (field, masked) = self.active_field_state();
+        let field = field.clone();
+        let outcome = field.handle_key_down(event, masked, cx);
+        if outcome.handled {
+            if outcome.text_changed {
                 self.error = None;
-                cx.notify();
-                cx.stop_propagation();
             }
-        } else if !mods.alt && key.len() == 1 {
-            let ch = if mods.shift {
-                key.to_ascii_uppercase()
-            } else {
-                key.to_string()
-            };
-            self.active_buffer_mut().push_str(&ch);
-            self.error = None;
             cx.notify();
             cx.stop_propagation();
         }
@@ -227,14 +188,10 @@ impl Render for QuickConnectModal {
         let target_focused = self.active_field == ActiveField::Target;
         let password_focused = self.active_field == ActiveField::Password;
         let save_name_focused = self.active_field == ActiveField::SaveName;
-
-        let target_empty = self.target.is_empty();
-        let password_empty = self.password.is_empty();
-        let save_name_empty = self.save_name.is_empty();
-        let target_text: SharedString = self.target.clone().into();
-        let password_text: SharedString = "•".repeat(self.password.chars().count()).into();
-        let save_name_text: SharedString = self.save_name.clone().into();
         let save_checked = self.save_connection;
+        let weak_target = cx.entity().downgrade();
+        let weak_pwd = cx.entity().downgrade();
+        let weak_save = cx.entity().downgrade();
 
         let agent_dot = if self.agent_status.available {
             theme.status_active
@@ -403,68 +360,36 @@ impl Render for QuickConnectModal {
                                     .text_color(theme.text_secondary)
                                     .child("Host"),
                             )
-                            .child(
-                                div()
-                                    .id("ssh-target-input")
-                                    .relative()
-                                    .flex()
-                                    .items_center()
-                                    .h(px(34.0))
-                                    .px(px(10.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme.chrome_bg)
-                                    .border_1()
-                                    .border_color(if target_focused {
-                                        theme.accent
-                                    } else {
-                                        theme.tab_border
-                                    })
-                                    .text_size(px(13.0))
-                                    .cursor_text()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
+                            .child(render_text_field(
+                                "ssh-target-input",
+                                &self.target,
+                                "user@hostname[:port]",
+                                target_focused,
+                                TextFieldStyle {
+                                    font_family: self.ui_font_family.clone(),
+                                    font_size: px(13.0),
+                                    height: px(34.0),
+                                    padding_x: px(10.0),
+                                    radius: px(6.0),
+                                    bg: theme.chrome_bg,
+                                    border: theme.tab_border,
+                                    focused_border: theme.accent,
+                                    text_color: theme.text_primary,
+                                    placeholder_color: theme.text_muted,
+                                    caret_color: theme.accent,
+                                    selection_bg: theme.accent.opacity(0.32),
+                                    masked: false,
+                                },
+                                move |window, cx| {
+                                    if let Some(entity) = weak_target.upgrade() {
+                                        entity.update(cx, |this, cx| {
                                             this.active_field = ActiveField::Target;
                                             this.focus_handle.focus(window, cx);
                                             cx.notify();
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .when(target_focused && target_empty, |el| {
-                                        el.child(
-                                            div()
-                                                .absolute()
-                                                .left(px(8.0))
-                                                .top(px(8.5))
-                                                .w(px(1.5))
-                                                .h(px(15.0))
-                                                .bg(theme.accent),
-                                        )
-                                    })
-                                    .when(target_empty, |el| {
-                                        el.child(
-                                            div()
-                                                .text_color(theme.text_muted)
-                                                .child("user@hostname[:port]"),
-                                        )
-                                    })
-                                    .when(!target_empty, |el| {
-                                        el.child(
-                                            div()
-                                                .text_color(theme.text_primary)
-                                                .child(target_text),
-                                        )
-                                    })
-                                    .when(target_focused && !target_empty, |el| {
-                                        el.child(
-                                            div()
-                                                .w(px(1.5))
-                                                .h(px(15.0))
-                                                .ml(px(1.0))
-                                                .bg(theme.accent),
-                                        )
-                                    }),
-                            ),
+                                        });
+                                    }
+                                },
+                            )),
                     )
                     // Optional password input
                     .child(
@@ -478,68 +403,36 @@ impl Render for QuickConnectModal {
                                     .text_color(theme.text_secondary)
                                     .child("Password"),
                             )
-                            .child(
-                                div()
-                                    .id("ssh-password-input")
-                                    .relative()
-                                    .flex()
-                                    .items_center()
-                                    .h(px(34.0))
-                                    .px(px(10.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme.chrome_bg)
-                                    .border_1()
-                                    .border_color(if password_focused {
-                                        theme.accent
-                                    } else {
-                                        theme.tab_border
-                                    })
-                                    .text_size(px(13.0))
-                                    .cursor_text()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
+                            .child(render_text_field(
+                                "ssh-password-input",
+                                &self.password,
+                                "Optional — leave blank for SSH Agent",
+                                password_focused,
+                                TextFieldStyle {
+                                    font_family: self.ui_font_family.clone(),
+                                    font_size: px(13.0),
+                                    height: px(34.0),
+                                    padding_x: px(10.0),
+                                    radius: px(6.0),
+                                    bg: theme.chrome_bg,
+                                    border: theme.tab_border,
+                                    focused_border: theme.accent,
+                                    text_color: theme.text_primary,
+                                    placeholder_color: theme.text_muted,
+                                    caret_color: theme.accent,
+                                    selection_bg: theme.accent.opacity(0.32),
+                                    masked: true,
+                                },
+                                move |window, cx| {
+                                    if let Some(entity) = weak_pwd.upgrade() {
+                                        entity.update(cx, |this, cx| {
                                             this.active_field = ActiveField::Password;
                                             this.focus_handle.focus(window, cx);
                                             cx.notify();
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .when(password_focused && password_empty, |el| {
-                                        el.child(
-                                            div()
-                                                .absolute()
-                                                .left(px(8.0))
-                                                .top(px(8.5))
-                                                .w(px(1.5))
-                                                .h(px(15.0))
-                                                .bg(theme.accent),
-                                        )
-                                    })
-                                    .when(password_empty, |el| {
-                                        el.child(
-                                            div()
-                                                .text_color(theme.text_muted)
-                                                .child("Optional — leave blank for SSH Agent"),
-                                        )
-                                    })
-                                    .when(!password_empty, |el| {
-                                        el.child(
-                                            div()
-                                                .text_color(theme.text_primary)
-                                                .child(password_text),
-                                        )
-                                    })
-                                    .when(password_focused && !password_empty, |el| {
-                                        el.child(
-                                            div()
-                                                .w(px(1.5))
-                                                .h(px(15.0))
-                                                .ml(px(1.0))
-                                                .bg(theme.accent),
-                                        )
-                                    }),
-                            ),
+                                        });
+                                    }
+                                },
+                            )),
                     )
                     // Optional: save this host to the encrypted Connection Manager
                     .when(self.can_save, |el| {
@@ -601,68 +494,36 @@ impl Render for QuickConnectModal {
                                         ),
                                 )
                                 .when(save_checked, |inner| {
-                                    inner.child(
-                                        div()
-                                            .id("ssh-save-name-input")
-                                            .relative()
-                                            .flex()
-                                            .items_center()
-                                            .h(px(32.0))
-                                            .px(px(10.0))
-                                            .rounded(px(6.0))
-                                            .bg(theme.chrome_bg)
-                                            .border_1()
-                                            .border_color(if save_name_focused {
-                                                theme.accent
-                                            } else {
-                                                theme.tab_border
-                                            })
-                                            .text_size(px(12.5))
-                                            .cursor_text()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
+                                    inner.child(render_text_field(
+                                        "ssh-save-name-input",
+                                        &self.save_name,
+                                        "Connection name (optional — defaults to hostname)",
+                                        save_name_focused,
+                                        TextFieldStyle {
+                                            font_family: self.ui_font_family.clone(),
+                                            font_size: px(12.5),
+                                            height: px(32.0),
+                                            padding_x: px(10.0),
+                                            radius: px(6.0),
+                                            bg: theme.chrome_bg,
+                                            border: theme.tab_border,
+                                            focused_border: theme.accent,
+                                            text_color: theme.text_primary,
+                                            placeholder_color: theme.text_muted,
+                                            caret_color: theme.accent,
+                                            selection_bg: theme.accent.opacity(0.32),
+                                            masked: false,
+                                        },
+                                        move |window, cx| {
+                                            if let Some(entity) = weak_save.upgrade() {
+                                                entity.update(cx, |this, cx| {
                                                     this.active_field = ActiveField::SaveName;
                                                     this.focus_handle.focus(window, cx);
                                                     cx.notify();
-                                                    cx.stop_propagation();
-                                                }),
-                                            )
-                                            .when(save_name_focused && save_name_empty, |f| {
-                                                f.child(
-                                                    div()
-                                                        .absolute()
-                                                        .left(px(8.0))
-                                                        .top(px(8.0))
-                                                        .w(px(1.5))
-                                                        .h(px(14.0))
-                                                        .bg(theme.accent),
-                                                )
-                                            })
-                                            .when(save_name_empty, |f| {
-                                                f.child(
-                                                    div()
-                                                        .text_color(theme.text_muted)
-                                                        .child("Connection name (optional — defaults to hostname)"),
-                                                )
-                                            })
-                                            .when(!save_name_empty, |f| {
-                                                f.child(
-                                                    div()
-                                                        .text_color(theme.text_primary)
-                                                        .child(save_name_text),
-                                                )
-                                            })
-                                            .when(save_name_focused && !save_name_empty, |f| {
-                                                f.child(
-                                                    div()
-                                                        .w(px(1.5))
-                                                        .h(px(14.0))
-                                                        .ml(px(1.0))
-                                                        .bg(theme.accent),
-                                                )
-                                            }),
-                                    )
+                                                });
+                                            }
+                                        },
+                                    ))
                                 }),
                         )
                     })

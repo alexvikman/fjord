@@ -1,0 +1,982 @@
+//! Reusable interactive single-line text input widget with mouse drag selection,
+//! click-to-place caret, double/triple-click selection, horizontal scrolling, and full
+//! keyboard editing (`Left`/`Right`/`Home`/`End`/word jump, `Shift` selection,
+//! `Cmd`/`Ctrl` + `A`/`C`/`X`/`V`, `Backspace`/`Delete`).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, App, Bounds, ClipboardItem, ContentMask, DispatchPhase, ElementId, Font, FontWeight,
+    Hsla, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapedLine,
+    SharedString, TextAlign, TextRun, Window, canvas, div, fill, point, prelude::*, px, size,
+};
+use zeroize::Zeroize;
+
+/// Outcome returned by [`TextFieldState::handle_key_down`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyEditOutcome {
+    /// True if the keystroke was consumed by the text field (caller should `stop_propagation`).
+    pub handled: bool,
+    /// True if the underlying text value changed (caller may clear errors / refresh search).
+    pub text_changed: bool,
+}
+
+#[derive(Default)]
+struct TextFieldLayout {
+    bounds: Option<Bounds<Pixels>>,
+    shaped: Option<ShapedLine>,
+    scroll_x: f32,
+    masked: bool,
+}
+
+#[derive(Default)]
+struct TextFieldCore {
+    value: String,
+    /// Active caret byte offset in `value` (always on a UTF-8 char boundary).
+    cursor: usize,
+    /// Selection anchor byte offset in `value` (always on a UTF-8 char boundary).
+    anchor: usize,
+    /// Horizontal pixel scroll offset so long values remain editable without clipping the caret.
+    scroll_x: f32,
+    /// True while the user is drag-selecting with the primary mouse button.
+    dragging: bool,
+    layout: TextFieldLayout,
+}
+
+/// Interactive single-line text field state (cheaply cloneable via internal `Rc<RefCell<...>>`).
+#[derive(Clone, Default)]
+pub struct TextFieldState {
+    core: Rc<RefCell<TextFieldCore>>,
+}
+
+impl TextFieldState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_text(text: impl Into<String>) -> Self {
+        let value = text.into();
+        let len = value.len();
+        Self {
+            core: Rc::new(RefCell::new(TextFieldCore {
+                value,
+                cursor: len,
+                anchor: len,
+                scroll_x: 0.0,
+                dragging: false,
+                layout: TextFieldLayout::default(),
+            })),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        self.core.borrow().value.clone()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.core.borrow().value.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.core.borrow().value.len()
+    }
+
+    pub fn set_text(&self, text: impl Into<String>) {
+        let mut core = self.core.borrow_mut();
+        core.value = text.into();
+        let len = core.value.len();
+        core.cursor = len;
+        core.anchor = len;
+        core.scroll_x = 0.0;
+        core.dragging = false;
+    }
+
+    pub fn clear(&self) {
+        let mut core = self.core.borrow_mut();
+        core.value.clear();
+        core.cursor = 0;
+        core.anchor = 0;
+        core.scroll_x = 0.0;
+        core.dragging = false;
+    }
+
+    /// Scrub secret text from heap memory (for password / passphrase fields).
+    pub fn zeroize(&self) {
+        let mut core = self.core.borrow_mut();
+        core.value.zeroize();
+        core.cursor = 0;
+        core.anchor = 0;
+        core.scroll_x = 0.0;
+        core.dragging = false;
+    }
+
+    /// Take the current text (moving out without an extra copy) and reset cursor/selection.
+    pub fn take_text(&self) -> String {
+        let mut core = self.core.borrow_mut();
+        let out = std::mem::take(&mut core.value);
+        core.cursor = 0;
+        core.anchor = 0;
+        core.scroll_x = 0.0;
+        core.dragging = false;
+        out
+    }
+
+    pub fn select_all(&self) {
+        let mut core = self.core.borrow_mut();
+        core.anchor = 0;
+        core.cursor = core.value.len();
+    }
+
+    #[cfg(test)]
+    pub fn selection_range(&self) -> std::ops::Range<usize> {
+        let core = self.core.borrow();
+        let a = core.anchor.min(core.value.len());
+        let b = core.cursor.min(core.value.len());
+        if a <= b { a..b } else { b..a }
+    }
+
+    pub fn selected_text(&self) -> String {
+        let core = self.core.borrow();
+        let (start, end) = ordered_range(core.anchor, core.cursor, core.value.len());
+        core.value[start..end].to_string()
+    }
+
+    pub fn has_selection(&self) -> bool {
+        let core = self.core.borrow();
+        core.anchor != core.cursor
+    }
+
+    /// Handle a primary-button mouse press inside the field (single, double, or triple click).
+    pub fn mouse_down(&self, position: Point<Pixels>, click_count: usize, shift: bool) {
+        let mut core = self.core.borrow_mut();
+        let idx = hit_test_index(&core, position);
+        match click_count {
+            0 | 1 => {
+                core.cursor = idx;
+                if !shift {
+                    core.anchor = idx;
+                }
+                core.dragging = true;
+            }
+            2 => {
+                let (start, end) = word_bounds_at(&core.value, idx);
+                core.anchor = start;
+                core.cursor = end;
+                core.dragging = false;
+            }
+            _ => {
+                core.anchor = 0;
+                core.cursor = core.value.len();
+                core.dragging = false;
+            }
+        }
+    }
+
+    /// Update active drag selection from a window-space mouse move event.
+    pub fn mouse_drag(&self, position: Point<Pixels>) -> bool {
+        let mut core = self.core.borrow_mut();
+        if !core.dragging {
+            return false;
+        }
+        let idx = hit_test_index(&core, position);
+        if idx != core.cursor {
+            core.cursor = idx;
+            return true;
+        }
+        false
+    }
+
+    /// Finish active drag selection on mouse up.
+    pub fn mouse_up(&self) -> bool {
+        let mut core = self.core.borrow_mut();
+        if core.dragging {
+            core.dragging = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handle editing, cursor navigation, selection, and clipboard shortcuts.
+    ///
+    /// Leaves navigation/submission keys (`enter`, `escape`, `tab`, `up`, `down`) unhandled
+    /// so enclosing modals and forms keep full control of them.
+    pub fn handle_key_down(
+        &self,
+        event: &KeyDownEvent,
+        masked: bool,
+        cx: &mut App,
+    ) -> KeyEditOutcome {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+
+        let primary_mod = if cfg!(target_os = "macos") {
+            mods.platform && !mods.control && !mods.alt
+        } else {
+            mods.control && !mods.platform && !mods.alt
+        };
+        let word_mod = if cfg!(target_os = "macos") {
+            mods.alt && !mods.platform && !mods.control
+        } else {
+            mods.control && !mods.platform && !mods.alt
+        };
+
+        // Clipboard & select-all shortcuts
+        if primary_mod {
+            if key.eq_ignore_ascii_case("a") {
+                self.select_all();
+                return KeyEditOutcome {
+                    handled: true,
+                    text_changed: false,
+                };
+            }
+            if key.eq_ignore_ascii_case("c") {
+                if !masked && self.has_selection() {
+                    let text = self.selected_text();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                return KeyEditOutcome {
+                    handled: true,
+                    text_changed: false,
+                };
+            }
+            if key.eq_ignore_ascii_case("x") {
+                let mut changed = false;
+                if !masked && self.has_selection() {
+                    let text = self.selected_text();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    changed = self.delete_selection();
+                }
+                return KeyEditOutcome {
+                    handled: true,
+                    text_changed: changed,
+                };
+            }
+            if key.eq_ignore_ascii_case("v") {
+                let mut changed = false;
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(raw) = item.text()
+                {
+                    let sanitized = sanitize_single_line(&raw);
+                    if !sanitized.is_empty() {
+                        self.replace_selection_with(&sanitized);
+                        changed = true;
+                    }
+                }
+                return KeyEditOutcome {
+                    handled: true,
+                    text_changed: changed,
+                };
+            }
+        }
+
+        // macOS Cmd+Left / Cmd+Right / Cmd+Backspace line shortcuts
+        if cfg!(target_os = "macos") && mods.platform && !mods.control && !mods.alt {
+            match key {
+                "left" => {
+                    self.move_to_start(mods.shift);
+                    return KeyEditOutcome {
+                        handled: true,
+                        text_changed: false,
+                    };
+                }
+                "right" => {
+                    self.move_to_end(mods.shift);
+                    return KeyEditOutcome {
+                        handled: true,
+                        text_changed: false,
+                    };
+                }
+                "backspace" => {
+                    let changed = self.delete_to_start();
+                    return KeyEditOutcome {
+                        handled: true,
+                        text_changed: changed,
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        match key {
+            "left" => {
+                self.move_left(mods.shift, word_mod);
+                return KeyEditOutcome {
+                    handled: true,
+                    text_changed: false,
+                };
+            }
+            "right" => {
+                self.move_right(mods.shift, word_mod);
+                return KeyEditOutcome {
+                    handled: true,
+                    text_changed: false,
+                };
+            }
+            "home" => {
+                self.move_to_start(mods.shift);
+                return KeyEditOutcome {
+                    handled: true,
+                    text_changed: false,
+                };
+            }
+            "end" => {
+                self.move_to_end(mods.shift);
+                return KeyEditOutcome {
+                    handled: true,
+                    text_changed: false,
+                };
+            }
+            "backspace" => {
+                let changed = self.backspace(word_mod);
+                return KeyEditOutcome {
+                    handled: true,
+                    text_changed: changed,
+                };
+            }
+            "delete" => {
+                let changed = self.delete_forward(word_mod);
+                return KeyEditOutcome {
+                    handled: true,
+                    text_changed: changed,
+                };
+            }
+            "enter" | "escape" | "tab" | "up" | "down" => {
+                return KeyEditOutcome::default();
+            }
+            _ => {}
+        }
+
+        // Ignore non-AltGr Ctrl/Platform shortcuts so app-level shortcuts still propagate.
+        let is_altgr = mods.control && mods.alt && !mods.platform;
+        if mods.platform || (mods.control && !is_altgr) {
+            return KeyEditOutcome::default();
+        }
+
+        // Printable text insertion (supports dead keys, Option/AltGr symbols like `\`, `@`, `~`, `åäö`).
+        let insert = if let Some(ch) = event.keystroke.key_char.as_deref() {
+            let cleaned = sanitize_single_line(ch);
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            }
+        } else if !mods.alt && key.len() == 1 {
+            Some(if mods.shift {
+                key.to_ascii_uppercase()
+            } else {
+                key.to_string()
+            })
+        } else {
+            None
+        };
+
+        if let Some(text) = insert {
+            self.replace_selection_with(&text);
+            return KeyEditOutcome {
+                handled: true,
+                text_changed: true,
+            };
+        }
+
+        KeyEditOutcome::default()
+    }
+
+    pub fn move_left(&self, extend_selection: bool, by_word: bool) {
+        let mut core = self.core.borrow_mut();
+        let len = core.value.len();
+        core.cursor = core.cursor.min(len);
+        core.anchor = core.anchor.min(len);
+        if !extend_selection && core.anchor != core.cursor && !by_word {
+            let start = core.anchor.min(core.cursor);
+            core.cursor = start;
+            core.anchor = start;
+            return;
+        }
+        let next = if by_word {
+            prev_word_boundary(&core.value, core.cursor)
+        } else {
+            prev_char_boundary(&core.value, core.cursor)
+        };
+        core.cursor = next;
+        if !extend_selection {
+            core.anchor = next;
+        }
+    }
+
+    pub fn move_right(&self, extend_selection: bool, by_word: bool) {
+        let mut core = self.core.borrow_mut();
+        let len = core.value.len();
+        core.cursor = core.cursor.min(len);
+        core.anchor = core.anchor.min(len);
+        if !extend_selection && core.anchor != core.cursor && !by_word {
+            let end = core.anchor.max(core.cursor);
+            core.cursor = end;
+            core.anchor = end;
+            return;
+        }
+        let next = if by_word {
+            next_word_boundary(&core.value, core.cursor)
+        } else {
+            next_char_boundary(&core.value, core.cursor)
+        };
+        core.cursor = next;
+        if !extend_selection {
+            core.anchor = next;
+        }
+    }
+
+    pub fn move_to_start(&self, extend_selection: bool) {
+        let mut core = self.core.borrow_mut();
+        core.cursor = 0;
+        if !extend_selection {
+            core.anchor = 0;
+        }
+    }
+
+    pub fn move_to_end(&self, extend_selection: bool) {
+        let mut core = self.core.borrow_mut();
+        let len = core.value.len();
+        core.cursor = len;
+        if !extend_selection {
+            core.anchor = len;
+        }
+    }
+
+    pub fn replace_selection_with(&self, insert: &str) {
+        let mut core = self.core.borrow_mut();
+        let (start, end) = ordered_range(core.anchor, core.cursor, core.value.len());
+        core.value.replace_range(start..end, insert);
+        let new_pos = start + insert.len();
+        core.cursor = new_pos;
+        core.anchor = new_pos;
+    }
+
+    pub fn delete_selection(&self) -> bool {
+        let mut core = self.core.borrow_mut();
+        let (start, end) = ordered_range(core.anchor, core.cursor, core.value.len());
+        if start == end {
+            return false;
+        }
+        core.value.replace_range(start..end, "");
+        core.cursor = start;
+        core.anchor = start;
+        true
+    }
+
+    pub fn backspace(&self, by_word: bool) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+        let mut core = self.core.borrow_mut();
+        let cur = core.cursor.min(core.value.len());
+        if cur == 0 {
+            return false;
+        }
+        let prev = if by_word {
+            prev_word_boundary(&core.value, cur)
+        } else {
+            prev_char_boundary(&core.value, cur)
+        };
+        core.value.replace_range(prev..cur, "");
+        core.cursor = prev;
+        core.anchor = prev;
+        true
+    }
+
+    pub fn delete_forward(&self, by_word: bool) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+        let mut core = self.core.borrow_mut();
+        let len = core.value.len();
+        let cur = core.cursor.min(len);
+        if cur >= len {
+            return false;
+        }
+        let next = if by_word {
+            next_word_boundary(&core.value, cur)
+        } else {
+            next_char_boundary(&core.value, cur)
+        };
+        core.value.replace_range(cur..next, "");
+        core.cursor = cur;
+        core.anchor = cur;
+        true
+    }
+
+    pub fn delete_to_start(&self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+        let mut core = self.core.borrow_mut();
+        let cur = core.cursor.min(core.value.len());
+        if cur == 0 {
+            return false;
+        }
+        core.value.replace_range(0..cur, "");
+        core.cursor = 0;
+        core.anchor = 0;
+        true
+    }
+}
+
+/// Visual styling options for [`render_text_field`].
+#[derive(Clone)]
+pub struct TextFieldStyle {
+    pub font_family: SharedString,
+    pub font_size: Pixels,
+    pub height: Pixels,
+    pub padding_x: Pixels,
+    pub radius: Pixels,
+    pub bg: Hsla,
+    pub border: Hsla,
+    pub focused_border: Hsla,
+    pub text_color: Hsla,
+    pub placeholder_color: Hsla,
+    pub caret_color: Hsla,
+    pub selection_bg: Hsla,
+    pub masked: bool,
+}
+
+/// Render an interactive, selectable single-line text field.
+///
+/// The `on_focus` callback is invoked when the user presses the primary mouse button inside
+/// the field (after updating the caret/selection), so the parent view can activate the field
+/// and focus its `FocusHandle`.
+pub fn render_text_field<F>(
+    id: impl Into<ElementId>,
+    field: &TextFieldState,
+    placeholder: impl Into<SharedString>,
+    focused: bool,
+    style: TextFieldStyle,
+    on_focus: F,
+) -> AnyElement
+where
+    F: Fn(&mut Window, &mut App) + 'static,
+{
+    let placeholder: SharedString = placeholder.into();
+    let field_for_down = field.clone();
+    let field_for_canvas = field.clone();
+    let style_for_canvas = style.clone();
+
+    div()
+        .id(id)
+        .h(style.height)
+        .px(style.padding_x)
+        .rounded(style.radius)
+        .bg(style.bg)
+        .border_1()
+        .border_color(if focused {
+            style.focused_border
+        } else {
+            style.border
+        })
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .cursor_text()
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            field_for_down.mouse_down(event.position, event.click_count, event.modifiers.shift);
+            on_focus(window, cx);
+            cx.stop_propagation();
+        })
+        .child(
+            canvas(
+                move |bounds, window, _cx| {
+                    let mut core = field_for_canvas.core.borrow_mut();
+                    let is_empty = core.value.is_empty();
+                    let display_text: SharedString = if is_empty {
+                        placeholder.clone()
+                    } else if style_for_canvas.masked {
+                        "•".repeat(core.value.chars().count()).into()
+                    } else {
+                        core.value.clone().into()
+                    };
+
+                    let run_color = if is_empty {
+                        style_for_canvas.placeholder_color
+                    } else {
+                        style_for_canvas.text_color
+                    };
+
+                    let font = Font {
+                        family: style_for_canvas.font_family.clone(),
+                        features: Default::default(),
+                        fallbacks: None,
+                        weight: FontWeight::NORMAL,
+                        style: Default::default(),
+                    };
+
+                    let runs = if display_text.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![TextRun {
+                            len: display_text.len(),
+                            font,
+                            color: run_color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }]
+                    };
+
+                    let shaped = window.text_system().shape_line(
+                        display_text,
+                        style_for_canvas.font_size,
+                        &runs,
+                        None,
+                    );
+
+                    // Keep the caret inside the visible horizontal viewport when text overflows.
+                    let view_w = f32::from(bounds.size.width).max(1.0);
+                    let len = core.value.len();
+                    let cur = core.cursor.min(len);
+                    let anc = core.anchor.min(len);
+                    let cur_disp = byte_to_display_byte(&core.value, cur, style_for_canvas.masked);
+                    let anc_disp = byte_to_display_byte(&core.value, anc, style_for_canvas.masked);
+
+                    let cursor_x = if is_empty {
+                        0.0
+                    } else {
+                        f32::from(shaped.x_for_index(cur_disp))
+                    };
+                    let total_w = if is_empty {
+                        0.0
+                    } else {
+                        f32::from(shaped.width)
+                    };
+
+                    let mut scroll_x = core.scroll_x;
+                    if total_w <= view_w - 2.0 {
+                        scroll_x = 0.0;
+                    } else {
+                        let margin = 4.0;
+                        if cursor_x - scroll_x > view_w - margin {
+                            scroll_x = cursor_x - (view_w - margin);
+                        } else if cursor_x - scroll_x < margin {
+                            scroll_x = (cursor_x - margin).max(0.0);
+                        }
+                        let max_scroll = (total_w - view_w + 4.0).max(0.0);
+                        scroll_x = scroll_x.clamp(0.0, max_scroll);
+                    }
+                    core.scroll_x = scroll_x;
+
+                    let sel_range = if !is_empty && cur_disp != anc_disp {
+                        let s = anc_disp.min(cur_disp);
+                        let e = anc_disp.max(cur_disp);
+                        let sx = f32::from(shaped.x_for_index(s));
+                        let ex = f32::from(shaped.x_for_index(e));
+                        Some((sx, ex))
+                    } else {
+                        None
+                    };
+
+                    let dragging = core.dragging;
+                    core.layout = TextFieldLayout {
+                        bounds: Some(bounds),
+                        shaped: if is_empty { None } else { Some(shaped.clone()) },
+                        scroll_x,
+                        masked: style_for_canvas.masked,
+                    };
+
+                    (
+                        field_for_canvas.clone(),
+                        shaped,
+                        is_empty,
+                        cursor_x,
+                        sel_range,
+                        scroll_x,
+                        dragging,
+                        style_for_canvas.clone(),
+                    )
+                },
+                move |bounds, state, window, cx| {
+                    let (field_ref, shaped, is_empty, cursor_x, sel_range, scroll_x, dragging, st) =
+                        state;
+
+                    if dragging {
+                        let drag_field = field_ref.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _cx| {
+                            if phase == DispatchPhase::Bubble && drag_field.mouse_drag(event.position) {
+                                window.refresh();
+                            }
+                        });
+                        let up_field = field_ref.clone();
+                        window.on_mouse_event(move |_event: &MouseUpEvent, phase, window, _cx| {
+                            if phase == DispatchPhase::Bubble && up_field.mouse_up() {
+                                window.refresh();
+                            }
+                        });
+                    }
+
+                    let line_h = bounds.size.height;
+                    let text_h = (st.font_size * 1.25).min(line_h);
+                    let caret_h = (st.font_size * 1.15).clamp(px(12.0), line_h - px(4.0));
+                    let caret_top = bounds.origin.y + (line_h - caret_h) * 0.5;
+                    let text_origin = point(
+                        bounds.origin.x - px(scroll_x),
+                        bounds.origin.y + (line_h - text_h) * 0.5,
+                    );
+
+                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        // Paint selection highlight behind text.
+                        if focused && let Some((sx, ex)) = sel_range {
+                            let sel_left = bounds.origin.x + px(sx - scroll_x);
+                            let sel_w = px((ex - sx).max(2.0));
+                            let sel_h = (st.font_size * 1.25).min(line_h - px(4.0));
+                            let sel_top = bounds.origin.y + (line_h - sel_h) * 0.5;
+                            window.paint_quad(fill(
+                                Bounds::new(point(sel_left, sel_top), size(sel_w, sel_h)),
+                                st.selection_bg,
+                            ));
+                        }
+
+                        // Paint shaped text or placeholder.
+                        if !is_empty || !shaped.text.is_empty() {
+                            let _ = shaped.paint(
+                                text_origin,
+                                text_h,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+
+                        // Paint crisp vertical caret when focused.
+                        if focused {
+                            let caret_x =
+                                (bounds.origin.x + px(cursor_x - scroll_x)).min(bounds.right() - px(1.5));
+                            window.paint_quad(fill(
+                                Bounds::new(point(caret_x, caret_top), size(px(1.5), caret_h)),
+                                st.caret_color,
+                            ));
+                        }
+                    });
+                },
+            )
+            .flex_1()
+            .h_full(),
+        )
+        .into_any_element()
+}
+
+fn hit_test_index(core: &TextFieldCore, position: Point<Pixels>) -> usize {
+    if core.value.is_empty() {
+        return 0;
+    }
+    let Some(bounds) = core.layout.bounds else {
+        return core.value.len();
+    };
+    let Some(shaped) = &core.layout.shaped else {
+        return core.value.len();
+    };
+    let rel_x = f32::from(position.x - bounds.origin.x) + core.layout.scroll_x;
+    if rel_x <= 0.0 {
+        return 0;
+    }
+    let display_idx = shaped.closest_index_for_x(px(rel_x));
+    display_byte_to_byte(&core.value, display_idx, core.layout.masked)
+}
+
+fn byte_to_display_byte(value: &str, byte_idx: usize, masked: bool) -> usize {
+    let clamped = clamp_char_boundary(value, byte_idx);
+    if !masked {
+        return clamped;
+    }
+    value[..clamped].chars().count() * '•'.len_utf8()
+}
+
+fn display_byte_to_byte(value: &str, display_byte: usize, masked: bool) -> usize {
+    if !masked {
+        return clamp_char_boundary(value, display_byte);
+    }
+    let char_idx = display_byte / '•'.len_utf8();
+    value
+        .char_indices()
+        .nth(char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(value.len())
+}
+
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ordered_range(a: usize, b: usize, len: usize) -> (usize, usize) {
+    let a = a.min(len);
+    let b = b.min(len);
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn sanitize_single_line(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != '\r' && c != '\n' && !c.is_control())
+        .collect()
+}
+
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let cur = clamp_char_boundary(s, idx);
+    if cur == 0 {
+        return 0;
+    }
+    s[..cur]
+        .char_indices()
+        .next_back()
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let cur = clamp_char_boundary(s, idx);
+    if cur >= s.len() {
+        return s.len();
+    }
+    let ch = s[cur..].chars().next().unwrap();
+    cur + ch.len_utf8()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Whitespace,
+    Word,
+    Punct,
+}
+
+fn char_class(c: char) -> CharClass {
+    if c.is_whitespace() {
+        CharClass::Whitespace
+    } else if c.is_alphanumeric() || c == '_' {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+fn prev_word_boundary(s: &str, idx: usize) -> usize {
+    let cur = clamp_char_boundary(s, idx);
+    let mut iter = s[..cur].char_indices().rev().peekable();
+    while let Some(&(_, c)) = iter.peek() {
+        if char_class(c) == CharClass::Whitespace {
+            iter.next();
+        } else {
+            break;
+        }
+    }
+    let Some((mut pos, first)) = iter.next() else {
+        return 0;
+    };
+    let cls = char_class(first);
+    for (i, c) in iter {
+        if char_class(c) == cls {
+            pos = i;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn next_word_boundary(s: &str, idx: usize) -> usize {
+    let cur = clamp_char_boundary(s, idx);
+    let mut iter = s[cur..].char_indices().peekable();
+    while let Some(&(_, c)) = iter.peek() {
+        if char_class(c) == CharClass::Whitespace {
+            iter.next();
+        } else {
+            break;
+        }
+    }
+    let Some(&(_, first)) = iter.peek() else {
+        return s.len();
+    };
+    let cls = char_class(first);
+    for (rel_i, c) in iter {
+        if char_class(c) != cls {
+            return cur + rel_i;
+        }
+    }
+    s.len()
+}
+
+fn word_bounds_at(s: &str, idx: usize) -> (usize, usize) {
+    if s.is_empty() {
+        return (0, 0);
+    }
+    let cur = clamp_char_boundary(s, idx);
+    let target_pos = if cur < s.len() {
+        cur
+    } else {
+        prev_char_boundary(s, cur)
+    };
+    let Some(ch) = s[target_pos..].chars().next() else {
+        return (0, 0);
+    };
+    let cls = char_class(ch);
+    let mut start = target_pos;
+    for (i, c) in s[..target_pos].char_indices().rev() {
+        if char_class(c) == cls {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    let mut end = target_pos + ch.len_utf8();
+    for (rel_i, c) in s[end..].char_indices() {
+        if char_class(c) == cls {
+            end = end + rel_i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start, end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supports_selection_word_jump_and_utf8_editing() {
+        let field = TextFieldState::with_text(r"C:\Users\Åsa\Dropbox\Fjord");
+        assert_eq!(field.text(), r"C:\Users\Åsa\Dropbox\Fjord");
+
+        // Word selection on "Fjord"
+        let (ws, we) = word_bounds_at(&field.text(), field.len() - 2);
+        assert_eq!(&field.text()[ws..we], "Fjord");
+
+        // Move left by word with Shift selects "Fjord"
+        field.move_left(true, true);
+        assert_eq!(field.selected_text(), "Fjord");
+
+        // Replace selection with new folder name
+        field.replace_selection_with("Vault");
+        assert_eq!(field.text(), r"C:\Users\Åsa\Dropbox\Vault");
+        assert!(!field.has_selection());
+
+        // Move to start, select 2 chars right, delete forward
+        field.move_to_start(false);
+        field.move_right(true, false);
+        field.move_right(true, false);
+        assert_eq!(field.selected_text(), "C:");
+        assert!(field.delete_selection());
+        assert_eq!(field.text(), r"\Users\Åsa\Dropbox\Vault");
+
+        // Masked display byte mapping handles multi-byte UTF-8 cleanly
+        let masked_val = "lösen1";
+        let b = byte_to_display_byte(masked_val, "lös".len(), true);
+        assert_eq!(b, 3 * '•'.len_utf8());
+        assert_eq!(display_byte_to_byte(masked_val, b, true), "lös".len());
+
+        // Zeroize wipes text and resets cursor
+        field.zeroize();
+        assert!(field.is_empty());
+        assert_eq!(field.selection_range(), 0..0);
+    }
+}

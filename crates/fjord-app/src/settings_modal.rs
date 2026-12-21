@@ -12,6 +12,7 @@ use gpui::{
 
 use crate::actions::{KEYBINDING_SPECS, display_keystroke, format_recorded_keystroke};
 use crate::terminal_view::parse_font_weight;
+use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::{
     ColorScheme, Theme, UI_THEMES, load_all_color_schemes, resolve_startup_mono_font_family,
 };
@@ -78,9 +79,9 @@ pub struct SettingsModal {
     agent_status: AgentStatus,
     vault_unlocked: bool,
 
-    custom_font_buf: String,
-    sync_path_buf: String,
-    default_user_buf: String,
+    custom_font_buf: TextFieldState,
+    sync_path_buf: TextFieldState,
+    default_user_buf: TextFieldState,
     recording_keybinding: Option<&'static str>,
     status_note: Option<String>,
     update_state: UpdateState,
@@ -113,9 +114,12 @@ impl SettingsModal {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let initial_vault_dir = config.vault_dir.clone();
-        let custom_font_buf = config.font_family.clone().unwrap_or_default();
-        let sync_path_buf = config.vault_dir.to_string_lossy().into_owned();
-        let default_user_buf = config.default_ssh_user.clone().unwrap_or_default();
+        let custom_font_buf =
+            TextFieldState::with_text(config.font_family.clone().unwrap_or_default());
+        let sync_path_buf =
+            TextFieldState::with_text(config.vault_dir.to_string_lossy().into_owned());
+        let default_user_buf =
+            TextFieldState::with_text(config.default_ssh_user.clone().unwrap_or_default());
         let agent_status = detect_agent_status();
 
         Self {
@@ -177,19 +181,19 @@ impl SettingsModal {
     }
 
     fn save_all(&mut self, cx: &mut Context<Self>) {
-        let trimmed_font = self.custom_font_buf.trim().to_string();
+        let trimmed_font = self.custom_font_buf.text().trim().to_string();
         self.draft.font_family = if trimmed_font.is_empty() {
             None
         } else {
             Some(trimmed_font)
         };
 
-        let expanded = expand_user_path(&self.sync_path_buf);
+        let expanded = expand_user_path(&self.sync_path_buf.text());
         if !expanded.as_os_str().is_empty() {
             self.draft.vault_dir = expanded;
         }
 
-        let trimmed_user = self.default_user_buf.trim().to_string();
+        let trimmed_user = self.default_user_buf.text().trim().to_string();
         self.draft.default_ssh_user = if trimmed_user.is_empty() {
             None
         } else {
@@ -221,7 +225,8 @@ impl SettingsModal {
                 cx.update(|cx| {
                     if let Some(entity) = weak.upgrade() {
                         entity.update(cx, |this, cx| {
-                            this.sync_path_buf = chosen.to_string_lossy().into_owned();
+                            this.sync_path_buf
+                                .set_text(chosen.to_string_lossy().into_owned());
                             this.mark_dirty(cx);
                         });
                     }
@@ -231,12 +236,12 @@ impl SettingsModal {
         self._browse_task = Some(task);
     }
 
-    fn active_buffer_mut(&mut self) -> Option<&mut String> {
+    fn active_field_state(&self) -> Option<&TextFieldState> {
         match self.active_field {
             ActiveField::None => None,
-            ActiveField::CustomFont => Some(&mut self.custom_font_buf),
-            ActiveField::SyncFolder => Some(&mut self.sync_path_buf),
-            ActiveField::DefaultSshUser => Some(&mut self.default_user_buf),
+            ActiveField::CustomFont => Some(&self.custom_font_buf),
+            ActiveField::SyncFolder => Some(&self.sync_path_buf),
+            ActiveField::DefaultSshUser => Some(&self.default_user_buf),
         }
     }
 
@@ -282,53 +287,22 @@ impl SettingsModal {
             return;
         }
 
-        match key {
-            "escape" => {
-                cx.emit(SettingsEvent::Close);
-                cx.stop_propagation();
-                return;
-            }
-            "backspace" => {
-                if let Some(buf) = self.active_buffer_mut() {
-                    if mods.platform || mods.control {
-                        buf.clear();
-                    } else {
-                        buf.pop();
-                    }
+        if key == "escape" {
+            cx.emit(SettingsEvent::Close);
+            cx.stop_propagation();
+            return;
+        }
+
+        if let Some(field) = self.active_field_state().cloned() {
+            let outcome = field.handle_key_down(event, false, cx);
+            if outcome.handled {
+                if outcome.text_changed {
                     self.mark_dirty(cx);
-                    cx.stop_propagation();
-                    return;
+                } else {
+                    cx.notify();
                 }
+                cx.stop_propagation();
             }
-            _ => {}
-        }
-
-        let is_paste = key == "v"
-            && ((cfg!(target_os = "macos") && mods.platform)
-                || (!cfg!(target_os = "macos") && mods.control));
-        if is_paste {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-                && let Some(buf) = self.active_buffer_mut()
-            {
-                buf.push_str(&text.replace(['\r', '\n'], ""));
-                self.mark_dirty(cx);
-            }
-            cx.stop_propagation();
-            return;
-        }
-
-        if mods.platform || mods.control {
-            return;
-        }
-
-        if let Some(ch) = event.keystroke.key_char.as_deref()
-            && !ch.is_empty()
-            && !ch.chars().all(|c| c.is_control())
-            && let Some(buf) = self.active_buffer_mut()
-        {
-            buf.push_str(ch);
-            self.mark_dirty(cx);
-            cx.stop_propagation();
         }
     }
 
@@ -376,77 +350,44 @@ impl SettingsModal {
     fn render_text_input(
         &self,
         id: &'static str,
-        value: &str,
+        field_state: &TextFieldState,
         placeholder: &'static str,
         field: ActiveField,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = self.theme.clone();
+        let theme = &self.theme;
         let focused = self.active_field == field;
-        let empty = value.is_empty();
-        let display: SharedString = if empty {
-            placeholder.into()
-        } else {
-            value.to_string().into()
-        };
-
-        div()
-            .id(id)
-            .relative()
-            .flex()
-            .items_center()
-            .w_full()
-            .h(px(32.0))
-            .px(px(10.0))
-            .rounded(px(6.0))
-            .bg(theme.chrome_bg)
-            .border_1()
-            .border_color(if focused {
-                theme.accent
-            } else {
-                theme.tab_border
-            })
-            .text_size(px(12.0))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .cursor_text()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.active_field = field;
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
-                    cx.stop_propagation();
-                }),
-            )
-            .when(focused && empty, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .left(px(8.0))
-                        .top(px(8.0))
-                        .w(px(1.5))
-                        .h(px(14.0))
-                        .bg(theme.accent),
-                )
-            })
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(if empty {
-                        theme.text_muted
-                    } else {
-                        theme.text_primary
-                    })
-                    .child(display),
-            )
-            .when(focused && !empty, |el| {
-                el.child(div().flex_none().w(px(1.5)).h(px(14.0)).ml(px(1.0)).bg(theme.accent))
-            })
-            .into_any_element()
+        let weak = cx.entity().downgrade();
+        render_text_field(
+            id,
+            field_state,
+            placeholder,
+            focused,
+            TextFieldStyle {
+                font_family: self.ui_font_family.clone(),
+                font_size: px(12.0),
+                height: px(32.0),
+                padding_x: px(10.0),
+                radius: px(6.0),
+                bg: theme.chrome_bg,
+                border: theme.tab_border,
+                focused_border: theme.accent,
+                text_color: theme.text_primary,
+                placeholder_color: theme.text_muted,
+                caret_color: theme.accent,
+                selection_bg: theme.accent.opacity(0.32),
+                masked: false,
+            },
+            move |window, cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.active_field = field;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    });
+                }
+            },
+        )
     }
 
     fn render_appearance(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1040,7 +981,8 @@ impl SettingsModal {
         let line_height = self.draft.line_height.clamp(1.0, 1.8);
         let ligatures = self.draft.font_ligatures;
 
-        let active_font_name = self.custom_font_buf.trim();
+        let custom_font_raw = self.custom_font_buf.text();
+        let active_font_name = custom_font_raw.trim();
         let preview_font: SharedString = if !active_font_name.is_empty()
             && self.all_fonts.iter().any(|f| f == active_font_name)
         {
@@ -1095,7 +1037,7 @@ impl SettingsModal {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            this.custom_font_buf = name_clone.clone();
+                            this.custom_font_buf.set_text(name_clone.clone());
                             this.draft.font_family = Some(name_clone.clone());
                             this.mark_dirty(cx);
                             cx.stop_propagation();

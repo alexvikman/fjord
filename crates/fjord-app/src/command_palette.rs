@@ -6,6 +6,7 @@ use gpui::{
     Window, div, prelude::*, px, rgba,
 };
 
+use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::Theme;
 
 /// Action selected from the Command Palette.
@@ -88,7 +89,7 @@ pub struct CommandPalette {
     ui_font_family: SharedString,
     focus_handle: FocusHandle,
     needs_initial_focus: bool,
-    query: String,
+    query: TextFieldState,
     selected_idx: usize,
     entries: Vec<PaletteEntry>,
 }
@@ -304,14 +305,14 @@ impl CommandPalette {
             ui_font_family,
             focus_handle,
             needs_initial_focus: true,
-            query: String::new(),
+            query: TextFieldState::new(),
             selected_idx: 0,
             entries,
         }
     }
 
     fn filtered_indices(&self) -> Vec<usize> {
-        let q = self.query.trim().to_lowercase();
+        let q = self.query.text().trim().to_lowercase();
         if q.is_empty() {
             return (0..self.entries.len()).take(12).collect();
         }
@@ -335,7 +336,6 @@ impl CommandPalette {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
 
         match key {
             "escape" => {
@@ -370,31 +370,17 @@ impl CommandPalette {
                 cx.stop_propagation();
                 return;
             }
-            "backspace" => {
-                if mods.platform || mods.control {
-                    self.query.clear();
-                } else {
-                    self.query.pop();
-                }
-                self.selected_idx = 0;
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
             _ => {}
         }
 
-        if mods.platform || mods.control {
-            return;
-        }
-
-        if let Some(ch) = event.keystroke.key_char.as_deref()
-            && !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
-                self.query.push_str(ch);
+        let outcome = self.query.handle_key_down(event, false, cx);
+        if outcome.handled {
+            if outcome.text_changed {
                 self.selected_idx = 0;
-                cx.notify();
-                cx.stop_propagation();
             }
+            cx.notify();
+            cx.stop_propagation();
+        }
     }
 }
 
@@ -409,8 +395,7 @@ impl Render for CommandPalette {
         let indices = self.filtered_indices();
         let has_results = !indices.is_empty();
         let selected = self.selected_idx.min(indices.len().saturating_sub(1));
-        let query_empty = self.query.is_empty();
-        let query_text: SharedString = self.query.clone().into();
+        let weak = cx.entity().downgrade();
 
         let mut rows = Vec::with_capacity(indices.len());
         for (visible_pos, entry_idx) in indices.into_iter().enumerate() {
@@ -550,22 +535,35 @@ impl Render for CommandPalette {
                                     .flex_1()
                                     .overflow_hidden()
                                     .child(div().text_color(theme.accent).child("⌘"))
-                                    .when(query_empty, |el| {
-                                        el.child(div().w(px(1.5)).h(px(16.0)).bg(theme.accent))
-                                            .child(
-                                                div()
-                                                    .text_color(theme.text_muted)
-                                                    .child("Type a host, snippet, or command..."),
-                                            )
-                                    })
-                                    .when(!query_empty, |el| {
-                                        el.child(
-                                            div()
-                                                .text_color(theme.text_primary)
-                                                .child(query_text),
-                                        )
-                                        .child(div().w(px(1.5)).h(px(16.0)).bg(theme.accent))
-                                    }),
+                                    .child(div().flex_1().min_w_0().child(render_text_field(
+                                        "palette-search-input",
+                                        &self.query,
+                                        "Type a host, snippet, or command...",
+                                        true,
+                                        TextFieldStyle {
+                                            font_family: self.ui_font_family.clone(),
+                                            font_size: px(13.5),
+                                            height: px(32.0),
+                                            padding_x: px(2.0),
+                                            radius: px(4.0),
+                                            bg: gpui::transparent_black(),
+                                            border: gpui::transparent_black(),
+                                            focused_border: gpui::transparent_black(),
+                                            text_color: theme.text_primary,
+                                            placeholder_color: theme.text_muted,
+                                            caret_color: theme.accent,
+                                            selection_bg: theme.accent.opacity(0.32),
+                                            masked: false,
+                                        },
+                                        move |window, cx| {
+                                            if let Some(entity) = weak.upgrade() {
+                                                entity.update(cx, |this, cx| {
+                                                    this.focus_handle.focus(window, cx);
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    ))),
                             )
                             .child(
                                 div()

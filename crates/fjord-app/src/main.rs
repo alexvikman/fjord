@@ -17,6 +17,7 @@ mod setup_screen;
 mod sftp_modal;
 mod sidebar;
 mod terminal_view;
+mod text_input;
 mod theme;
 mod tools_modal;
 mod updater;

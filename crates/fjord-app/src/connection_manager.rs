@@ -11,9 +11,9 @@ use gpui::{
     rgba,
 };
 use uuid::Uuid;
-use zeroize::Zeroize;
 
 use crate::sidebar::VaultSidebar;
+use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::{HOST_COLOR_PRESETS, Theme, host_color_hex};
 
 /// Events emitted by `ConnectionManagerModal` up to `Workspace`.
@@ -79,26 +79,26 @@ pub struct ConnectionManagerModal {
     open_dropdown: Option<EditorDropdown>,
 
     // Unlock / create vault buffers
-    passphrase_buf: String,
+    passphrase_buf: TextFieldState,
     remember_in_keychain: bool,
 
     // List & group buffers
-    search_buf: String,
-    new_group_buf: String,
+    search_buf: TextFieldState,
+    new_group_buf: TextFieldState,
 
     // Connection editor buffers
-    edit_name: String,
-    edit_hostname: String,
-    edit_port: String,
-    edit_username: String,
+    edit_name: TextFieldState,
+    edit_hostname: TextFieldState,
+    edit_port: TextFieldState,
+    edit_username: TextFieldState,
     edit_group_id: Option<Uuid>,
     edit_color: Option<String>,
     edit_jump_host_id: Option<Uuid>,
     edit_ssh_key_fp: Option<String>,
     edit_ssh_key_label: Option<String>,
     edit_forward_agent: bool,
-    edit_tags: String,
-    edit_notes: String,
+    edit_tags: TextFieldState,
+    edit_notes: TextFieldState,
 
     agent_keys: Vec<AgentKeyInfo>,
     agent_keys_loading: bool,
@@ -162,22 +162,22 @@ impl ConnectionManagerModal {
             confirm_delete_group: None,
             adding_group: false,
             open_dropdown: None,
-            passphrase_buf: String::new(),
+            passphrase_buf: TextFieldState::new(),
             remember_in_keychain: true,
-            search_buf: String::new(),
-            new_group_buf: String::new(),
-            edit_name: String::new(),
-            edit_hostname: String::new(),
-            edit_port: "22".to_string(),
-            edit_username: String::new(),
+            search_buf: TextFieldState::new(),
+            new_group_buf: TextFieldState::new(),
+            edit_name: TextFieldState::new(),
+            edit_hostname: TextFieldState::new(),
+            edit_port: TextFieldState::with_text("22"),
+            edit_username: TextFieldState::new(),
             edit_group_id: None,
             edit_color: None,
             edit_jump_host_id: None,
             edit_ssh_key_fp: None,
             edit_ssh_key_label: None,
             edit_forward_agent: false,
-            edit_tags: String::new(),
-            edit_notes: String::new(),
+            edit_tags: TextFieldState::new(),
+            edit_notes: TextFieldState::new(),
             agent_keys: Vec::new(),
             agent_keys_loading: false,
             agent_keys_error: None,
@@ -227,7 +227,7 @@ impl ConnectionManagerModal {
         if !sb.is_unlocked() {
             return Vec::new();
         }
-        let query = self.search_buf.trim().to_ascii_lowercase();
+        let query = self.search_buf.text().trim().to_ascii_lowercase();
         let mut hosts: Vec<HostProfile> = sb
             .snapshot()
             .hosts
@@ -264,7 +264,7 @@ impl ConnectionManagerModal {
         self.confirm_delete_host = None;
         self.edit_name.clear();
         self.edit_hostname.clear();
-        self.edit_port = "22".to_string();
+        self.edit_port.set_text("22");
         self.edit_username.clear();
         self.edit_group_id = match self.group_filter {
             GroupFilter::Group(gid) => Some(gid),
@@ -289,25 +289,26 @@ impl ConnectionManagerModal {
         self.active_field = ActiveField::EditName;
         self.open_dropdown = None;
         self.confirm_delete_host = None;
-        self.edit_name = host.name.clone();
-        self.edit_hostname = host.hostname.clone();
-        self.edit_port = host.port.to_string();
-        self.edit_username = host.username.clone().unwrap_or_default();
+        self.edit_name.set_text(host.name.clone());
+        self.edit_hostname.set_text(host.hostname.clone());
+        self.edit_port.set_text(host.port.to_string());
+        self.edit_username
+            .set_text(host.username.clone().unwrap_or_default());
         self.edit_group_id = host.group_id;
         self.edit_color = host.color.clone();
         self.edit_jump_host_id = host.jump_host_id;
         self.edit_ssh_key_fp = host.ssh_key_fingerprint.clone();
         self.edit_ssh_key_label = host.ssh_key_label.clone();
         self.edit_forward_agent = host.forward_agent;
-        self.edit_tags = host.tags.join(", ");
-        self.edit_notes = host.notes.clone();
+        self.edit_tags.set_text(host.tags.join(", "));
+        self.edit_notes.set_text(host.notes.clone());
         self.error = None;
         self.status = None;
         cx.notify();
     }
 
     fn save_editor(&mut self, and_connect: bool, cx: &mut Context<Self>) {
-        let hostname = self.edit_hostname.trim().to_string();
+        let hostname = self.edit_hostname.text().trim().to_string();
         if let Err(err) = validate_ssh_host(&hostname) {
             self.error = Some(err);
             self.active_field = ActiveField::EditHostname;
@@ -315,7 +316,8 @@ impl ConnectionManagerModal {
             return;
         }
 
-        let port_str = self.edit_port.trim();
+        let port_raw = self.edit_port.text();
+        let port_str = port_raw.trim();
         let port = if port_str.is_empty() {
             22u16
         } else {
@@ -330,7 +332,8 @@ impl ConnectionManagerModal {
             }
         };
 
-        let username_trimmed = self.edit_username.trim();
+        let username_raw = self.edit_username.text();
+        let username_trimmed = username_raw.trim();
         let username = if username_trimmed.is_empty() {
             None
         } else {
@@ -343,20 +346,21 @@ impl ConnectionManagerModal {
             Some(username_trimmed.to_string())
         };
 
-        let name = if self.edit_name.trim().is_empty() {
+        let name_raw = self.edit_name.text();
+        let name = if name_raw.trim().is_empty() {
             hostname.clone()
         } else {
-            sanitize_terminal_text(self.edit_name.trim())
+            sanitize_terminal_text(name_raw.trim())
         };
 
-        let tags: Vec<String> = self
-            .edit_tags
+        let tags_raw = self.edit_tags.text();
+        let tags: Vec<String> = tags_raw
             .split(',')
             .map(|t| sanitize_terminal_text(t.trim()))
             .filter(|t| !t.is_empty())
             .take(12)
             .collect();
-        let notes = sanitize_terminal_text(self.edit_notes.trim());
+        let notes = sanitize_terminal_text(self.edit_notes.text().trim());
 
         let editing_id = match self.view {
             ManagerView::Editor { editing_id } => editing_id,
@@ -409,7 +413,7 @@ impl ConnectionManagerModal {
     }
 
     fn submit_vault_passphrase(&mut self, cx: &mut Context<Self>) {
-        let passphrase = zeroize::Zeroizing::new(std::mem::take(&mut self.passphrase_buf));
+        let passphrase = zeroize::Zeroizing::new(self.passphrase_buf.take_text());
         let remember = self.remember_in_keychain;
         let exists = self.sidebar.read(cx).vault_exists();
 
@@ -442,7 +446,7 @@ impl ConnectionManagerModal {
     }
 
     fn submit_new_group(&mut self, cx: &mut Context<Self>) {
-        let name = sanitize_terminal_text(self.new_group_buf.trim());
+        let name = sanitize_terminal_text(self.new_group_buf.text().trim());
         if name.is_empty() {
             self.error = Some("Enter a group name".to_string());
             cx.notify();
@@ -472,18 +476,18 @@ impl ConnectionManagerModal {
         }
     }
 
-    fn active_buffer_mut(&mut self) -> Option<&mut String> {
+    fn active_field_state(&self) -> Option<(&TextFieldState, bool)> {
         match self.active_field {
             ActiveField::None => None,
-            ActiveField::Search => Some(&mut self.search_buf),
-            ActiveField::VaultPassphrase => Some(&mut self.passphrase_buf),
-            ActiveField::NewGroup => Some(&mut self.new_group_buf),
-            ActiveField::EditName => Some(&mut self.edit_name),
-            ActiveField::EditHostname => Some(&mut self.edit_hostname),
-            ActiveField::EditPort => Some(&mut self.edit_port),
-            ActiveField::EditUsername => Some(&mut self.edit_username),
-            ActiveField::EditTags => Some(&mut self.edit_tags),
-            ActiveField::EditNotes => Some(&mut self.edit_notes),
+            ActiveField::Search => Some((&self.search_buf, false)),
+            ActiveField::VaultPassphrase => Some((&self.passphrase_buf, true)),
+            ActiveField::NewGroup => Some((&self.new_group_buf, false)),
+            ActiveField::EditName => Some((&self.edit_name, false)),
+            ActiveField::EditHostname => Some((&self.edit_hostname, false)),
+            ActiveField::EditPort => Some((&self.edit_port, false)),
+            ActiveField::EditUsername => Some((&self.edit_username, false)),
+            ActiveField::EditTags => Some((&self.edit_tags, false)),
+            ActiveField::EditNotes => Some((&self.edit_notes, false)),
         }
     }
 
@@ -593,54 +597,12 @@ impl ConnectionManagerModal {
                 cx.stop_propagation();
                 return;
             }
-            "backspace" => {
-                if let Some(buf) = self.active_buffer_mut() {
-                    if mods.platform || mods.control {
-                        buf.zeroize();
-                    } else {
-                        buf.pop();
-                    }
-                    if self.active_field == ActiveField::Search {
-                        self.selected_idx = 0;
-                    }
-                    self.error = None;
-                    cx.notify();
-                }
-                cx.stop_propagation();
-                return;
-            }
             _ => {}
         }
 
-        // Paste (Cmd+V / Ctrl+V)
-        let is_paste = key == "v"
-            && ((cfg!(target_os = "macos") && mods.platform)
-                || (!cfg!(target_os = "macos") && mods.control));
-        if is_paste {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let clean = text.replace(['\r', '\n'], "");
-                let is_port_field = self.active_field == ActiveField::EditPort;
-                let is_search_field = self.active_field == ActiveField::Search;
-                if let Some(buf) = self.active_buffer_mut() {
-                    if is_port_field {
-                        buf.extend(clean.chars().filter(|c| c.is_ascii_digit()).take(5));
-                    } else {
-                        buf.push_str(&clean);
-                    }
-                    if is_search_field {
-                        self.selected_idx = 0;
-                    }
-                    self.error = None;
-                    cx.notify();
-                }
-            }
-            cx.stop_propagation();
-            return;
-        }
-
         if mods.control && key == "u" {
-            if let Some(buf) = self.active_buffer_mut() {
-                buf.zeroize();
+            if let Some((field, _)) = self.active_field_state() {
+                field.zeroize();
                 if self.active_field == ActiveField::Search {
                     self.selected_idx = 0;
                 }
@@ -651,55 +613,41 @@ impl ConnectionManagerModal {
             return;
         }
 
-        if mods.platform || mods.control {
+        // Press '/' in list view when no input is focused to jump into search.
+        if unlocked
+            && matches!(self.view, ManagerView::List)
+            && self.active_field == ActiveField::None
+            && !mods.platform
+            && !mods.control
+            && event.keystroke.key_char.as_deref() == Some("/")
+        {
+            self.active_field = ActiveField::Search;
+            cx.notify();
+            cx.stop_propagation();
             return;
         }
 
-        let input_str: Option<String> = if let Some(ch) = event.keystroke.key_char.as_deref() {
-            if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
-                Some(ch.to_string())
-            } else {
-                None
-            }
-        } else if !mods.alt && key.len() == 1 {
-            Some(if mods.shift {
-                key.to_ascii_uppercase()
-            } else {
-                key.to_string()
-            })
-        } else {
-            None
-        };
-
-        if let Some(ch) = input_str {
-            // Press '/' in list view when no input is focused to jump into search.
-            if unlocked
-                && matches!(self.view, ManagerView::List)
-                && self.active_field == ActiveField::None
-                && ch == "/"
-            {
-                self.active_field = ActiveField::Search;
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-
-            let is_port_field = self.active_field == ActiveField::EditPort;
-            let is_search_field = self.active_field == ActiveField::Search;
-            if let Some(buf) = self.active_buffer_mut() {
-                if is_port_field {
-                    for c in ch.chars().filter(|c| c.is_ascii_digit()) {
-                        if buf.len() < 5 {
-                            buf.push(c);
+        if let Some((field, masked)) = self.active_field_state() {
+            let field = field.clone();
+            let outcome = field.handle_key_down(event, masked, cx);
+            if outcome.handled {
+                if outcome.text_changed {
+                    if self.active_field == ActiveField::EditPort {
+                        let digits: String = field
+                            .text()
+                            .chars()
+                            .filter(|c| c.is_ascii_digit())
+                            .take(5)
+                            .collect();
+                        if digits != field.text() {
+                            field.set_text(digits);
                         }
                     }
-                } else {
-                    buf.push_str(&ch);
+                    if self.active_field == ActiveField::Search {
+                        self.selected_idx = 0;
+                    }
+                    self.error = None;
                 }
-                if is_search_field {
-                    self.selected_idx = 0;
-                }
-                self.error = None;
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -710,7 +658,7 @@ impl ConnectionManagerModal {
         &self,
         id: &'static str,
         label: &'static str,
-        value: &str,
+        field_state: &TextFieldState,
         placeholder: &'static str,
         field: ActiveField,
         cx: &mut Context<Self>,
@@ -718,13 +666,7 @@ impl ConnectionManagerModal {
         let theme = &self.theme;
         let active = self.active_field == field;
         let masked = field == ActiveField::VaultPassphrase;
-        let display = if value.is_empty() {
-            placeholder.to_string()
-        } else if masked {
-            "•".repeat(value.chars().count())
-        } else {
-            value.to_string()
-        };
+        let weak = cx.entity().downgrade();
 
         div()
             .flex()
@@ -736,68 +678,37 @@ impl ConnectionManagerModal {
                     .text_color(theme.text_secondary)
                     .child(label),
             )
-            .child(
-                div()
-                    .id(id)
-                    .relative()
-                    .h(px(32.0))
-                    .px(px(10.0))
-                    .rounded(px(6.0))
-                    .bg(theme.modal_input_bg())
-                    .border_1()
-                    .border_color(if active {
-                        theme.accent
-                    } else {
-                        theme.modal_border()
-                    })
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .cursor_text()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
+            .child(render_text_field(
+                id,
+                field_state,
+                placeholder,
+                active,
+                TextFieldStyle {
+                    font_family: self.ui_font_family.clone(),
+                    font_size: px(12.5),
+                    height: px(32.0),
+                    padding_x: px(10.0),
+                    radius: px(6.0),
+                    bg: theme.modal_input_bg(),
+                    border: theme.modal_border(),
+                    focused_border: theme.accent,
+                    text_color: theme.text_primary,
+                    placeholder_color: theme.text_muted,
+                    caret_color: theme.accent,
+                    selection_bg: theme.accent.opacity(0.32),
+                    masked,
+                },
+                move |window, cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| {
                             this.active_field = field;
                             this.open_dropdown = None;
+                            this.focus_handle.focus(window, cx);
                             cx.notify();
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .when(active && value.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .left(px(8.0))
-                                .top(px(8.0))
-                                .w(px(1.5))
-                                .h(px(14.0))
-                                .bg(theme.accent),
-                        )
-                    })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_size(px(12.5))
-                            .text_color(if value.is_empty() {
-                                theme.text_muted
-                            } else {
-                                theme.text_primary
-                            })
-                            .whitespace_nowrap()
-                            .child(display),
-                    )
-                    .when(active && !value.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .w(px(1.5))
-                                .h(px(14.0))
-                                .ml(px(1.0))
-                                .bg(theme.accent),
-                        )
-                    }),
-            )
+                        });
+                    }
+                },
+            ))
             .into_any_element()
     }
 
@@ -2478,11 +2389,7 @@ impl Render for ConnectionManagerModal {
                 ManagerView::Editor { .. } => self.render_editor(&groups, cx),
                 ManagerView::List => {
                     let search_active = self.active_field == ActiveField::Search;
-                    let search_display = if self.search_buf.is_empty() {
-                        "Search connections, hostname, user, or tag…".to_string()
-                    } else {
-                        self.search_buf.clone()
-                    };
+                    let search_weak = cx.entity().downgrade();
 
                     let mut rows: Vec<AnyElement> = Vec::with_capacity(filtered.len());
                     for (idx, host) in filtered.iter().enumerate() {
@@ -2837,66 +2744,36 @@ impl Render for ConnectionManagerModal {
                                 .border_b_1()
                                 .border_color(theme.modal_border())
                                 .child(
-                                    div()
-                                        .id("conn-search-box")
-                                        .relative()
-                                        .flex_1()
-                                        .h(px(32.0))
-                                        .px(px(10.0))
-                                        .rounded(px(6.0))
-                                        .bg(theme.modal_input_bg())
-                                        .border_1()
-                                        .border_color(if search_active {
-                                            theme.accent
-                                        } else {
-                                            theme.modal_border()
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .overflow_hidden()
-                                        .cursor_text()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.active_field = ActiveField::Search;
-                                                cx.notify();
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .when(search_active && self.search_buf.is_empty(), |el| {
-                                            el.child(
-                                                div()
-                                                    .absolute()
-                                                    .left(px(8.0))
-                                                    .top(px(8.0))
-                                                    .w(px(1.5))
-                                                    .h(px(14.0))
-                                                    .bg(theme.accent),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .text_size(px(12.5))
-                                                .text_color(if self.search_buf.is_empty() {
-                                                    theme.text_muted
-                                                } else {
-                                                    theme.text_primary
-                                                })
-                                                .whitespace_nowrap()
-                                                .child(search_display),
-                                        )
-                                        .when(search_active && !self.search_buf.is_empty(), |el| {
-                                            el.child(
-                                                div()
-                                                    .flex_none()
-                                                    .w(px(1.5))
-                                                    .h(px(14.0))
-                                                    .ml(px(1.0))
-                                                    .bg(theme.accent),
-                                            )
-                                        }),
+                                    div().flex_1().min_w_0().child(render_text_field(
+                                        "conn-search-box",
+                                        &self.search_buf,
+                                        "Search connections, hostname, user, or tag…",
+                                        search_active,
+                                        TextFieldStyle {
+                                            font_family: self.ui_font_family.clone(),
+                                            font_size: px(12.5),
+                                            height: px(32.0),
+                                            padding_x: px(10.0),
+                                            radius: px(6.0),
+                                            bg: theme.modal_input_bg(),
+                                            border: theme.modal_border(),
+                                            focused_border: theme.accent,
+                                            text_color: theme.text_primary,
+                                            placeholder_color: theme.text_muted,
+                                            caret_color: theme.accent,
+                                            selection_bg: theme.accent.opacity(0.32),
+                                            masked: false,
+                                        },
+                                        move |window, cx| {
+                                            if let Some(entity) = search_weak.upgrade() {
+                                                entity.update(cx, |this, cx| {
+                                                    this.active_field = ActiveField::Search;
+                                                    this.focus_handle.focus(window, cx);
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )),
                                 )
                                 .child(
                                     div()
@@ -3186,12 +3063,7 @@ impl Render for ConnectionManagerModal {
             )
             .when(self.adding_group, |el| {
                 let active = self.active_field == ActiveField::NewGroup;
-                let g_empty = self.new_group_buf.is_empty();
-                let g_display = if g_empty {
-                    "e.g. Production, Databases, Personal".to_string()
-                } else {
-                    self.new_group_buf.clone()
-                };
+                let group_weak = cx.entity().downgrade();
                 let popup_err = self.error.clone();
                 el.child(
                     div()
@@ -3252,67 +3124,36 @@ impl Render for ConnectionManagerModal {
                                                 .child("Organize saved SSH connections into a group."),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .id("conn-new-group-input")
-                                        .relative()
-                                        .h(px(34.0))
-                                        .px(px(10.0))
-                                        .rounded(px(6.0))
-                                        .bg(theme.modal_input_bg())
-                                        .border_1()
-                                        .border_color(if active {
-                                            theme.accent
-                                        } else {
-                                            theme.modal_border()
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .overflow_hidden()
-                                        .cursor_text()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
+                                .child(render_text_field(
+                                    "conn-new-group-input",
+                                    &self.new_group_buf,
+                                    "e.g. Production, Databases, Personal",
+                                    active,
+                                    TextFieldStyle {
+                                        font_family: self.ui_font_family.clone(),
+                                        font_size: px(12.5),
+                                        height: px(34.0),
+                                        padding_x: px(10.0),
+                                        radius: px(6.0),
+                                        bg: theme.modal_input_bg(),
+                                        border: theme.modal_border(),
+                                        focused_border: theme.accent,
+                                        text_color: theme.text_primary,
+                                        placeholder_color: theme.text_muted,
+                                        caret_color: theme.accent,
+                                        selection_bg: theme.accent.opacity(0.32),
+                                        masked: false,
+                                    },
+                                    move |window, cx| {
+                                        if let Some(entity) = group_weak.upgrade() {
+                                            entity.update(cx, |this, cx| {
                                                 this.active_field = ActiveField::NewGroup;
+                                                this.focus_handle.focus(window, cx);
                                                 cx.notify();
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .when(active && g_empty, |inp| {
-                                            inp.child(
-                                                div()
-                                                    .absolute()
-                                                    .left(px(8.0))
-                                                    .top(px(9.0))
-                                                    .w(px(1.5))
-                                                    .h(px(14.0))
-                                                    .bg(theme.accent),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_size(px(12.5))
-                                                .text_color(if g_empty {
-                                                    theme.text_muted
-                                                } else {
-                                                    theme.text_primary
-                                                })
-                                                .child(g_display),
-                                        )
-                                        .when(active && !g_empty, |inp| {
-                                            inp.child(
-                                                div()
-                                                    .flex_none()
-                                                    .w(px(1.5))
-                                                    .h(px(14.0))
-                                                    .ml(px(1.0))
-                                                    .bg(theme.accent),
-                                            )
-                                        }),
-                                )
+                                            });
+                                        }
+                                    },
+                                ))
                                 .when_some(popup_err, |card, err| {
                                     card.child(
                                         div()
