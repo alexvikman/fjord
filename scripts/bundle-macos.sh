@@ -70,10 +70,10 @@ fi
 
 echo "==> Building fjord-app ($PROFILE, perf=$PERF_LOG, v$VERSION)..."
 if [[ "$PROFILE" == "release" ]]; then
-    cargo build --locked --release -p fjord-app "${CARGO_FEATURES[@]}" --manifest-path "$ROOT_DIR/Cargo.toml"
+    cargo build --locked --release -p fjord-app ${CARGO_FEATURES[@]+"${CARGO_FEATURES[@]}"} --manifest-path "$ROOT_DIR/Cargo.toml"
     BIN_PATH="$ROOT_DIR/target/release/fjord-app"
 else
-    cargo build --locked -p fjord-app "${CARGO_FEATURES[@]}" --manifest-path "$ROOT_DIR/Cargo.toml"
+    cargo build --locked -p fjord-app ${CARGO_FEATURES[@]+"${CARGO_FEATURES[@]}"} --manifest-path "$ROOT_DIR/Cargo.toml"
     BIN_PATH="$ROOT_DIR/target/debug/fjord-app"
 fi
 
