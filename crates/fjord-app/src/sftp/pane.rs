@@ -1306,32 +1306,7 @@ impl SftpBrowserView {
                     )
                 })
         })
-        .child({
-            let bounce_y = if is_remote {
-                self.remote_bounce.visual
-            } else {
-                self.local_bounce.visual
-            };
-            div()
-                .id(SharedString::from(format!("sftp-{side_id}-list-clip")))
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_hidden()
-                .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
-                    this.handle_list_overscroll(side, ev, cx);
-                }))
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .top(px(bounce_y))
-                        .bottom(px(-bounce_y))
-                        .child(list_body),
-                )
-        })
+        .child(div().flex_1().min_h_0().w_full().child(list_body))
         .into_any_element()
     }
 
