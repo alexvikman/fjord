@@ -676,8 +676,36 @@ impl Render for Workspace {
         let draw_manual_border = !cfg!(target_os = "macos") && !is_fullscreen;
         let window_border = self.theme.window_border();
 
-        self.pane_bounds.borrow_mut().clear();
-        self.tab_bounds.borrow_mut().clear();
+        // Prune only stale pane/tab bounds (never `.clear()` here!) so `render_dock_drag_overlay()`
+        // can read the live geometry during this render pass while prepaint refreshes coordinates.
+        {
+            let active_pane_ids: std::collections::HashSet<Uuid> = self
+                .tabs
+                .get(self.active_tab)
+                .and_then(|t| {
+                    if t.is_special() {
+                        return None;
+                    }
+                    let root = t.root.as_ref()?;
+                    Some(if let Some(zoomed) = t.zoomed_pane {
+                        let mut set = std::collections::HashSet::with_capacity(1);
+                        set.insert(zoomed);
+                        set
+                    } else {
+                        root.leaf_ids().into_iter().collect()
+                    })
+                })
+                .unwrap_or_default();
+            self.pane_bounds
+                .borrow_mut()
+                .retain(|id, _| active_pane_ids.contains(id));
+
+            let live_tabs: std::collections::HashSet<Uuid> =
+                self.tabs.iter().map(|t| t.id).collect();
+            self.tab_bounds
+                .borrow_mut()
+                .retain(|id, _| live_tabs.contains(id));
+        }
         self.sync_secure_keyboard_entry(window, cx);
 
         if let Some(setup) = &self.setup_screen {
@@ -986,7 +1014,9 @@ impl Render for Workspace {
             .when_some(self.render_rename_tab_modal(cx), |root, modal| {
                 root.child(modal)
             })
-            .when_some(self.render_dock_drag_overlay(), |root, ov| root.child(ov))
+            .when_some(self.render_dock_drag_overlay(window, cx), |root, ov| {
+                root.child(ov)
+            })
             .into_any_element()
     }
 }

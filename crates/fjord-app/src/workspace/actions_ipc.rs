@@ -443,20 +443,51 @@ impl Workspace {
                 ..
             } => {
                 if in_tab_bar {
-                    // Horizontal drag inside the tab bar reorders tabs immediately.
+                    // Horizontal drag inside the tab bar reorders tabs when crossing a neighbor's
+                    // midpoint (prevents jitter when neighboring tabs have different widths, and
+                    // also handles fast drags past the first or last tab).
                     let hovered_idx = {
                         let bounds_map = self.tab_bounds.borrow();
-                        self.tabs.iter().enumerate().find_map(|(i, t)| {
-                            if t.id == tab_id {
-                                return None;
+                        let from_idx = self.tabs.iter().position(|t| t.id == tab_id);
+                        from_idx.and_then(|from| {
+                            if let Some(first) = self.tabs.first()
+                                && from > 0
+                                && let Some(b) = bounds_map.get(&first.id)
+                                && pos.x <= b.origin.x + b.size.width * 0.5
+                            {
+                                return Some(0);
                             }
-                            let b = bounds_map.get(&t.id)?;
-                            (pos.x >= b.origin.x && pos.x <= b.origin.x + b.size.width)
-                                .then_some(i)
+                            let last_idx = self.tabs.len().saturating_sub(1);
+                            if let Some(last) = self.tabs.last()
+                                && from < last_idx
+                                && let Some(b) = bounds_map.get(&last.id)
+                                && pos.x >= b.origin.x + b.size.width * 0.5
+                            {
+                                return Some(last_idx);
+                            }
+                            self.tabs.iter().enumerate().find_map(|(i, t)| {
+                                if i == from {
+                                    return None;
+                                }
+                                let b = bounds_map.get(&t.id)?;
+                                if pos.x < b.origin.x || pos.x > b.origin.x + b.size.width {
+                                    return None;
+                                }
+                                let mid_x = b.origin.x + b.size.width * 0.5;
+                                let crossed = if i > from {
+                                    pos.x >= mid_x
+                                } else {
+                                    pos.x <= mid_x
+                                };
+                                crossed.then_some(i)
+                            })
                         })
                     };
                     if let Some(target_idx) = hovered_idx {
                         self.reorder_tab_to(tab_id, target_idx, cx);
+                        // Invalidate pre-swap tab bounds until the next prepaint refreshes them
+                        // so rapid mouse-move events before vsync cannot bounce the tab back.
+                        self.tab_bounds.borrow_mut().clear();
                     }
                     None
                 } else if is_terminal {
@@ -470,24 +501,33 @@ impl Workspace {
                 tab_id, pane_id, ..
             } => {
                 if in_tab_bar {
-                    let hovered_tab = {
+                    let (hovered_other_tab, hovered_own_tab) = {
                         let bounds_map = self.tab_bounds.borrow();
-                        self.tabs.iter().find_map(|t| {
-                            if t.id == tab_id || t.is_special() || t.root.is_none() {
-                                return None;
+                        let mut other = None;
+                        let mut own = false;
+                        for t in &self.tabs {
+                            let Some(b) = bounds_map.get(&t.id) else {
+                                continue;
+                            };
+                            if pos.x >= b.origin.x && pos.x <= b.origin.x + b.size.width {
+                                if t.id == tab_id {
+                                    own = true;
+                                } else if !t.is_special() && t.root.is_some() {
+                                    other = Some(t.id);
+                                }
+                                break;
                             }
-                            let b = bounds_map.get(&t.id)?;
-                            (pos.x >= b.origin.x && pos.x <= b.origin.x + b.size.width)
-                                .then_some(t.id)
-                        })
+                        }
+                        (other, own)
                     };
-                    if let Some(dst_tab_id) = hovered_tab {
+                    if let Some(dst_tab_id) = hovered_other_tab {
                         Some(DockDropTarget::TabPill { tab_id: dst_tab_id })
-                    } else if self
-                        .tabs
-                        .iter()
-                        .find(|t| t.id == tab_id)
-                        .is_some_and(|t| t.pane_count() > 1)
+                    } else if !hovered_own_tab
+                        && self
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .is_some_and(|t| t.pane_count() > 1)
                     {
                         Some(DockDropTarget::NewTab)
                     } else {

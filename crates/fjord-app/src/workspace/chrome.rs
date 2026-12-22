@@ -716,7 +716,8 @@ impl Workspace {
                             |_, _, _, _| {},
                         )
                         .absolute()
-                        .inset_0(),
+                        .inset_0()
+                        .size_full(),
                     )
                     .tooltip(move |_window, cx| {
                         let title = tooltip_title.clone();

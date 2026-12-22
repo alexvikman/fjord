@@ -191,6 +191,98 @@ pub fn encode_key(
     encode_key_with_options(key, key_char, modifiers, mode, OptionAsAlt::Smart)
 }
 
+/// Returns `true` when `key_down` should leave the keystroke unhandled so the OS text input
+/// system (`NSTextInputContext` on macOS, `TranslateMessage` / IME on Windows) can compose dead
+/// keys (`~`, `´`, `` ` ``, `¨`, `^`), international characters, and IME preedit natively and
+/// deliver the resulting UTF-8 via `InputHandler::replace_text_in_range`.
+pub fn should_defer_to_os_text_input(
+    key: &str,
+    key_char: Option<&str>,
+    modifiers: KeyModifiers,
+    mode: TermMode,
+    option_as_alt: OptionAsAlt,
+) -> bool {
+    if modifiers.platform || mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) {
+        return false;
+    }
+
+    if matches!(
+        key,
+        "enter"
+            | "tab"
+            | "backspace"
+            | "escape"
+            | "up"
+            | "down"
+            | "left"
+            | "right"
+            | "home"
+            | "end"
+            | "insert"
+            | "delete"
+            | "pageup"
+            | "pagedown"
+            | "f1"
+            | "f2"
+            | "f3"
+            | "f4"
+            | "f5"
+            | "f6"
+            | "f7"
+            | "f8"
+            | "f9"
+            | "f10"
+            | "f11"
+            | "f12"
+    ) {
+        return false;
+    }
+
+    // Plain / shifted Space must flow through OS text input so pending dead keys (e.g. `~` +
+    // Space -> `~` on Nordic/European macOS and Windows layouts) commit cleanly.
+    if key == "space" {
+        return !modifiers.control && !modifiers.alt;
+    }
+
+    // AltGr (`Ctrl+Alt` producing a printable or dead-key character on European Windows layouts).
+    if modifiers.control && modifiers.alt {
+        return key_char.is_some_and(|text| !text.is_empty() && !text.chars().any(|c| c.is_control()))
+            && (cfg!(target_os = "windows") || option_as_alt != OptionAsAlt::Always);
+    }
+
+    if modifiers.control {
+        return false;
+    }
+
+    if modifiers.alt {
+        return match option_as_alt {
+            OptionAsAlt::Always => false,
+            OptionAsAlt::Never => true,
+            OptionAsAlt::Smart => match key_char {
+                Some(text) if !text.is_empty() && !text.is_ascii() => true,
+                Some(text) if text.len() == 1 => matches!(
+                    text.as_bytes()[0],
+                    b'@' | b'|'
+                        | b'['
+                        | b']'
+                        | b'{'
+                        | b'}'
+                        | b'~'
+                        | b'\\'
+                        | b'$'
+                        | b'#'
+                        | b'^'
+                        | b'`'
+                ),
+                None => matches!(key, "¨" | "´" | "`" | "^" | "~" | "dead"),
+                _ => false,
+            },
+        };
+    }
+
+    true
+}
+
 /// Encode a key press into bytes suitable for writing to a PTY.
 ///
 /// `key` is the logical GPUI key name (e.g. `"enter"`, `"up"`, `"a"`, `"f5"`).
@@ -348,10 +440,20 @@ pub fn encode_key_with_options(
                     if text.len() == 1 {
                         let ch = text.as_bytes()[0];
                         // On macOS, layouts like Swedish/German produce ASCII symbols via Option
-                        // (e.g. |, @, [, ], {, }, ~, \).
+                        // (e.g. |, @, [, ], {, }, ~, \, ^, `).
                         if matches!(
                             ch,
-                            b'@' | b'|' | b'[' | b']' | b'{' | b'}' | b'~' | b'\\' | b'$' | b'#'
+                            b'@' | b'|'
+                                | b'['
+                                | b']'
+                                | b'{'
+                                | b'}'
+                                | b'~'
+                                | b'\\'
+                                | b'$'
+                                | b'#'
+                                | b'^'
+                                | b'`'
                         ) {
                             return Some(vec![ch]);
                         }
@@ -673,5 +775,100 @@ mod tests {
             encode_key("2", None, ctrl, TermMode::default()),
             Some(vec![0x00])
         );
+    }
+
+    #[test]
+    fn defers_dead_keys_and_printable_text_to_os_input_handler() {
+        let none = KeyModifiers::default();
+        let alt = KeyModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+
+        // Swedish macOS Option+¨ (`~` dead key) and plain dead keys (`´`, `¨`, `^`, `` ` ``)
+        // plus Space must defer so macOS/Windows compose `~ + space -> ~` and `~ + a -> ã`.
+        assert!(should_defer_to_os_text_input(
+            "¨",
+            Some("~"),
+            alt,
+            TermMode::default(),
+            OptionAsAlt::Smart
+        ));
+        assert!(should_defer_to_os_text_input(
+            "¨",
+            Some("~"),
+            alt,
+            TermMode::default(),
+            OptionAsAlt::Never
+        ));
+        assert!(!should_defer_to_os_text_input(
+            "¨",
+            Some("~"),
+            alt,
+            TermMode::default(),
+            OptionAsAlt::Always
+        ));
+        assert!(should_defer_to_os_text_input(
+            "´",
+            Some("´"),
+            none,
+            TermMode::default(),
+            OptionAsAlt::Smart
+        ));
+        assert!(should_defer_to_os_text_input(
+            "space",
+            Some(" "),
+            none,
+            TermMode::default(),
+            OptionAsAlt::Smart
+        ));
+
+        // Control keys, Meta shortcuts, special keys, and Kitty REPORT_ALL must NOT defer.
+        assert!(!should_defer_to_os_text_input(
+            "c",
+            None,
+            ctrl,
+            TermMode::default(),
+            OptionAsAlt::Smart
+        ));
+        assert!(!should_defer_to_os_text_input(
+            "space",
+            Some(" "),
+            ctrl,
+            TermMode::default(),
+            OptionAsAlt::Smart
+        ));
+        assert!(!should_defer_to_os_text_input(
+            "space",
+            Some(" "),
+            alt,
+            TermMode::default(),
+            OptionAsAlt::Smart
+        ));
+        assert!(!should_defer_to_os_text_input(
+            "b",
+            Some("b"),
+            alt,
+            TermMode::default(),
+            OptionAsAlt::Smart
+        ));
+        assert!(!should_defer_to_os_text_input(
+            "enter",
+            Some("\n"),
+            none,
+            TermMode::default(),
+            OptionAsAlt::Smart
+        ));
+        assert!(!should_defer_to_os_text_input(
+            "a",
+            Some("a"),
+            none,
+            TermMode::REPORT_ALL_KEYS_AS_ESC,
+            OptionAsAlt::Smart
+        ));
     }
 }

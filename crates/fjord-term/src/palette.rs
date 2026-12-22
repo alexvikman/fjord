@@ -94,6 +94,17 @@ impl TerminalPalette {
         }
     }
 
+    /// Matte deep-slate background paired with vibrant, high-contrast ANSI accents.
+    pub fn slate_vivid() -> Self {
+        let mut p = Self::pitch_black();
+        p.background = RgbColor::from_hex(0x0a0b0f);
+        p.cursor = RgbColor::from_hex(0xe4e8f0);
+        p.cursor_text = RgbColor::from_hex(0x0a0b0f);
+        p.selection_bg = RgbColor::from_hex(0x263147);
+        p.ansi[0] = RgbColor::from_hex(0x1c202b);
+        p
+    }
+
     /// Pitch-black high-contrast palette: pure `#000000` canvas with crisp vibrant ANSI accents.
     pub fn pitch_black() -> Self {
         Self {

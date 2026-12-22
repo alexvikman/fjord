@@ -110,7 +110,8 @@ impl Workspace {
                     |_, _, _, _| {},
                 )
                 .absolute()
-                .inset_0(),
+                .inset_0()
+                .size_full(),
             )
             .child(
                 div()
@@ -472,7 +473,11 @@ impl Workspace {
 
     /// Render the directional drop-zone highlight and floating drag ghost while actively dragging
     /// a pane header or tab pill to dock/split/swap/detach.
-    pub(super) fn render_dock_drag_overlay(&self) -> Option<AnyElement> {
+    pub(super) fn render_dock_drag_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let drag = self.dock_drag.as_ref().filter(|d| d.active)?;
         let theme = &self.theme;
         let accent = theme.accent;
@@ -547,16 +552,29 @@ impl Workspace {
             None => Some("Drop on pane or tab bar"),
         };
 
-        let ghost_x = f32::from(drag.current_pos.x) + 14.0;
-        let ghost_y = f32::from(drag.current_pos.y) + 14.0;
+        let vp = window.viewport_size();
+        let max_ghost_x = (f32::from(vp.width) - 270.0).max(8.0);
+        let max_ghost_y = (f32::from(vp.height) - 38.0).max(8.0);
+        let ghost_x = (f32::from(drag.current_pos.x) + 14.0).clamp(8.0, max_ghost_x);
+        let ghost_y = (f32::from(drag.current_pos.y) + 14.0).clamp(8.0, max_ghost_y);
 
+        // Attach mouse move/up handlers directly on this full-window occluding overlay:
+        // `.occlude()` blocks underlying panes/TUI apps from capturing drag motion, which also
+        // prevents the parent `Workspace` root hitbox from testing as hovered.
         Some(
             div()
                 .id("dock-drag-overlay")
                 .occlude()
                 .absolute()
                 .inset_0()
+                .size_full()
                 .cursor(CursorStyle::ClosedHand)
+                .on_mouse_move(cx.listener(|this, event, window, cx| {
+                    this.record_activity();
+                    this.on_split_mouse_move(event, window, cx);
+                }))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_split_mouse_up))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_split_mouse_up))
                 .when_some(pane_preview, |root, prev| root.child(prev))
                 .child(
                     div()

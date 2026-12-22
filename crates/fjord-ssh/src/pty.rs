@@ -633,19 +633,39 @@ fi
 
 #[cfg(unix)]
 const ZSH_PROFILE_SHIM: &str = r#"# Fjord zsh login profile forwarder.
-if [[ -r "${FJORD_USER_ZDOTDIR:-$HOME}/.zprofile" ]]; then
-  builtin source "${FJORD_USER_ZDOTDIR:-$HOME}/.zprofile"
-fi
-"#;
-
-#[cfg(unix)]
-const ZSH_RC_SHIM: &str = r#"# Fjord zsh interactive integration (OSC 7 CWD + OSC 133 prompt/command marks).
 if [[ -n "${FJORD_USER_ZDOTDIR:-}" ]]; then
   ZDOTDIR="$FJORD_USER_ZDOTDIR"
 else
   unset ZDOTDIR
 fi
-unset FJORD_ORIG_ZDOTDIR FJORD_USER_ZDOTDIR FJORD_ZSH_INTEGRATION_DIR
+if [[ -r "${ZDOTDIR:-$HOME}/.zprofile" ]]; then
+  builtin source "${ZDOTDIR:-$HOME}/.zprofile"
+fi
+if [[ -o interactive && -n "${FJORD_ZSH_INTEGRATION_DIR:-}" ]]; then
+  FJORD_USER_ZDOTDIR="${ZDOTDIR:-}"
+  ZDOTDIR="$FJORD_ZSH_INTEGRATION_DIR"
+fi
+"#;
+
+#[cfg(unix)]
+const ZSH_RC_SHIM: &str = r#"# Fjord zsh interactive integration (OSC 7 CWD + OSC 133 prompt/command marks).
+__fjord_int_dir="${FJORD_ZSH_INTEGRATION_DIR:-}"
+if [[ -n "${FJORD_USER_ZDOTDIR:-}" ]]; then
+  ZDOTDIR="$FJORD_USER_ZDOTDIR"
+else
+  unset ZDOTDIR
+fi
+# System /etc/zshrc on macOS runs before $ZDOTDIR/.zshrc and defaults HISTFILE to
+# ${ZDOTDIR:-$HOME}/.zsh_history (and checks .zkbd there). Redirect HISTFILE back to the
+# user's real ZDOTDIR/HOME before sourcing ~/.zshrc so Fjord shares the same zsh history
+# as every other terminal.
+if [[ -n "$__fjord_int_dir" && "${HISTFILE:-}" == "${__fjord_int_dir}/.zsh_history" ]]; then
+  HISTFILE="${ZDOTDIR:-$HOME}/.zsh_history"
+fi
+if [[ -n "$__fjord_int_dir" && -r "${ZDOTDIR:-$HOME}/.zkbd/${TERM}-${VENDOR}" ]]; then
+  builtin source "${ZDOTDIR:-$HOME}/.zkbd/${TERM}-${VENDOR}"
+fi
+unset __fjord_int_dir FJORD_ORIG_ZDOTDIR FJORD_USER_ZDOTDIR FJORD_ZSH_INTEGRATION_DIR
 
 if [[ -r "${ZDOTDIR:-$HOME}/.zshrc" ]]; then
   builtin source "${ZDOTDIR:-$HOME}/.zshrc"
@@ -1175,6 +1195,45 @@ mod tests {
         assert!(super::BASH_RC_SHIM.contains("]133;A"));
         assert!(super::BASH_RC_SHIM.contains("]133;C"));
         assert!(super::BASH_RC_SHIM.contains("]133;D;"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zsh_integration_preserves_users_histfile_after_etc_zshrc() {
+        if !std::path::Path::new("/bin/zsh").is_file() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("fjord-zsh-hist-test-{}", std::process::id()));
+        let int_dir = base.join("integration");
+        let fake_home = base.join("home");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&int_dir).unwrap();
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::write(int_dir.join(".zshenv"), super::ZSH_ENV_SHIM).unwrap();
+        std::fs::write(int_dir.join(".zprofile"), super::ZSH_PROFILE_SHIM).unwrap();
+        std::fs::write(int_dir.join(".zshrc"), super::ZSH_RC_SHIM).unwrap();
+        // Simulate frameworks like Oh My Zsh that only set HISTFILE when unset.
+        std::fs::write(
+            fake_home.join(".zshrc"),
+            "[ -z \"$HISTFILE\" ] && HISTFILE=\"$HOME/.zsh_history\"\n",
+        )
+        .unwrap();
+
+        let out = std::process::Command::new("/bin/zsh")
+            .args(["-l", "-i", "-c", "printf '%s|%s' \"$HISTFILE\" \"${ZDOTDIR:-}\""])
+            .env("HOME", &fake_home)
+            .env("ZDOTDIR", &int_dir)
+            .env("FJORD_ZSH_INTEGRATION_DIR", &int_dir)
+            .env_remove("FJORD_ORIG_ZDOTDIR")
+            .env_remove("HISTFILE")
+            .output()
+            .expect("run zsh with fjord integration");
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let expected_hist = fake_home.join(".zsh_history").to_string_lossy().into_owned();
+        assert_eq!(stdout, format!("{expected_hist}|"));
     }
 
     #[cfg(unix)]

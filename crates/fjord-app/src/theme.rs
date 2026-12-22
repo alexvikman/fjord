@@ -647,6 +647,12 @@ pub fn builtin_color_schemes() -> Vec<ColorScheme> {
             palette: TerminalPalette::slate_dark(),
         },
         ColorScheme {
+            id: "slate-vivid".to_string(),
+            name: "Slate Vivid".to_string(),
+            is_custom: false,
+            palette: TerminalPalette::slate_vivid(),
+        },
+        ColorScheme {
             id: "pitch-black".to_string(),
             name: "Pitch Black".to_string(),
             is_custom: false,

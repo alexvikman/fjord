@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use fjord_ssh::pty::LocalPtyConfig;
 use fjord_ssh::ssh::{SshConfig, sanitize_terminal_text};
 use fjord_ssh::{SessionExit, SessionSize};
-use fjord_term::input::{OptionAsAlt, encode_key_with_options};
+use fjord_term::input::{OptionAsAlt, encode_key_with_options, should_defer_to_os_text_input};
 use fjord_term::{
     CellSide, KeyModifiers, MouseButton as TermMouseButton, MouseEventKind, ProgressState,
     RenderCell, RenderSnapshot, SearchMatch, TermCursorShape, TermSelectionType, Terminal,
@@ -25,7 +25,7 @@ use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges, Element,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, ExternalPaths,
     FocusHandle, Focusable, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId,
-    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    InputHandler, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathBuilder, Pixels, Point, PromptButton, PromptLevel, RenderImage, ScrollDelta, ScrollEvent,
     ShapedLine, SharedString, StrikethroughStyle, Style, Task, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, div, fill, point, prelude::*, px, quad, relative, rgb, rgba, size,
@@ -193,6 +193,7 @@ pub struct TerminalView {
     line_height: Pixels,
     grid_origin: Point<Pixels>,
     view_origin: Point<Pixels>,
+    view_size: gpui::Size<Pixels>,
     context_menu: Option<Point<Pixels>>,
     is_selecting: bool,
     alt_click_pending: Option<(usize, usize)>,
@@ -705,6 +706,7 @@ impl TerminalView {
             line_height: px(approx_line_h),
             grid_origin: point(px(pad_x), px(pad_y)),
             view_origin: point(px(0.0), px(0.0)),
+            view_size: size(px(0.0), px(0.0)),
             context_menu: None,
             is_selecting: false,
             alt_click_pending: None,
@@ -1233,10 +1235,17 @@ impl Render for TerminalView {
             .on_drop(cx.listener(Self::on_drop_paths))
             .child(TerminalElement { view: entity })
             .when_some(context_menu, |this, pos| {
+                const MENU_W: f32 = 208.0;
+                const MENU_H: f32 = 344.0;
+                let max_x = (f32::from(self.view_size.width) - MENU_W - 6.0).max(4.0);
+                let max_y = (f32::from(self.view_size.height) - MENU_H - 6.0).max(4.0);
+                let menu_x = px(f32::from(pos.x).clamp(4.0, max_x));
+                let menu_y = px(f32::from(pos.y).clamp(4.0, max_y));
+                let menu_id_seed = self.id.as_u128() as usize;
                 let menu_theme = theme.clone();
                 this.child(
                     div()
-                        .id("terminal-context-menu-backdrop")
+                        .id(("terminal-context-menu-backdrop", menu_id_seed))
                         .absolute()
                         .inset_0()
                         .cursor_default()
@@ -1256,22 +1265,29 @@ impl Render for TerminalView {
                         )
                         .child(
                             div()
-                                .id("terminal-context-menu")
+                                .id(("terminal-context-menu", menu_id_seed))
                                 .occlude()
                                 .absolute()
-                                .left(pos.x)
-                                .top(pos.y)
-                                .w(px(164.0))
+                                .left(menu_x)
+                                .top(menu_y)
+                                .w(px(MENU_W))
                                 .p(px(4.0))
                                 .rounded(px(7.0))
                                 .bg(menu_theme.tab_active_bg)
                                 .border_1()
                                 .border_color(menu_theme.tab_border)
+                                .shadow_lg()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
                                 .text_size(px(12.0))
+                                .whitespace_nowrap()
                                 .cursor_default()
+                                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                    if this.context_menu.take().is_some() {
+                                        cx.notify();
+                                    }
+                                }))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })

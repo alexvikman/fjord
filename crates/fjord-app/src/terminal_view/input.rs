@@ -440,6 +440,19 @@ impl TerminalView {
         };
 
         let mode = self.terminal.mode();
+        // Let the OS text input handler (`NSTextInputContext` / `TranslateMessage` / IME)
+        // process ordinary printable text and dead-key combinations (such as `~` + Space -> `~`
+        // or `~` + `a` -> `ã` on Nordic/European layouts) and deliver committed UTF-8 via
+        // `EntityInputHandler::replace_text_in_range`.
+        if should_defer_to_os_text_input(
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modifiers,
+            mode,
+            self.option_as_alt,
+        ) {
+            return;
+        }
         if let Some(bytes) = encode_key_with_options(
             &event.keystroke.key,
             event.keystroke.key_char.as_deref(),
@@ -999,8 +1012,6 @@ impl TerminalView {
     pub(super) fn copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(selected) = self.terminal.selection_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(selected));
-            self.terminal.clear_selection();
-            cx.notify();
         }
     }
 
