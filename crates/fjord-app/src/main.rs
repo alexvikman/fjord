@@ -316,6 +316,9 @@ pub fn open_fjord_window(
             appears_transparent: true,
             traffic_light_position: Some(point(px(13.0), px(12.0))),
         }),
+        // Claim titlebar drag on macOS so dragging tab pills reorders/docks tabs instead of
+        // moving the window (empty titlebar spacer invokes `window.start_window_move()` explicitly).
+        app_owns_titlebar_drag: true,
         focus: true,
         show: true,
         ..Default::default()

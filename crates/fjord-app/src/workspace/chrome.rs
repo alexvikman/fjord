@@ -20,6 +20,16 @@ impl Workspace {
                 div()
                     .id("setup-titlebar-drag")
                     .window_control_area(WindowControlArea::Drag)
+                    .when(cfg!(target_os = "macos"), |el| {
+                        el.on_mouse_down(MouseButton::Left, |event, window, cx| {
+                            if event.click_count >= 2 {
+                                window.titlebar_double_click();
+                            } else {
+                                window.start_window_move();
+                            }
+                            cx.stop_propagation();
+                        })
+                    })
                     .flex_1()
                     .h_full()
                     .flex()
@@ -1033,6 +1043,16 @@ impl Workspace {
                 div()
                     .id("titlebar-drag-spacer")
                     .window_control_area(WindowControlArea::Drag)
+                    .when(cfg!(target_os = "macos"), |el| {
+                        el.on_mouse_down(MouseButton::Left, |event, window, cx| {
+                            if event.click_count >= 2 {
+                                window.titlebar_double_click();
+                            } else {
+                                window.start_window_move();
+                            }
+                            cx.stop_propagation();
+                        })
+                    })
                     .flex_1()
                     .h_full(),
             )
