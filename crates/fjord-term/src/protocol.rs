@@ -80,8 +80,11 @@ const MAX_OSC_BUF: usize = 4096;
 /// Maximum payload length for `OSC 1337;File=...` inline image sequences (16 MiB).
 const MAX_OSC_INLINE_IMAGE_BUF: usize = 16 * 1024 * 1024;
 
-/// Maximum payload length for DCS sequences (e.g. `XTGETTCAP`).
+/// Maximum payload length for general DCS sequences (e.g. `XTGETTCAP`).
 const MAX_DCS_BUF: usize = 512;
+
+/// Maximum payload length for DEC Sixel DCS sequences (`DCS P1;P2;P3 q <data> ST`, 16 MiB).
+const MAX_SIXEL_DCS_BUF: usize = 16 * 1024 * 1024;
 
 /// Maximum single APC G graphics chunk size (4 MiB).
 const MAX_APC_BUF: usize = 4 * 1024 * 1024;
@@ -167,6 +170,8 @@ pub(crate) struct ScanOutcome {
     pub graphics_commands: Vec<Vec<u8>>,
     /// Complete `OSC 1337;File=...` inline image payloads (`<args>:<base64>`).
     pub inline_image_commands: Vec<Vec<u8>>,
+    /// Complete DEC Sixel DCS payloads (`<params>q<sixel-data>`).
+    pub sixel_commands: Vec<Vec<u8>>,
     /// Updated tab progress state from `OSC 9;4`.
     pub progress: Option<ProgressState>,
     /// Desktop notifications emitted via `OSC 9` / `OSC 777`.
@@ -210,6 +215,8 @@ pub(crate) struct ProtocolInterceptor {
     sync_active: bool,
     sync_started_at: Option<Instant>,
     unicode_core_mode: bool,
+    sixel_display_mode: bool,
+    sixel_cursor_right: bool,
     cursor_hidden: bool,
     dectcem_hidden_at: Option<Instant>,
     dectcem_hidden_in_chunk: bool,
@@ -243,6 +250,8 @@ impl ProtocolInterceptor {
             sync_active: false,
             sync_started_at: None,
             unicode_core_mode: false,
+            sixel_display_mode: false,
+            sixel_cursor_right: false,
             cursor_hidden: false,
             dectcem_hidden_at: None,
             dectcem_hidden_in_chunk: false,
@@ -377,7 +386,7 @@ impl ProtocolInterceptor {
             if (b == 0x18 || b == 0x1a) && self.state != ScanState::Ground {
                 self.csi_buf.clear();
                 self.reset_osc_buf();
-                self.dcs_buf.clear();
+                self.reset_dcs_buf();
                 if !self.apc_buf.is_empty() {
                     self.apc_buf = Vec::new();
                 }
@@ -404,7 +413,7 @@ impl ProtocolInterceptor {
                         self.reset_osc_buf();
                         self.state = ScanState::Osc;
                     } else if b == b'P' {
-                        self.dcs_buf.clear();
+                        self.reset_dcs_buf();
                         self.state = ScanState::Dcs;
                     } else if b == b'_' {
                         self.state = ScanState::ApcStart;
@@ -414,6 +423,8 @@ impl ProtocolInterceptor {
                         self.sync_active = false;
                         self.sync_started_at = None;
                         self.unicode_core_mode = false;
+                        self.sixel_display_mode = false;
+                        self.sixel_cursor_right = false;
                         self.cursor_hidden = false;
                         self.dectcem_hidden_at = None;
                         self.clear_redraw_coalesce();
@@ -496,34 +507,41 @@ impl ProtocolInterceptor {
                 ScanState::Dcs => {
                     if b == 0x1b {
                         self.state = ScanState::DcsEsc;
-                    } else if self.dcs_buf.len() < MAX_DCS_BUF {
-                        self.dcs_buf.push(b);
                     } else {
-                        self.dcs_buf.clear();
-                        self.state = ScanState::Ground;
+                        let limit = if crate::sixel::is_sixel_dcs_prefix(&self.dcs_buf) {
+                            MAX_SIXEL_DCS_BUF
+                        } else {
+                            MAX_DCS_BUF
+                        };
+                        if self.dcs_buf.len() < limit {
+                            self.dcs_buf.push(b);
+                        } else {
+                            self.reset_dcs_buf();
+                            self.state = ScanState::Ground;
+                        }
                     }
                 }
                 ScanState::DcsEsc => {
                     if b == b'\\' {
                         self.handle_dcs(&mut outcome);
-                        self.dcs_buf.clear();
+                        self.reset_dcs_buf();
                         self.state = ScanState::Ground;
                     } else if b == b'[' {
-                        self.dcs_buf.clear();
+                        self.reset_dcs_buf();
                         self.csi_buf.clear();
                         self.state = ScanState::Csi;
                     } else if b == b']' {
-                        self.dcs_buf.clear();
+                        self.reset_dcs_buf();
                         self.reset_osc_buf();
                         self.state = ScanState::Osc;
                     } else if b == b'P' {
-                        self.dcs_buf.clear();
+                        self.reset_dcs_buf();
                         self.state = ScanState::Dcs;
                     } else if b == b'_' {
-                        self.dcs_buf.clear();
+                        self.reset_dcs_buf();
                         self.state = ScanState::ApcStart;
                     } else {
-                        self.dcs_buf.clear();
+                        self.reset_dcs_buf();
                         self.state = ScanState::Ground;
                     }
                 }
@@ -692,6 +710,20 @@ impl ProtocolInterceptor {
                             outcome.sync_ended = true;
                         }
                     }
+                    // DECSDM (DEC mode 80): Sixel Display Mode
+                    (b"80", true) => {
+                        self.sixel_display_mode = true;
+                    }
+                    (b"80", false) => {
+                        self.sixel_display_mode = false;
+                    }
+                    // DEC mode 8452: Sixel scrolling leaves cursor to right of graphic
+                    (b"8452", true) => {
+                        self.sixel_cursor_right = true;
+                    }
+                    (b"8452", false) => {
+                        self.sixel_cursor_right = false;
+                    }
                     // DEC mode 2026: synchronized update (never reset watchdog while active).
                     (b"2026", true) => {
                         if !self.sync_active {
@@ -753,6 +785,26 @@ impl ProtocolInterceptor {
                 self.dectcem_hidden_at = None;
                 self.clear_redraw_coalesce();
                 outcome.sync_ended = true;
+            }
+            // DECRQM query for DECSDM (`CSI ? 80 $ p`)
+            (b"?80$", b'p') => {
+                let ps = if self.sixel_display_mode { b'1' } else { b'2' };
+                outcome
+                    .replies
+                    .push(vec![0x1b, b'[', b'?', b'8', b'0', b';', ps, b'$', b'y']);
+            }
+            // DECRQM query for DEC mode 8452 (`CSI ? 8452 $ p`)
+            (b"?8452$", b'p') => {
+                let ps = if self.sixel_cursor_right { b'1' } else { b'2' };
+                outcome
+                    .replies
+                    .push(vec![0x1b, b'[', b'?', b'8', b'4', b'5', b'2', b';', ps, b'$', b'y']);
+            }
+            // XTSMGRAPHICS (`CSI ? Pi ; Pa [; Pv] S`): Sixel color registers & geometry query
+            (params, b'S') if params.starts_with(b"?") => {
+                if let Some(reply) = self.handle_xtsmgraphics(&params[1..]) {
+                    outcome.replies.push(reply);
+                }
             }
             // DECRQM query for DEC mode 2026 (`CSI ? 2026 $ p`)
             (b"?2026$", b'p') => {
@@ -818,8 +870,46 @@ impl ProtocolInterceptor {
         }
     }
 
-    /// Handle `XTGETTCAP` (`DCS + q <hex-cap>[;<hex-cap>...] ST`) terminfo capability queries.
+    /// Handle `XTSMGRAPHICS` (`CSI ? Pi ; Pa [; Pv] S`) queries for Sixel registers & geometry.
+    fn handle_xtsmgraphics(&self, params: &[u8]) -> Option<Vec<u8>> {
+        let spec = std::str::from_utf8(params).ok()?;
+        let mut parts = spec.split(';');
+        let pi: u32 = parts.next()?.parse().ok()?;
+        let pa: u32 = parts.next()?.parse().ok()?;
+        match (pi, pa) {
+            // Pi=1: number of Sixel color registers (read / reset / set / read max).
+            (1, 1..=4) => Some(
+                format!("\x1b[?1;0;{}S", crate::sixel::SIXEL_COLOR_REGISTERS).into_bytes(),
+            ),
+            // Pi=2: Sixel graphics geometry in pixels.
+            (2, 1..=3) => {
+                let sz = *self.size.lock();
+                let w = u32::from(sz.pixel_width).clamp(640, crate::graphics::MAX_IMAGE_DIM);
+                let h = u32::from(sz.pixel_height).clamp(480, crate::graphics::MAX_IMAGE_DIM);
+                Some(format!("\x1b[?2;0;{w};{h}S").into_bytes())
+            }
+            (2, 4) => Some(
+                format!(
+                    "\x1b[?2;0;{};{}S",
+                    crate::graphics::MAX_IMAGE_DIM,
+                    crate::graphics::MAX_IMAGE_DIM
+                )
+                .into_bytes(),
+            ),
+            _ => Some(format!("\x1b[?{pi};1;0S").into_bytes()),
+        }
+    }
+
+    /// Handle DEC Sixel (`DCS P1;P2;P3 q <data> ST`) and `XTGETTCAP` (`DCS + q <hex-cap> ST`).
     fn handle_dcs(&mut self, outcome: &mut ScanOutcome) {
+        if crate::sixel::is_sixel_dcs_payload(&self.dcs_buf) {
+            if outcome.sixel_commands.len() < 8 {
+                outcome
+                    .sixel_commands
+                    .push(std::mem::take(&mut self.dcs_buf));
+            }
+            return;
+        }
         let Some(rest) = self.dcs_buf.strip_prefix(b"+q") else {
             return;
         };
@@ -861,6 +951,14 @@ impl ProtocolInterceptor {
             self.osc_buf = Vec::new();
         } else {
             self.osc_buf.clear();
+        }
+    }
+
+    fn reset_dcs_buf(&mut self) {
+        if self.dcs_buf.capacity() > MAX_DCS_BUF * 2 {
+            self.dcs_buf = Vec::new();
+        } else {
+            self.dcs_buf.clear();
         }
     }
 

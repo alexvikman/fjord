@@ -8,9 +8,10 @@
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::term::Term;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{
     self, Attr, CharsetIndex, Color as AnsiColor, CursorShape, Handler, Mode, NamedColor,
     NamedMode, NamedPrivateMode, PrivateMode, StandardCharset,
@@ -19,7 +20,7 @@ use parking_lot::Mutex;
 
 use crate::grapheme::{FjordTermHandler, GraphemeState};
 
-const MAX_EXT_CSI_BUF: usize = 16;
+const MAX_EXT_CSI_BUF: usize = 64;
 const MAX_EXT_DCS_BUF: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -35,10 +36,24 @@ enum ExtScanState {
     DcsEsc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RectOpKind {
+    Fill,
+    Erase,
+    SelectiveErase,
+    Copy,
+    ChangeAttrs,
+    ReverseAttrs,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum InlineExtEvent {
     SoftReset,
     Decrqss(Vec<u8>),
+    RectOp {
+        kind: RectOpKind,
+        params: Vec<Option<usize>>,
+    },
 }
 
 /// Persistent streaming state for inline protocol extensions (`DECSTR` & `DECRQSS`)
@@ -134,13 +149,34 @@ impl InlineExtState {
                     self.state = ExtScanState::Esc;
                 }
                 0x40..=0x7e => {
-                    let is_decstr = !self.csi_overflow && self.csi_buf == b"!" && b == b'p';
+                    let event = if !self.csi_overflow {
+                        if self.csi_buf == b"!" && b == b'p' {
+                            Some(InlineExtEvent::SoftReset)
+                        } else if let Some(param_bytes) = self.csi_buf.strip_suffix(b"$") {
+                            let kind = match b {
+                                b'x' => Some(RectOpKind::Fill),
+                                b'z' => Some(RectOpKind::Erase),
+                                b'{' => Some(RectOpKind::SelectiveErase),
+                                b'v' => Some(RectOpKind::Copy),
+                                b'r' => Some(RectOpKind::ChangeAttrs),
+                                b't' => Some(RectOpKind::ReverseAttrs),
+                                _ => None,
+                            };
+                            kind.and_then(|k| {
+                                parse_csi_numeric_params(param_bytes).map(|params| {
+                                    InlineExtEvent::RectOp { kind: k, params }
+                                })
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     self.csi_buf.clear();
                     self.csi_overflow = false;
                     self.state = ExtScanState::Ground;
-                    if is_decstr {
-                        return Some(InlineExtEvent::SoftReset);
-                    }
+                    return event;
                 }
                 0x20..=0x3f => {
                     if self.csi_buf.len() < MAX_EXT_CSI_BUF {
@@ -434,6 +470,9 @@ impl InlineExtState {
                             format_decrqss_reply(term, ctx.grapheme, ctx.resize_gen, &query);
                         emit_reply(reply);
                     }
+                    InlineExtEvent::RectOp { kind, params } => {
+                        apply_rect_op(term, ctx.grapheme, ctx.resize_gen, kind, &params);
+                    }
                 }
                 segment_start = end_inclusive;
             }
@@ -447,6 +486,300 @@ impl InlineExtState {
                 ctx.resize_gen,
             );
             parser.advance(&mut handler, &bytes[segment_start..]);
+        }
+    }
+}
+
+fn parse_csi_numeric_params(bytes: &[u8]) -> Option<Vec<Option<usize>>> {
+    if !bytes.iter().all(|&b| b.is_ascii_digit() || b == b';') {
+        return None;
+    }
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::with_capacity(8);
+    for part in bytes.split(|&b| b == b';').take(16) {
+        if part.is_empty() {
+            out.push(None);
+        } else {
+            let mut val = 0usize;
+            for &d in part {
+                val = val.saturating_mul(10).saturating_add(usize::from(d - b'0'));
+            }
+            out.push(Some(val));
+        }
+    }
+    Some(out)
+}
+
+fn rect_bounds<T: EventListener>(
+    term: &Term<T>,
+    grapheme: &GraphemeState,
+    resize_gen: u64,
+) -> Option<(usize, usize, usize)> {
+    let lines = term.screen_lines();
+    let cols = term.columns();
+    if lines == 0 || cols == 0 {
+        return None;
+    }
+    if term.mode().contains(TermMode::ORIGIN) {
+        let (top, bottom) = grapheme.effective_scroll_region(lines, resize_gen);
+        Some((top - 1, bottom - 1, cols))
+    } else {
+        Some((0, lines - 1, cols))
+    }
+}
+
+fn resolve_rect<T: EventListener>(
+    term: &Term<T>,
+    grapheme: &GraphemeState,
+    resize_gen: u64,
+    pt: Option<usize>,
+    pl: Option<usize>,
+    pb: Option<usize>,
+    pr: Option<usize>,
+) -> Option<(usize, usize, usize, usize)> {
+    let (min_row, max_row, cols) = rect_bounds(term, grapheme, resize_gen)?;
+    let top_1 = pt.filter(|&v| v > 0).unwrap_or(1);
+    let left_1 = pl.filter(|&v| v > 0).unwrap_or(1);
+    let bottom_1 = pb.filter(|&v| v > 0);
+    let right_1 = pr.filter(|&v| v > 0);
+
+    if let Some(b) = bottom_1
+        && top_1 > b
+    {
+        return None;
+    }
+    if let Some(r) = right_1
+        && left_1 > r
+    {
+        return None;
+    }
+
+    let top = (min_row + top_1 - 1).min(max_row);
+    let bottom = match bottom_1 {
+        Some(b) => (min_row + b - 1).min(max_row),
+        None => max_row,
+    };
+    let left = (left_1 - 1).min(cols - 1);
+    let right = match right_1 {
+        Some(r) => (r - 1).min(cols - 1),
+        None => cols - 1,
+    };
+    if top > bottom || left > right {
+        return None;
+    }
+    Some((top, left, bottom, right))
+}
+
+fn clean_split_wide_edges<T: EventListener>(
+    term: &mut Term<T>,
+    row_idx: usize,
+    left: usize,
+    right: usize,
+    cols: usize,
+    bg: AnsiColor,
+) {
+    let grid = term.grid_mut();
+    let row = &mut grid[Line(row_idx as i32)];
+    if left > 0 && row[Column(left)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+        row[Column(left - 1)] = Cell {
+            bg,
+            ..Cell::default()
+        };
+    }
+    if right + 1 < cols && row[Column(right)].flags.contains(Flags::WIDE_CHAR) {
+        row[Column(right + 1)] = Cell {
+            bg,
+            ..Cell::default()
+        };
+    }
+}
+
+/// Execute VT420 rectangular area operations (`DECFRA`, `DECERA`, `DECSERA`, `DECCRA`,
+/// `DECCARA`, `DECRARA`) without moving the cursor.
+fn apply_rect_op<T: EventListener>(
+    term: &mut Term<T>,
+    grapheme: &mut GraphemeState,
+    resize_gen: u64,
+    kind: RectOpKind,
+    params: &[Option<usize>],
+) {
+    grapheme.break_cluster();
+    let get = |idx: usize| -> Option<usize> { params.get(idx).copied().flatten() };
+
+    match kind {
+        RectOpKind::Fill => {
+            // DECFRA (`CSI Pc ; Pt ; Pl ; Pb ; Pr $ x`): Pc must be printable (32..=126 or 160..=255).
+            let Some(pc) = get(0) else {
+                return;
+            };
+            if !(32..=126).contains(&pc) && !(160..=255).contains(&pc) {
+                return;
+            }
+            let Some(fill_char) = char::from_u32(pc as u32) else {
+                return;
+            };
+            let Some((top, left, bottom, right)) =
+                resolve_rect(term, grapheme, resize_gen, get(1), get(2), get(3), get(4))
+            else {
+                return;
+            };
+            let cols = term.columns();
+            let mut template = term.grid().cursor.template.clone();
+            template.c = fill_char;
+            template
+                .flags
+                .remove(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::WRAPLINE);
+            let bg = template.bg;
+            for r in top..=bottom {
+                clean_split_wide_edges(term, r, left, right, cols, bg);
+                let row = &mut term.grid_mut()[Line(r as i32)];
+                for c in left..=right {
+                    row[Column(c)] = template.clone();
+                }
+            }
+            term.selection = None;
+        }
+        RectOpKind::Erase => {
+            // DECERA (`CSI Pt ; Pl ; Pb ; Pr $ z`)
+            let Some((top, left, bottom, right)) =
+                resolve_rect(term, grapheme, resize_gen, get(0), get(1), get(2), get(3))
+            else {
+                return;
+            };
+            let cols = term.columns();
+            let bg = term.grid().cursor.template.bg;
+            for r in top..=bottom {
+                clean_split_wide_edges(term, r, left, right, cols, bg);
+                let row = &mut term.grid_mut()[Line(r as i32)];
+                for c in left..=right {
+                    row[Column(c)] = Cell {
+                        bg,
+                        ..Cell::default()
+                    };
+                }
+            }
+            term.selection = None;
+        }
+        RectOpKind::SelectiveErase => {
+            // DECSERA (`CSI Pt ; Pl ; Pb ; Pr $ {`): erase characters to spaces while preserving SGR.
+            let Some((top, left, bottom, right)) =
+                resolve_rect(term, grapheme, resize_gen, get(0), get(1), get(2), get(3))
+            else {
+                return;
+            };
+            let cols = term.columns();
+            let bg = term.grid().cursor.template.bg;
+            for r in top..=bottom {
+                clean_split_wide_edges(term, r, left, right, cols, bg);
+                let row = &mut term.grid_mut()[Line(r as i32)];
+                for c in left..=right {
+                    let cell = &mut row[Column(c)];
+                    cell.c = ' ';
+                    cell.flags.remove(
+                        Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
+                    );
+                }
+            }
+            term.selection = None;
+        }
+        RectOpKind::Copy => {
+            // DECCRA (`CSI Pts ; Pls ; Pbs ; Prs ; Pps ; Ptd ; Pld ; Ppd $ v`)
+            let src_page = get(4).filter(|&v| v > 0).unwrap_or(1);
+            let dst_page = get(7).filter(|&v| v > 0).unwrap_or(1);
+            if src_page != 1 || dst_page != 1 {
+                return;
+            }
+            let Some((src_top, src_left, src_bottom, src_right)) =
+                resolve_rect(term, grapheme, resize_gen, get(0), get(1), get(2), get(3))
+            else {
+                return;
+            };
+            let Some((min_row, max_row, cols)) = rect_bounds(term, grapheme, resize_gen) else {
+                return;
+            };
+            let dst_top_1 = get(5).filter(|&v| v > 0).unwrap_or(1);
+            let dst_left_1 = get(6).filter(|&v| v > 0).unwrap_or(1);
+            let dst_top = min_row + dst_top_1 - 1;
+            let dst_left = dst_left_1 - 1;
+            if dst_top > max_row || dst_left >= cols {
+                return;
+            }
+
+            let height = (src_bottom - src_top + 1).min(max_row - dst_top + 1);
+            let width = (src_right - src_left + 1).min(cols - dst_left);
+            if height == 0 || width == 0 {
+                return;
+            }
+
+            // Snapshot source rectangle first so overlapping copies are exact.
+            let mut snapshot = Vec::with_capacity(height * width);
+            {
+                let grid = term.grid();
+                for dr in 0..height {
+                    let row = &grid[Line((src_top + dr) as i32)];
+                    for dc in 0..width {
+                        let mut cell = row[Column(src_left + dc)].clone();
+                        cell.flags.remove(Flags::WRAPLINE);
+                        snapshot.push(cell);
+                    }
+                }
+            }
+
+            let bg = term.grid().cursor.template.bg;
+            for dr in 0..height {
+                let target_row = dst_top + dr;
+                clean_split_wide_edges(term, target_row, dst_left, dst_left + width - 1, cols, bg);
+                let row = &mut term.grid_mut()[Line(target_row as i32)];
+                for dc in 0..width {
+                    row[Column(dst_left + dc)] = snapshot[dr * width + dc].clone();
+                }
+            }
+            term.selection = None;
+        }
+        RectOpKind::ChangeAttrs | RectOpKind::ReverseAttrs => {
+            // DECCARA (`$ r`) / DECRARA (`$ t`): `CSI Pt ; Pl ; Pb ; Pr ; Ps1 ; Ps2 ...`
+            let Some((top, left, bottom, right)) =
+                resolve_rect(term, grapheme, resize_gen, get(0), get(1), get(2), get(3))
+            else {
+                return;
+            };
+            let sgr_params = if params.len() > 4 { &params[4..] } else { &[Some(0)] };
+            let reverse = kind == RectOpKind::ReverseAttrs;
+            let grid = term.grid_mut();
+            for r in top..=bottom {
+                let row = &mut grid[Line(r as i32)];
+                for c in left..=right {
+                    let flags = &mut row[Column(c)].flags;
+                    for &p in sgr_params {
+                        let code = p.unwrap_or(0);
+                        if reverse {
+                            match code {
+                                0 => *flags ^= Flags::BOLD | Flags::UNDERLINE | Flags::INVERSE,
+                                1 => flags.toggle(Flags::BOLD),
+                                4 => flags.toggle(Flags::UNDERLINE),
+                                7 => flags.toggle(Flags::INVERSE),
+                                _ => {}
+                            }
+                        } else {
+                            match code {
+                                0 => flags.remove(Flags::BOLD | Flags::ALL_UNDERLINES | Flags::INVERSE),
+                                1 => flags.insert(Flags::BOLD),
+                                4 => {
+                                    flags.remove(Flags::ALL_UNDERLINES);
+                                    flags.insert(Flags::UNDERLINE);
+                                }
+                                7 => flags.insert(Flags::INVERSE),
+                                22 => flags.remove(Flags::BOLD | Flags::DIM),
+                                24 => flags.remove(Flags::ALL_UNDERLINES),
+                                27 => flags.remove(Flags::INVERSE),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -753,11 +1086,11 @@ mod tests {
             ]
         );
 
-        // XTVERSION, DA1, DA2, DSR (5n / 6n).
+        // XTVERSION, DA1 (VT220 + Sixel + ANSI color), DA2, DSR (5n / 6n).
         let r3 = h.feed(b"\x1b[>q\x1b[c\x1b[>c\x1b[5n\x1b[3;7H\x1b[6n");
         let expected_xtv = format!("\x1bP>|Fjord {}\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes();
         assert_eq!(r3[0], expected_xtv);
-        assert_eq!(r3[1], b"\x1b[?6c".to_vec());
+        assert_eq!(r3[1], b"\x1b[?62;4;22c".to_vec());
         assert!(r3[2].starts_with(b"\x1b[>0;") && r3[2].ends_with(b"c"));
         assert_eq!(r3[3], b"\x1b[0n".to_vec());
         assert_eq!(r3[4], b"\x1b[3;7R".to_vec());
@@ -984,5 +1317,97 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "Deploy 😀🚀🇸🇪 ✨ АЛМН ╝ done\n"
         );
+    }
+
+    #[test]
+    fn vt420_rectangular_ops_fill_erase_copy_overlap_decom_and_attrs() {
+        let mut h = ConformanceHarness::new(10, 6);
+        h.feed(b"0123456789\r\nABCDEFGHIJ\r\n0123456789\r\nABCDEFGHIJ");
+        h.feed(b"\x1b[1;1H");
+        let cursor_before = h.cursor();
+
+        // DECFRA (`CSI 35 ; 2 ; 3 ; 3 ; 5 $ x`): fill '#' (35) in rows 2..=3, cols 3..=5 with bold SGR.
+        h.feed(b"\x1b[1m\x1b[35;2;3;3;5$x\x1b[0m");
+        assert_eq!(h.cursor(), cursor_before);
+        assert_eq!(h.row_text(0), "0123456789");
+        assert_eq!(h.row_text(1), "AB###FGHIJ");
+        assert_eq!(h.row_text(2), "01###56789");
+        assert!(h.term.grid()[Line(1)][Column(2)].flags.contains(Flags::BOLD));
+
+        // DECSERA (`CSI 2 ; 4 ; 2 ; 4 $ {`): erases char to space while preserving BOLD attribute.
+        h.feed(b"\x1b[2;4;2;4${");
+        assert_eq!(h.row_text(1), "AB# #FGHIJ");
+        assert!(h.term.grid()[Line(1)][Column(3)].flags.contains(Flags::BOLD));
+
+        // DECERA (`CSI 3 ; 3 ; 3 ; 5 $ z`): erases chars and resets flags.
+        h.feed(b"\x1b[3;3;3;5$z");
+        assert_eq!(h.row_text(2), "01   56789");
+        assert!(!h.term.grid()[Line(2)][Column(2)].flags.contains(Flags::BOLD));
+
+        // DECCRA overlapping copy: copy rows 1..=2, cols 1..=4 -> rows 1..=2, cols 2..=5.
+        h.feed(b"\x1b[1;1;2;4;1;1;2;1$v");
+        assert_eq!(h.row_text(0), "0012356789");
+        assert_eq!(h.row_text(1), "AAB# FGHIJ");
+
+        // DECCARA (`$ r`) sets INVERSE and DECRARA (`$ t`) toggles BOLD on row 4 cols 2..=4.
+        h.feed(b"\x1b[4;2;4;4;7$r\x1b[4;2;4;4;1$t");
+        assert!(
+            h.term.grid()[Line(3)][Column(1)]
+                .flags
+                .contains(Flags::INVERSE | Flags::BOLD)
+        );
+        assert!(!h.term.grid()[Line(3)][Column(0)].flags.contains(Flags::INVERSE));
+        // Toggle BOLD back off with DECRARA.
+        h.feed(b"\x1b[4;2;4;4;1$t");
+        assert!(!h.term.grid()[Line(3)][Column(1)].flags.contains(Flags::BOLD));
+        assert!(h.term.grid()[Line(3)][Column(1)].flags.contains(Flags::INVERSE));
+
+        // DECOM (Origin Mode) offsets DECFRA inside scroll region (rows 3..=5).
+        h.feed(b"\x1b[3;5r\x1b[?6h\x1b[42;1;1;1;3$x");
+        assert_eq!(&h.row_text(2)[..3], "***");
+
+        // Wide-character boundary cleanup: filling col 2 (spacer of '中' at cols 1..2) clears col 1.
+        let mut w = ConformanceHarness::new(8, 2);
+        w.feed("中AB".as_bytes());
+        w.feed(b"\x1b[88;1;2;1;2$x");
+        assert_eq!(w.term.grid()[Line(0)][Column(0)].c, ' ');
+        assert!(!w.term.grid()[Line(0)][Column(0)].flags.contains(Flags::WIDE_CHAR));
+        assert_eq!(w.term.grid()[Line(0)][Column(1)].c, 'X');
+    }
+
+    #[test]
+    fn sixel_xtsmgraphics_decrqm_and_split_dcs_placement_end_to_end() {
+        let mut h = ConformanceHarness::new(80, 24);
+
+        // XTSMGRAPHICS color register & geometry queries + Sixel DECRQM modes 80 and 8452.
+        let r = h.feed(b"\x1b[?1;1S\x1b[?2;1S\x1b[?2;4S\x1b[?80$p\x1b[?8452h\x1b[?8452$p");
+        assert_eq!(
+            r,
+            vec![
+                b"\x1b[?1;0;1024S".to_vec(),
+                b"\x1b[?2;0;640;480S".to_vec(),
+                b"\x1b[?2;0;4096;4096S".to_vec(),
+                b"\x1b[?80;2$y".to_vec(),
+                b"\x1b[?8452;1$y".to_vec(),
+            ]
+        );
+
+        // Split-chunk Sixel DCS capture through ProtocolInterceptor -> GraphicsStore::handle_sixel.
+        let s1 = h.interceptor.scan(b"\x1bP0;1;0q\"1;1;16;16#1;2;100;0;0");
+        assert!(s1.sixel_commands.is_empty());
+        let s2 = h.interceptor.scan(b"#1!16~-#1!16~\x1b\\");
+        assert_eq!(s2.sixel_commands.len(), 1);
+
+        let mut store = crate::graphics::GraphicsStore::new();
+        let outcome = store.handle_sixel(&s2.sixel_commands[0], [0, 0, 0, 255], 0, 0, 8, 16, 80, false);
+        assert!(outcome.dirty);
+        assert_eq!(outcome.cursor_advance_rows, 1);
+        let mut visible = Vec::new();
+        store.visible_placements(0, 24, false, &mut visible);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].image.width, 16);
+        assert_eq!(visible[0].image.height, 16);
+        assert_eq!(visible[0].cols, 2);
+        assert_eq!(visible[0].rows, 1);
     }
 }

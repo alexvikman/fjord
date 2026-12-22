@@ -9,6 +9,7 @@ pub mod input;
 pub mod palette;
 mod protocol;
 pub mod session_extras;
+mod sixel;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -576,7 +577,9 @@ impl OscLengthGuard {
 }
 
 fn is_intercepted_decrqm_reply(text: &str) -> bool {
-    text.starts_with("\x1b[?2026;")
+    text.starts_with("\x1b[?80;")
+        || text.starts_with("\x1b[?8452;")
+        || text.starts_with("\x1b[?2026;")
         || text.starts_with("\x1b[?2027;")
         || text.starts_with("\x1b[?2031;")
         || text.starts_with("\x1b[?2048;")
@@ -628,6 +631,12 @@ impl EventListener for EventProxy {
             Event::PtyWrite(text) => {
                 // Suppress alacritty_terminal's stale DECRQM responses for modes Fjord handles.
                 if is_intercepted_decrqm_reply(&text) {
+                    return;
+                }
+                // Upgrade Primary Device Attributes (`DA1`) to advertise VT220 (62), DEC Sixel
+                // graphics (4), and ANSI color (22) capabilities.
+                if text == "\x1b[?6c" {
+                    self.queue_reply(b"\x1b[?62;4;22c");
                     return;
                 }
                 if text.len() > MAX_PTY_WRITE_REPLY_BYTES {
@@ -720,6 +729,7 @@ struct IoPipelineState {
     session_logger: Arc<Mutex<Option<session_extras::SessionLogger>>>,
     triggers: Arc<Mutex<session_extras::TriggerEngine>>,
     size: Arc<Mutex<SessionSize>>,
+    palette: Arc<Mutex<TerminalPalette>>,
     dynamic_colors: Arc<Mutex<Colors>>,
     resize_gen: Arc<AtomicU64>,
     pending_chunk_replies: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -941,6 +951,7 @@ impl Terminal {
             session_logger: Arc::clone(&session_logger),
             triggers: Arc::clone(&triggers),
             size: Arc::clone(&size),
+            palette: Arc::clone(&palette),
             dynamic_colors,
             resize_gen: Arc::clone(&resize_gen),
             pending_chunk_replies,
@@ -1006,6 +1017,7 @@ impl IoPipelineState {
         let reader_logger = Arc::clone(&self.session_logger);
         let reader_triggers = Arc::clone(&self.triggers);
         let reader_size = Arc::clone(&self.size);
+        let reader_palette = Arc::clone(&self.palette);
         let reader_dynamic_colors = Arc::clone(&self.dynamic_colors);
         let reader_resize_gen = Arc::clone(&self.resize_gen);
         let reader_proxy_replies = Arc::clone(&self.pending_chunk_replies);
@@ -1193,7 +1205,10 @@ impl IoPipelineState {
             }
 
             let mut graphics_dirty = false;
-            if !scan.graphics_commands.is_empty() || !scan.inline_image_commands.is_empty() {
+            if !scan.graphics_commands.is_empty()
+                || !scan.inline_image_commands.is_empty()
+                || !scan.sixel_commands.is_empty()
+            {
                 let sz = *reader_size.lock();
                 let cell_w = (sz.pixel_width / sz.cols.max(1)).max(8);
                 let cell_h = (sz.pixel_height / sz.rows.max(1)).max(16);
@@ -1265,6 +1280,44 @@ impl IoPipelineState {
                             reader_graphics.lock().on_scroll(extra_scroll, next_min);
                         }
                         cur_line = next_line;
+                    }
+                }
+                if !scan.sixel_commands.is_empty() {
+                    let bg = reader_palette.lock().background;
+                    let default_bg_bgra = [bg.b, bg.g, bg.r, 255];
+                    for payload in &scan.sixel_commands {
+                        let g_out = reader_graphics.lock().handle_sixel(
+                            payload,
+                            default_bg_bgra,
+                            cur_line,
+                            cursor_col,
+                            cell_w,
+                            cell_h,
+                            screen_cols,
+                            is_alt,
+                        );
+                        graphics_dirty |= g_out.dirty;
+                        if g_out.cursor_advance_rows > 0 {
+                            let newlines = "\r\n".repeat(g_out.cursor_advance_rows.min(200));
+                            let (extra_scroll, next_line, next_min) = {
+                                let mut locked = reader_term.lock();
+                                let prev_h = locked.history_size();
+                                let mut handler = grapheme::FjordTermHandler::with_context(
+                                    &mut *locked,
+                                    &mut grapheme_state,
+                                    Some(reader_dynamic_colors.as_ref()),
+                                    reader_resize_gen.load(Ordering::Acquire),
+                                );
+                                parser.advance(&mut handler, newlines.as_bytes());
+                                let new_h = locked.history_size();
+                                let delta = new_h.saturating_sub(prev_h) as i32;
+                                (delta, locked.grid().cursor.point.line.0, -(new_h as i32))
+                            };
+                            if extra_scroll > 0 {
+                                reader_graphics.lock().on_scroll(extra_scroll, next_min);
+                            }
+                            cur_line = next_line;
+                        }
                     }
                 }
             }

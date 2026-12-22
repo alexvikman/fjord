@@ -627,6 +627,56 @@ impl GraphicsStore {
         }
     }
 
+    /// Decode and place a DEC Sixel (`DCS P1;P2;P3 q <data> ST`) inline image payload.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_sixel(
+        &mut self,
+        payload: &[u8],
+        default_bg_bgra: [u8; 4],
+        cursor_line: i32,
+        cursor_col: usize,
+        cell_w: u16,
+        cell_h: u16,
+        screen_cols: usize,
+        on_alt_screen: bool,
+    ) -> GraphicsCommandOutcome {
+        let Ok((width, height, bgra)) = crate::sixel::decode_sixel_to_bgra(payload, default_bg_bgra)
+        else {
+            return GraphicsCommandOutcome {
+                reply: None,
+                cursor_advance_rows: 0,
+                dirty: false,
+            };
+        };
+
+        let id = self.alloc_id(0);
+        let img = Arc::new(TerminalImage {
+            id,
+            width,
+            height,
+            bgra: Arc::new(bgra),
+        });
+        self.insert_image(img);
+
+        let (cols, rows) =
+            compute_placement_cells(width, height, 0, 0, cell_w, cell_h, screen_cols);
+        self.add_placement(StoredPlacement {
+            image_id: id,
+            placement_id: 0,
+            line: cursor_line,
+            col: cursor_col,
+            cols,
+            rows,
+            z_index: 0,
+            on_alt_screen,
+        });
+        GraphicsCommandOutcome {
+            reply: None,
+            cursor_advance_rows: rows,
+            dirty: true,
+        }
+    }
+
     fn insert_image(&mut self, img: Arc<TerminalImage>) {
         const MAX_IMAGES: usize = 512;
         const PER_IMAGE_OVERHEAD_BYTES: usize = 256;
