@@ -160,6 +160,11 @@ pub(crate) struct ScanOutcome {
     pub(crate) had_full_clear: bool,
     /// True if this chunk contained a full VT reset (`RIS`, `ESC c`).
     pub(crate) had_ris_reset: bool,
+    /// True if this chunk entered/touched an OSC sequence or ended mid-`ESC`, so `OscLengthGuard` must inspect it.
+    pub(crate) has_osc: bool,
+    /// True if this chunk contained an inline conformance sequence (`DECSTR`/`DECRQSS`/VT420 rect op)
+    /// or ended inside an incomplete control sequence, so `InlineExtState` must inspect it.
+    pub(crate) has_inline_ext: bool,
     /// Total Ground-state `\n` bytes observed in this chunk (for exact intra-chunk `OSC 133` lines).
     pub(crate) total_newlines: usize,
     /// Updated local current working directory from `OSC 7`, if reported in this chunk.
@@ -359,14 +364,17 @@ impl ProtocolInterceptor {
         self.dectcem_hidden_in_chunk = false;
         self.dectcem_shown_in_chunk = false;
 
-        if self.state == ScanState::Ground && !chunk.contains(&0x1b) {
+        if self.state == ScanState::Ground && memchr::memchr(0x1b, chunk).is_none() {
             let mut saw_cr = false;
-            for &b in chunk {
-                if b == b'\n' {
+            let mut i = 0;
+            while let Some(rel) = memchr::memchr2(b'\n', b'\r', &chunk[i..]) {
+                let idx = i + rel;
+                if chunk[idx] == b'\n' {
                     outcome.total_newlines += 1;
-                } else if b == b'\r' {
+                } else {
                     saw_cr = true;
                 }
+                i = idx + 1;
             }
             // Bare CR without LF (e.g. inline progress bar overwrite) often precedes a follow-up write.
             if saw_cr && outcome.total_newlines == 0 {
@@ -380,10 +388,33 @@ impl ProtocolInterceptor {
             return outcome;
         }
 
+        if matches!(self.state, ScanState::Osc | ScanState::OscEsc) {
+            outcome.has_osc = true;
+        }
+
         let mut saw_ground_cr = false;
-        for &b in chunk {
+        let mut idx = 0usize;
+        while idx < chunk.len() {
+            // SIMD fast-skip over plain Ground text between ESC / CR / LF bytes.
+            if self.state == ScanState::Ground {
+                let Some(rel) = memchr::memchr3(0x1b, b'\n', b'\r', &chunk[idx..]) else {
+                    break;
+                };
+                idx += rel;
+                match chunk[idx] {
+                    0x1b => self.state = ScanState::Esc,
+                    b'\n' => outcome.total_newlines += 1,
+                    _ => saw_ground_cr = true,
+                }
+                idx += 1;
+                continue;
+            }
+
+            let b = chunk[idx];
+            idx += 1;
+
             // Per ECMA-48, CAN (0x18) and SUB (0x1A) abort any in-progress control sequence immediately.
-            if (b == 0x18 || b == 0x1a) && self.state != ScanState::Ground {
+            if b == 0x18 || b == 0x1a {
                 self.csi_buf.clear();
                 self.reset_osc_buf();
                 self.reset_dcs_buf();
@@ -395,21 +426,13 @@ impl ProtocolInterceptor {
             }
 
             match self.state {
-                ScanState::Ground => match b {
-                    0x1b => self.state = ScanState::Esc,
-                    b'\n' => {
-                        outcome.total_newlines += 1;
-                    }
-                    b'\r' => {
-                        saw_ground_cr = true;
-                    }
-                    _ => {}
-                },
+                ScanState::Ground => unreachable!(),
                 ScanState::Esc => {
                     if b == b'[' {
                         self.csi_buf.clear();
                         self.state = ScanState::Csi;
                     } else if b == b']' {
+                        outcome.has_osc = true;
                         self.reset_osc_buf();
                         self.state = ScanState::Osc;
                     } else if b == b'P' {
@@ -446,7 +469,10 @@ impl ProtocolInterceptor {
                         self.csi_buf.clear();
                         self.state = ScanState::Esc;
                     } else if (0x40..=0x7e).contains(&b) {
-                        self.handle_csi(b, now, &mut outcome);
+                        // Fast skip SGR (`CSI ... m`), which accounts for >85% of CSI traffic.
+                        if b != b'm' {
+                            self.handle_csi(b, now, &mut outcome);
+                        }
                         self.csi_buf.clear();
                         self.state = ScanState::Ground;
                     } else if self.csi_buf.len() < MAX_CSI_BUF {
@@ -531,6 +557,7 @@ impl ProtocolInterceptor {
                         self.csi_buf.clear();
                         self.state = ScanState::Csi;
                     } else if b == b']' {
+                        outcome.has_osc = true;
                         self.reset_dcs_buf();
                         self.reset_osc_buf();
                         self.state = ScanState::Osc;
@@ -574,6 +601,7 @@ impl ProtocolInterceptor {
                         self.csi_buf.clear();
                         self.state = ScanState::Csi;
                     } else if b == b']' {
+                        outcome.has_osc = true;
                         self.apc_buf = Vec::new();
                         self.reset_osc_buf();
                         self.state = ScanState::Osc;
@@ -585,6 +613,15 @@ impl ProtocolInterceptor {
                         self.state = ScanState::Ground;
                     }
                 }
+            }
+        }
+
+        if self.state != ScanState::Ground {
+            // Chunk ended mid-sequence (e.g. split `ESC ]`, `CSI ! p`, `DCS $ q`, or VT420 rect op):
+            // ensure both `OscLengthGuard` and `InlineExtState` observe the partial tail.
+            outcome.has_inline_ext = true;
+            if matches!(self.state, ScanState::Esc | ScanState::Osc | ScanState::OscEsc) {
+                outcome.has_osc = true;
             }
         }
 
@@ -785,6 +822,11 @@ impl ProtocolInterceptor {
                 self.dectcem_hidden_at = None;
                 self.clear_redraw_coalesce();
                 outcome.sync_ended = true;
+                outcome.has_inline_ext = true;
+            }
+            // VT420 rectangular area operations (`CSI ... $ x/z/{/v/r/t`) handled inline.
+            (params, b'x' | b'z' | b'{' | b'v' | b'r' | b't') if params.ends_with(b"$") => {
+                outcome.has_inline_ext = true;
             }
             // DECRQM query for DECSDM (`CSI ? 80 $ p`)
             (b"?80$", b'p') => {
@@ -900,8 +942,13 @@ impl ProtocolInterceptor {
         }
     }
 
-    /// Handle DEC Sixel (`DCS P1;P2;P3 q <data> ST`) and `XTGETTCAP` (`DCS + q <hex-cap> ST`).
+    /// Handle DEC Sixel (`DCS P1;P2;P3 q <data> ST`), `DECRQSS` (`DCS $ q ... ST`),
+    /// and `XTGETTCAP` (`DCS + q <hex-cap> ST`).
     fn handle_dcs(&mut self, outcome: &mut ScanOutcome) {
+        if self.dcs_buf.starts_with(b"$q") {
+            outcome.has_inline_ext = true;
+            return;
+        }
         if crate::sixel::is_sixel_dcs_payload(&self.dcs_buf) {
             if outcome.sixel_commands.len() < 8 {
                 outcome

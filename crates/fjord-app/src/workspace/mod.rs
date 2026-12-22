@@ -698,35 +698,36 @@ impl Render for Workspace {
         let draw_manual_border = !cfg!(target_os = "macos") && !is_fullscreen;
         let window_border = self.theme.window_border();
 
-        // Prune only stale pane/tab bounds (never `.clear()` here!) so `render_dock_drag_overlay()`
-        // can read the live geometry during this render pass while prepaint refreshes coordinates.
+        // Prune only stale pane/tab bounds without allocating HashSets on every render pass.
         {
-            let active_pane_ids: std::collections::HashSet<Uuid> = self
-                .tabs
-                .get(self.active_tab)
-                .and_then(|t| {
+            if !self.pane_bounds.borrow().is_empty() {
+                let active_tab = self.tabs.get(self.active_tab);
+                match active_tab.and_then(|t| {
                     if t.is_special() {
-                        return None;
-                    }
-                    let root = t.root.as_ref()?;
-                    Some(if let Some(zoomed) = t.zoomed_pane {
-                        let mut set = std::collections::HashSet::with_capacity(1);
-                        set.insert(zoomed);
-                        set
+                        None
                     } else {
-                        root.leaf_ids().into_iter().collect()
-                    })
-                })
-                .unwrap_or_default();
-            self.pane_bounds
-                .borrow_mut()
-                .retain(|id, _| active_pane_ids.contains(id));
+                        Some((t.zoomed_pane, t.root.as_ref()))
+                    }
+                }) {
+                    None => self.pane_bounds.borrow_mut().clear(),
+                    Some((Some(zoomed), _)) => {
+                        self.pane_bounds.borrow_mut().retain(|id, _| *id == zoomed);
+                    }
+                    Some((None, Some(root))) => {
+                        let leaf_ids = root.leaf_ids();
+                        self.pane_bounds
+                            .borrow_mut()
+                            .retain(|id, _| leaf_ids.contains(id));
+                    }
+                    Some((None, None)) => self.pane_bounds.borrow_mut().clear(),
+                }
+            }
 
-            let live_tabs: std::collections::HashSet<Uuid> =
-                self.tabs.iter().map(|t| t.id).collect();
-            self.tab_bounds
-                .borrow_mut()
-                .retain(|id, _| live_tabs.contains(id));
+            if !self.tab_bounds.borrow().is_empty() {
+                self.tab_bounds
+                    .borrow_mut()
+                    .retain(|id, _| self.tabs.iter().any(|t| t.id == *id));
+            }
         }
         self.sync_secure_keyboard_entry(window, cx);
 
@@ -770,7 +771,6 @@ impl Render for Workspace {
             - canvas_inset)
             .max(120.0);
 
-        self.sync_secure_keyboard_entry(window, cx);
         let active_pane_tree = self.tabs.get(self.active_tab).and_then(|tab| {
             if let Some(settings) = &tab.settings {
                 return Some(settings.view.clone().into_any_element());

@@ -83,7 +83,7 @@ impl InlineExtState {
     }
 
     #[inline]
-    fn is_ground(&self) -> bool {
+    pub(crate) fn is_ground(&self) -> bool {
         self.state == ExtScanState::Ground
     }
 
@@ -424,20 +424,26 @@ pub(crate) struct AdvanceContext<'a> {
 
 impl InlineExtState {
     /// Advance `vte::ansi::Processor` over `bytes` with `FjordTermHandler`, executing inline
-    /// `DECSTR` (`CSI ! p`) and `DECRQSS` (`DCS $ q <Pt> ST`) at their exact byte positions.
+    /// `DECSTR` (`CSI ! p`), `DECRQSS` (`DCS $ q <Pt> ST`), and VT420 rectangular operations
+    /// at their exact byte positions.
+    ///
+    /// When `hint_has_ext` is `false` and the scanner is in `Ground` state (e.g. `ProtocolInterceptor`
+    /// already confirmed the chunk contains no inline extensions or trailing partial sequence),
+    /// skips the inline byte-scan entirely and dispatches straight into `vte::ansi::Processor`.
     pub(crate) fn advance_term<T, F>(
         &mut self,
         parser: &mut ansi::Processor,
         term: &mut Term<T>,
         ctx: AdvanceContext<'_>,
+        hint_has_ext: bool,
         bytes: &[u8],
         emit_reply: &mut F,
     ) where
         T: EventListener,
         F: FnMut(Vec<u8>),
     {
-        // Fast path: plain output without `ESC` while in Ground state incurs zero extra scanning.
-        if self.is_ground() && !bytes.contains(&0x1b) {
+        // Fast path: skip byte scanning when no inline extensions or partial sequences are present.
+        if self.is_ground() && (!hint_has_ext || memchr::memchr(0x1b, bytes).is_none()) {
             let mut handler = FjordTermHandler::with_context(
                 term,
                 ctx.grapheme,
@@ -888,7 +894,11 @@ mod tests {
         fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
             let scan = self.interceptor.scan(bytes);
             let mut all_replies = scan.replies;
-            let safe = self.osc_guard.filter(bytes, &mut self.osc_scratch);
+            let safe = if self.osc_guard.is_active() || scan.has_osc {
+                self.osc_guard.filter(bytes, &mut self.osc_scratch)
+            } else {
+                bytes
+            };
             let rgen = self.resize_gen.load(Ordering::Acquire);
             let pending = Arc::clone(&self.pending_replies);
             let mut emit = |reply: Vec<u8>| {
@@ -902,6 +912,7 @@ mod tests {
                     dynamic_colors: Some(self.dynamic_colors.as_ref()),
                     resize_gen: rgen,
                 },
+                scan.has_inline_ext,
                 safe,
                 &mut emit,
             );
@@ -1410,4 +1421,5 @@ mod tests {
         assert_eq!(visible[0].cols, 2);
         assert_eq!(visible[0].rows, 1);
     }
+
 }

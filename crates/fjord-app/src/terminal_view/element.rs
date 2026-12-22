@@ -236,8 +236,8 @@ impl Element for TerminalElement {
         };
         let font_size = px(font_size_f32);
 
-        let (cell_width, line_height) = match cached_metrics {
-            Some((key, cw, lh)) if key == metrics_key => (cw, lh),
+        let (cell_width, line_height, synth_bold) = match cached_metrics {
+            Some((key, cw, lh, sb)) if key == metrics_key => (cw, lh, sb),
             _ => {
                 let measure_run = TextRun {
                     len: 1,
@@ -264,7 +264,11 @@ impl Element for TerminalElement {
                     + font_leading)
                     .max(font_size_f32 * 1.15);
                 let lh = snap_px_ceil(px(natural_h * line_height_ratio), scale).max(px(10.0));
-                (cw, lh)
+                // If the chosen font family lacks a distinct Bold face (e.g. Monaco, Andale Mono),
+                // synthesize bold by double-striking bold chunks offset by 1 physical pixel.
+                let sb = window.text_system().resolve_font(&fonts[0])
+                    == window.text_system().resolve_font(&fonts[1]);
+                (cw, lh, sb)
             }
         };
 
@@ -298,7 +302,7 @@ impl Element for TerminalElement {
         }
 
         let lookup = self.view.update(cx, |view, _| {
-            view.cached_metrics = Some((metrics_key, cell_width, line_height));
+            view.cached_metrics = Some((metrics_key, cell_width, line_height, synth_bold));
             view.cell_width = cell_width;
             view.line_height = line_height;
             view.view_origin = bounds.origin;
@@ -371,10 +375,6 @@ impl Element for TerminalElement {
                 // Dirty-row GPU text shaping: reuse cached ShapedLines for unchanged rows in O(1),
                 // including rows that shifted vertically during scrolling (by matching `row_hash`
                 // across the previous frame's rows), so scrolling 1 line only shapes the 1 new row.
-                // If the chosen font family lacks a distinct Bold face (e.g. Monaco, Andale Mono),
-                // synthesize bold by double-striking bold chunks offset by 1 physical pixel.
-                let synth_bold = window.text_system().resolve_font(&fonts[0])
-                    == window.text_system().resolve_font(&fonts[1]);
                 let empty_chunks = Arc::new(Vec::new());
                 let mut next_rows = Vec::with_capacity(snap.rows);
                 let mut scratch_text = String::with_capacity(snap.cols);

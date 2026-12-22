@@ -229,7 +229,7 @@ pub struct TerminalView {
     theme: Theme,
     font_config: TerminalFontConfig,
     cached_fonts: [Font; 4],
-    cached_metrics: Option<(MetricsKey, Pixels, Pixels)>,
+    cached_metrics: Option<(MetricsKey, Pixels, Pixels, bool)>,
     cached_frame: Option<CachedFrame>,
     gpu_images: HashMap<u32, Arc<RenderImage>>,
     cell_width: Pixels,

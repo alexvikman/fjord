@@ -12,6 +12,7 @@ anyhow.workspace = true
 base64 = "0.22"
 flate2 = "1.1"
 fjord-ssh = { path = "../fjord-ssh" }
+memchr.workspace = true
 parking_lot.workspace = true
 png = "0.18"
 regex.workspace = true

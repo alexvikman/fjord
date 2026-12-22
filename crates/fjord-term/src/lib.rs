@@ -476,9 +476,14 @@ struct OscLengthGuard {
 }
 
 impl OscLengthGuard {
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.in_esc || self.in_osc || self.dropping_osc
+    }
+
     fn filter<'a>(&mut self, input: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
         // Fast path: if not currently inside/after an OSC and input has no ESC, zero work.
-        if !self.in_esc && !self.in_osc && !self.dropping_osc && !input.contains(&0x1b) {
+        if !self.is_active() && memchr::memchr(0x1b, input).is_none() {
             return input;
         }
         scratch.clear();
@@ -1099,7 +1104,11 @@ impl IoPipelineState {
                 (reader_on_event)(TerminalEvent::Notification(note));
             }
 
-            let safe_vte_bytes = osc_guard.filter(bytes, &mut osc_scratch);
+            let safe_vte_bytes = if osc_guard.is_active() || scan.has_osc {
+                osc_guard.filter(bytes, &mut osc_scratch)
+            } else {
+                bytes
+            };
 
             let (
                 scrolled_lines,
@@ -1134,6 +1143,7 @@ impl IoPipelineState {
                         dynamic_colors: Some(reader_dynamic_colors.as_ref()),
                         resize_gen: current_resize_gen,
                     },
+                    scan.has_inline_ext,
                     safe_vte_bytes,
                     &mut emit_inline_reply,
                 );
@@ -1148,7 +1158,7 @@ impl IoPipelineState {
                     if new_history > prev_history {
                         (new_history - prev_history) as i32
                     } else if new_history > 0 && new_history == prev_history {
-                        let newlines = safe_vte_bytes.iter().filter(|&&b| b == b'\n').count() as i32;
+                        let newlines = scan.total_newlines as i32;
                         (prev_cursor_line + newlines - (screen_lines - 1)).max(0)
                     } else {
                         0
@@ -3271,7 +3281,7 @@ fn search_term_grid<T>(
 
     enum SearchMode<'a> {
         Regex(Regex),
-        PlainCaseSensitive(&'a str),
+        PlainCaseSensitive(memchr::memmem::Finder<'a>, usize),
         PlainAsciiCaseInsensitive(Vec<u8>),
     }
 
@@ -3283,7 +3293,7 @@ fn search_term_grid<T>(
             .map_err(|err| format!("Invalid regex: {err}"))?;
         SearchMode::Regex(re)
     } else if case_sensitive {
-        SearchMode::PlainCaseSensitive(query)
+        SearchMode::PlainCaseSensitive(memchr::memmem::Finder::new(query.as_bytes()), query.len())
     } else if query.is_ascii() {
         SearchMode::PlainAsciiCaseInsensitive(query.as_bytes().to_ascii_lowercase())
     } else {
@@ -3327,7 +3337,26 @@ fn search_term_grid<T>(
 
         for l_idx in group_start..=group_end {
             let row = &grid[Line(l_idx)];
-            for col_idx in 0..cols {
+            // On the last (or only) row of a logical group, skip trailing blank cells from the
+            // right so wide terminals (160–240 cols) avoid scanning ~65% empty grid cells.
+            let col_limit = if l_idx == group_end {
+                let mut end = cols;
+                while end > 0 {
+                    let cell = &row[Column(end - 1)];
+                    if (cell.c == ' ' || cell.c == '\0')
+                        && !cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                        && cell.zerowidth().is_none_or(<[char]>::is_empty)
+                    {
+                        end -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                end
+            } else {
+                cols
+            };
+            for col_idx in 0..col_limit {
                 let cell = &row[Column(col_idx)];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     if is_one_to_one {
@@ -3407,12 +3436,18 @@ fn search_term_grid<T>(
                     }
                 }
             }
-            SearchMode::PlainCaseSensitive(needle) => {
-                let nlen = needle.len();
-                for (start_byte, _) in slice.match_indices(needle) {
-                    if push_match(start_byte, start_byte + nlen) {
+            SearchMode::PlainCaseSensitive(finder, nlen) => {
+                let hay = slice.as_bytes();
+                let mut pos = 0usize;
+                while pos + *nlen <= hay.len() {
+                    let Some(rel) = finder.find(&hay[pos..]) else {
+                        break;
+                    };
+                    let start_byte = pos + rel;
+                    if push_match(start_byte, start_byte + *nlen) {
                         return Ok(matches);
                     }
+                    pos = start_byte + *nlen;
                 }
             }
             SearchMode::PlainAsciiCaseInsensitive(needle_lower) => {
@@ -3426,16 +3461,17 @@ fn search_term_grid<T>(
                 let mut pos = 0usize;
                 let limit = hay.len() - nlen;
                 while pos <= limit {
-                    let b = hay[pos];
-                    if (b == first_lo || b == first_hi)
-                        && hay[pos..pos + nlen].eq_ignore_ascii_case(needle_lower)
-                    {
-                        if push_match(pos, pos + nlen) {
+                    let Some(rel) = memchr::memchr2(first_lo, first_hi, &hay[pos..=limit]) else {
+                        break;
+                    };
+                    let cand = pos + rel;
+                    if nlen == 1 || hay[cand..cand + nlen].eq_ignore_ascii_case(needle_lower) {
+                        if push_match(cand, cand + nlen) {
                             return Ok(matches);
                         }
-                        pos += nlen;
+                        pos = cand + nlen;
                     } else {
-                        pos += 1;
+                        pos = cand + 1;
                     }
                 }
             }

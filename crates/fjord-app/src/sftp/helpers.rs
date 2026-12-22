@@ -519,16 +519,25 @@ pub(super) fn truncate_menu_name(raw: &str, max_chars: usize) -> String {
     }
 }
 
+/// Zero-allocation ASCII case-insensitive prefix check with Unicode fallback.
+#[inline]
+fn starts_with_ci(name: &str, query_lower: &str) -> bool {
+    if query_lower.is_ascii() {
+        let nb = name.as_bytes();
+        let qb = query_lower.as_bytes();
+        nb.len() >= qb.len() && nb[..qb.len()].eq_ignore_ascii_case(qb)
+    } else {
+        name.to_lowercase().starts_with(query_lower)
+    }
+}
+
 pub(super) fn find_type_ahead_match(names: &[&str], query: &str, current_idx: Option<usize>) -> Option<usize> {
     if names.is_empty() || query.is_empty() {
         return None;
     }
 
     // Standard case-insensitive prefix search (e.g. "de" -> "Desktop", "spä" -> "Spärrlista...").
-    if let Some(idx) = names
-        .iter()
-        .position(|name| name.to_lowercase().starts_with(query))
-    {
+    if let Some(idx) = names.iter().position(|name| starts_with_ci(name, query)) {
         return Some(idx);
     }
 
@@ -539,11 +548,12 @@ pub(super) fn find_type_ahead_match(names: &[&str], query: &str, current_idx: Op
         && query.chars().count() > 1
         && chars.all(|c| c == first)
     {
-        let prefix = first.to_string();
+        let mut prefix_buf = [0u8; 4];
+        let prefix = first.encode_utf8(&mut prefix_buf);
         let start = current_idx.map_or(0, |i| (i + 1) % names.len());
         for offset in 0..names.len() {
             let idx = (start + offset) % names.len();
-            if names[idx].to_lowercase().starts_with(&prefix) {
+            if starts_with_ci(names[idx], prefix) {
                 return Some(idx);
             }
         }
@@ -554,7 +564,7 @@ pub(super) fn find_type_ahead_match(names: &[&str], query: &str, current_idx: Op
     if !query.starts_with('.') {
         return names.iter().position(|name| {
             name.strip_prefix('.')
-                .is_some_and(|rest| rest.to_lowercase().starts_with(query))
+                .is_some_and(|rest| starts_with_ci(rest, query))
         });
     }
 
@@ -696,6 +706,40 @@ pub(super) fn sort_remote_entries(
         return keyed.into_iter().map(|(_, _, idx)| entries[idx].clone()).collect();
     }
 
+    if col == SortColumn::Kind {
+        // Precompute `(is_file, kind_label, lowercase_name, idx)` once in O(N) so large groups
+        // sharing the same file kind tie-break with SIMD `str::cmp`.
+        let mut keyed: Vec<(bool, &'static str, String, usize)> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| show_hidden || !e.name.starts_with('.'))
+            .filter(|(_, e)| contains_ci(&e.name, &query))
+            .map(|(idx, e)| {
+                (
+                    !e.is_dir,
+                    entry_kind_label(&e.name, e.is_dir, e.is_symlink),
+                    lowercase_sort_key(&e.name),
+                    idx,
+                )
+            })
+            .collect();
+        keyed.sort_unstable_by(|a, b| {
+            if folders_first {
+                let dir_ord = a.0.cmp(&b.0);
+                if dir_ord != std::cmp::Ordering::Equal {
+                    return dir_ord;
+                }
+            }
+            let ord = a.1.cmp(b.1);
+            let ord = if asc { ord } else { ord.reverse() };
+            ord.then_with(|| a.2.cmp(&b.2))
+        });
+        return keyed
+            .into_iter()
+            .map(|(_, _, _, idx)| entries[idx].clone())
+            .collect();
+    }
+
     let mut indices: Vec<usize> = entries
         .iter()
         .enumerate()
@@ -753,6 +797,40 @@ pub(super) fn sort_local_entries(
             if asc { ord } else { ord.reverse() }
         });
         return keyed.into_iter().map(|(_, _, idx)| entries[idx].clone()).collect();
+    }
+
+    if col == SortColumn::Kind {
+        // Precompute `(is_file, kind_label, lowercase_name, idx)` once in O(N) so large groups
+        // sharing the same file kind tie-break with SIMD `str::cmp`.
+        let mut keyed: Vec<(bool, &'static str, String, usize)> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| show_hidden || !e.name.starts_with('.'))
+            .filter(|(_, e)| contains_ci(&e.name, &query))
+            .map(|(idx, e)| {
+                (
+                    !e.is_dir,
+                    entry_kind_label(&e.name, e.is_dir, e.is_symlink),
+                    lowercase_sort_key(&e.name),
+                    idx,
+                )
+            })
+            .collect();
+        keyed.sort_unstable_by(|a, b| {
+            if folders_first {
+                let dir_ord = a.0.cmp(&b.0);
+                if dir_ord != std::cmp::Ordering::Equal {
+                    return dir_ord;
+                }
+            }
+            let ord = a.1.cmp(b.1);
+            let ord = if asc { ord } else { ord.reverse() };
+            ord.then_with(|| a.2.cmp(&b.2))
+        });
+        return keyed
+            .into_iter()
+            .map(|(_, _, _, idx)| entries[idx].clone())
+            .collect();
     }
 
     let mut indices: Vec<usize> = entries
