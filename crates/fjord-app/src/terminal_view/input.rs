@@ -459,27 +459,83 @@ impl TerminalView {
         };
 
         let mode = self.terminal.mode();
+        let modify_other_keys = self.terminal.modify_other_keys();
+        let bypass_os_input = modify_other_keys >= 2
+            && (modifiers.control
+                || modifiers.alt
+                || (modifiers.shift && event.keystroke.key == "space"));
         // Let the OS text input handler (`NSTextInputContext` / `TranslateMessage` / IME)
         // process ordinary printable text and dead-key combinations (such as `~` + Space -> `~`
         // or `~` + `a` -> `ã` on Nordic/European layouts) and deliver committed UTF-8 via
         // `EntityInputHandler::replace_text_in_range`.
-        if should_defer_to_os_text_input(
-            &event.keystroke.key,
-            event.keystroke.key_char.as_deref(),
-            modifiers,
-            mode,
-            self.option_as_alt,
-        ) {
+        if !bypass_os_input
+            && should_defer_to_os_text_input(
+                &event.keystroke.key,
+                event.keystroke.key_char.as_deref(),
+                modifiers,
+                mode,
+                self.option_as_alt,
+            )
+        {
             return;
         }
-        if let Some(bytes) = encode_key_with_options(
+        let opts = KeyEncodeOptions {
+            option_as_alt: self.option_as_alt,
+            event_kind: if event.is_held {
+                KeyEventKind::Repeat
+            } else {
+                KeyEventKind::Press
+            },
+            modify_other_keys,
+        };
+        if let Some(bytes) = encode_key_event(
             &event.keystroke.key,
             event.keystroke.key_char.as_deref(),
             modifiers,
             mode,
-            self.option_as_alt,
+            opts,
         ) {
             self.reset_cursor_blink();
+            self.terminal.write_bytes(&bytes);
+            if self.broadcast_enabled {
+                cx.emit(TerminalViewEvent::BroadcastBytes(bytes));
+            }
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.exited.is_some()
+            || !matches!(self.ssh_reconnect, SshReconnectState::Idle)
+            || self
+                .ime_marked_text
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+        {
+            return;
+        }
+        let mode = self.terminal.mode();
+        if !mode.contains(TermMode::REPORT_EVENT_TYPES) {
+            return;
+        }
+        let modifiers = KeyModifiers {
+            shift: event.keystroke.modifiers.shift,
+            control: event.keystroke.modifiers.control,
+            alt: event.keystroke.modifiers.alt,
+            platform: event.keystroke.modifiers.platform,
+        };
+        let opts = KeyEncodeOptions {
+            option_as_alt: self.option_as_alt,
+            event_kind: KeyEventKind::Release,
+            modify_other_keys: self.terminal.modify_other_keys(),
+        };
+        if let Some(bytes) = encode_key_event(
+            &event.keystroke.key,
+            event.keystroke.key_char.as_deref(),
+            modifiers,
+            mode,
+            opts,
+        ) {
             self.terminal.write_bytes(&bytes);
             if self.broadcast_enabled {
                 cx.emit(TerminalViewEvent::BroadcastBytes(bytes));

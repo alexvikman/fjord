@@ -11,10 +11,10 @@ mod protocol;
 pub mod session_extras;
 mod sixel;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -180,8 +180,8 @@ pub use alacritty_terminal::term::TermMode as Mode;
 pub use alacritty_terminal::vte::ansi::CursorShape as TermCursorShape;
 pub use graphics::{RenderImagePlacement, TerminalImage};
 pub use input::{
-    KeyModifiers, MouseButton, MouseEventKind, encode_key, encode_mouse_event,
-    is_mouse_reporting_mode,
+    KeyEncodeOptions, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind, encode_key,
+    encode_key_event, encode_mouse_event, is_mouse_reporting_mode,
 };
 pub use palette::{RgbColor, TerminalPalette};
 pub use protocol::{ProgressState, TerminalNotification};
@@ -308,6 +308,16 @@ pub struct UnderlineSpan {
     pub color: RgbColor,
 }
 
+/// VT100 per-row double-width / double-height line attribute (`DECSWL`, `DECDWL`, `DECDHL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineWidthAttr {
+    #[default]
+    Single,
+    DoubleWidth,
+    DoubleHeightTop,
+    DoubleHeightBottom,
+}
+
 /// Lock-free, flat-buffer snapshot of visible terminal contents for GPU rendering.
 ///
 /// All visible cells are stored in one contiguous `Vec<RenderCell>` indexed by `row_ranges`,
@@ -331,6 +341,9 @@ pub struct RenderSnapshot {
     pub cell_zerowidth: Vec<(usize, String)>,
     pub row_ranges: Vec<(usize, usize)>,
     pub row_hashes: Vec<u64>,
+    /// Optional per-row VT100 double-width/double-height attributes (`ESC # 3/4/5/6`).
+    /// Empty when all visible rows are standard single-width (`LineWidthAttr::Single`).
+    pub row_line_attrs: Vec<LineWidthAttr>,
     pub cursor: Option<RenderCursor>,
 }
 
@@ -350,6 +363,7 @@ impl Default for RenderSnapshot {
             cell_zerowidth: Vec::new(),
             row_ranges: Vec::new(),
             row_hashes: Vec::new(),
+            row_line_attrs: Vec::new(),
             cursor: None,
         }
     }
@@ -384,6 +398,15 @@ impl RenderSnapshot {
     #[inline]
     pub fn row_hash(&self, row: usize) -> u64 {
         self.row_hashes.get(row).copied().unwrap_or(0)
+    }
+
+    /// VT100 double-width / double-height attribute for visible `row`.
+    #[inline]
+    pub fn row_line_attr(&self, row: usize) -> LineWidthAttr {
+        self.row_line_attrs
+            .get(row)
+            .copied()
+            .unwrap_or(LineWidthAttr::Single)
     }
 }
 
@@ -582,7 +605,8 @@ impl OscLengthGuard {
 }
 
 fn is_intercepted_decrqm_reply(text: &str) -> bool {
-    text.starts_with("\x1b[?80;")
+    text.starts_with("\x1b[?69;")
+        || text.starts_with("\x1b[?80;")
         || text.starts_with("\x1b[?8452;")
         || text.starts_with("\x1b[?2026;")
         || text.starts_with("\x1b[?2027;")
@@ -730,6 +754,8 @@ struct IoPipelineState {
     color_scheme_reporting: Arc<AtomicBool>,
     is_dark_theme: Arc<AtomicBool>,
     in_band_resize_reporting: Arc<AtomicBool>,
+    modify_other_keys: Arc<AtomicU8>,
+    line_attrs: Arc<Mutex<HashMap<i32, LineWidthAttr>>>,
     graphics: Arc<Mutex<graphics::GraphicsStore>>,
     session_logger: Arc<Mutex<Option<session_extras::SessionLogger>>>,
     triggers: Arc<Mutex<session_extras::TriggerEngine>>,
@@ -765,6 +791,8 @@ pub struct Terminal {
     color_scheme_reporting: Arc<AtomicBool>,
     is_dark_theme: Arc<AtomicBool>,
     in_band_resize_reporting: Arc<AtomicBool>,
+    modify_other_keys: Arc<AtomicU8>,
+    line_attrs: Arc<Mutex<HashMap<i32, LineWidthAttr>>>,
     graphics: Arc<Mutex<graphics::GraphicsStore>>,
     session_logger: Arc<Mutex<Option<session_extras::SessionLogger>>>,
     triggers: Arc<Mutex<session_extras::TriggerEngine>>,
@@ -902,6 +930,8 @@ impl Terminal {
         let color_scheme_reporting = Arc::new(AtomicBool::new(false));
         let is_dark_theme = Arc::new(AtomicBool::new(true));
         let in_band_resize_reporting = Arc::new(AtomicBool::new(false));
+        let modify_other_keys = Arc::new(AtomicU8::new(0));
+        let line_attrs = Arc::new(Mutex::new(HashMap::new()));
         let graphics = Arc::new(Mutex::new(graphics::GraphicsStore::new()));
         let session_logger: Arc<Mutex<Option<session_extras::SessionLogger>>> =
             Arc::new(Mutex::new(None));
@@ -952,6 +982,8 @@ impl Terminal {
             color_scheme_reporting: Arc::clone(&color_scheme_reporting),
             is_dark_theme: Arc::clone(&is_dark_theme),
             in_band_resize_reporting: Arc::clone(&in_band_resize_reporting),
+            modify_other_keys: Arc::clone(&modify_other_keys),
+            line_attrs: Arc::clone(&line_attrs),
             graphics: Arc::clone(&graphics),
             session_logger: Arc::clone(&session_logger),
             triggers: Arc::clone(&triggers),
@@ -988,6 +1020,8 @@ impl Terminal {
             color_scheme_reporting,
             is_dark_theme,
             in_band_resize_reporting,
+            modify_other_keys,
+            line_attrs,
             graphics,
             session_logger,
             triggers,
@@ -1024,6 +1058,8 @@ impl IoPipelineState {
         let reader_size = Arc::clone(&self.size);
         let reader_palette = Arc::clone(&self.palette);
         let reader_dynamic_colors = Arc::clone(&self.dynamic_colors);
+        let reader_modify_other_keys = Arc::clone(&self.modify_other_keys);
+        let reader_line_attrs = Arc::clone(&self.line_attrs);
         let reader_resize_gen = Arc::clone(&self.resize_gen);
         let reader_proxy_replies = Arc::clone(&self.pending_chunk_replies);
         let reader_session_gen = Arc::clone(&self.session_gen);
@@ -1033,10 +1069,12 @@ impl IoPipelineState {
         let mut osc_guard = OscLengthGuard::default();
         let mut osc_scratch = Vec::new();
         let mut trigger_events = Vec::new();
+        let mut had_line_attrs = false;
         let mut interceptor = protocol::ProtocolInterceptor::new(
             Arc::clone(&self.color_scheme_reporting),
             Arc::clone(&self.is_dark_theme),
             Arc::clone(&self.in_band_resize_reporting),
+            Arc::clone(&self.modify_other_keys),
             Arc::clone(&self.size),
         );
 
@@ -1141,6 +1179,7 @@ impl IoPipelineState {
                     conformance::AdvanceContext {
                         grapheme: &mut grapheme_state,
                         dynamic_colors: Some(reader_dynamic_colors.as_ref()),
+                        modify_other_keys: Some(reader_modify_other_keys.as_ref()),
                         resize_gen: current_resize_gen,
                     },
                     scan.has_inline_ext,
@@ -1209,9 +1248,18 @@ impl IoPipelineState {
             }
 
             if scrolled_lines > 0 {
+                grapheme_state.on_scroll(scrolled_lines, min_history_line);
                 reader_graphics
                     .lock()
                     .on_scroll(scrolled_lines, min_history_line);
+            }
+
+            if !grapheme_state.line_attrs().is_empty() {
+                *reader_line_attrs.lock() = grapheme_state.line_attrs().clone();
+                had_line_attrs = true;
+            } else if had_line_attrs {
+                reader_line_attrs.lock().clear();
+                had_line_attrs = false;
             }
 
             let mut graphics_dirty = false;
@@ -1223,11 +1271,12 @@ impl IoPipelineState {
                 let cell_w = (sz.pixel_width / sz.cols.max(1)).max(8);
                 let cell_h = (sz.pixel_height / sz.rows.max(1)).max(16);
                 let mut cur_line = cursor_line;
+                let mut cur_col = cursor_col;
                 for cmd in &scan.graphics_commands {
                     let g_out = reader_graphics.lock().handle_apc_command(
                         cmd,
                         cur_line,
-                        cursor_col,
+                        cur_col,
                         cell_w,
                         cell_h,
                         screen_cols,
@@ -1239,31 +1288,35 @@ impl IoPipelineState {
                     }
                     if g_out.cursor_advance_rows > 0 {
                         let newlines = "\r\n".repeat(g_out.cursor_advance_rows.min(200));
-                        let (extra_scroll, next_line, next_min) = {
+                        let (extra_scroll, next_line, next_col, next_min) = {
                             let mut locked = reader_term.lock();
                             let prev_h = locked.history_size();
                             let mut handler = grapheme::FjordTermHandler::with_context(
                                 &mut *locked,
                                 &mut grapheme_state,
                                 Some(reader_dynamic_colors.as_ref()),
+                                Some(reader_modify_other_keys.as_ref()),
                                 reader_resize_gen.load(Ordering::Acquire),
                             );
                             parser.advance(&mut handler, newlines.as_bytes());
                             let new_h = locked.history_size();
                             let delta = new_h.saturating_sub(prev_h) as i32;
-                            (delta, locked.grid().cursor.point.line.0, -(new_h as i32))
+                            let pt = locked.grid().cursor.point;
+                            (delta, pt.line.0, pt.column.0, -(new_h as i32))
                         };
                         if extra_scroll > 0 {
+                            grapheme_state.on_scroll(extra_scroll, next_min);
                             reader_graphics.lock().on_scroll(extra_scroll, next_min);
                         }
                         cur_line = next_line;
+                        cur_col = next_col;
                     }
                 }
                 for payload in &scan.inline_image_commands {
                     let g_out = reader_graphics.lock().handle_osc1337_file(
                         payload,
                         cur_line,
-                        cursor_col,
+                        cur_col,
                         cell_w,
                         cell_h,
                         screen_cols,
@@ -1272,61 +1325,109 @@ impl IoPipelineState {
                     graphics_dirty |= g_out.dirty;
                     if g_out.cursor_advance_rows > 0 {
                         let newlines = "\r\n".repeat(g_out.cursor_advance_rows.min(200));
-                        let (extra_scroll, next_line, next_min) = {
+                        let (extra_scroll, next_line, next_col, next_min) = {
                             let mut locked = reader_term.lock();
                             let prev_h = locked.history_size();
                             let mut handler = grapheme::FjordTermHandler::with_context(
                                 &mut *locked,
                                 &mut grapheme_state,
                                 Some(reader_dynamic_colors.as_ref()),
+                                Some(reader_modify_other_keys.as_ref()),
                                 reader_resize_gen.load(Ordering::Acquire),
                             );
                             parser.advance(&mut handler, newlines.as_bytes());
                             let new_h = locked.history_size();
                             let delta = new_h.saturating_sub(prev_h) as i32;
-                            (delta, locked.grid().cursor.point.line.0, -(new_h as i32))
+                            let pt = locked.grid().cursor.point;
+                            (delta, pt.line.0, pt.column.0, -(new_h as i32))
                         };
                         if extra_scroll > 0 {
+                            grapheme_state.on_scroll(extra_scroll, next_min);
                             reader_graphics.lock().on_scroll(extra_scroll, next_min);
                         }
                         cur_line = next_line;
+                        cur_col = next_col;
                     }
                 }
                 if !scan.sixel_commands.is_empty() {
                     let bg = reader_palette.lock().background;
                     let default_bg_bgra = [bg.b, bg.g, bg.r, 255];
-                    for payload in &scan.sixel_commands {
+                    for sixel_cmd in &scan.sixel_commands {
+                        let (place_line, place_col) = if sixel_cmd.display_mode {
+                            (0, 0)
+                        } else {
+                            (cur_line, cur_col)
+                        };
                         let g_out = reader_graphics.lock().handle_sixel(
-                            payload,
+                            &sixel_cmd.payload,
                             default_bg_bgra,
-                            cur_line,
-                            cursor_col,
+                            place_line,
+                            place_col,
                             cell_w,
                             cell_h,
                             screen_cols,
                             is_alt,
                         );
                         graphics_dirty |= g_out.dirty;
-                        if g_out.cursor_advance_rows > 0 {
+                        // DECSDM (`?80 h`) places Sixel at `(0, 0)` without scrolling or moving cursor.
+                        if sixel_cmd.display_mode {
+                            continue;
+                        }
+                        if sixel_cmd.cursor_right {
+                            // DEC `?8452 h`: leave cursor to the right of the placed graphic on its bottom row.
+                            let down_rows = g_out.cursor_advance_rows.saturating_sub(1).min(200);
+                            let target_col = (place_col + g_out.placed_cols)
+                                .min(screen_cols.saturating_sub(1));
+                            let (extra_scroll, next_line, next_col, next_min) = {
+                                let mut locked = reader_term.lock();
+                                let prev_h = locked.history_size();
+                                if down_rows > 0 {
+                                    let lfs = "\n".repeat(down_rows);
+                                    let mut handler = grapheme::FjordTermHandler::with_context(
+                                        &mut *locked,
+                                        &mut grapheme_state,
+                                        Some(reader_dynamic_colors.as_ref()),
+                                        Some(reader_modify_other_keys.as_ref()),
+                                        reader_resize_gen.load(Ordering::Acquire),
+                                    );
+                                    parser.advance(&mut handler, lfs.as_bytes());
+                                }
+                                locked.goto_col(target_col);
+                                let new_h = locked.history_size();
+                                let delta = new_h.saturating_sub(prev_h) as i32;
+                                let pt = locked.grid().cursor.point;
+                                (delta, pt.line.0, pt.column.0, -(new_h as i32))
+                            };
+                            if extra_scroll > 0 {
+                                grapheme_state.on_scroll(extra_scroll, next_min);
+                                reader_graphics.lock().on_scroll(extra_scroll, next_min);
+                            }
+                            cur_line = next_line;
+                            cur_col = next_col;
+                        } else if g_out.cursor_advance_rows > 0 {
                             let newlines = "\r\n".repeat(g_out.cursor_advance_rows.min(200));
-                            let (extra_scroll, next_line, next_min) = {
+                            let (extra_scroll, next_line, next_col, next_min) = {
                                 let mut locked = reader_term.lock();
                                 let prev_h = locked.history_size();
                                 let mut handler = grapheme::FjordTermHandler::with_context(
                                     &mut *locked,
                                     &mut grapheme_state,
                                     Some(reader_dynamic_colors.as_ref()),
+                                    Some(reader_modify_other_keys.as_ref()),
                                     reader_resize_gen.load(Ordering::Acquire),
                                 );
                                 parser.advance(&mut handler, newlines.as_bytes());
                                 let new_h = locked.history_size();
                                 let delta = new_h.saturating_sub(prev_h) as i32;
-                                (delta, locked.grid().cursor.point.line.0, -(new_h as i32))
+                                let pt = locked.grid().cursor.point;
+                                (delta, pt.line.0, pt.column.0, -(new_h as i32))
                             };
                             if extra_scroll > 0 {
+                                grapheme_state.on_scroll(extra_scroll, next_min);
                                 reader_graphics.lock().on_scroll(extra_scroll, next_min);
                             }
                             cur_line = next_line;
+                            cur_col = next_col;
                         }
                     }
                 }
@@ -1579,6 +1680,11 @@ impl Terminal {
     /// Current terminal mode flags.
     pub fn mode(&self) -> TermMode {
         *self.term.lock().mode()
+    }
+
+    /// Current `modifyOtherKeys` level (`0` = off, `1` = except well-defined, `2` = all).
+    pub fn modify_other_keys(&self) -> u8 {
+        self.modify_other_keys.load(Ordering::Acquire)
     }
 
     /// Write raw bytes to the session, snapping scrollback to the live bottom if needed.
@@ -1878,6 +1984,8 @@ impl Terminal {
         self.command_running.store(false, Ordering::Release);
         self.in_band_resize_reporting.store(false, Ordering::Release);
         self.color_scheme_reporting.store(false, Ordering::Release);
+        self.modify_other_keys.store(0, Ordering::Release);
+        self.line_attrs.lock().clear();
         (self.on_event)(TerminalEvent::Progress(ProgressState::None));
         self.bump_generation();
         (self.on_event)(TerminalEvent::Wakeup);
@@ -2430,7 +2538,10 @@ impl Terminal {
         let min_contrast = *self.minimum_contrast.lock();
         let term = self.term.lock();
         let in_alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
-        build_render_snapshot_into(&term, palette, min_contrast, true, out);
+        let line_attrs_guard = self.line_attrs.lock();
+        let line_attrs_opt = (!line_attrs_guard.is_empty()).then_some(&*line_attrs_guard);
+        build_render_snapshot_into(&term, palette, min_contrast, true, line_attrs_opt, out);
+        drop(line_attrs_guard);
         {
             let trig = self.triggers.lock();
             if trig.has_highlight_rules() {
@@ -2460,7 +2571,17 @@ impl Terminal {
         let min_contrast = *self.minimum_contrast.lock();
         let term = self.term.lock();
         let in_alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
-        build_render_snapshot_into(&term, palette, min_contrast, cursor_visible, out);
+        let line_attrs_guard = self.line_attrs.lock();
+        let line_attrs_opt = (!line_attrs_guard.is_empty()).then_some(&*line_attrs_guard);
+        build_render_snapshot_into(
+            &term,
+            palette,
+            min_contrast,
+            cursor_visible,
+            line_attrs_opt,
+            out,
+        );
+        drop(line_attrs_guard);
         {
             let trig = self.triggers.lock();
             if trig.has_highlight_rules() {
@@ -2504,10 +2625,19 @@ fn hash_cell(mut h: u64, cell: RenderCell) -> u64 {
 }
 
 #[cfg(test)]
-fn build_render_snapshot<T: EventListener>(term: &Term<T>, palette: &TerminalPalette) -> RenderSnapshot {
+pub(crate) fn build_render_snapshot_with_attrs<T: EventListener>(
+    term: &Term<T>,
+    palette: &TerminalPalette,
+    line_attrs: Option<&HashMap<i32, LineWidthAttr>>,
+) -> RenderSnapshot {
     let mut out = RenderSnapshot::default();
-    build_render_snapshot_into(term, palette, 1.0, true, &mut out);
+    build_render_snapshot_into(term, palette, 1.0, true, line_attrs, &mut out);
     out
+}
+
+#[cfg(test)]
+fn build_render_snapshot<T: EventListener>(term: &Term<T>, palette: &TerminalPalette) -> RenderSnapshot {
+    build_render_snapshot_with_attrs(term, palette, None)
 }
 
 /// Exact precomputed sRGB (`0..=255`) -> linear luminance table for WCAG 2.1 contrast,
@@ -2621,11 +2751,110 @@ fn is_decorative_block_or_powerline(ch: char) -> bool {
     matches!(ch, '\u{2500}'..='\u{259F}' | '\u{E0B0}'..='\u{E0D7}')
 }
 
+#[inline]
+fn is_rtl_strong_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FEFC}'
+    )
+}
+
+#[inline]
+fn is_rtl_neutral_char(ch: char) -> bool {
+    ch.is_ascii_whitespace() || ch.is_ascii_punctuation()
+}
+
+/// Lightweight UAX #9 visual reordering for rows containing strong RTL (Hebrew/Arabic) characters.
+///
+/// Mirrors column positions within each contiguous RTL run (including neutral punctuation/spaces
+/// bridging two RTL characters) and keeps `cells` and `cell_zerowidth` sorted by column/index.
+/// Never called on rows without RTL characters (zero cost on standard Latin/CJK/TUI frames).
+fn reorder_rtl_row(
+    cells: &mut [RenderCell],
+    cell_zerowidth: &mut Vec<(usize, String)>,
+    row_base: usize,
+    row_hash: &mut u64,
+) {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let n = cells.len();
+    if n < 2 {
+        return;
+    }
+
+    // Collect any zero-width combining suffixes belonging to this row (they live at the tail).
+    let zw_start = cell_zerowidth
+        .iter()
+        .position(|&(idx, _)| idx >= row_base)
+        .unwrap_or(cell_zerowidth.len());
+    let mut row_zw: Vec<Option<String>> = vec![None; n];
+    for (idx, suffix) in cell_zerowidth.drain(zw_start..) {
+        if idx >= row_base && idx - row_base < n {
+            row_zw[idx - row_base] = Some(suffix);
+        }
+    }
+
+    let mut pairs: Vec<(RenderCell, Option<String>)> = cells
+        .iter()
+        .copied()
+        .zip(row_zw)
+        .collect();
+
+    let mut i = 0;
+    while i < n {
+        if !is_rtl_strong_char(pairs[i].0.ch) {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        let mut run_end = i;
+        let mut j = i + 1;
+        while j < n {
+            let ch = pairs[j].0.ch;
+            if is_rtl_strong_char(ch) {
+                run_end = j;
+                j += 1;
+            } else if is_rtl_neutral_char(ch) {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if run_end > run_start {
+            let min_col = pairs[run_start].0.col;
+            let max_col = pairs[run_end].0.col;
+            for item in &mut pairs[run_start..=run_end] {
+                let span_end = if item.0.wide() { item.0.col + 1 } else { item.0.col };
+                if max_col >= span_end {
+                    item.0.col = min_col + (max_col - span_end);
+                }
+            }
+            pairs[run_start..=run_end].sort_by_key(|p| p.0.col);
+        }
+        i = run_end + 1;
+    }
+
+    let mut h = FNV_OFFSET;
+    for (offset, (cell, zw)) in pairs.into_iter().enumerate() {
+        cells[offset] = cell;
+        h = hash_cell(h, cell);
+        if let Some(suffix) = zw {
+            for z in suffix.chars() {
+                h ^= z as u64;
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+            cell_zerowidth.push((row_base + offset, suffix));
+        }
+    }
+    *row_hash = h;
+}
+
 fn build_render_snapshot_into<T: EventListener>(
     term: &Term<T>,
     palette: &TerminalPalette,
     minimum_contrast: f32,
     cursor_blink_visible: bool,
+    line_attrs: Option<&HashMap<i32, LineWidthAttr>>,
     out: &mut RenderSnapshot,
 ) {
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
@@ -2674,10 +2903,12 @@ fn build_render_snapshot_into<T: EventListener>(
     out.row_ranges.resize(rows, (0usize, 0usize));
     out.row_hashes.clear();
     out.row_hashes.resize(rows, FNV_OFFSET);
+    out.row_line_attrs.clear();
 
     let mut active_bg: Option<BgRect> = None;
     let mut active_ul: Option<UnderlineSpan> = None;
     let mut current_row: Option<usize> = None;
+    let mut current_row_has_rtl = false;
     // Stack-allocated 64-slot direct-mapped `(fg, bg) -> adjusted_fg` cache for WCAG minimum
     // contrast so repeated color pairs across a 12,000-cell viewport resolve in ~2 ns.
     let mut contrast_cache = [(0u64, RgbColor::new(0, 0, 0)); 64];
@@ -2695,7 +2926,17 @@ fn build_render_snapshot_into<T: EventListener>(
 
         if current_row != Some(row) {
             if let Some(prev_row) = current_row {
-                out.row_ranges[prev_row].1 = out.cells.len();
+                let end = out.cells.len();
+                out.row_ranges[prev_row].1 = end;
+                if current_row_has_rtl {
+                    let start = out.row_ranges[prev_row].0;
+                    reorder_rtl_row(
+                        &mut out.cells[start..end],
+                        &mut out.cell_zerowidth,
+                        start,
+                        &mut out.row_hashes[prev_row],
+                    );
+                }
             }
             if let Some(prev_bg) = active_bg.take() {
                 out.bg_rects.push(prev_bg);
@@ -2705,6 +2946,7 @@ fn build_render_snapshot_into<T: EventListener>(
             }
             out.row_ranges[row].0 = out.cells.len();
             current_row = Some(row);
+            current_row_has_rtl = false;
         }
 
         let cell = indexed.cell;
@@ -2852,6 +3094,9 @@ fn build_render_snapshot_into<T: EventListener>(
 
         let ch = if hidden { ' ' } else { cell.c };
         if ch != ' ' || underline || strikethrough {
+            if !ch.is_ascii() && is_rtl_strong_char(ch) {
+                current_row_has_rtl = true;
+            }
             let mut packed_flags = 0u8;
             if bold {
                 packed_flags |= CELL_FLAG_BOLD;
@@ -2898,13 +3143,42 @@ fn build_render_snapshot_into<T: EventListener>(
     }
 
     if let Some(prev_row) = current_row {
-        out.row_ranges[prev_row].1 = out.cells.len();
+        let end = out.cells.len();
+        out.row_ranges[prev_row].1 = end;
+        if current_row_has_rtl {
+            let start = out.row_ranges[prev_row].0;
+            reorder_rtl_row(
+                &mut out.cells[start..end],
+                &mut out.cell_zerowidth,
+                start,
+                &mut out.row_hashes[prev_row],
+            );
+        }
     }
     if let Some(last) = active_bg {
         out.bg_rects.push(last);
     }
     if let Some(last_ul) = active_ul {
         out.underline_spans.push(last_ul);
+    }
+
+    if let Some(attrs) = line_attrs
+        && !attrs.is_empty()
+    {
+        let mut any_non_single = false;
+        for row in 0..rows {
+            let grid_line = row as i32 - display_offset as i32;
+            if let Some(&attr) = attrs.get(&grid_line)
+                && attr != LineWidthAttr::Single
+            {
+                if !any_non_single {
+                    out.row_line_attrs.resize(rows, LineWidthAttr::Single);
+                    any_non_single = true;
+                }
+                out.row_line_attrs[row] = attr;
+                out.row_hashes[row] ^= (attr as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+        }
     }
 
     out.cols = cols;
@@ -3281,7 +3555,7 @@ fn search_term_grid<T>(
 
     enum SearchMode<'a> {
         Regex(Regex),
-        PlainCaseSensitive(memchr::memmem::Finder<'a>, usize),
+        PlainCaseSensitive(Box<memchr::memmem::Finder<'a>>, usize),
         PlainAsciiCaseInsensitive(Vec<u8>),
     }
 
@@ -3293,7 +3567,10 @@ fn search_term_grid<T>(
             .map_err(|err| format!("Invalid regex: {err}"))?;
         SearchMode::Regex(re)
     } else if case_sensitive {
-        SearchMode::PlainCaseSensitive(memchr::memmem::Finder::new(query.as_bytes()), query.len())
+        SearchMode::PlainCaseSensitive(
+            Box::new(memchr::memmem::Finder::new(query.as_bytes())),
+            query.len(),
+        )
     } else if query.is_ascii() {
         SearchMode::PlainAsciiCaseInsensitive(query.as_bytes().to_ascii_lowercase())
     } else {
@@ -3939,7 +4216,7 @@ mod tests {
         for i in 0..scroll_frames {
             let delta = if i % 2 == 0 { 50 } else { -25 };
             term.scroll_display(Scroll::Delta(delta));
-            build_render_snapshot_into(&term, &palette, 1.0, true, &mut reusable_snap);
+            build_render_snapshot_into(&term, &palette, 1.0, true, None, &mut reusable_snap);
             assert_eq!(reusable_snap.rows, 40);
         }
         let scroll_elapsed = t_scroll.elapsed();

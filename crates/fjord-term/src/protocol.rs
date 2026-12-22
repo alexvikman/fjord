@@ -8,7 +8,7 @@
 //! - OSC 133 (`A/B/C/D`) semantic shell prompt & command marks
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -93,6 +93,7 @@ const MAX_APC_BUF: usize = 4 * 1024 * 1024;
 enum ScanState {
     Ground,
     Esc,
+    EscHash,
     Csi,
     Osc,
     OscEsc,
@@ -141,6 +142,16 @@ pub(crate) enum PromptMarkEvent {
     },
 }
 
+/// Complete DEC Sixel DCS payload captured with the active Sixel display modes at that point in the stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SixelCommand {
+    pub payload: Vec<u8>,
+    /// `DECSDM` (`CSI ? 80 h`): place at `(0, 0)` without scrolling.
+    pub display_mode: bool,
+    /// DEC mode `?8452 h`: leave cursor to the right of the placed graphic instead of advancing below.
+    pub cursor_right: bool,
+}
+
 /// Result produced after scanning one incoming PTY/SSH byte chunk.
 #[derive(Debug, Default)]
 pub(crate) struct ScanOutcome {
@@ -162,7 +173,8 @@ pub(crate) struct ScanOutcome {
     pub(crate) had_ris_reset: bool,
     /// True if this chunk entered/touched an OSC sequence or ended mid-`ESC`, so `OscLengthGuard` must inspect it.
     pub(crate) has_osc: bool,
-    /// True if this chunk contained an inline conformance sequence (`DECSTR`/`DECRQSS`/VT420 rect op)
+    /// True if this chunk contained an inline conformance sequence (`DECSTR`/`DECRQSS`/`DECSCA`/
+    /// `DECSEL`/`DECSED`/`DECSLRM`/`DECIC`/`DECDC`/`DECDWL`/`DECDHL`/VT420 rect op)
     /// or ended inside an incomplete control sequence, so `InlineExtState` must inspect it.
     pub(crate) has_inline_ext: bool,
     /// Total Ground-state `\n` bytes observed in this chunk (for exact intra-chunk `OSC 133` lines).
@@ -175,8 +187,8 @@ pub(crate) struct ScanOutcome {
     pub graphics_commands: Vec<Vec<u8>>,
     /// Complete `OSC 1337;File=...` inline image payloads (`<args>:<base64>`).
     pub inline_image_commands: Vec<Vec<u8>>,
-    /// Complete DEC Sixel DCS payloads (`<params>q<sixel-data>`).
-    pub sixel_commands: Vec<Vec<u8>>,
+    /// Complete DEC Sixel DCS commands with active `?80`/`?8452` flags.
+    pub sixel_commands: Vec<SixelCommand>,
     /// Updated tab progress state from `OSC 9;4`.
     pub progress: Option<ProgressState>,
     /// Desktop notifications emitted via `OSC 9` / `OSC 777`.
@@ -220,6 +232,7 @@ pub(crate) struct ProtocolInterceptor {
     sync_active: bool,
     sync_started_at: Option<Instant>,
     unicode_core_mode: bool,
+    declrmm: bool,
     sixel_display_mode: bool,
     sixel_cursor_right: bool,
     cursor_hidden: bool,
@@ -233,6 +246,7 @@ pub(crate) struct ProtocolInterceptor {
     color_scheme_reporting: Arc<AtomicBool>,
     is_dark_theme: Arc<AtomicBool>,
     in_band_resize_reporting: Arc<AtomicBool>,
+    modify_other_keys: Arc<AtomicU8>,
     size: Arc<Mutex<SessionSize>>,
     notif_tokens: u8,
     notif_last_refill: Instant,
@@ -244,6 +258,7 @@ impl ProtocolInterceptor {
         color_scheme_reporting: Arc<AtomicBool>,
         is_dark_theme: Arc<AtomicBool>,
         in_band_resize_reporting: Arc<AtomicBool>,
+        modify_other_keys: Arc<AtomicU8>,
         size: Arc<Mutex<SessionSize>>,
     ) -> Self {
         Self {
@@ -255,6 +270,7 @@ impl ProtocolInterceptor {
             sync_active: false,
             sync_started_at: None,
             unicode_core_mode: false,
+            declrmm: false,
             sixel_display_mode: false,
             sixel_cursor_right: false,
             cursor_hidden: false,
@@ -268,6 +284,7 @@ impl ProtocolInterceptor {
             color_scheme_reporting,
             is_dark_theme,
             in_band_resize_reporting,
+            modify_other_keys,
             size,
             notif_tokens: 4,
             notif_last_refill: Instant::now(),
@@ -440,12 +457,15 @@ impl ProtocolInterceptor {
                         self.state = ScanState::Dcs;
                     } else if b == b'_' {
                         self.state = ScanState::ApcStart;
+                    } else if b == b'#' {
+                        self.state = ScanState::EscHash;
                     } else if b == b'c' {
                         // RIS (Reset to Initial State): clear sync/DECTCEM/reporting state so the
                         // interceptor stays in lockstep with `alacritty_terminal`.
                         self.sync_active = false;
                         self.sync_started_at = None;
                         self.unicode_core_mode = false;
+                        self.declrmm = false;
                         self.sixel_display_mode = false;
                         self.sixel_cursor_right = false;
                         self.cursor_hidden = false;
@@ -453,10 +473,21 @@ impl ProtocolInterceptor {
                         self.clear_redraw_coalesce();
                         self.color_scheme_reporting.store(false, Ordering::Release);
                         self.in_band_resize_reporting.store(false, Ordering::Release);
+                        self.modify_other_keys.store(0, Ordering::Release);
                         self.pending_osc99 = None;
                         outcome.had_ris_reset = true;
                         outcome.had_full_clear = true;
                         outcome.sync_ended = true;
+                        self.state = ScanState::Ground;
+                    } else if b == 0x1b {
+                        self.state = ScanState::Esc;
+                    } else {
+                        self.state = ScanState::Ground;
+                    }
+                }
+                ScanState::EscHash => {
+                    if matches!(b, b'3' | b'4' | b'5' | b'6') {
+                        outcome.has_inline_ext = true;
                         self.state = ScanState::Ground;
                     } else if b == 0x1b {
                         self.state = ScanState::Esc;
@@ -469,8 +500,14 @@ impl ProtocolInterceptor {
                         self.csi_buf.clear();
                         self.state = ScanState::Esc;
                     } else if (0x40..=0x7e).contains(&b) {
-                        // Fast skip SGR (`CSI ... m`), which accounts for >85% of CSI traffic.
-                        if b != b'm' {
+                        // Fast skip standard SGR (`CSI ... m`), which accounts for >85% of CSI
+                        // traffic, while still routing `modifyOtherKeys` (`CSI > 4 ; Ps m` / `CSI ? 4 m`).
+                        if b != b'm'
+                            || self
+                                .csi_buf
+                                .first()
+                                .is_some_and(|&c| c == b'>' || c == b'?')
+                        {
                             self.handle_csi(b, now, &mut outcome);
                         }
                         self.csi_buf.clear();
@@ -747,6 +784,13 @@ impl ProtocolInterceptor {
                             outcome.sync_ended = true;
                         }
                     }
+                    // DECLRMM (DEC mode 69): Left and Right Margin Mode
+                    (b"69", true) => {
+                        self.declrmm = true;
+                    }
+                    (b"69", false) => {
+                        self.declrmm = false;
+                    }
                     // DECSDM (DEC mode 80): Sixel Display Mode
                     (b"80", true) => {
                         self.sixel_display_mode = true;
@@ -813,20 +857,63 @@ impl ProtocolInterceptor {
         }
 
         match (self.csi_buf.as_slice(), final_byte) {
-            // DECSTR (`CSI ! p`): Soft Terminal Reset clears transient sync/DECTCEM/Mode 2027 state.
+            // DECSTR (`CSI ! p`): Soft Terminal Reset clears transient sync/DECTCEM/Mode 2027/DECLRMM state.
             (b"!", b'p') => {
                 self.sync_active = false;
                 self.sync_started_at = None;
                 self.unicode_core_mode = false;
+                self.declrmm = false;
                 self.cursor_hidden = false;
                 self.dectcem_hidden_at = None;
+                self.modify_other_keys.store(0, Ordering::Release);
                 self.clear_redraw_coalesce();
                 outcome.sync_ended = true;
                 outcome.has_inline_ext = true;
             }
+            // modifyOtherKeys (`CSI > 4 ; 0/1/2 m` and query `CSI ? 4 m`)
+            (b">4" | b">4;0", b'm') => {
+                self.modify_other_keys.store(0, Ordering::Release);
+            }
+            (b">4;1", b'm') => {
+                self.modify_other_keys.store(1, Ordering::Release);
+            }
+            (b">4;2", b'm') => {
+                self.modify_other_keys.store(2, Ordering::Release);
+            }
+            (b"?4", b'm') => {
+                let level = self.modify_other_keys.load(Ordering::Acquire);
+                outcome
+                    .replies
+                    .push(format!("\x1b[>4;{level}m").into_bytes());
+            }
             // VT420 rectangular area operations (`CSI ... $ x/z/{/v/r/t`) handled inline.
             (params, b'x' | b'z' | b'{' | b'v' | b'r' | b't') if params.ends_with(b"$") => {
                 outcome.has_inline_ext = true;
+            }
+            // DECSCA (`CSI Ps " q`) handled inline.
+            (params, b'q') if params.ends_with(b"\"") => {
+                outcome.has_inline_ext = true;
+            }
+            // DECSEL / DECSED (`CSI ? Ps K` / `CSI ? Ps J`) handled inline.
+            (params, b'K' | b'J') if params.starts_with(b"?") => {
+                outcome.has_inline_ext = true;
+            }
+            // DECIC / DECDC (`CSI Pn ' }` / `CSI Pn ' ~`) handled inline.
+            (params, b'}' | b'~') if params.ends_with(b"'") => {
+                outcome.has_inline_ext = true;
+            }
+            // DECSLRM (`CSI Pl ; Pr s`) when `DECLRMM` (`?69`) is enabled.
+            (params, b's')
+                if self.declrmm && !params.starts_with(b"?") && !params.starts_with(b">") =>
+            {
+                outcome.has_inline_ext = true;
+            }
+            // DECRQM query for DECLRMM (`CSI ? 69 $ p`)
+            (b"?69$", b'p') => {
+                let ps = if self.declrmm { b'1' } else { b'2' };
+                outcome
+                    .replies
+                    .push(vec![0x1b, b'[', b'?', b'6', b'9', b';', ps, b'$', b'y']);
             }
             // DECRQM query for DECSDM (`CSI ? 80 $ p`)
             (b"?80$", b'p') => {
@@ -951,9 +1038,11 @@ impl ProtocolInterceptor {
         }
         if crate::sixel::is_sixel_dcs_payload(&self.dcs_buf) {
             if outcome.sixel_commands.len() < 8 {
-                outcome
-                    .sixel_commands
-                    .push(std::mem::take(&mut self.dcs_buf));
+                outcome.sixel_commands.push(SixelCommand {
+                    payload: std::mem::take(&mut self.dcs_buf),
+                    display_mode: self.sixel_display_mode,
+                    cursor_right: self.sixel_cursor_right,
+                });
             }
             return;
         }
@@ -1449,12 +1538,14 @@ mod tests {
         let reporting = Arc::new(AtomicBool::new(false));
         let dark = Arc::new(AtomicBool::new(is_dark));
         let resize_reporting = Arc::new(AtomicBool::new(false));
+        let modify_other_keys = Arc::new(AtomicU8::new(0));
         let size = Arc::new(Mutex::new(SessionSize::with_pixels(100, 30, 800, 480)));
         (
             ProtocolInterceptor::new(
                 Arc::clone(&reporting),
                 dark,
                 Arc::clone(&resize_reporting),
+                modify_other_keys,
                 size,
             ),
             reporting,

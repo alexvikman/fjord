@@ -6,6 +6,8 @@
 //!   `SGR -> DECRQSS -> DECSTR -> DECRQSS` observe exact state transitions even when split across
 //!   arbitrary PTY/SSH read boundaries.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
@@ -18,6 +20,7 @@ use alacritty_terminal::vte::ansi::{
 };
 use parking_lot::Mutex;
 
+use crate::LineWidthAttr;
 use crate::grapheme::{FjordTermHandler, GraphemeState};
 
 const MAX_EXT_CSI_BUF: usize = 64;
@@ -54,9 +57,24 @@ enum InlineExtEvent {
         kind: RectOpKind,
         params: Vec<Option<usize>>,
     },
+    /// `DECSCA` (`CSI Ps " q`): `Some(1)` protects subsequent characters; `0` / `2` / `None` unprotects.
+    Decsca(Option<usize>),
+    /// `DECSEL` (`CSI ? Ps K`): selective erase in line (skips `DECSCA`-protected cells).
+    SelectiveEraseLine(usize),
+    /// `DECSED` (`CSI ? Ps J`): selective erase in display (skips `DECSCA`-protected cells).
+    SelectiveEraseDisplay(usize),
+    /// `DECSLRM` (`CSI Pl ; Pr s`): set left and right margins when `DECLRMM` (`?69`) is enabled.
+    Decslrm(Option<usize>, Option<usize>),
+    /// `DECIC` (`CSI Pn ' }`): insert columns within active margins.
+    InsertCols(usize),
+    /// `DECDC` (`CSI Pn ' ~`): delete columns within active margins.
+    DeleteCols(usize),
+    /// VT100 double-width / double-height line attribute (`ESC # 3/4/5/6`).
+    LineAttr(LineWidthAttr),
 }
 
-/// Persistent streaming state for inline protocol extensions (`DECSTR` & `DECRQSS`)
+/// Persistent streaming state for inline protocol extensions (`DECSTR`, `DECRQSS`, `DECSCA`,
+/// `DECSEL`/`DECSED`, `DECSLRM`, `DECIC`/`DECDC`, `DECDWL`/`DECDHL`, and VT420 rect ops)
 /// executed in exact byte-stream order alongside `vte::ansi::Processor`.
 ///
 /// Uses strictly 7-bit `ESC` introducers so UTF-8 continuation bytes (`0x80..=0xBF`,
@@ -65,6 +83,7 @@ enum InlineExtEvent {
 #[derive(Debug, Default)]
 pub(crate) struct InlineExtState {
     state: ExtScanState,
+    esc_inter: u8,
     csi_buf: Vec<u8>,
     csi_overflow: bool,
     dcs_buf: Vec<u8>,
@@ -75,6 +94,7 @@ impl InlineExtState {
     pub(crate) fn new() -> Self {
         Self {
             state: ExtScanState::Ground,
+            esc_inter: 0,
             csi_buf: Vec::with_capacity(MAX_EXT_CSI_BUF),
             csi_overflow: false,
             dcs_buf: Vec::with_capacity(MAX_EXT_DCS_BUF),
@@ -88,6 +108,7 @@ impl InlineExtState {
     }
 
     fn enter_esc(&mut self, b: u8) {
+        self.esc_inter = 0;
         match b {
             b'[' => {
                 self.csi_buf.clear();
@@ -109,6 +130,7 @@ impl InlineExtState {
                 self.state = ExtScanState::Esc;
             }
             0x20..=0x2f => {
+                self.esc_inter = b;
                 self.state = ExtScanState::EscIntermediate;
             }
             _ => {
@@ -119,6 +141,7 @@ impl InlineExtState {
 
     fn feed_byte(&mut self, b: u8) -> Option<InlineExtEvent> {
         if (b == 0x18 || b == 0x1a) && self.state != ExtScanState::Ground {
+            self.esc_inter = 0;
             self.csi_buf.clear();
             self.csi_overflow = false;
             self.dcs_buf.clear();
@@ -137,9 +160,29 @@ impl InlineExtState {
                 self.enter_esc(b);
             }
             ExtScanState::EscIntermediate => match b {
-                0x1b => self.state = ExtScanState::Esc,
-                0x20..=0x2f => {}
-                0x30..=0x7e => self.state = ExtScanState::Ground,
+                0x1b => {
+                    self.esc_inter = 0;
+                    self.state = ExtScanState::Esc;
+                }
+                0x20..=0x2f => {
+                    self.esc_inter = b;
+                }
+                0x30..=0x7e => {
+                    let event = if self.esc_inter == b'#' {
+                        match b {
+                            b'3' => Some(InlineExtEvent::LineAttr(LineWidthAttr::DoubleHeightTop)),
+                            b'4' => Some(InlineExtEvent::LineAttr(LineWidthAttr::DoubleHeightBottom)),
+                            b'5' => Some(InlineExtEvent::LineAttr(LineWidthAttr::Single)),
+                            b'6' => Some(InlineExtEvent::LineAttr(LineWidthAttr::DoubleWidth)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    self.esc_inter = 0;
+                    self.state = ExtScanState::Ground;
+                    return event;
+                }
                 _ => {}
             },
             ExtScanState::Csi => match b {
@@ -166,6 +209,44 @@ impl InlineExtState {
                                 parse_csi_numeric_params(param_bytes).map(|params| {
                                     InlineExtEvent::RectOp { kind: k, params }
                                 })
+                            })
+                        } else if b == b'q'
+                            && let Some(param_bytes) = self.csi_buf.strip_suffix(b"\"")
+                        {
+                            parse_csi_numeric_params(param_bytes).map(|params| {
+                                InlineExtEvent::Decsca(params.first().copied().flatten())
+                            })
+                        } else if matches!(b, b'K' | b'J')
+                            && let Some(param_bytes) = self.csi_buf.strip_prefix(b"?")
+                        {
+                            parse_csi_numeric_params(param_bytes).map(|params| {
+                                let mode = params.first().copied().flatten().unwrap_or(0);
+                                if b == b'K' {
+                                    InlineExtEvent::SelectiveEraseLine(mode)
+                                } else {
+                                    InlineExtEvent::SelectiveEraseDisplay(mode)
+                                }
+                            })
+                        } else if matches!(b, b'}' | b'~')
+                            && let Some(param_bytes) = self.csi_buf.strip_suffix(b"'")
+                        {
+                            parse_csi_numeric_params(param_bytes).map(|params| {
+                                let count = params.first().copied().flatten().unwrap_or(1).max(1);
+                                if b == b'}' {
+                                    InlineExtEvent::InsertCols(count)
+                                } else {
+                                    InlineExtEvent::DeleteCols(count)
+                                }
+                            })
+                        } else if b == b's'
+                            && !self.csi_buf.starts_with(b"?")
+                            && !self.csi_buf.starts_with(b">")
+                        {
+                            parse_csi_numeric_params(&self.csi_buf).map(|params| {
+                                InlineExtEvent::Decslrm(
+                                    params.first().copied().flatten(),
+                                    params.get(1).copied().flatten(),
+                                )
                             })
                         } else {
                             None
@@ -235,7 +316,11 @@ impl InlineExtState {
 /// Resets terminal modes, scrolling margins, SGR attributes, character sets, saved cursor
 /// (`DECSC`), cursor style (`DECSCUSR`), and DEC Mode 2027 without clearing screen contents,
 /// scrollback history, or moving the live cursor.
-pub(crate) fn apply_soft_reset<T: EventListener>(term: &mut Term<T>, grapheme: &mut GraphemeState) {
+pub(crate) fn apply_soft_reset<T: EventListener>(
+    term: &mut Term<T>,
+    grapheme: &mut GraphemeState,
+    modify_other_keys: Option<&AtomicU8>,
+) {
     let live_point = term.grid().cursor.point;
     let live_needs_wrap = term.grid().cursor.input_needs_wrap;
 
@@ -271,8 +356,12 @@ pub(crate) fn apply_soft_reset<T: EventListener>(term: &mut Term<T>, grapheme: &
     // Reset DECSCUSR cursor style back to configured default.
     term.set_cursor_style(None);
 
-    // Reset DEC Mode 2027 grapheme state and tracked scroll region.
-    grapheme.reset_all();
+    // Reset DEC Mode 2027, `DECLRMM`/`DECSLRM`, `DECSCA` active flag, and `modifyOtherKeys`
+    // while preserving screen contents, existing protected cells, and line width attributes.
+    grapheme.reset_soft();
+    if let Some(mok) = modify_other_keys {
+        mok.store(0, Ordering::Release);
+    }
 }
 
 /// Format a `DECRQSS` (`DCS $ q <Pt> ST`) reply for the current terminal state.
@@ -293,6 +382,15 @@ pub(crate) fn format_decrqss_reply<T: EventListener>(
             let (top, bottom) = grapheme.effective_scroll_region(term.screen_lines(), resize_gen);
             format!("\x1bP1$r{top};{bottom}r\x1b\\").into_bytes()
         }
+        // DECSLRM — Set Left and Right Margins (`CSI left ; right s`, valid when `DECLRMM` is set)
+        b"s" => {
+            if grapheme.declrmm() {
+                let (left, right) = grapheme.effective_lr_margins(term.columns(), resize_gen);
+                format!("\x1bP1$r{left};{right}s\x1b\\").into_bytes()
+            } else {
+                b"\x1bP0$r\x1b\\".to_vec()
+            }
+        }
         // DECSCUSR — Set Cursor Style (`CSI Ps SP q`)
         b" q" => {
             let style = term.cursor_style();
@@ -307,8 +405,11 @@ pub(crate) fn format_decrqss_reply<T: EventListener>(
             };
             format!("\x1bP1$r{code} q\x1b\\").into_bytes()
         }
-        // DECSCA — Select Character Protection Attribute (not protected = 0)
-        b"\"q" => b"\x1bP1$r0\"q\x1b\\".to_vec(),
+        // DECSCA — Select Character Protection Attribute (`1` = protected, `0` = erasable)
+        b"\"q" => {
+            let ps = if grapheme.decsca_protected() { 1 } else { 0 };
+            format!("\x1bP1$r{ps}\"q\x1b\\").into_bytes()
+        }
         // DECSCL — Conformance Level (VT220, 7-bit C1 controls)
         b"\"p" => b"\x1bP1$r62;1\"p\x1b\\".to_vec(),
         // Unsupported setting query -> invalid request (`0$r`)
@@ -419,13 +520,14 @@ fn named_to_ansi_index(named: NamedColor) -> Option<u8> {
 pub(crate) struct AdvanceContext<'a> {
     pub(crate) grapheme: &'a mut GraphemeState,
     pub(crate) dynamic_colors: Option<&'a Mutex<Colors>>,
+    pub(crate) modify_other_keys: Option<&'a AtomicU8>,
     pub(crate) resize_gen: u64,
 }
 
 impl InlineExtState {
     /// Advance `vte::ansi::Processor` over `bytes` with `FjordTermHandler`, executing inline
-    /// `DECSTR` (`CSI ! p`), `DECRQSS` (`DCS $ q <Pt> ST`), and VT420 rectangular operations
-    /// at their exact byte positions.
+    /// conformance extensions (`DECSTR`, `DECRQSS`, `DECSCA`, `DECSEL`/`DECSED`, `DECSLRM`,
+    /// `DECIC`/`DECDC`, `DECDWL`/`DECDHL`/`DECSWL`, and VT420 rect ops) at exact byte positions.
     ///
     /// When `hint_has_ext` is `false` and the scanner is in `Ground` state (e.g. `ProtocolInterceptor`
     /// already confirmed the chunk contains no inline extensions or trailing partial sequence),
@@ -448,6 +550,7 @@ impl InlineExtState {
                 term,
                 ctx.grapheme,
                 ctx.dynamic_colors,
+                ctx.modify_other_keys,
                 ctx.resize_gen,
             );
             parser.advance(&mut handler, bytes);
@@ -463,13 +566,14 @@ impl InlineExtState {
                         term,
                         ctx.grapheme,
                         ctx.dynamic_colors,
+                        ctx.modify_other_keys,
                         ctx.resize_gen,
                     );
                     parser.advance(&mut handler, &bytes[segment_start..end_inclusive]);
                 }
                 match event {
                     InlineExtEvent::SoftReset => {
-                        apply_soft_reset(term, ctx.grapheme);
+                        apply_soft_reset(term, ctx.grapheme, ctx.modify_other_keys);
                     }
                     InlineExtEvent::Decrqss(query) => {
                         let reply =
@@ -478,6 +582,29 @@ impl InlineExtState {
                     }
                     InlineExtEvent::RectOp { kind, params } => {
                         apply_rect_op(term, ctx.grapheme, ctx.resize_gen, kind, &params);
+                    }
+                    InlineExtEvent::Decsca(mode) => {
+                        ctx.grapheme.set_decsca_protected(mode == Some(1));
+                    }
+                    InlineExtEvent::SelectiveEraseLine(mode) => {
+                        apply_selective_erase_line(term, ctx.grapheme, mode);
+                    }
+                    InlineExtEvent::SelectiveEraseDisplay(mode) => {
+                        apply_selective_erase_display(term, ctx.grapheme, mode);
+                    }
+                    InlineExtEvent::Decslrm(left, right) => {
+                        apply_decslrm(term, ctx.grapheme, ctx.resize_gen, left, right);
+                    }
+                    InlineExtEvent::InsertCols(count) => {
+                        apply_insert_delete_cols(term, ctx.grapheme, ctx.resize_gen, count, true);
+                    }
+                    InlineExtEvent::DeleteCols(count) => {
+                        apply_insert_delete_cols(term, ctx.grapheme, ctx.resize_gen, count, false);
+                    }
+                    InlineExtEvent::LineAttr(attr) => {
+                        ctx.grapheme.break_cluster();
+                        let line = term.grid().cursor.point.line.0;
+                        ctx.grapheme.set_line_attr(line, attr);
                     }
                 }
                 segment_start = end_inclusive;
@@ -489,6 +616,7 @@ impl InlineExtState {
                 term,
                 ctx.grapheme,
                 ctx.dynamic_colors,
+                ctx.modify_other_keys,
                 ctx.resize_gen,
             );
             parser.advance(&mut handler, &bytes[segment_start..]);
@@ -522,7 +650,7 @@ fn rect_bounds<T: EventListener>(
     term: &Term<T>,
     grapheme: &GraphemeState,
     resize_gen: u64,
-) -> Option<(usize, usize, usize)> {
+) -> Option<(usize, usize, usize, usize)> {
     let lines = term.screen_lines();
     let cols = term.columns();
     if lines == 0 || cols == 0 {
@@ -530,9 +658,10 @@ fn rect_bounds<T: EventListener>(
     }
     if term.mode().contains(TermMode::ORIGIN) {
         let (top, bottom) = grapheme.effective_scroll_region(lines, resize_gen);
-        Some((top - 1, bottom - 1, cols))
+        let (left, right) = grapheme.effective_lr_margins(cols, resize_gen);
+        Some((top - 1, bottom - 1, left - 1, right - 1))
     } else {
-        Some((0, lines - 1, cols))
+        Some((0, lines - 1, 0, cols - 1))
     }
 }
 
@@ -545,7 +674,7 @@ fn resolve_rect<T: EventListener>(
     pb: Option<usize>,
     pr: Option<usize>,
 ) -> Option<(usize, usize, usize, usize)> {
-    let (min_row, max_row, cols) = rect_bounds(term, grapheme, resize_gen)?;
+    let (min_row, max_row, min_col, max_col) = rect_bounds(term, grapheme, resize_gen)?;
     let top_1 = pt.filter(|&v| v > 0).unwrap_or(1);
     let left_1 = pl.filter(|&v| v > 0).unwrap_or(1);
     let bottom_1 = pb.filter(|&v| v > 0);
@@ -567,10 +696,10 @@ fn resolve_rect<T: EventListener>(
         Some(b) => (min_row + b - 1).min(max_row),
         None => max_row,
     };
-    let left = (left_1 - 1).min(cols - 1);
+    let left = (min_col + left_1 - 1).min(max_col);
     let right = match right_1 {
-        Some(r) => (r - 1).min(cols - 1),
-        None => cols - 1,
+        Some(r) => (min_col + r - 1).min(max_col),
+        None => max_col,
     };
     if top > bottom || left > right {
         return None;
@@ -638,11 +767,13 @@ fn apply_rect_op<T: EventListener>(
                 .flags
                 .remove(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::WRAPLINE);
             let bg = template.bg;
+            let prot = grapheme.decsca_protected();
             for r in top..=bottom {
                 clean_split_wide_edges(term, r, left, right, cols, bg);
                 let row = &mut term.grid_mut()[Line(r as i32)];
                 for c in left..=right {
                     row[Column(c)] = template.clone();
+                    grapheme.mark_cell_protection(r as i32, c, prot);
                 }
             }
             term.selection = None;
@@ -664,12 +795,13 @@ fn apply_rect_op<T: EventListener>(
                         bg,
                         ..Cell::default()
                     };
+                    grapheme.mark_cell_protection(r as i32, c, false);
                 }
             }
             term.selection = None;
         }
         RectOpKind::SelectiveErase => {
-            // DECSERA (`CSI Pt ; Pl ; Pb ; Pr $ {`): erase characters to spaces while preserving SGR.
+            // DECSERA (`CSI Pt ; Pl ; Pb ; Pr $ {`): erase unprotected characters while preserving SGR.
             let Some((top, left, bottom, right)) =
                 resolve_rect(term, grapheme, resize_gen, get(0), get(1), get(2), get(3))
             else {
@@ -681,6 +813,9 @@ fn apply_rect_op<T: EventListener>(
                 clean_split_wide_edges(term, r, left, right, cols, bg);
                 let row = &mut term.grid_mut()[Line(r as i32)];
                 for c in left..=right {
+                    if grapheme.is_cell_protected(r as i32, c) {
+                        continue;
+                    }
                     let cell = &mut row[Column(c)];
                     cell.c = ' ';
                     cell.flags.remove(
@@ -702,33 +837,39 @@ fn apply_rect_op<T: EventListener>(
             else {
                 return;
             };
-            let Some((min_row, max_row, cols)) = rect_bounds(term, grapheme, resize_gen) else {
+            let Some((min_row, max_row, min_col, max_col)) =
+                rect_bounds(term, grapheme, resize_gen)
+            else {
                 return;
             };
+            let cols = term.columns();
             let dst_top_1 = get(5).filter(|&v| v > 0).unwrap_or(1);
             let dst_left_1 = get(6).filter(|&v| v > 0).unwrap_or(1);
             let dst_top = min_row + dst_top_1 - 1;
-            let dst_left = dst_left_1 - 1;
-            if dst_top > max_row || dst_left >= cols {
+            let dst_left = min_col + dst_left_1 - 1;
+            if dst_top > max_row || dst_left > max_col {
                 return;
             }
 
             let height = (src_bottom - src_top + 1).min(max_row - dst_top + 1);
-            let width = (src_right - src_left + 1).min(cols - dst_left);
+            let width = (src_right - src_left + 1).min(max_col - dst_left + 1);
             if height == 0 || width == 0 {
                 return;
             }
 
-            // Snapshot source rectangle first so overlapping copies are exact.
+            // Snapshot source rectangle (including DECSCA protection bits) so overlapping copies are exact.
             let mut snapshot = Vec::with_capacity(height * width);
             {
                 let grid = term.grid();
                 for dr in 0..height {
-                    let row = &grid[Line((src_top + dr) as i32)];
+                    let src_r = src_top + dr;
+                    let row = &grid[Line(src_r as i32)];
                     for dc in 0..width {
-                        let mut cell = row[Column(src_left + dc)].clone();
+                        let src_c = src_left + dc;
+                        let mut cell = row[Column(src_c)].clone();
                         cell.flags.remove(Flags::WRAPLINE);
-                        snapshot.push(cell);
+                        let prot = grapheme.is_cell_protected(src_r as i32, src_c);
+                        snapshot.push((cell, prot));
                     }
                 }
             }
@@ -739,7 +880,9 @@ fn apply_rect_op<T: EventListener>(
                 clean_split_wide_edges(term, target_row, dst_left, dst_left + width - 1, cols, bg);
                 let row = &mut term.grid_mut()[Line(target_row as i32)];
                 for dc in 0..width {
-                    row[Column(dst_left + dc)] = snapshot[dr * width + dc].clone();
+                    let (ref cell, prot) = snapshot[dr * width + dc];
+                    row[Column(dst_left + dc)] = cell.clone();
+                    grapheme.mark_cell_protection(target_row as i32, dst_left + dc, prot);
                 }
             }
             term.selection = None;
@@ -790,6 +933,194 @@ fn apply_rect_op<T: EventListener>(
     }
 }
 
+fn selective_erase_range<T: EventListener>(
+    term: &mut Term<T>,
+    grapheme: &GraphemeState,
+    row_idx: usize,
+    start_col: usize,
+    end_col_excl: usize,
+    bg: AnsiColor,
+) {
+    let row = &mut term.grid_mut()[Line(row_idx as i32)];
+    for c in start_col..end_col_excl {
+        if grapheme.is_cell_protected(row_idx as i32, c) {
+            continue;
+        }
+        row[Column(c)] = Cell {
+            bg,
+            ..Cell::default()
+        };
+    }
+}
+
+/// `DECSEL` (`CSI ? 0/1/2 K`) — Selective Erase in Line (leaves `DECSCA`-protected cells intact).
+fn apply_selective_erase_line<T: EventListener>(
+    term: &mut Term<T>,
+    grapheme: &mut GraphemeState,
+    mode: usize,
+) {
+    grapheme.break_cluster();
+    let cols = term.columns();
+    if cols == 0 {
+        return;
+    }
+    let pt = term.grid().cursor.point;
+    if pt.line.0 < 0 || (pt.line.0 as usize) >= term.screen_lines() {
+        return;
+    }
+    let row = pt.line.0 as usize;
+    let col = pt.column.0.min(cols - 1);
+    let bg = term.grid().cursor.template.bg;
+    match mode {
+        0 => selective_erase_range(term, grapheme, row, col, cols, bg),
+        1 => selective_erase_range(term, grapheme, row, 0, col + 1, bg),
+        2 => selective_erase_range(term, grapheme, row, 0, cols, bg),
+        _ => return,
+    }
+    term.selection = None;
+}
+
+/// `DECSED` (`CSI ? 0/1/2 J`) — Selective Erase in Display (leaves `DECSCA`-protected cells intact).
+fn apply_selective_erase_display<T: EventListener>(
+    term: &mut Term<T>,
+    grapheme: &mut GraphemeState,
+    mode: usize,
+) {
+    grapheme.break_cluster();
+    let cols = term.columns();
+    let lines = term.screen_lines();
+    if cols == 0 || lines == 0 {
+        return;
+    }
+    let pt = term.grid().cursor.point;
+    let cur_row = pt.line.0.clamp(0, (lines - 1) as i32) as usize;
+    let cur_col = pt.column.0.min(cols - 1);
+    let bg = term.grid().cursor.template.bg;
+    match mode {
+        0 => {
+            selective_erase_range(term, grapheme, cur_row, cur_col, cols, bg);
+            for r in (cur_row + 1)..lines {
+                selective_erase_range(term, grapheme, r, 0, cols, bg);
+            }
+        }
+        1 => {
+            for r in 0..cur_row {
+                selective_erase_range(term, grapheme, r, 0, cols, bg);
+            }
+            selective_erase_range(term, grapheme, cur_row, 0, cur_col + 1, bg);
+        }
+        2 => {
+            for r in 0..lines {
+                selective_erase_range(term, grapheme, r, 0, cols, bg);
+            }
+        }
+        _ => return,
+    }
+    term.selection = None;
+}
+
+/// `DECSLRM` (`CSI Pl ; Pr s`) — Set Left and Right Margins when `DECLRMM` (`CSI ? 69 h`) is enabled.
+fn apply_decslrm<T: EventListener>(
+    term: &mut Term<T>,
+    grapheme: &mut GraphemeState,
+    resize_gen: u64,
+    left_opt: Option<usize>,
+    right_opt: Option<usize>,
+) {
+    if !grapheme.declrmm() {
+        return;
+    }
+    grapheme.break_cluster();
+    let cols = term.columns();
+    if cols < 2 {
+        return;
+    }
+    let left = left_opt.filter(|&v| v > 0).unwrap_or(1).clamp(1, cols);
+    let right = right_opt.filter(|&v| v > 0).unwrap_or(cols).clamp(1, cols);
+    if left >= right {
+        return;
+    }
+    grapheme.set_lr_margins(Some((left, right)), resize_gen);
+    let (target_line, target_col) = if term.mode().contains(TermMode::ORIGIN) {
+        let (top, _) = grapheme.effective_scroll_region(term.screen_lines(), resize_gen);
+        ((top - 1) as i32, left - 1)
+    } else {
+        (0, 0)
+    };
+    term.goto(target_line, target_col);
+}
+
+/// `DECIC` (`CSI Pn ' }`) and `DECDC` (`CSI Pn ' ~`) — Insert/Delete Columns inside active margins.
+fn apply_insert_delete_cols<T: EventListener>(
+    term: &mut Term<T>,
+    grapheme: &mut GraphemeState,
+    resize_gen: u64,
+    count: usize,
+    insert: bool,
+) {
+    grapheme.break_cluster();
+    let cols = term.columns();
+    let lines = term.screen_lines();
+    if cols == 0 || lines == 0 {
+        return;
+    }
+    let (top, bottom) = grapheme.effective_scroll_region(lines, resize_gen);
+    let (left, right) = grapheme.effective_lr_margins(cols, resize_gen);
+    let top_idx = top - 1;
+    let bottom_idx = bottom - 1;
+    let left_idx = left - 1;
+    let right_idx = right - 1;
+
+    let pt = term.grid().cursor.point;
+    if pt.line.0 < 0 {
+        return;
+    }
+    let cur_row = pt.line.0 as usize;
+    let cur_col = pt.column.0;
+    if cur_row < top_idx || cur_row > bottom_idx || cur_col < left_idx || cur_col > right_idx {
+        return;
+    }
+
+    let span = right_idx - cur_col + 1;
+    let shift = count.min(span);
+    let bg = term.grid().cursor.template.bg;
+
+    for r in top_idx..=bottom_idx {
+        clean_split_wide_edges(term, r, cur_col, right_idx, cols, bg);
+        let r_i32 = r as i32;
+        if insert {
+            let row = &mut term.grid_mut()[Line(r_i32)];
+            for c in ((cur_col + shift)..=right_idx).rev() {
+                row[Column(c)] = row[Column(c - shift)].clone();
+                let prot = grapheme.is_cell_protected(r_i32, c - shift);
+                grapheme.mark_cell_protection(r_i32, c, prot);
+            }
+            for c in cur_col..(cur_col + shift) {
+                row[Column(c)] = Cell {
+                    bg,
+                    ..Cell::default()
+                };
+                grapheme.mark_cell_protection(r_i32, c, false);
+            }
+        } else {
+            let row = &mut term.grid_mut()[Line(r_i32)];
+            for c in cur_col..=(right_idx - shift) {
+                row[Column(c)] = row[Column(c + shift)].clone();
+                let prot = grapheme.is_cell_protected(r_i32, c + shift);
+                grapheme.mark_cell_protection(r_i32, c, prot);
+            }
+            for c in (right_idx + 1 - shift)..=right_idx {
+                row[Column(c)] = Cell {
+                    bg,
+                    ..Cell::default()
+                };
+                grapheme.mark_cell_protection(r_i32, c, false);
+            }
+        }
+    }
+    term.selection = None;
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -838,6 +1169,7 @@ mod tests {
         osc_scratch: Vec<u8>,
         pending_replies: Arc<Mutex<Vec<Vec<u8>>>>,
         dynamic_colors: Arc<Mutex<Colors>>,
+        modify_other_keys: Arc<AtomicU8>,
         palette: Arc<Mutex<TerminalPalette>>,
         resize_gen: Arc<AtomicU64>,
     }
@@ -847,6 +1179,7 @@ mod tests {
             let pending_replies = Arc::new(Mutex::new(Vec::new()));
             let palette = Arc::new(Mutex::new(TerminalPalette::slate_dark()));
             let dynamic_colors = Arc::new(Mutex::new(Colors::default()));
+            let modify_other_keys = Arc::new(AtomicU8::new(0));
             let size = Arc::new(Mutex::new(SessionSize::with_pixels(
                 cols as u16,
                 rows as u16,
@@ -874,6 +1207,7 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicBool::new(true)),
                 Arc::new(AtomicBool::new(false)),
+                Arc::clone(&modify_other_keys),
                 size,
             );
             Self {
@@ -886,6 +1220,7 @@ mod tests {
                 osc_scratch: Vec::new(),
                 pending_replies,
                 dynamic_colors,
+                modify_other_keys,
                 palette,
                 resize_gen: Arc::new(AtomicU64::new(0)),
             }
@@ -910,6 +1245,7 @@ mod tests {
                 AdvanceContext {
                     grapheme: &mut self.grapheme,
                     dynamic_colors: Some(self.dynamic_colors.as_ref()),
+                    modify_other_keys: Some(self.modify_other_keys.as_ref()),
                     resize_gen: rgen,
                 },
                 scan.has_inline_ext,
@@ -1410,9 +1746,12 @@ mod tests {
         assert_eq!(s2.sixel_commands.len(), 1);
 
         let mut store = crate::graphics::GraphicsStore::new();
-        let outcome = store.handle_sixel(&s2.sixel_commands[0], [0, 0, 0, 255], 0, 0, 8, 16, 80, false);
+        let outcome = store.handle_sixel(&s2.sixel_commands[0].payload, [0, 0, 0, 255], 0, 0, 8, 16, 80, false);
         assert!(outcome.dirty);
         assert_eq!(outcome.cursor_advance_rows, 1);
+        assert_eq!(outcome.placed_cols, 2);
+        assert!(!s2.sixel_commands[0].display_mode);
+        assert!(s2.sixel_commands[0].cursor_right);
         let mut visible = Vec::new();
         store.visible_placements(0, 24, false, &mut visible);
         assert_eq!(visible.len(), 1);
@@ -1420,6 +1759,147 @@ mod tests {
         assert_eq!(visible[0].image.height, 16);
         assert_eq!(visible[0].cols, 2);
         assert_eq!(visible[0].rows, 1);
+
+        // DECSDM (`?80 h`) flag is captured on the emitted SixelCommand.
+        let s3 = h.interceptor.scan(b"\x1b[?80h\x1bPq\"1;1;8;6#1~-\x1b\\");
+        assert_eq!(s3.sixel_commands.len(), 1);
+        assert!(s3.sixel_commands[0].display_mode);
+        assert!(s3.sixel_commands[0].cursor_right);
+    }
+
+    #[test]
+    fn modify_other_keys_set_query_and_reset_roundtrip() {
+        let mut h = ConformanceHarness::new(40, 10);
+
+        let r0 = h.feed(b"\x1b[?4m");
+        assert_eq!(r0, vec![b"\x1b[>4;0m".to_vec()]);
+        assert_eq!(h.modify_other_keys.load(Ordering::Acquire), 0);
+
+        let r1 = h.feed(b"\x1b[>4;2m\x1b[?4m");
+        assert_eq!(r1, vec![b"\x1b[>4;2m".to_vec()]);
+        assert_eq!(h.modify_other_keys.load(Ordering::Acquire), 2);
+
+        // DECSTR soft reset clears modifyOtherKeys back to 0.
+        let r2 = h.feed(b"\x1b[!p\x1b[?4m");
+        assert_eq!(r2, vec![b"\x1b[>4;0m".to_vec()]);
+        assert_eq!(h.modify_other_keys.load(Ordering::Acquire), 0);
+
+        // Level 1 set and RIS full reset.
+        let r3 = h.feed(b"\x1b[>4;1m\x1b[?4m");
+        assert_eq!(r3, vec![b"\x1b[>4;1m".to_vec()]);
+        let r4 = h.feed(b"\x1bc\x1b[?4m");
+        assert_eq!(r4, vec![b"\x1b[>4;0m".to_vec()]);
+    }
+
+    #[test]
+    fn decsca_protection_with_decsel_decsed_decsera_and_decrqss() {
+        let mut h = ConformanceHarness::new(10, 3);
+
+        // Write unprotected `AA`, protected `BB`, unprotected `CC` and verify DECRQSS `"q"`.
+        let r = h.feed(b"AA\x1b[1\"q\x1bP$q\"q\x1b\\BB\x1b[2\"q\x1bP$q\"q\x1b\\CC");
+        assert_eq!(
+            r,
+            vec![
+                b"\x1bP1$r1\"q\x1b\\".to_vec(),
+                b"\x1bP1$r0\"q\x1b\\".to_vec(),
+            ]
+        );
+        assert_eq!(h.row_text(0), "AABBCC");
+
+        // DECSEL 2 (`CSI ? 2 K`) erases only unprotected cells, leaving `BB` intact.
+        h.feed(b"\x1b[?2K");
+        assert_eq!(h.row_text(0), "  BB");
+
+        // Write protected text on row 2 with bold SGR, then unprotected text with bold SGR,
+        // and verify DECSERA skips protected cells while clearing unprotected chars & keeping SGR.
+        h.feed(b"\x1b[2;1H\x1b[1m\x1b[1\"qPP\x1b[0\"qUU\x1b[0m");
+        h.feed(b"\x1b[2;1;2;4${");
+        assert_eq!(h.row_text(1), "PP");
+        assert!(h.term.grid()[Line(1)][Column(2)].flags.contains(Flags::BOLD));
+
+        // DECSED 2 (`CSI ? 2 J`) across display leaves protected cells on both rows intact.
+        h.feed(b"\x1b[1;1HXX\x1b[?2J");
+        assert_eq!(h.row_text(0), "  BB");
+        assert_eq!(h.row_text(1), "PP");
+
+        // Non-selective EL (`CSI 2 K`) still erases protected cells per VT220.
+        h.feed(b"\x1b[1;1H\x1b[2K");
+        assert_eq!(h.row_text(0), "");
+    }
+
+    #[test]
+    fn declrmm_decslrm_decic_decdc_and_decom_rect_ops() {
+        let mut h = ConformanceHarness::new(10, 4);
+
+        // Initially DECLRMM is off: DECRQM ?69$p -> 2$y, DECRQSS s -> 0$r.
+        let r0 = h.feed(b"\x1b[?69$p\x1bP$qs\x1b\\");
+        assert_eq!(
+            r0,
+            vec![b"\x1b[?69;2$y".to_vec(), b"\x1bP0$r\x1b\\".to_vec()]
+        );
+
+        // Enable DECLRMM (`?69 h`) and set left/right margins `3..=6` (`DECSLRM`).
+        let r1 = h.feed(b"\x1b[?69h\x1b[3;6s\x1b[?69$p\x1bP$qs\x1b\\");
+        assert_eq!(
+            r1,
+            vec![b"\x1b[?69;1$y".to_vec(), b"\x1bP1$r3;6s\x1b\\".to_vec()]
+        );
+
+        // Populate row 1 with `0123456789`, then insert 1 column (`DECIC`) at col 4 (1-based).
+        // Only columns 4..=6 (`345`) shift right to ` 34` while cols 1..=3 (`012`) & 7..=10 (`6789`) stay intact.
+        h.feed(b"\x1b[1;1H0123456789\x1b[1;4H\x1b[1'}");
+        assert_eq!(h.row_text(0), "012 346789");
+
+        // Delete 1 column (`DECDC`) at col 4 -> shifts `34` left and blanks col 6, preserving `6789`.
+        h.feed(b"\x1b[1;4H\x1b[1'~");
+        assert_eq!(h.row_text(0), "01234 6789");
+
+        // DECOM + DECFRA fills relative to `(top, left)` margins (`rows 2..=3, cols 3..=6`).
+        h.feed(b"\x1b[2;3r\x1b[?6h\x1b[35;1;1;2;2$x");
+        assert_eq!(h.row_text(1), "  ##");
+        assert_eq!(h.row_text(2), "  ##");
+
+        // Disabling DECLRMM resets margins and DECRQSS s returns invalid.
+        let r2 = h.feed(b"\x1b[?69l\x1b[?69$p\x1bP$qs\x1b\\");
+        assert_eq!(
+            r2,
+            vec![b"\x1b[?69;2$y".to_vec(), b"\x1bP0$r\x1b\\".to_vec()]
+        );
+    }
+
+    #[test]
+    fn vt100_double_width_double_height_and_rtl_bidi_in_render_snapshot() {
+        let mut h = ConformanceHarness::new(20, 5);
+        h.feed(b"\x1b#6WIDE\r\n\x1b#3TALL\r\n\x1b#4TALL\r\n\x1b#5NORMAL\r\n");
+        h.feed("hi \u{05E9}\u{05DC}\u{05D5}\u{05DD} ok".as_bytes());
+
+        let pal = h.palette.lock().clone();
+        let snap = crate::build_render_snapshot_with_attrs(
+            &h.term,
+            &pal,
+            Some(h.grapheme.line_attrs()),
+        );
+
+        assert_eq!(snap.row_line_attr(0), LineWidthAttr::DoubleWidth);
+        assert_eq!(snap.row_line_attr(1), LineWidthAttr::DoubleHeightTop);
+        assert_eq!(snap.row_line_attr(2), LineWidthAttr::DoubleHeightBottom);
+        assert_eq!(snap.row_line_attr(3), LineWidthAttr::Single);
+        assert_eq!(snap.row_line_attr(4), LineWidthAttr::Single);
+
+        // Row 4: `"hi שלום ok"` -> Latin stays LTR, Hebrew run visually reversed (`םולש`).
+        let row4: String = snap.row_cells(4).iter().map(|c| c.ch).collect();
+        assert_eq!(row4, "hi\u{05DD}\u{05D5}\u{05DC}\u{05E9}ok");
+        // Verify exact column positions of reversed Hebrew run (cols 3, 4, 5, 6).
+        let hebrew_cols: Vec<(char, u16)> = snap
+            .row_cells(4)
+            .iter()
+            .filter(|c| !c.ch.is_ascii())
+            .map(|c| (c.ch, c.col))
+            .collect();
+        assert_eq!(
+            hebrew_cols,
+            vec![('\u{05DD}', 3), ('\u{05D5}', 4), ('\u{05DC}', 5), ('\u{05E9}', 6)]
+        );
     }
 
 }

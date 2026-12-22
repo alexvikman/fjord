@@ -181,6 +181,34 @@ impl KeyModifiers {
     }
 }
 
+/// Key event phase for extended keyboard protocol (`REPORT_EVENT_TYPES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyEventKind {
+    #[default]
+    Press,
+    Repeat,
+    Release,
+}
+
+impl KeyEventKind {
+    fn csi_code(self) -> u8 {
+        match self {
+            Self::Press => 1,
+            Self::Repeat => 2,
+            Self::Release => 3,
+        }
+    }
+}
+
+/// Options controlling keyboard encoding (`OptionAsAlt`, press/repeat/release phase, and `modifyOtherKeys`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyEncodeOptions {
+    pub option_as_alt: OptionAsAlt,
+    pub event_kind: KeyEventKind,
+    /// Active xterm `modifyOtherKeys` level (`0` = off, `1` = mode 1, `2` = mode 2).
+    pub modify_other_keys: u8,
+}
+
 /// Encode a key press into bytes suitable for writing to a PTY using default `OptionAsAlt::Smart`.
 pub fn encode_key(
     key: &str,
@@ -188,7 +216,7 @@ pub fn encode_key(
     modifiers: KeyModifiers,
     mode: TermMode,
 ) -> Option<Vec<u8>> {
-    encode_key_with_options(key, key_char, modifiers, mode, OptionAsAlt::Smart)
+    encode_key_event(key, key_char, modifiers, mode, KeyEncodeOptions::default())
 }
 
 /// Returns `true` when `key_down` should leave the keystroke unhandled so the OS text input
@@ -202,7 +230,12 @@ pub fn should_defer_to_os_text_input(
     mode: TermMode,
     option_as_alt: OptionAsAlt,
 ) -> bool {
-    if modifiers.platform || mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) {
+    if modifiers.platform
+        || mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC)
+        || (mode.contains(TermMode::REPORT_EVENT_TYPES)
+            && mode.contains(TermMode::DISAMBIGUATE_ESC_CODES)
+            && (modifiers.control || modifiers.alt))
+    {
         return false;
     }
 
@@ -294,6 +327,35 @@ pub fn encode_key_with_options(
     mode: TermMode,
     option_as_alt: OptionAsAlt,
 ) -> Option<Vec<u8>> {
+    encode_key_event(
+        key,
+        key_char,
+        modifiers,
+        mode,
+        KeyEncodeOptions {
+            option_as_alt,
+            event_kind: KeyEventKind::Press,
+            modify_other_keys: 0,
+        },
+    )
+}
+
+/// Encode a key press, repeat, or release event into bytes suitable for writing to a PTY.
+///
+/// Supports legacy VT/xterm sequences, `modifyOtherKeys` (`CSI > 4 ; 1/2 m` -> `CSI 27 ; mod ; cp ~`),
+/// and full extended `CSI u` keyboard protocol flags (`DISAMBIGUATE_ESC_CODES`,
+/// `REPORT_EVENT_TYPES`, `REPORT_ALTERNATE_KEYS`, `REPORT_ALL_KEYS_AS_ESC`, `REPORT_ASSOCIATED_TEXT`).
+pub fn encode_key_event(
+    key: &str,
+    key_char: Option<&str>,
+    modifiers: KeyModifiers,
+    mode: TermMode,
+    opts: KeyEncodeOptions,
+) -> Option<Vec<u8>> {
+    let option_as_alt = opts.option_as_alt;
+    let event_kind = opts.event_kind;
+    let mok_level = opts.modify_other_keys;
+
     // Platform (Cmd on macOS, Win on Windows) shortcuts belong to the app, not the PTY.
     if modifiers.platform {
         return None;
@@ -312,12 +374,32 @@ pub fn encode_key_with_options(
     let mod_param = modifiers.xterm_param();
     let disambiguate = mode.contains(TermMode::DISAMBIGUATE_ESC_CODES);
     let report_all = mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC);
+    let report_events = mode.contains(TermMode::REPORT_EVENT_TYPES);
     let csi_u_active = disambiguate || report_all;
+
+    // Key-release events are only emitted when `REPORT_EVENT_TYPES` is active alongside CSI u.
+    if event_kind == KeyEventKind::Release && !(report_events && csi_u_active) {
+        return None;
+    }
+
+    let ev_suffix = if report_events && csi_u_active {
+        event_kind
+    } else {
+        KeyEventKind::Press
+    };
+    let shifted_cp = if modifiers.shift {
+        single_printable_codepoint(key_char)
+    } else {
+        None
+    };
 
     match key {
         "enter" => {
-            if csi_u_active && (report_all || modifiers.has_term_modifier()) {
-                return Some(encode_csi_u(13, mod_param));
+            if csi_u_active && (report_all || modifiers.has_term_modifier() || ev_suffix != KeyEventKind::Press) {
+                return Some(encode_csi_u_ext(13, None, mod_param, ev_suffix, None, mode));
+            }
+            if !csi_u_active && mok_level >= 1 && modifiers.has_term_modifier() {
+                return Some(encode_modify_other_keys(13, mod_param));
             }
             if modifiers.alt {
                 return Some(b"\x1b\r".to_vec());
@@ -325,8 +407,14 @@ pub fn encode_key_with_options(
             return Some(b"\r".to_vec());
         }
         "tab" => {
-            if csi_u_active && (report_all || modifiers.has_term_modifier()) {
-                return Some(encode_csi_u(9, mod_param));
+            if csi_u_active && (report_all || modifiers.has_term_modifier() || ev_suffix != KeyEventKind::Press) {
+                return Some(encode_csi_u_ext(9, None, mod_param, ev_suffix, None, mode));
+            }
+            if !csi_u_active
+                && ((mok_level >= 1 && (modifiers.control || modifiers.alt))
+                    || (mok_level >= 2 && modifiers.shift))
+            {
+                return Some(encode_modify_other_keys(9, mod_param));
             }
             if modifiers.shift {
                 return Some(b"\x1b[Z".to_vec());
@@ -334,8 +422,11 @@ pub fn encode_key_with_options(
             return Some(b"\t".to_vec());
         }
         "backspace" => {
-            if csi_u_active && (report_all || modifiers.has_term_modifier()) {
-                return Some(encode_csi_u(127, mod_param));
+            if csi_u_active && (report_all || modifiers.has_term_modifier() || ev_suffix != KeyEventKind::Press) {
+                return Some(encode_csi_u_ext(127, None, mod_param, ev_suffix, None, mode));
+            }
+            if !csi_u_active && mok_level >= 2 && modifiers.has_term_modifier() {
+                return Some(encode_modify_other_keys(127, mod_param));
             }
             if modifiers.control && modifiers.alt {
                 return Some(vec![0x1b, 0x08]);
@@ -350,13 +441,32 @@ pub fn encode_key_with_options(
         }
         "escape" => {
             if csi_u_active {
-                return Some(encode_csi_u(27, mod_param));
+                return Some(encode_csi_u_ext(27, None, mod_param, ev_suffix, None, mode));
+            }
+            if mok_level >= 1 && modifiers.has_term_modifier() {
+                return Some(encode_modify_other_keys(27, mod_param));
             }
             return Some(vec![0x1b]);
         }
         "space" => {
-            if csi_u_active && (report_all || modifiers.control || modifiers.alt) {
-                return Some(encode_csi_u(32, mod_param));
+            let assoc = if !modifiers.control && !modifiers.alt {
+                Some(" ")
+            } else {
+                None
+            };
+            if csi_u_active
+                && (report_all
+                    || modifiers.control
+                    || modifiers.alt
+                    || (report_events && ev_suffix != KeyEventKind::Press))
+            {
+                return Some(encode_csi_u_ext(32, None, mod_param, ev_suffix, assoc, mode));
+            }
+            if !csi_u_active
+                && ((mok_level >= 2 && modifiers.has_term_modifier())
+                    || (mok_level == 1 && modifiers.shift && (modifiers.control || modifiers.alt)))
+            {
+                return Some(encode_modify_other_keys(32, mod_param));
             }
             if modifiers.control {
                 return Some(vec![0x00]);
@@ -366,28 +476,28 @@ pub fn encode_key_with_options(
             }
             return Some(b" ".to_vec());
         }
-        "up" => return Some(encode_cursor_key(b'A', app_cursor, mod_param)),
-        "down" => return Some(encode_cursor_key(b'B', app_cursor, mod_param)),
-        "right" => return Some(encode_cursor_key(b'C', app_cursor, mod_param)),
-        "left" => return Some(encode_cursor_key(b'D', app_cursor, mod_param)),
-        "home" => return Some(encode_cursor_key(b'H', app_cursor, mod_param)),
-        "end" => return Some(encode_cursor_key(b'F', app_cursor, mod_param)),
-        "insert" => return Some(encode_tilde_key(2, mod_param)),
-        "delete" => return Some(encode_tilde_key(3, mod_param)),
-        "pageup" => return Some(encode_tilde_key(5, mod_param)),
-        "pagedown" => return Some(encode_tilde_key(6, mod_param)),
-        "f1" => return Some(encode_ss3_or_csi_f_key(b'P', mod_param)),
-        "f2" => return Some(encode_ss3_or_csi_f_key(b'Q', mod_param)),
-        "f3" => return Some(encode_ss3_or_csi_f_key(b'R', mod_param)),
-        "f4" => return Some(encode_ss3_or_csi_f_key(b'S', mod_param)),
-        "f5" => return Some(encode_tilde_key(15, mod_param)),
-        "f6" => return Some(encode_tilde_key(17, mod_param)),
-        "f7" => return Some(encode_tilde_key(18, mod_param)),
-        "f8" => return Some(encode_tilde_key(19, mod_param)),
-        "f9" => return Some(encode_tilde_key(20, mod_param)),
-        "f10" => return Some(encode_tilde_key(21, mod_param)),
-        "f11" => return Some(encode_tilde_key(23, mod_param)),
-        "f12" => return Some(encode_tilde_key(24, mod_param)),
+        "up" => return Some(encode_cursor_key(b'A', app_cursor, mod_param, ev_suffix)),
+        "down" => return Some(encode_cursor_key(b'B', app_cursor, mod_param, ev_suffix)),
+        "right" => return Some(encode_cursor_key(b'C', app_cursor, mod_param, ev_suffix)),
+        "left" => return Some(encode_cursor_key(b'D', app_cursor, mod_param, ev_suffix)),
+        "home" => return Some(encode_cursor_key(b'H', app_cursor, mod_param, ev_suffix)),
+        "end" => return Some(encode_cursor_key(b'F', app_cursor, mod_param, ev_suffix)),
+        "insert" => return Some(encode_tilde_key(2, mod_param, ev_suffix)),
+        "delete" => return Some(encode_tilde_key(3, mod_param, ev_suffix)),
+        "pageup" => return Some(encode_tilde_key(5, mod_param, ev_suffix)),
+        "pagedown" => return Some(encode_tilde_key(6, mod_param, ev_suffix)),
+        "f1" => return Some(encode_ss3_or_csi_f_key(b'P', mod_param, ev_suffix)),
+        "f2" => return Some(encode_ss3_or_csi_f_key(b'Q', mod_param, ev_suffix)),
+        "f3" => return Some(encode_ss3_or_csi_f_key(b'R', mod_param, ev_suffix)),
+        "f4" => return Some(encode_ss3_or_csi_f_key(b'S', mod_param, ev_suffix)),
+        "f5" => return Some(encode_tilde_key(15, mod_param, ev_suffix)),
+        "f6" => return Some(encode_tilde_key(17, mod_param, ev_suffix)),
+        "f7" => return Some(encode_tilde_key(18, mod_param, ev_suffix)),
+        "f8" => return Some(encode_tilde_key(19, mod_param, ev_suffix)),
+        "f9" => return Some(encode_tilde_key(20, mod_param, ev_suffix)),
+        "f10" => return Some(encode_tilde_key(21, mod_param, ev_suffix)),
+        "f11" => return Some(encode_tilde_key(23, mod_param, ev_suffix)),
+        "f12" => return Some(encode_tilde_key(24, mod_param, ev_suffix)),
         _ => {}
     }
 
@@ -396,6 +506,7 @@ pub fn encode_key_with_options(
     // Control/CSI-u branches intercept it.
     if modifiers.control
         && modifiers.alt
+        && event_kind != KeyEventKind::Release
         && let Some(text) = key_char
         && !text.is_empty()
         && !text.chars().any(|c| c.is_control())
@@ -404,12 +515,37 @@ pub fn encode_key_with_options(
         return Some(text.as_bytes().to_vec());
     }
 
-    // Handle Control + single ASCII character (CSI u when extended keyboard protocol is active).
+    // Handle Control + single ASCII character (CSI u or modifyOtherKeys when active).
     if modifiers.control {
         if csi_u_active
             && let Some(cp) = base_key_codepoint(key)
         {
-            return Some(encode_csi_u(cp, mod_param));
+            return Some(encode_csi_u_ext(cp, shifted_cp, mod_param, ev_suffix, None, mode));
+        }
+        if mok_level >= 1
+            && let Some(cp) = base_key_codepoint(key)
+        {
+            let use_mok = if mok_level >= 2 {
+                true
+            } else {
+                // Mode 1: encode keys without a classic unambiguous C0 control mapping (digits,
+                // punctuation, Ctrl+Shift+letter, and Ctrl+I/M/[ when shifted).
+                modifiers.shift
+                    || modifiers.alt
+                    || encode_control_char(key, modifiers.shift).is_none()
+            };
+            if use_mok {
+                let effective_cp = if modifiers.shift {
+                    shifted_cp.unwrap_or_else(|| {
+                        char::from_u32(cp)
+                            .map(|c| c.to_ascii_uppercase() as u32)
+                            .unwrap_or(cp)
+                    })
+                } else {
+                    cp
+                };
+                return Some(encode_modify_other_keys(effective_cp, mod_param));
+            }
         }
         if let Some(ctrl_byte) = encode_control_char(key, modifiers.shift) {
             if modifiers.alt {
@@ -423,7 +559,8 @@ pub fn encode_key_with_options(
     if modifiers.alt {
         match option_as_alt {
             OptionAsAlt::Never => {
-                if let Some(text) = key_char
+                if event_kind != KeyEventKind::Release
+                    && let Some(text) = key_char
                     && !text.is_empty()
                 {
                     return Some(text.as_bytes().to_vec());
@@ -435,7 +572,8 @@ pub fn encode_key_with_options(
                 if let Some(text) = key_char {
                     // Forward non-ASCII composed characters (e.g. macOS international layouts).
                     if !text.is_empty() && !text.is_ascii() {
-                        return Some(text.as_bytes().to_vec());
+                        return (event_kind != KeyEventKind::Release)
+                            .then(|| text.as_bytes().to_vec());
                     }
                     if text.len() == 1 {
                         let ch = text.as_bytes()[0];
@@ -455,7 +593,7 @@ pub fn encode_key_with_options(
                                 | b'^'
                                 | b'`'
                         ) {
-                            return Some(vec![ch]);
+                            return (event_kind != KeyEventKind::Release).then(|| vec![ch]);
                         }
                     }
                 } else if matches!(key, "¨" | "´" | "`" | "^" | "~" | "dead") {
@@ -469,7 +607,21 @@ pub fn encode_key_with_options(
         if csi_u_active
             && let Some(cp) = base_key_codepoint(key)
         {
-            return Some(encode_csi_u(cp, mod_param));
+            return Some(encode_csi_u_ext(cp, shifted_cp, mod_param, ev_suffix, None, mode));
+        }
+        if mok_level >= 2
+            && let Some(cp) = base_key_codepoint(key)
+        {
+            let effective_cp = if modifiers.shift {
+                shifted_cp.unwrap_or_else(|| {
+                    char::from_u32(cp)
+                        .map(|c| c.to_ascii_uppercase() as u32)
+                        .unwrap_or(cp)
+                })
+            } else {
+                cp
+            };
+            return Some(encode_modify_other_keys(effective_cp, mod_param));
         }
         if key.len() == 1 {
             let b = key.as_bytes()[0];
@@ -482,19 +634,20 @@ pub fn encode_key_with_options(
         }
     }
 
-    // In REPORT_ALL_KEYS_AS_ESCAPE_CODES mode, encode plain printable keys as CSI u too.
-    if report_all
-        && let Some(cp) = key_char
-            .and_then(|s| {
-                let mut chars = s.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(c), None) if !c.is_control() => Some(c as u32),
-                    _ => None,
-                }
-            })
-            .or_else(|| base_key_codepoint(key))
+    // In REPORT_ALL_KEYS_AS_ESCAPE_CODES mode (or key-release under REPORT_EVENT_TYPES), encode
+    // printable keys as CSI u with optional alternate-key and associated-text fields.
+    if (report_all || event_kind == KeyEventKind::Release)
+        && csi_u_active
+        && let Some(cp) = base_key_codepoint(key).or_else(|| single_printable_codepoint(key_char))
     {
-        return Some(encode_csi_u(cp, mod_param));
+        return Some(encode_csi_u_ext(
+            cp,
+            shifted_cp,
+            mod_param,
+            ev_suffix,
+            key_char,
+            mode,
+        ));
     }
 
     // Normal text input (defer dead keys with `key_char == None` to OS IME input handler).
@@ -514,12 +667,75 @@ pub fn encode_key_with_options(
     None
 }
 
-fn encode_csi_u(codepoint: u32, mod_param: u8) -> Vec<u8> {
-    if mod_param > 1 {
-        format!("\x1b[{codepoint};{mod_param}u").into_bytes()
-    } else {
-        format!("\x1b[{codepoint}u").into_bytes()
+fn single_printable_codepoint(s: Option<&str>) -> Option<u32> {
+    let text = s?;
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if !c.is_control() => Some(c as u32),
+        _ => None,
     }
+}
+
+fn encode_modify_other_keys(codepoint: u32, mod_param: u8) -> Vec<u8> {
+    format!("\x1b[27;{mod_param};{codepoint}~").into_bytes()
+}
+
+fn encode_csi_u_ext(
+    codepoint: u32,
+    shifted_cp: Option<u32>,
+    mod_param: u8,
+    event_kind: KeyEventKind,
+    assoc_text: Option<&str>,
+    mode: TermMode,
+) -> Vec<u8> {
+    let mut out = String::with_capacity(24);
+    out.push_str("\x1b[");
+    out.push_str(&codepoint.to_string());
+
+    // Flag 4 (`REPORT_ALTERNATE_KEYS`): include `:shifted_key` when distinct from base key.
+    if mode.contains(TermMode::REPORT_ALTERNATE_KEYS)
+        && let Some(sc) = shifted_cp
+        && sc != codepoint
+    {
+        out.push(':');
+        out.push_str(&sc.to_string());
+    }
+
+    let ev_code = event_kind.csi_code();
+    let emit_event = mode.contains(TermMode::REPORT_EVENT_TYPES) && ev_code != 1;
+    let assoc_cps: Vec<u32> = if mode.contains(TermMode::REPORT_ASSOCIATED_TEXT)
+        && event_kind != KeyEventKind::Release
+        && let Some(text) = assoc_text
+    {
+        text.chars()
+            .filter(|c| !c.is_control())
+            .map(|c| c as u32)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if mod_param > 1 || emit_event || !assoc_cps.is_empty() {
+        out.push(';');
+        out.push_str(&mod_param.to_string());
+        if emit_event {
+            out.push(':');
+            out.push_str(&ev_code.to_string());
+        }
+    }
+
+    if !assoc_cps.is_empty() {
+        out.push(';');
+        for (idx, cp) in assoc_cps.iter().enumerate() {
+            if idx > 0 {
+                out.push(':');
+            }
+            out.push_str(&cp.to_string());
+        }
+    }
+
+    out.push('u');
+    out.into_bytes()
 }
 
 fn base_key_codepoint(key: &str) -> Option<u32> {
@@ -530,8 +746,16 @@ fn base_key_codepoint(key: &str) -> Option<u32> {
     }
 }
 
-fn encode_cursor_key(code: u8, app_cursor: bool, mod_param: u8) -> Vec<u8> {
-    if mod_param > 1 {
+fn encode_cursor_key(
+    code: u8,
+    app_cursor: bool,
+    mod_param: u8,
+    event_kind: KeyEventKind,
+) -> Vec<u8> {
+    let ev = event_kind.csi_code();
+    if ev != 1 {
+        format!("\x1b[1;{mod_param}:{ev}{}", code as char).into_bytes()
+    } else if mod_param > 1 {
         format!("\x1b[1;{mod_param}{}", code as char).into_bytes()
     } else if app_cursor {
         vec![0x1b, b'O', code]
@@ -540,16 +764,22 @@ fn encode_cursor_key(code: u8, app_cursor: bool, mod_param: u8) -> Vec<u8> {
     }
 }
 
-fn encode_ss3_or_csi_f_key(code: u8, mod_param: u8) -> Vec<u8> {
-    if mod_param > 1 {
+fn encode_ss3_or_csi_f_key(code: u8, mod_param: u8, event_kind: KeyEventKind) -> Vec<u8> {
+    let ev = event_kind.csi_code();
+    if ev != 1 {
+        format!("\x1b[1;{mod_param}:{ev}{}", code as char).into_bytes()
+    } else if mod_param > 1 {
         format!("\x1b[1;{mod_param}{}", code as char).into_bytes()
     } else {
         vec![0x1b, b'O', code]
     }
 }
 
-fn encode_tilde_key(num: u8, mod_param: u8) -> Vec<u8> {
-    if mod_param > 1 {
+fn encode_tilde_key(num: u8, mod_param: u8, event_kind: KeyEventKind) -> Vec<u8> {
+    let ev = event_kind.csi_code();
+    if ev != 1 {
+        format!("\x1b[{num};{mod_param}:{ev}~").into_bytes()
+    } else if mod_param > 1 {
         format!("\x1b[{num};{mod_param}~").into_bytes()
     } else {
         format!("\x1b[{num}~").into_bytes()
@@ -870,5 +1100,127 @@ mod tests {
             TermMode::REPORT_ALL_KEYS_AS_ESC,
             OptionAsAlt::Smart
         ));
+    }
+
+    #[test]
+    fn encodes_modify_other_keys_levels_1_and_2() {
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl = KeyModifiers {
+            control: true,
+            ..Default::default()
+        };
+        let ctrl_shift = KeyModifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        let mok1 = KeyEncodeOptions {
+            modify_other_keys: 1,
+            ..Default::default()
+        };
+        let mok2 = KeyEncodeOptions {
+            modify_other_keys: 2,
+            ..Default::default()
+        };
+
+        // Level 1: encodes modified Enter/Space/Ctrl+Shift letters, leaves Ctrl+I legacy (`\t`).
+        assert_eq!(
+            encode_key_event("enter", None, shift, TermMode::default(), mok1),
+            Some(b"\x1b[27;2;13~".to_vec())
+        );
+        assert_eq!(
+            encode_key_event("enter", None, ctrl, TermMode::default(), mok1),
+            Some(b"\x1b[27;5;13~".to_vec())
+        );
+        assert_eq!(
+            encode_key_event("a", Some("A"), ctrl_shift, TermMode::default(), mok1),
+            Some(b"\x1b[27;6;65~".to_vec())
+        );
+        assert_eq!(
+            encode_key_event("i", None, ctrl, TermMode::default(), mok1),
+            Some(vec![0x09])
+        );
+
+        // Level 2: also disambiguates Ctrl+I and Shift+Space.
+        assert_eq!(
+            encode_key_event("i", None, ctrl, TermMode::default(), mok2),
+            Some(b"\x1b[27;5;105~".to_vec())
+        );
+        assert_eq!(
+            encode_key_event("space", Some(" "), shift, TermMode::default(), mok2),
+            Some(b"\x1b[27;2;32~".to_vec())
+        );
+    }
+
+    #[test]
+    fn encodes_full_csi_u_event_types_alternate_keys_and_associated_text() {
+        let none = KeyModifiers::default();
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let repeat_opts = KeyEncodeOptions {
+            event_kind: KeyEventKind::Repeat,
+            ..Default::default()
+        };
+        let release_opts = KeyEncodeOptions {
+            event_kind: KeyEventKind::Release,
+            ..Default::default()
+        };
+
+        // Release events are dropped unless REPORT_EVENT_TYPES is active.
+        assert_eq!(
+            encode_key_event(
+                "a",
+                Some("a"),
+                none,
+                TermMode::DISAMBIGUATE_ESC_CODES,
+                release_opts
+            ),
+            None
+        );
+
+        let full_mode = TermMode::DISAMBIGUATE_ESC_CODES
+            | TermMode::REPORT_EVENT_TYPES
+            | TermMode::REPORT_ALTERNATE_KEYS
+            | TermMode::REPORT_ALL_KEYS_AS_ESC
+            | TermMode::REPORT_ASSOCIATED_TEXT;
+
+        // Press with associated text (`a` -> `97;1;97u`), repeat (`97;1:2;97u`), release (`97;1:3u`).
+        assert_eq!(
+            encode_key_event("a", Some("a"), none, full_mode, KeyEncodeOptions::default()),
+            Some(b"\x1b[97;1;97u".to_vec())
+        );
+        assert_eq!(
+            encode_key_event("a", Some("a"), none, full_mode, repeat_opts),
+            Some(b"\x1b[97;1:2;97u".to_vec())
+        );
+        assert_eq!(
+            encode_key_event("a", Some("a"), none, full_mode, release_opts),
+            Some(b"\x1b[97;1:3u".to_vec())
+        );
+
+        // Shift+A with REPORT_ALTERNATE_KEYS reports shifted codepoint (`97:65;2;65u`).
+        assert_eq!(
+            encode_key_event("a", Some("A"), shift, full_mode, KeyEncodeOptions::default()),
+            Some(b"\x1b[97:65;2;65u".to_vec())
+        );
+
+        // Arrow, F1, and Delete repeat/release suffixes.
+        assert_eq!(
+            encode_key_event("up", None, none, full_mode, release_opts),
+            Some(b"\x1b[1;1:3A".to_vec())
+        );
+        assert_eq!(
+            encode_key_event("f1", None, none, full_mode, repeat_opts),
+            Some(b"\x1b[1;1:2P".to_vec())
+        );
+        assert_eq!(
+            encode_key_event("delete", None, none, full_mode, release_opts),
+            Some(b"\x1b[3;1:3~".to_vec())
+        );
     }
 }

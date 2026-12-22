@@ -1,9 +1,11 @@
 //! GPU-accelerated GPUI view and custom `Element` for rendering a `fjord_term::Terminal`.
 
+mod box_drawing;
 mod element;
 mod helpers;
 mod input;
 
+use box_drawing::{is_gpu_box_char, paint_box_or_block_char};
 use element::*;
 use helpers::*;
 use std::collections::{HashMap, HashSet};
@@ -14,22 +16,23 @@ use std::time::{Duration, Instant};
 use fjord_ssh::pty::LocalPtyConfig;
 use fjord_ssh::ssh::{SshConfig, sanitize_terminal_text};
 use fjord_ssh::{SessionExit, SessionExitKind, SessionSize};
-use fjord_term::input::{OptionAsAlt, encode_key_with_options, should_defer_to_os_text_input};
+use fjord_term::input::{OptionAsAlt, should_defer_to_os_text_input};
 use fjord_term::{
-    CellSide, KeyModifiers, MouseButton as TermMouseButton, MouseEventKind, ProgressState,
-    RenderCell, RenderSnapshot, SearchMatch, TermCursorShape, TermSelectionType, Terminal,
-    TerminalEvent, TerminalNotification, TriggerMatchEvent, TriggerRuleSpec, UnderlineKind,
-    UnderlineSpan, UrlMatch, suspicious_url_reason,
+    CellSide, KeyEncodeOptions, KeyEventKind, KeyModifiers, LineWidthAttr, Mode as TermMode,
+    MouseButton as TermMouseButton, MouseEventKind, ProgressState, RenderCell, RenderSnapshot,
+    SearchMatch, TermCursorShape, TermSelectionType, Terminal, TerminalEvent,
+    TerminalNotification, TriggerMatchEvent, TriggerRuleSpec, UnderlineKind, UnderlineSpan,
+    UrlMatch, encode_key_event, suspicious_url_reason,
 };
 use gpui::{
-    App, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle, Edges, Element,
-    ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, ExternalPaths,
-    FocusHandle, Focusable, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId,
-    InputHandler, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, PromptButton, PromptLevel, RenderImage, ScrollDelta, ScrollEvent,
-    ScrollHandle, ShapedLine, SharedString, StrikethroughStyle, Style, Task, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, div, fill, point, prelude::*, px, quad, relative, rgb,
-    rgba, size, transparent_black,
+    App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Edges,
+    Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable, Font, FontFeatures, FontStyle, FontWeight,
+    GlobalElementId, InputHandler, KeyDownEvent, KeyUpEvent, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, PromptButton, PromptLevel,
+    RenderImage, ScrollDelta, ScrollEvent, ScrollHandle, ShapedLine, SharedString,
+    StrikethroughStyle, Style, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    div, fill, point, prelude::*, px, quad, relative, rgb, rgba, size, transparent_black,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -1497,6 +1500,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::prev_prompt))
             .on_action(cx.listener(Self::next_prompt))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(Self::on_key_up))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))

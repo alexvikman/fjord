@@ -423,11 +423,13 @@ impl Element for TerminalElement {
                         }
                     }
 
+                    let row_attr = snap.row_line_attr(row_idx);
                     let mut row_chunks = Vec::with_capacity(4);
                     shape_row_chunks(
                         row_cells,
                         snap.row_base_index(row_idx),
                         &snap,
+                        row_attr,
                         font_size,
                         cell_width,
                         &fonts[0],
@@ -607,10 +609,19 @@ impl Element for TerminalElement {
         window.paint_quad(fill(bounds, rgb_to_hsla(prepaint.snapshot.background)));
 
         // Paint coalesced cell background rectangles (ANSI backgrounds & selection).
+        let grid_right = origin.x + cell_w * prepaint.snapshot.cols as f32;
         for rect in &prepaint.snapshot.bg_rects {
-            let x = origin.x + cell_w * rect.start_col as f32;
+            let col_mult = if prepaint.snapshot.row_line_attr(rect.row) != LineWidthAttr::Single {
+                2.0
+            } else {
+                1.0
+            };
+            let x = origin.x + cell_w * (rect.start_col as f32 * col_mult);
+            if x >= grid_right {
+                continue;
+            }
             let y = origin.y + line_h * rect.row as f32;
-            let width = cell_w * rect.col_span as f32;
+            let width = (cell_w * (rect.col_span as f32 * col_mult)).min(grid_right - x);
             window.paint_quad(fill(
                 Bounds::new(point(x, y), size(width, line_h)),
                 rgb_to_hsla(rect.color),
@@ -667,12 +678,17 @@ impl Element for TerminalElement {
             && cursor.visible
             && cursor.shape == TermCursorShape::Block
         {
-            let x = origin.x + cell_w * cursor.col as f32;
+            let col_mult = if prepaint.snapshot.row_line_attr(cursor.row) != LineWidthAttr::Single {
+                2.0
+            } else {
+                1.0
+            };
+            let x = origin.x + cell_w * (cursor.col as f32 * col_mult);
             let y = origin.y + line_h * cursor.row as f32;
-            window.paint_quad(fill(
-                Bounds::new(point(x, y), size(cell_w, line_h)),
-                cursor_color,
-            ));
+            if x < grid_right {
+                let cw = (cell_w * col_mult).min(grid_right - x);
+                window.paint_quad(fill(Bounds::new(point(x, y), size(cw, line_h)), cursor_color));
+            }
         }
 
         // Paint inline terminal images with z_index < 0 behind text glyphs (clipped to grid).
@@ -693,31 +709,154 @@ impl Element for TerminalElement {
             );
         }
 
-        // Paint shaped text runs from per-row cache.
+        // Paint shaped text runs from per-row cache (with VT100 double-width/double-height support).
         let synth_bold_dx = px(1.0 / scale);
+        let grid_w = cell_w * prepaint.snapshot.cols as f32;
         for (row_idx, cached_row) in prepaint.shaped_rows.iter().enumerate() {
+            if cached_row.chunks.is_empty() {
+                continue;
+            }
             let y = origin.y + line_h * row_idx as f32;
-            for chunk in cached_row.chunks.iter() {
-                let x = origin.x + cell_w * chunk.start_col as f32;
-                let _ = chunk
-                    .line
-                    .paint(point(x, y), line_h, TextAlign::Left, None, window, cx);
-                if chunk.synthetic_bold {
-                    let _ = chunk.line.paint(
-                        point(x + synth_bold_dx, y),
-                        line_h,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
+            let row_attr = prepaint.snapshot.row_line_attr(row_idx);
+            match row_attr {
+                LineWidthAttr::Single => {
+                    for chunk in cached_row.chunks.iter() {
+                        let x = origin.x + cell_w * chunk.start_col as f32;
+                        let _ = chunk
+                            .line
+                            .paint(point(x, y), line_h, TextAlign::Left, None, window, cx);
+                        if chunk.synthetic_bold {
+                            let _ = chunk.line.paint(
+                                point(x + synth_bold_dx, y),
+                                line_h,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
                 }
+                LineWidthAttr::DoubleWidth => {
+                    let row_clip = Bounds::new(point(origin.x, y), size(grid_w, line_h))
+                        .intersect(&grid_clip_bounds);
+                    window.with_content_mask(Some(ContentMask { bounds: row_clip }), |window| {
+                        for chunk in cached_row.chunks.iter() {
+                            let x = origin.x + cell_w * (chunk.start_col as f32 * 2.0);
+                            if x >= grid_right {
+                                break;
+                            }
+                            let _ = chunk
+                                .line
+                                .paint(point(x, y), line_h, TextAlign::Left, None, window, cx);
+                            if chunk.synthetic_bold {
+                                let _ = chunk.line.paint(
+                                    point(x + synth_bold_dx, y),
+                                    line_h,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                    });
+                }
+                LineWidthAttr::DoubleHeightTop | LineWidthAttr::DoubleHeightBottom => {
+                    let row_clip = Bounds::new(point(origin.x, y), size(grid_w, line_h))
+                        .intersect(&grid_clip_bounds);
+                    let paint_y = if row_attr == LineWidthAttr::DoubleHeightTop {
+                        y
+                    } else {
+                        y - line_h
+                    };
+                    let double_h = line_h * 2.0;
+                    window.with_content_mask(Some(ContentMask { bounds: row_clip }), |window| {
+                        for chunk in cached_row.chunks.iter() {
+                            let x = origin.x + cell_w * (chunk.start_col as f32 * 2.0);
+                            if x >= grid_right {
+                                break;
+                            }
+                            let _ = chunk.line.paint(
+                                point(x, paint_y),
+                                double_h,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                            if chunk.synthetic_bold {
+                                let _ = chunk.line.paint(
+                                    point(x + synth_bold_dx, paint_y),
+                                    double_h,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+        }
+
+        // Paint pixel-snapped GPU vector box-drawing & block elements (`U+2500..=U+259F`).
+        for row_idx in 0..prepaint.snapshot.rows {
+            let row_cells = prepaint.snapshot.row_cells(row_idx);
+            if row_cells.is_empty() {
+                continue;
+            }
+            let row_attr = prepaint.snapshot.row_line_attr(row_idx);
+            let y = origin.y + line_h * row_idx as f32;
+            let (col_mult, eff_cw, eff_y, eff_lh) = match row_attr {
+                LineWidthAttr::Single => (1.0f32, cell_w, y, line_h),
+                LineWidthAttr::DoubleWidth => (2.0f32, cell_w * 2.0, y, line_h),
+                LineWidthAttr::DoubleHeightTop => (2.0f32, cell_w * 2.0, y, line_h * 2.0),
+                LineWidthAttr::DoubleHeightBottom => {
+                    (2.0f32, cell_w * 2.0, y - line_h, line_h * 2.0)
+                }
+            };
+            let paint_row_boxes = |window: &mut Window| {
+                for cell in row_cells {
+                    if !cell.ch.is_ascii()
+                        && !cell.has_zerowidth()
+                        && is_gpu_box_char(cell.ch)
+                    {
+                        let x = origin.x + cell_w * (cell.col_usize() as f32 * col_mult);
+                        if x >= grid_right {
+                            break;
+                        }
+                        paint_box_or_block_char(
+                            cell.ch,
+                            x,
+                            eff_y,
+                            eff_cw,
+                            eff_lh,
+                            scale,
+                            rgb_to_hsla(cell.fg),
+                            window,
+                        );
+                    }
+                }
+            };
+            if row_attr == LineWidthAttr::Single {
+                paint_row_boxes(window);
+            } else {
+                let row_clip = Bounds::new(point(origin.x, y), size(grid_w, line_h))
+                    .intersect(&grid_clip_bounds);
+                window.with_content_mask(Some(ContentMask { bounds: row_clip }), paint_row_boxes);
             }
         }
 
         // Paint styled underlines (single, double, curly undercurl, dotted, dashed + CSI 58 color).
         for span in &prepaint.snapshot.underline_spans {
-            paint_underline_span(span, origin, cell_w, line_h, scale, window);
+            let col_mult = if prepaint.snapshot.row_line_attr(span.row) != LineWidthAttr::Single {
+                2.0
+            } else {
+                1.0
+            };
+            paint_underline_span(span, origin, cell_w * col_mult, line_h, scale, window);
         }
 
         // Paint inline terminal images with z_index >= 0 above text glyphs (clipped to grid).
@@ -971,6 +1110,7 @@ fn shape_row_chunks(
     cells: &[RenderCell],
     row_base_idx: usize,
     snapshot: &RenderSnapshot,
+    row_attr: LineWidthAttr,
     font_size: Pixels,
     cell_width: Pixels,
     regular_font: &Font,
@@ -983,8 +1123,27 @@ fn shape_row_chunks(
     runs: &mut Vec<TextRun>,
     out: &mut Vec<ShapedChunk>,
 ) {
+    let eff_font_size = match row_attr {
+        LineWidthAttr::DoubleHeightTop | LineWidthAttr::DoubleHeightBottom => font_size * 2.0,
+        LineWidthAttr::Single | LineWidthAttr::DoubleWidth => font_size,
+    };
+    let eff_cell_width = match row_attr {
+        LineWidthAttr::Single => cell_width,
+        LineWidthAttr::DoubleWidth
+        | LineWidthAttr::DoubleHeightTop
+        | LineWidthAttr::DoubleHeightBottom => cell_width * 2.0,
+    };
+
     let mut i = 0;
     while i < cells.len() {
+        // Skip box-drawing and block-element cells painted directly by the GPU vector renderer.
+        if !cells[i].ch.is_ascii()
+            && !cells[i].has_zerowidth()
+            && is_gpu_box_char(cells[i].ch)
+        {
+            i += 1;
+            continue;
+        }
         let start_col = cells[i].col_usize();
         let chunk_bold = cells[i].bold();
         let mut expected_col = start_col;
@@ -994,6 +1153,9 @@ fn shape_row_chunks(
 
         while i < cells.len() {
             let cell = cells[i];
+            if !cell.ch.is_ascii() && !cell.has_zerowidth() && is_gpu_box_char(cell.ch) {
+                break;
+            }
             let cell_col = cell.col_usize();
             let cell_wide = cell.wide();
             let cell_has_zw = cell.has_zerowidth();
@@ -1073,12 +1235,12 @@ fn shape_row_chunks(
             let force_width = if is_isolated_cluster {
                 None
             } else {
-                Some(cell_width)
+                Some(eff_cell_width)
             };
             let shaped =
                 window
                     .text_system()
-                    .shape_line(text.clone().into(), font_size, runs, force_width);
+                    .shape_line(text.clone().into(), eff_font_size, runs, force_width);
             out.push(ShapedChunk {
                 start_col,
                 line: shaped,

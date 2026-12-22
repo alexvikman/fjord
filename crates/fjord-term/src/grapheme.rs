@@ -12,6 +12,9 @@
 //! When Mode 2027 is disabled (the default), all input passes straight through to
 //! `alacritty_terminal::Term` for exact legacy `wcwidth` compatibility.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
@@ -27,9 +30,14 @@ use parking_lot::Mutex;
 use unicode_segmentation::GraphemeCursor;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::LineWidthAttr;
+
 /// Upper bound on extra combining/ZWJ codepoints attached to a single terminal cell so
 /// hostile combining-mark floods cannot grow cell memory or text-shaping work unboundedly.
 const MAX_CLUSTER_EXTRA_CHARS: usize = 32;
+
+/// DEC private mode number for Left/Right Margin Mode (`DECLRMM`).
+pub(crate) const DEC_MODE_LR_MARGINS: u16 = 69;
 
 /// DEC private mode number for Unicode Core (grapheme clustering).
 pub(crate) const DEC_MODE_UNICODE_CORE: u16 = 2027;
@@ -42,7 +50,7 @@ struct LastCellAnchor {
     extra_count: u8,
 }
 
-/// Persistent grapheme-cluster segmentation and margin tracking state across PTY/SSH read chunks.
+/// Persistent grapheme-cluster, margin, `DECSCA` protection, and VT100 line-width state across chunks.
 #[derive(Debug)]
 pub(crate) struct GraphemeState {
     mode_2027: bool,
@@ -50,6 +58,12 @@ pub(crate) struct GraphemeState {
     last_cell: Option<LastCellAnchor>,
     scroll_region: Option<(usize, usize)>,
     scroll_region_resize_gen: u64,
+    declrmm: bool,
+    lr_margins: Option<(usize, usize)>,
+    lr_margins_resize_gen: u64,
+    decsca_protected: bool,
+    protected_cells: HashSet<(i32, usize)>,
+    line_attrs: HashMap<i32, LineWidthAttr>,
 }
 
 impl Default for GraphemeState {
@@ -66,6 +80,12 @@ impl GraphemeState {
             last_cell: None,
             scroll_region: None,
             scroll_region_resize_gen: 0,
+            declrmm: false,
+            lr_margins: None,
+            lr_margins_resize_gen: 0,
+            decsca_protected: false,
+            protected_cells: HashSet::new(),
+            line_attrs: HashMap::new(),
         }
     }
 
@@ -104,16 +124,137 @@ impl GraphemeState {
         (1, lines)
     }
 
+    pub(crate) fn declrmm(&self) -> bool {
+        self.declrmm
+    }
+
+    pub(crate) fn set_declrmm(&mut self, enabled: bool) {
+        self.declrmm = enabled;
+        if !enabled {
+            self.lr_margins = None;
+        }
+    }
+
+    pub(crate) fn set_lr_margins(&mut self, margins: Option<(usize, usize)>, resize_gen: u64) {
+        self.lr_margins = margins;
+        self.lr_margins_resize_gen = resize_gen;
+    }
+
+    /// Active 1-based `(left, right)` `DECSLRM` margins when `DECLRMM` is enabled.
+    pub(crate) fn effective_lr_margins(
+        &self,
+        cols: usize,
+        current_resize_gen: u64,
+    ) -> (usize, usize) {
+        let cols = cols.max(1);
+        if self.declrmm
+            && self.lr_margins_resize_gen == current_resize_gen
+            && let Some((left, right)) = self.lr_margins
+        {
+            let l = left.clamp(1, cols);
+            let r = right.clamp(1, cols);
+            if l < r {
+                return (l, r);
+            }
+        }
+        (1, cols)
+    }
+
+    pub(crate) fn decsca_protected(&self) -> bool {
+        self.decsca_protected
+    }
+
+    pub(crate) fn set_decsca_protected(&mut self, protected: bool) {
+        self.decsca_protected = protected;
+    }
+
+    pub(crate) fn is_cell_protected(&self, line: i32, col: usize) -> bool {
+        !self.protected_cells.is_empty() && self.protected_cells.contains(&(line, col))
+    }
+
+    pub(crate) fn mark_cell_protection(&mut self, line: i32, col: usize, protected: bool) {
+        if protected {
+            if self.protected_cells.len() < 65_536 {
+                self.protected_cells.insert((line, col));
+            }
+        } else if !self.protected_cells.is_empty() {
+            self.protected_cells.remove(&(line, col));
+        }
+    }
+
+    pub(crate) fn clear_protected_in_line(&mut self, line: i32) {
+        if !self.protected_cells.is_empty() {
+            self.protected_cells.retain(|&(l, _)| l != line);
+        }
+    }
+
+    pub(crate) fn clear_all_protected(&mut self) {
+        self.protected_cells.clear();
+    }
+
+    pub(crate) fn set_line_attr(&mut self, line: i32, attr: LineWidthAttr) {
+        if attr == LineWidthAttr::Single {
+            self.line_attrs.remove(&line);
+        } else {
+            self.line_attrs.insert(line, attr);
+        }
+    }
+
+    pub(crate) fn clear_line_attrs(&mut self) {
+        self.line_attrs.clear();
+    }
+
+    pub(crate) fn line_attrs(&self) -> &HashMap<i32, LineWidthAttr> {
+        &self.line_attrs
+    }
+
+    pub(crate) fn on_scroll(&mut self, scrolled_lines: i32, min_history_line: i32) {
+        if scrolled_lines <= 0 {
+            return;
+        }
+        if !self.protected_cells.is_empty() {
+            let shifted: HashSet<(i32, usize)> = self
+                .protected_cells
+                .drain()
+                .filter_map(|(l, c)| {
+                    let nl = l - scrolled_lines;
+                    (nl >= 0).then_some((nl, c))
+                })
+                .collect();
+            self.protected_cells = shifted;
+        }
+        if !self.line_attrs.is_empty() {
+            let shifted: HashMap<i32, LineWidthAttr> = self
+                .line_attrs
+                .drain()
+                .filter_map(|(l, a)| {
+                    let nl = l - scrolled_lines;
+                    (nl >= min_history_line).then_some((nl, a))
+                })
+                .collect();
+            self.line_attrs = shifted;
+        }
+    }
+
     #[inline]
     pub(crate) fn break_cluster(&mut self) {
         self.cluster_buf.clear();
         self.last_cell = None;
     }
 
-    pub(crate) fn reset_all(&mut self) {
+    pub(crate) fn reset_soft(&mut self) {
         self.mode_2027 = false;
         self.scroll_region = None;
+        self.declrmm = false;
+        self.lr_margins = None;
+        self.decsca_protected = false;
         self.break_cluster();
+    }
+
+    pub(crate) fn reset_all(&mut self) {
+        self.reset_soft();
+        self.protected_cells.clear();
+        self.line_attrs.clear();
     }
 }
 
@@ -131,30 +272,34 @@ pub(crate) fn grapheme_cluster_width(cluster: &str) -> u8 {
 }
 
 /// Wrapper implementing `vte::ansi::Handler` over `alacritty_terminal::Term` with
-/// DEC Mode 2027 UAX #29 grapheme clustering, `DECSTBM` margin tracking, and dynamic OSC color sync.
+/// DEC Mode 2027 UAX #29 grapheme clustering, `DECSTBM`/`DECLRMM` tracking, `DECSCA` protection,
+/// `modifyOtherKeys`, and dynamic OSC color sync.
 pub(crate) struct FjordTermHandler<'a, T: EventListener> {
     term: &'a mut Term<T>,
     grapheme: &'a mut GraphemeState,
     dynamic_colors: Option<&'a Mutex<Colors>>,
+    modify_other_keys: Option<&'a AtomicU8>,
     resize_gen: u64,
 }
 
 impl<'a, T: EventListener> FjordTermHandler<'a, T> {
     #[cfg(test)]
     pub(crate) fn new(term: &'a mut Term<T>, grapheme: &'a mut GraphemeState) -> Self {
-        Self::with_context(term, grapheme, None, 0)
+        Self::with_context(term, grapheme, None, None, 0)
     }
 
     pub(crate) fn with_context(
         term: &'a mut Term<T>,
         grapheme: &'a mut GraphemeState,
         dynamic_colors: Option<&'a Mutex<Colors>>,
+        modify_other_keys: Option<&'a AtomicU8>,
         resize_gen: u64,
     ) -> Self {
         Self {
             term,
             grapheme,
             dynamic_colors,
+            modify_other_keys,
             resize_gen,
         }
     }
@@ -319,8 +464,20 @@ impl<'a, T: EventListener> FjordTermHandler<'a, T> {
 impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
     #[inline]
     fn input(&mut self, c: char) {
+        let track_protection =
+            self.grapheme.decsca_protected() || !self.grapheme.protected_cells.is_empty();
+        let pre_pt = if track_protection {
+            Some(self.term.grid().cursor.point)
+        } else {
+            None
+        };
+
         if !self.grapheme.mode_2027 {
             self.term.input(c);
+            if let Some(pt) = pre_pt {
+                let prot = self.grapheme.decsca_protected();
+                self.grapheme.mark_cell_protection(pt.line.0, pt.column.0, prot);
+            }
             return;
         }
 
@@ -336,6 +493,13 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
                 .is_some_and(u8::is_ascii)
         {
             self.start_new_cluster(c);
+            if track_protection
+                && let Some(anchor) = self.grapheme.last_cell
+            {
+                let prot = self.grapheme.decsca_protected();
+                self.grapheme
+                    .mark_cell_protection(anchor.line.0, anchor.column.0, prot);
+            }
             return;
         }
 
@@ -371,12 +535,27 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
         }
 
         self.start_new_cluster(c);
+        if let Some(anchor) = self.grapheme.last_cell
+            && (self.grapheme.decsca_protected() || !self.grapheme.protected_cells.is_empty())
+        {
+            let prot = self.grapheme.decsca_protected();
+            self.grapheme
+                .mark_cell_protection(anchor.line.0, anchor.column.0, prot);
+            if anchor.width == 2 {
+                self.grapheme
+                    .mark_cell_protection(anchor.line.0, anchor.column.0 + 1, prot);
+            }
+        }
     }
 
     fn set_private_mode(&mut self, mode: PrivateMode) {
         self.grapheme.break_cluster();
         if mode == PrivateMode::Unknown(DEC_MODE_UNICODE_CORE) {
             self.grapheme.set_mode_2027(true);
+            return;
+        }
+        if mode == PrivateMode::Unknown(DEC_MODE_LR_MARGINS) {
+            self.grapheme.set_declrmm(true);
             return;
         }
         self.term.set_private_mode(mode);
@@ -388,11 +567,17 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
             self.grapheme.set_mode_2027(false);
             return;
         }
+        if mode == PrivateMode::Unknown(DEC_MODE_LR_MARGINS) {
+            self.grapheme.set_declrmm(false);
+            return;
+        }
         self.term.unset_private_mode(mode);
     }
 
     fn report_private_mode(&mut self, mode: PrivateMode) {
-        if mode == PrivateMode::Unknown(DEC_MODE_UNICODE_CORE) {
+        if mode == PrivateMode::Unknown(DEC_MODE_UNICODE_CORE)
+            || mode == PrivateMode::Unknown(DEC_MODE_LR_MARGINS)
+        {
             // Authoritatively answered by `ProtocolInterceptor` in exact byte-stream order.
             return;
         }
@@ -401,6 +586,9 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
 
     fn reset_state(&mut self) {
         self.grapheme.reset_all();
+        if let Some(mok) = self.modify_other_keys {
+            mok.store(0, Ordering::Release);
+        }
         self.term.reset_state();
     }
 
@@ -417,7 +605,15 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
     }
     fn goto(&mut self, line: i32, col: usize) {
         self.grapheme.break_cluster();
-        self.term.goto(line, col);
+        if self.grapheme.declrmm() && self.term.mode().contains(TermMode::ORIGIN) {
+            let (left, right) = self
+                .grapheme
+                .effective_lr_margins(self.term.columns(), self.resize_gen);
+            let target_col = (left - 1 + col).min(right - 1);
+            self.term.goto(line, target_col);
+        } else {
+            self.term.goto(line, col);
+        }
     }
     fn goto_line(&mut self, line: i32) {
         self.grapheme.break_cluster();
@@ -536,10 +732,19 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
     }
     fn clear_line(&mut self, mode: LineClearMode) {
         self.grapheme.break_cluster();
+        if matches!(mode, LineClearMode::All) {
+            let line = self.term.grid().cursor.point.line.0;
+            self.grapheme.clear_protected_in_line(line);
+            self.grapheme.set_line_attr(line, LineWidthAttr::Single);
+        }
         self.term.clear_line(mode);
     }
     fn clear_screen(&mut self, mode: ClearMode) {
         self.grapheme.break_cluster();
+        if matches!(mode, ClearMode::All) {
+            self.grapheme.clear_all_protected();
+            self.grapheme.clear_line_attrs();
+        }
         self.term.clear_screen(mode);
     }
     fn clear_tabs(&mut self, mode: TabulationClearMode) {
@@ -650,6 +855,14 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
         self.term.set_keyboard_mode(mode, behavior);
     }
     fn set_modify_other_keys(&mut self, mode: ModifyOtherKeys) {
+        if let Some(mok) = self.modify_other_keys {
+            let level = match mode {
+                ModifyOtherKeys::Reset => 0,
+                ModifyOtherKeys::EnableExceptWellDefined => 1,
+                ModifyOtherKeys::EnableAll => 2,
+            };
+            mok.store(level, Ordering::Release);
+        }
         self.term.set_modify_other_keys(mode);
     }
     fn report_modify_other_keys(&mut self) {

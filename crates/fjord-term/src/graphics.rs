@@ -149,12 +149,14 @@ struct PendingChunk {
     payload_b64: Vec<u8>,
 }
 
-/// Outcome of processing one `APC G` graphics command.
+/// Outcome of processing one `APC G`, `OSC 1337`, or DEC Sixel graphics command.
 pub(crate) struct GraphicsCommandOutcome {
     /// Optional protocol reply (`ESC _ G ... ESC \`) to write back to the PTY.
     pub reply: Option<Vec<u8>>,
-    /// Number of rows to advance the terminal cursor if `a=T` placed an image without `C=1`.
+    /// Number of rows to advance the terminal cursor if an image was placed.
     pub cursor_advance_rows: usize,
+    /// Placement width in terminal columns (used by DEC mode 8452 Sixel cursor-right positioning).
+    pub placed_cols: usize,
     /// True if visible image state changed and the UI should repaint.
     pub dirty: bool,
 }
@@ -281,6 +283,7 @@ impl GraphicsStore {
             return GraphicsCommandOutcome {
                 reply: None,
                 cursor_advance_rows: 0,
+                placed_cols: 0,
                 dirty: false,
             };
         };
@@ -300,6 +303,7 @@ impl GraphicsStore {
                         Err("EFBIG:image payload exceeds limit"),
                     ),
                     cursor_advance_rows: 0,
+                    placed_cols: 0,
                     dirty: false,
                 };
             }
@@ -309,6 +313,7 @@ impl GraphicsStore {
                 return GraphicsCommandOutcome {
                     reply: None,
                     cursor_advance_rows: 0,
+                    placed_cols: 0,
                     dirty: false,
                 };
             }
@@ -323,6 +328,7 @@ impl GraphicsStore {
                         Err("ENOTSUP:only direct transmission is supported"),
                     ),
                     cursor_advance_rows: 0,
+                    placed_cols: 0,
                     dirty: false,
                 };
             }
@@ -335,6 +341,7 @@ impl GraphicsStore {
                         Err("EFBIG:image payload exceeds limit"),
                     ),
                     cursor_advance_rows: 0,
+                    placed_cols: 0,
                     dirty: false,
                 };
             }
@@ -345,6 +352,7 @@ impl GraphicsStore {
             return GraphicsCommandOutcome {
                 reply: None,
                 cursor_advance_rows: 0,
+                placed_cols: 0,
                 dirty: false,
             };
         } else {
@@ -363,6 +371,7 @@ impl GraphicsStore {
                             Err("ENOTSUP:only direct transmission is supported"),
                         ),
                         cursor_advance_rows: 0,
+                        placed_cols: 0,
                         dirty: false,
                     };
                 }
@@ -375,6 +384,7 @@ impl GraphicsStore {
                         res.as_ref().map(|_| ()).map_err(String::as_str),
                     ),
                     cursor_advance_rows: 0,
+                    placed_cols: 0,
                     dirty: false,
                 }
             }
@@ -389,6 +399,7 @@ impl GraphicsStore {
                             Err("ENOTSUP:only direct transmission is supported"),
                         ),
                         cursor_advance_rows: 0,
+                        placed_cols: 0,
                         dirty: false,
                     };
                 }
@@ -403,6 +414,7 @@ impl GraphicsStore {
                                 Err(&err),
                             ),
                             cursor_advance_rows: 0,
+                            placed_cols: 0,
                             dirty: false,
                         };
                     }
@@ -418,6 +430,7 @@ impl GraphicsStore {
                 self.insert_image(img);
 
                 let mut advance_rows = 0usize;
+                let mut placed_cols = 0usize;
                 let mut dirty = false;
                 if params.action == 'T' {
                     let (cols, rows) = compute_placement_cells(
@@ -429,6 +442,7 @@ impl GraphicsStore {
                         cell_h,
                         screen_cols,
                     );
+                    placed_cols = cols;
                     self.add_placement(StoredPlacement {
                         image_id: id,
                         placement_id: params.placement_id,
@@ -448,6 +462,7 @@ impl GraphicsStore {
                 GraphicsCommandOutcome {
                     reply: format_reply(id, params.placement_id, params.quiet, Ok(())),
                     cursor_advance_rows: advance_rows,
+                    placed_cols,
                     dirty,
                 }
             }
@@ -462,6 +477,7 @@ impl GraphicsStore {
                             Err("ENOENT:image not found"),
                         ),
                         cursor_advance_rows: 0,
+                        placed_cols: 0,
                         dirty: false,
                     };
                 };
@@ -487,6 +503,7 @@ impl GraphicsStore {
                 GraphicsCommandOutcome {
                     reply: format_reply(img.id, params.placement_id, params.quiet, Ok(())),
                     cursor_advance_rows: if params.do_not_move_cursor { 0 } else { rows },
+                    placed_cols: cols,
                     dirty: true,
                 }
             }
@@ -496,12 +513,14 @@ impl GraphicsStore {
                 GraphicsCommandOutcome {
                     reply: None,
                     cursor_advance_rows: 0,
+                    placed_cols: 0,
                     dirty,
                 }
             }
             _ => GraphicsCommandOutcome {
                 reply: None,
                 cursor_advance_rows: 0,
+                placed_cols: 0,
                 dirty: false,
             },
         }
@@ -526,6 +545,7 @@ impl GraphicsStore {
             return GraphicsCommandOutcome {
                 reply: None,
                 cursor_advance_rows: 0,
+                placed_cols: 0,
                 dirty: false,
             };
         };
@@ -533,6 +553,7 @@ impl GraphicsStore {
             return GraphicsCommandOutcome {
                 reply: None,
                 cursor_advance_rows: 0,
+                placed_cols: 0,
                 dirty: false,
             };
         };
@@ -541,6 +562,7 @@ impl GraphicsStore {
             return GraphicsCommandOutcome {
                 reply: None,
                 cursor_advance_rows: 0,
+                placed_cols: 0,
                 dirty: false,
             };
         }
@@ -568,6 +590,7 @@ impl GraphicsStore {
             return GraphicsCommandOutcome {
                 reply: None,
                 cursor_advance_rows: 0,
+                placed_cols: 0,
                 dirty: false,
             };
         }
@@ -581,6 +604,7 @@ impl GraphicsStore {
             return GraphicsCommandOutcome {
                 reply: None,
                 cursor_advance_rows: 0,
+                placed_cols: 0,
                 dirty: false,
             };
         };
@@ -588,6 +612,7 @@ impl GraphicsStore {
             return GraphicsCommandOutcome {
                 reply: None,
                 cursor_advance_rows: 0,
+                placed_cols: 0,
                 dirty: false,
             };
         };
@@ -623,6 +648,7 @@ impl GraphicsStore {
         GraphicsCommandOutcome {
             reply: None,
             cursor_advance_rows: rows,
+            placed_cols: cols,
             dirty: true,
         }
     }
@@ -645,6 +671,7 @@ impl GraphicsStore {
             return GraphicsCommandOutcome {
                 reply: None,
                 cursor_advance_rows: 0,
+                placed_cols: 0,
                 dirty: false,
             };
         };
@@ -673,6 +700,7 @@ impl GraphicsStore {
         GraphicsCommandOutcome {
             reply: None,
             cursor_advance_rows: rows,
+            placed_cols: cols,
             dirty: true,
         }
     }
