@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod grapheme;
 pub mod graphics;
 pub mod input;
 pub mod palette;
@@ -581,6 +582,7 @@ impl OscLengthGuard {
 
 fn is_intercepted_decrqm_reply(text: &str) -> bool {
     text.starts_with("\x1b[?2026;")
+        || text.starts_with("\x1b[?2027;")
         || text.starts_with("\x1b[?2031;")
         || text.starts_with("\x1b[?2048;")
 }
@@ -1000,6 +1002,7 @@ impl IoPipelineState {
         let reader_proxy_replies = Arc::clone(&self.pending_chunk_replies);
         let reader_session_gen = Arc::clone(&self.session_gen);
         let mut parser: ansi::Processor = ansi::Processor::new();
+        let mut grapheme_state = grapheme::GraphemeState::new();
         let mut osc_guard = OscLengthGuard::default();
         let mut osc_scratch = Vec::new();
         let mut trigger_events = Vec::new();
@@ -1092,7 +1095,9 @@ impl IoPipelineState {
                 let prev_cursor_line = locked.grid().cursor.point.line.0;
                 let screen_lines = locked.screen_lines() as i32;
 
-                parser.advance(&mut *locked, safe_vte_bytes);
+                let mut handler =
+                    grapheme::FjordTermHandler::new(&mut *locked, &mut grapheme_state);
+                parser.advance(&mut handler, safe_vte_bytes);
 
                 let is_alt = locked.mode().contains(TermMode::ALT_SCREEN);
                 let new_history = locked.history_size();
@@ -1185,7 +1190,9 @@ impl IoPipelineState {
                         let (extra_scroll, next_line, next_min) = {
                             let mut locked = reader_term.lock();
                             let prev_h = locked.history_size();
-                            parser.advance(&mut *locked, newlines.as_bytes());
+                            let mut handler =
+                                grapheme::FjordTermHandler::new(&mut *locked, &mut grapheme_state);
+                            parser.advance(&mut handler, newlines.as_bytes());
                             let new_h = locked.history_size();
                             let delta = new_h.saturating_sub(prev_h) as i32;
                             (delta, locked.grid().cursor.point.line.0, -(new_h as i32))
@@ -1212,7 +1219,9 @@ impl IoPipelineState {
                         let (extra_scroll, next_line, next_min) = {
                             let mut locked = reader_term.lock();
                             let prev_h = locked.history_size();
-                            parser.advance(&mut *locked, newlines.as_bytes());
+                            let mut handler =
+                                grapheme::FjordTermHandler::new(&mut *locked, &mut grapheme_state);
+                            parser.advance(&mut handler, newlines.as_bytes());
                             let new_h = locked.history_size();
                             let delta = new_h.saturating_sub(prev_h) as i32;
                             (delta, locked.grid().cursor.point.line.0, -(new_h as i32))

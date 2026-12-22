@@ -1,5 +1,6 @@
 //! Lightweight streaming escape-sequence scanner for modern terminal protocol extensions:
 //! - DEC mode 2026 (`CSI ? 2026 h/l` & `DECRQM`) synchronized rendering
+//! - DEC mode 2027 (`CSI ? 2027 h/l` & `DECRQM`) Unicode Core grapheme clustering
 //! - DEC mode 2031 (`CSI ? 2031 h/l`, `DECRQM`, `CSI ? 996 n`) light/dark color scheme reporting
 //! - DEC mode 2048 (`CSI ? 2048 h/l`, `DECRQM`, `CSI 48 ; ... t`) in-band window resize reporting
 //! - XTGETTCAP (`DCS + q <hex-cap> ST`) terminfo capability queries
@@ -208,6 +209,7 @@ pub(crate) struct ProtocolInterceptor {
     apc_buf: Vec<u8>,
     sync_active: bool,
     sync_started_at: Option<Instant>,
+    unicode_core_mode: bool,
     cursor_hidden: bool,
     dectcem_hidden_at: Option<Instant>,
     dectcem_hidden_in_chunk: bool,
@@ -240,6 +242,7 @@ impl ProtocolInterceptor {
             apc_buf: Vec::new(),
             sync_active: false,
             sync_started_at: None,
+            unicode_core_mode: false,
             cursor_hidden: false,
             dectcem_hidden_at: None,
             dectcem_hidden_in_chunk: false,
@@ -428,6 +431,7 @@ impl ProtocolInterceptor {
                         // interceptor stays in lockstep with `alacritty_terminal`.
                         self.sync_active = false;
                         self.sync_started_at = None;
+                        self.unicode_core_mode = false;
                         self.cursor_hidden = false;
                         self.dectcem_hidden_at = None;
                         self.clear_redraw_coalesce();
@@ -733,6 +737,13 @@ impl ProtocolInterceptor {
                             outcome.sync_ended = true;
                         }
                     }
+                    // DEC mode 2027: Unicode Core (UAX #29 grapheme clustering)
+                    (b"2027", true) => {
+                        self.unicode_core_mode = true;
+                    }
+                    (b"2027", false) => {
+                        self.unicode_core_mode = false;
+                    }
                     // DEC mode 2031: live light/dark color scheme notifications
                     (b"2031", true) => {
                         self.color_scheme_reporting.store(true, Ordering::Release);
@@ -766,6 +777,13 @@ impl ProtocolInterceptor {
                 outcome
                     .replies
                     .push(vec![0x1b, b'[', b'?', b'2', b'0', b'2', b'6', b';', ps, b'$', b'y']);
+            }
+            // DECRQM query for DEC mode 2027 (`CSI ? 2027 $ p`)
+            (b"?2027$", b'p') => {
+                let ps = if self.unicode_core_mode { b'1' } else { b'2' };
+                outcome
+                    .replies
+                    .push(vec![0x1b, b'[', b'?', b'2', b'0', b'2', b'7', b';', ps, b'$', b'y']);
             }
             // DECRQM query for DEC mode 2031 (`CSI ? 2031 $ p`)
             (b"?2031$", b'p') => {
@@ -1435,6 +1453,27 @@ mod tests {
         let mut t2 = typing.scan(b"\x1b[?25l\x1b[2;14H\x1b[K\x1b[?25h");
         typing.finalize_chunk(&mut t2, 2, 2, false, false, 0);
         assert!(!t2.suppress_wakeup);
+    }
+
+    #[test]
+    fn handles_dec_2027_decrqm_and_ris_reset() {
+        let (mut interceptor, _, _) = make_interceptor(true);
+        assert_eq!(
+            interceptor.scan(b"\x1b[?2027$p").replies,
+            vec![b"\x1b[?2027;2$y".to_vec()]
+        );
+        assert_eq!(
+            interceptor.scan(b"\x1b[?2027h\x1b[?2027$p").replies,
+            vec![b"\x1b[?2027;1$y".to_vec()]
+        );
+        assert_eq!(
+            interceptor.scan(b"\x1b[?2027l\x1b[?2027$p").replies,
+            vec![b"\x1b[?2027;2$y".to_vec()]
+        );
+        assert_eq!(
+            interceptor.scan(b"\x1b[?2027h\x1bc\x1b[?2027$p").replies,
+            vec![b"\x1b[?2027;2$y".to_vec()]
+        );
     }
 
     #[test]

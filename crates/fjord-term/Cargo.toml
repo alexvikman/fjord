@@ -17,3 +17,5 @@ png = "0.18"
 regex.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
