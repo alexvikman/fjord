@@ -16,12 +16,14 @@ use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{
     Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
     KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, PrivateMode, Rgb,
     ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
 };
+use parking_lot::Mutex;
 use unicode_segmentation::GraphemeCursor;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -40,12 +42,14 @@ struct LastCellAnchor {
     extra_count: u8,
 }
 
-/// Persistent grapheme-cluster segmentation state across PTY/SSH read chunks.
+/// Persistent grapheme-cluster segmentation and margin tracking state across PTY/SSH read chunks.
 #[derive(Debug)]
 pub(crate) struct GraphemeState {
     mode_2027: bool,
     cluster_buf: String,
     last_cell: Option<LastCellAnchor>,
+    scroll_region: Option<(usize, usize)>,
+    scroll_region_resize_gen: u64,
 }
 
 impl Default for GraphemeState {
@@ -60,6 +64,8 @@ impl GraphemeState {
             mode_2027: false,
             cluster_buf: String::with_capacity(32),
             last_cell: None,
+            scroll_region: None,
+            scroll_region_resize_gen: 0,
         }
     }
 
@@ -73,6 +79,31 @@ impl GraphemeState {
         self.break_cluster();
     }
 
+    pub(crate) fn set_scroll_region(&mut self, region: Option<(usize, usize)>, resize_gen: u64) {
+        self.scroll_region = region;
+        self.scroll_region_resize_gen = resize_gen;
+    }
+
+    /// Active 1-based `(top, bottom)` `DECSTBM` margins, automatically resetting to full screen
+    /// `(1, screen_lines)` after a terminal resize or `RIS`/`DECSTR`.
+    pub(crate) fn effective_scroll_region(
+        &self,
+        screen_lines: usize,
+        current_resize_gen: u64,
+    ) -> (usize, usize) {
+        let lines = screen_lines.max(1);
+        if self.scroll_region_resize_gen == current_resize_gen
+            && let Some((top, bottom)) = self.scroll_region
+        {
+            let clamped_top = top.clamp(1, lines);
+            let clamped_bottom = bottom.clamp(1, lines);
+            if clamped_top < clamped_bottom {
+                return (clamped_top, clamped_bottom);
+            }
+        }
+        (1, lines)
+    }
+
     #[inline]
     pub(crate) fn break_cluster(&mut self) {
         self.cluster_buf.clear();
@@ -81,6 +112,7 @@ impl GraphemeState {
 
     pub(crate) fn reset_all(&mut self) {
         self.mode_2027 = false;
+        self.scroll_region = None;
         self.break_cluster();
     }
 }
@@ -99,15 +131,32 @@ pub(crate) fn grapheme_cluster_width(cluster: &str) -> u8 {
 }
 
 /// Wrapper implementing `vte::ansi::Handler` over `alacritty_terminal::Term` with
-/// DEC Mode 2027 UAX #29 grapheme clustering.
+/// DEC Mode 2027 UAX #29 grapheme clustering, `DECSTBM` margin tracking, and dynamic OSC color sync.
 pub(crate) struct FjordTermHandler<'a, T: EventListener> {
     term: &'a mut Term<T>,
     grapheme: &'a mut GraphemeState,
+    dynamic_colors: Option<&'a Mutex<Colors>>,
+    resize_gen: u64,
 }
 
 impl<'a, T: EventListener> FjordTermHandler<'a, T> {
+    #[cfg(test)]
     pub(crate) fn new(term: &'a mut Term<T>, grapheme: &'a mut GraphemeState) -> Self {
-        Self { term, grapheme }
+        Self::with_context(term, grapheme, None, 0)
+    }
+
+    pub(crate) fn with_context(
+        term: &'a mut Term<T>,
+        grapheme: &'a mut GraphemeState,
+        dynamic_colors: Option<&'a Mutex<Colors>>,
+        resize_gen: u64,
+    ) -> Self {
+        Self {
+            term,
+            grapheme,
+            dynamic_colors,
+            resize_gen,
+        }
     }
 
     fn start_new_cluster(&mut self, c: char) {
@@ -426,6 +475,9 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
     }
     fn linefeed(&mut self) {
         self.grapheme.break_cluster();
+        // Per VT100/ECMA-48, LF/IND clears any pending-wrap state so the next printable
+        // character on the destination row does not trigger a spurious second wrap.
+        self.term.grid_mut().cursor.input_needs_wrap = false;
         self.term.linefeed();
     }
     fn bell(&mut self) {
@@ -437,6 +489,7 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
     }
     fn newline(&mut self) {
         self.grapheme.break_cluster();
+        self.term.grid_mut().cursor.input_needs_wrap = false;
         self.term.newline();
     }
     fn set_horizontal_tabstop(&mut self) {
@@ -497,6 +550,7 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
     }
     fn reverse_index(&mut self) {
         self.grapheme.break_cluster();
+        self.term.grid_mut().cursor.input_needs_wrap = false;
         self.term.reverse_index();
     }
     fn terminal_attribute(&mut self, attr: Attr) {
@@ -516,6 +570,16 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
     }
     fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
         self.grapheme.break_cluster();
+        let screen_lines = self.term.screen_lines();
+        let effective_bottom = bottom.unwrap_or(screen_lines);
+        if top >= 1 && top < effective_bottom {
+            let clamped_top = top.min(screen_lines);
+            let clamped_bottom = effective_bottom.min(screen_lines);
+            if clamped_top < clamped_bottom {
+                self.grapheme
+                    .set_scroll_region(Some((clamped_top, clamped_bottom)), self.resize_gen);
+            }
+        }
         self.term.set_scrolling_region(top, bottom);
     }
     fn set_keypad_application_mode(&mut self) {
@@ -533,12 +597,18 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
         self.term.configure_charset(index, charset);
     }
     fn set_color(&mut self, index: usize, color: Rgb) {
+        if let Some(colors) = self.dynamic_colors {
+            colors.lock()[index] = Some(color);
+        }
         self.term.set_color(index, color);
     }
     fn dynamic_color_sequence(&mut self, prefix: String, index: usize, terminator: &str) {
         self.term.dynamic_color_sequence(prefix, index, terminator);
     }
     fn reset_color(&mut self, index: usize) {
+        if let Some(colors) = self.dynamic_colors {
+            colors.lock()[index] = None;
+        }
         self.term.reset_color(index);
     }
     fn clipboard_store(&mut self, clipboard: u8, base64: &[u8]) {

@@ -340,20 +340,17 @@ impl ProtocolInterceptor {
 
     /// Scan an incoming PTY/SSH output chunk.
     ///
-    /// Fast path: when in `Ground` state and the chunk contains no `ESC` (`0x1b`) or 8-bit C1
-    /// introducers (`0x90`, `0x9b`, `0x9d`, `0x9f`), this returns in a single slice scan with zero
-    /// allocations.
+    /// Fast path: when in `Ground` state and the chunk contains no `ESC` (`0x1b`), this returns
+    /// in a single slice scan with zero allocations. Raw 8-bit C1 bytes (`0x80..=0x9F`) are not
+    /// treated as control introducers because the terminal stream is UTF-8, where those bytes
+    /// occur routinely as multi-byte continuation bytes (e.g. emojis and Cyrillic/Unicode text).
     pub(crate) fn scan(&mut self, chunk: &[u8]) -> ScanOutcome {
         let now = Instant::now();
         let mut outcome = ScanOutcome::default();
         self.dectcem_hidden_in_chunk = false;
         self.dectcem_shown_in_chunk = false;
 
-        if self.state == ScanState::Ground
-            && !chunk
-                .iter()
-                .any(|&b| matches!(b, 0x1b | 0x90 | 0x9b | 0x9d | 0x9f))
-        {
+        if self.state == ScanState::Ground && !chunk.contains(&0x1b) {
             let mut saw_cr = false;
             for &b in chunk {
                 if b == b'\n' {
@@ -391,21 +388,6 @@ impl ProtocolInterceptor {
             match self.state {
                 ScanState::Ground => match b {
                     0x1b => self.state = ScanState::Esc,
-                    0x9b => {
-                        self.csi_buf.clear();
-                        self.state = ScanState::Csi;
-                    }
-                    0x9d => {
-                        self.reset_osc_buf();
-                        self.state = ScanState::Osc;
-                    }
-                    0x90 => {
-                        self.dcs_buf.clear();
-                        self.state = ScanState::Dcs;
-                    }
-                    0x9f => {
-                        self.state = ScanState::ApcStart;
-                    }
                     b'\n' => {
                         outcome.total_newlines += 1;
                     }
@@ -464,8 +446,8 @@ impl ProtocolInterceptor {
                     }
                 }
                 ScanState::Osc => {
-                    if b == 0x07 || b == 0x9c {
-                        // BEL or 8-bit ST terminates OSC.
+                    if b == 0x07 {
+                        // BEL terminates OSC.
                         self.handle_osc(&mut outcome);
                         self.reset_osc_buf();
                         self.state = ScanState::Ground;
@@ -514,10 +496,6 @@ impl ProtocolInterceptor {
                 ScanState::Dcs => {
                     if b == 0x1b {
                         self.state = ScanState::DcsEsc;
-                    } else if b == 0x9c {
-                        self.handle_dcs(&mut outcome);
-                        self.dcs_buf.clear();
-                        self.state = ScanState::Ground;
                     } else if self.dcs_buf.len() < MAX_DCS_BUF {
                         self.dcs_buf.push(b);
                     } else {
@@ -562,11 +540,6 @@ impl ProtocolInterceptor {
                 ScanState::ApcG => {
                     if b == 0x1b {
                         self.state = ScanState::ApcEsc;
-                    } else if b == 0x9c {
-                        outcome
-                            .graphics_commands
-                            .push(std::mem::take(&mut self.apc_buf));
-                        self.state = ScanState::Ground;
                     } else if self.apc_buf.len() < MAX_APC_BUF {
                         self.apc_buf.push(b);
                     } else {
@@ -771,6 +744,16 @@ impl ProtocolInterceptor {
         }
 
         match (self.csi_buf.as_slice(), final_byte) {
+            // DECSTR (`CSI ! p`): Soft Terminal Reset clears transient sync/DECTCEM/Mode 2027 state.
+            (b"!", b'p') => {
+                self.sync_active = false;
+                self.sync_started_at = None;
+                self.unicode_core_mode = false;
+                self.cursor_hidden = false;
+                self.dectcem_hidden_at = None;
+                self.clear_redraw_coalesce();
+                outcome.sync_ended = true;
+            }
             // DECRQM query for DEC mode 2026 (`CSI ? 2026 $ p`)
             (b"?2026$", b'p') => {
                 let ps = if self.sync_active { b'1' } else { b'2' };
@@ -1674,12 +1657,26 @@ mod tests {
         assert!(resize_rep.load(Ordering::Acquire));
         assert!(!r1.replies.is_empty());
 
-        // 8-bit C1 OSC (0x9D) terminated by 8-bit ST (0x9C) parses OSC 133 marks cleanly.
-        let r2 = interceptor.scan(b"\x9d133;A\x9c");
+        // UTF-8 continuation bytes (`0x90`, `0x9b`, `0x9c`, `0x9d`, `0x9f` in emojis & Cyrillic)
+        // must never trigger false 8-bit C1 escape state transitions or truncate OSC payloads.
+        let r2 = interceptor.scan("😀🚀🇸🇪 АЛМН ╝ \x1b]133;A\x07\x1b]9;Build ✨ ok\x07".as_bytes());
         assert_eq!(
             r2.prompt_events,
             vec![PromptMarkEvent::PromptStart { newlines_before: 0 }]
         );
+        assert_eq!(
+            r2.notifications,
+            vec![TerminalNotification {
+                title: None,
+                body: "Build ✨ ok".to_string(),
+            }]
+        );
+
+        // DECSTR (`CSI ! p`) resets DEC Mode 2027 and sync mode without dropping DEC 2031/2048.
+        let r_decstr = interceptor.scan(b"\x1b[?2027h\x1b[!p\x1b[?2027$p");
+        assert_eq!(r_decstr.replies, vec![b"\x1b[?2027;2$y".to_vec()]);
+        assert!(color_rep.load(Ordering::Acquire));
+        assert!(resize_rep.load(Ordering::Acquire));
 
         // RIS (`ESC c`) while inside DEC 2026 sync mode resets interceptor state cleanly.
         let r3 = interceptor.scan(b"\x1b[?2026hhello");

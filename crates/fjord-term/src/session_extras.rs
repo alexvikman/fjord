@@ -105,9 +105,6 @@ impl AnsiPlainTextFilter {
             match self.state {
                 StripState::Ground => match b {
                     0x1b => self.state = StripState::Esc,
-                    0x9b => self.state = StripState::Csi,
-                    0x9d => self.state = StripState::Osc,
-                    0x90 | 0x98 | 0x9e | 0x9f => self.state = StripState::StringSeq,
                     b'\n' | b'\t' => out.push(b),
                     b'\r' => {}
                     0x20..=0x7e | 0x80..=0xff => out.push(b),
@@ -138,7 +135,7 @@ impl AnsiPlainTextFilter {
                     }
                 }
                 StripState::Osc => {
-                    if b == 0x07 || b == 0x9c {
+                    if b == 0x07 {
                         self.state = StripState::Ground;
                     } else if b == 0x1b {
                         self.state = StripState::OscEsc;
@@ -154,9 +151,7 @@ impl AnsiPlainTextFilter {
                     }
                 }
                 StripState::StringSeq => {
-                    if b == 0x9c {
-                        self.state = StripState::Ground;
-                    } else if b == 0x1b {
+                    if b == 0x1b {
                         self.state = StripState::StringEsc;
                     }
                 }

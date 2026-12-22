@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod conformance;
 mod grapheme;
 pub mod graphics;
 pub mod input;
@@ -20,6 +21,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Config as TermConfig, TermMode, point_to_viewport, viewport_to_point};
 use alacritty_terminal::vte::ansi::{self, Color as AnsiColor, CursorShape, Handler, NamedColor};
 use fjord_ssh::pty::{LocalPtyConfig, LocalPtySession};
@@ -460,8 +462,9 @@ impl TransportSlot {
 /// Streaming OSC byte-length guard run before `alacritty_terminal`'s `vte::Parser::advance`.
 ///
 /// `vte` in `std` mode grows its internal `osc_raw: Vec<u8>` without bound; this guard tracks
-/// active OSC sequences (`ESC ]` or C1 `0x9D`) and aborts any sequence exceeding
-/// `MAX_VTE_OSC_BYTES` by injecting `CAN` (`0x18`) and dropping the oversized tail.
+/// active 7-bit OSC sequences (`ESC ]`) and aborts any sequence exceeding `MAX_VTE_OSC_BYTES`
+/// by injecting `CAN` (`0x18`) and dropping the oversized tail. Raw 8-bit C1 bytes (`0x9D`/`0x9C`)
+/// are deliberately ignored so UTF-8 continuation bytes never trigger false OSC state changes.
 #[derive(Default)]
 struct OscLengthGuard {
     in_esc: bool,
@@ -473,12 +476,8 @@ struct OscLengthGuard {
 
 impl OscLengthGuard {
     fn filter<'a>(&mut self, input: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
-        // Fast path: if not currently inside/after an OSC and input has no ESC/0x9D, zero work.
-        if !self.in_esc
-            && !self.in_osc
-            && !self.dropping_osc
-            && !input.iter().any(|&b| b == 0x1b || b == 0x9d)
-        {
+        // Fast path: if not currently inside/after an OSC and input has no ESC, zero work.
+        if !self.in_esc && !self.in_osc && !self.dropping_osc && !input.contains(&0x1b) {
             return input;
         }
         scratch.clear();
@@ -500,7 +499,7 @@ impl OscLengthGuard {
                     } else if b == 0x1b {
                         self.osc_esc = true;
                     }
-                } else if b == 0x07 || b == 0x18 || b == 0x1a || b == 0x9c {
+                } else if b == 0x07 || b == 0x18 || b == 0x1a {
                     self.dropping_osc = false;
                     self.in_osc = false;
                     self.osc_bytes = 0;
@@ -529,7 +528,7 @@ impl OscLengthGuard {
                         self.in_osc = false;
                         self.osc_bytes = 0;
                     }
-                } else if b == 0x07 || b == 0x18 || b == 0x1a || b == 0x9c {
+                } else if b == 0x07 || b == 0x18 || b == 0x1a {
                     self.in_osc = false;
                     self.osc_bytes = 0;
                 } else if b == 0x1b {
@@ -559,10 +558,6 @@ impl OscLengthGuard {
                 }
             } else if b == 0x1b {
                 self.in_esc = true;
-            } else if b == 0x9d {
-                self.in_osc = true;
-                self.osc_esc = false;
-                self.osc_bytes = 0;
             }
 
             if modified {
@@ -591,6 +586,7 @@ struct EventProxy {
     on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync>,
     pending_replies: Arc<Mutex<Vec<Vec<u8>>>>,
     palette: Arc<Mutex<TerminalPalette>>,
+    dynamic_colors: Arc<Mutex<Colors>>,
     size: Arc<Mutex<SessionSize>>,
 }
 
@@ -644,7 +640,8 @@ impl EventListener for EventProxy {
                 }
             }
             Event::ColorRequest(index, formatter) => {
-                let rgb = self.palette.lock().color_for_index(index).to_vte_rgb();
+                let rgb = self.dynamic_colors.lock()[index]
+                    .unwrap_or_else(|| self.palette.lock().color_for_index(index).to_vte_rgb());
                 let response = formatter(rgb);
                 self.queue_reply(response.as_bytes());
             }
@@ -723,6 +720,8 @@ struct IoPipelineState {
     session_logger: Arc<Mutex<Option<session_extras::SessionLogger>>>,
     triggers: Arc<Mutex<session_extras::TriggerEngine>>,
     size: Arc<Mutex<SessionSize>>,
+    dynamic_colors: Arc<Mutex<Colors>>,
+    resize_gen: Arc<AtomicU64>,
     pending_chunk_replies: Arc<Mutex<Vec<Vec<u8>>>>,
     exited: Arc<AtomicBool>,
     session_gen: Arc<AtomicU64>,
@@ -738,6 +737,7 @@ pub struct Terminal {
     paste_write_lock: Arc<Mutex<()>>,
     palette: Arc<Mutex<TerminalPalette>>,
     size: Arc<Mutex<SessionSize>>,
+    resize_gen: Arc<AtomicU64>,
     scrollback_lines: Mutex<usize>,
     cursor_shape: Mutex<CursorShape>,
     minimum_contrast: Mutex<f32>,
@@ -893,10 +893,13 @@ impl Terminal {
         let triggers = Arc::new(Mutex::new(session_extras::TriggerEngine::default()));
 
         let pending_chunk_replies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let dynamic_colors = Arc::new(Mutex::new(Colors::default()));
+        let resize_gen = Arc::new(AtomicU64::new(0));
         let proxy = EventProxy {
             on_event: Arc::clone(&on_event),
             pending_replies: Arc::clone(&pending_chunk_replies),
             palette: Arc::clone(&palette),
+            dynamic_colors: Arc::clone(&dynamic_colors),
             size: Arc::clone(&size),
         };
 
@@ -908,6 +911,7 @@ impl Terminal {
         let term_config = TermConfig {
             scrolling_history: 10_000,
             semantic_escape_chars: SMART_SEMANTIC_ESCAPE_CHARS.to_string(),
+            kitty_keyboard: true,
             ..TermConfig::default()
         };
         let term = Arc::new(Mutex::new(Term::new(term_config, &dims, proxy)));
@@ -937,6 +941,8 @@ impl Terminal {
             session_logger: Arc::clone(&session_logger),
             triggers: Arc::clone(&triggers),
             size: Arc::clone(&size),
+            dynamic_colors,
+            resize_gen: Arc::clone(&resize_gen),
             pending_chunk_replies,
             exited: Arc::clone(&exited),
             session_gen,
@@ -953,6 +959,7 @@ impl Terminal {
             paste_write_lock: Arc::new(Mutex::new(())),
             palette,
             size,
+            resize_gen,
             scrollback_lines: Mutex::new(10_000),
             cursor_shape: Mutex::new(CursorShape::Block),
             minimum_contrast: Mutex::new(3.0),
@@ -999,10 +1006,13 @@ impl IoPipelineState {
         let reader_logger = Arc::clone(&self.session_logger);
         let reader_triggers = Arc::clone(&self.triggers);
         let reader_size = Arc::clone(&self.size);
+        let reader_dynamic_colors = Arc::clone(&self.dynamic_colors);
+        let reader_resize_gen = Arc::clone(&self.resize_gen);
         let reader_proxy_replies = Arc::clone(&self.pending_chunk_replies);
         let reader_session_gen = Arc::clone(&self.session_gen);
         let mut parser: ansi::Processor = ansi::Processor::new();
         let mut grapheme_state = grapheme::GraphemeState::new();
+        let mut ext_state = conformance::InlineExtState::new();
         let mut osc_guard = OscLengthGuard::default();
         let mut osc_scratch = Vec::new();
         let mut trigger_events = Vec::new();
@@ -1095,9 +1105,26 @@ impl IoPipelineState {
                 let prev_cursor_line = locked.grid().cursor.point.line.0;
                 let screen_lines = locked.screen_lines() as i32;
 
-                let mut handler =
-                    grapheme::FjordTermHandler::new(&mut *locked, &mut grapheme_state);
-                parser.advance(&mut handler, safe_vte_bytes);
+                let current_resize_gen = reader_resize_gen.load(Ordering::Acquire);
+                let mut emit_inline_reply = |reply: Vec<u8>| {
+                    if reply.len() <= MAX_PTY_WRITE_REPLY_BYTES {
+                        let mut guard = reader_proxy_replies.lock();
+                        if guard.len() < MAX_REPLIES_PER_CHUNK {
+                            guard.push(reply);
+                        }
+                    }
+                };
+                ext_state.advance_term(
+                    &mut parser,
+                    &mut locked,
+                    conformance::AdvanceContext {
+                        grapheme: &mut grapheme_state,
+                        dynamic_colors: Some(reader_dynamic_colors.as_ref()),
+                        resize_gen: current_resize_gen,
+                    },
+                    safe_vte_bytes,
+                    &mut emit_inline_reply,
+                );
 
                 let is_alt = locked.mode().contains(TermMode::ALT_SCREEN);
                 let new_history = locked.history_size();
@@ -1190,8 +1217,12 @@ impl IoPipelineState {
                         let (extra_scroll, next_line, next_min) = {
                             let mut locked = reader_term.lock();
                             let prev_h = locked.history_size();
-                            let mut handler =
-                                grapheme::FjordTermHandler::new(&mut *locked, &mut grapheme_state);
+                            let mut handler = grapheme::FjordTermHandler::with_context(
+                                &mut *locked,
+                                &mut grapheme_state,
+                                Some(reader_dynamic_colors.as_ref()),
+                                reader_resize_gen.load(Ordering::Acquire),
+                            );
                             parser.advance(&mut handler, newlines.as_bytes());
                             let new_h = locked.history_size();
                             let delta = new_h.saturating_sub(prev_h) as i32;
@@ -1219,8 +1250,12 @@ impl IoPipelineState {
                         let (extra_scroll, next_line, next_min) = {
                             let mut locked = reader_term.lock();
                             let prev_h = locked.history_size();
-                            let mut handler =
-                                grapheme::FjordTermHandler::new(&mut *locked, &mut grapheme_state);
+                            let mut handler = grapheme::FjordTermHandler::with_context(
+                                &mut *locked,
+                                &mut grapheme_state,
+                                Some(reader_dynamic_colors.as_ref()),
+                                reader_resize_gen.load(Ordering::Acquire),
+                            );
                             parser.advance(&mut handler, newlines.as_bytes());
                             let new_h = locked.history_size();
                             let delta = new_h.saturating_sub(prev_h) as i32;
@@ -1609,6 +1644,7 @@ impl Terminal {
             screen_lines: clamped.rows as usize,
         };
         self.term.lock().resize(dims);
+        self.resize_gen.fetch_add(1, Ordering::Release);
         self.bump_generation();
         let transport = self.current_transport();
         if let Err(err) = transport.resize(clamped) {
@@ -1633,6 +1669,7 @@ impl Terminal {
         let config = TermConfig {
             scrolling_history: history,
             semantic_escape_chars,
+            kitty_keyboard: true,
             default_cursor_style: ansi::CursorStyle {
                 shape,
                 blinking: false,
@@ -3568,6 +3605,7 @@ mod tests {
             on_event: Arc::new(move |ev| sink.lock().push(ev)),
             pending_replies: Arc::clone(&pending_replies),
             palette: Arc::new(Mutex::new(TerminalPalette::default())),
+            dynamic_colors: Arc::new(Mutex::new(Colors::default())),
             size: Arc::new(Mutex::new(SessionSize::default())),
         };
 
