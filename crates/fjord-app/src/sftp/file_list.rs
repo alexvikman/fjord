@@ -39,6 +39,7 @@ struct FileListScrollState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ShapeCacheEpoch {
     view_gen: u64,
+    date_is_iso: bool,
     name_max_w_i32: i32,
     kind_max_w_i32: i32,
     ui_font: SharedString,
@@ -60,6 +61,7 @@ struct FileListShapeCache {
     ellipsis_w_name: f32,
     ellipsis_w_kind: f32,
     names: HashMap<(usize, bool), ShapedLine>,
+    row_meta: HashMap<(usize, u8, bool), ShapedLine>,
     meta: HashMap<(SharedString, u8, bool), ShapedLine>,
 }
 
@@ -74,6 +76,7 @@ impl FileListShapeCache {
             return;
         }
         self.names.clear();
+        self.row_meta.clear();
         self.meta.clear();
         let ellipsis = SharedString::from("…");
         let name_run = TextRun {
@@ -100,7 +103,7 @@ impl FileListShapeCache {
         &mut self,
         idx: usize,
         active_sel: bool,
-        text: &SharedString,
+        make_text: impl FnOnce() -> SharedString,
         max_w: f32,
         font: &Font,
         color: Hsla,
@@ -118,7 +121,47 @@ impl FileListShapeCache {
             *misses += 1;
         }
         self.names.entry((idx, active_sel)).or_insert_with(|| {
-            shape_truncated_line(text, max_w, ellipsis_w, px(12.5), font, color, window)
+            let text = make_text();
+            shape_truncated_line(&text, max_w, ellipsis_w, px(12.5), font, color, window)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_shape_row_meta(
+        &mut self,
+        idx: usize,
+        col_kind: u8,
+        active_sel: bool,
+        make_text: impl FnOnce() -> SharedString,
+        font_size: Pixels,
+        font: &Font,
+        color: Hsla,
+        window: &mut Window,
+        hits: &mut u32,
+        misses: &mut u32,
+    ) -> &ShapedLine {
+        let key = (idx, col_kind, active_sel);
+        if self.row_meta.len() >= MAX_SHAPED_CACHE_ENTRIES && !self.row_meta.contains_key(&key) {
+            self.row_meta.clear();
+        }
+        if self.row_meta.contains_key(&key) {
+            *hits += 1;
+        } else {
+            *misses += 1;
+        }
+        self.row_meta.entry(key).or_insert_with(|| {
+            let text = make_text();
+            let run = TextRun {
+                len: text.len(),
+                font: font.clone(),
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window
+                .text_system()
+                .shape_line(text, font_size, &[run], None)
         })
     }
 
@@ -518,6 +561,7 @@ impl Render for SftpFileListView {
                             show_date,
                             show_kind,
                             show_perms,
+                            date_is_iso,
                             date_w,
                             ui_font_family,
                             mono_font_family,
@@ -574,7 +618,8 @@ impl Render for SftpFileListView {
                                 rgb(0xe5e7eb).into()
                             };
                             let scrollbar_color = sftp.theme.text_muted.opacity(0.32);
-                            let date_w = if sftp.prefs.date_format == "iso" {
+                            let date_is_iso = sftp.prefs.date_format == "iso";
+                            let date_w = if date_is_iso {
                                 DATE_COL_W_ISO
                             } else {
                                 DATE_COL_W_READABLE
@@ -599,6 +644,7 @@ impl Render for SftpFileListView {
                                 sftp.prefs.show_date,
                                 sftp.prefs.show_kind,
                                 sftp.prefs.show_permissions,
+                                date_is_iso,
                                 date_w,
                                 sftp.ui_font_family.clone(),
                                 sftp.mono_font_family.clone(),
@@ -655,6 +701,7 @@ impl Render for SftpFileListView {
 
                         let epoch = ShapeCacheEpoch {
                             view_gen,
+                            date_is_iso,
                             name_max_w_i32: name_max_w.round() as i32,
                             kind_max_w_i32: KIND_COL_W as i32,
                             ui_font: ui_font_family,
@@ -664,6 +711,8 @@ impl Render for SftpFileListView {
                             accent_fg: hsla_bits(accent_fg),
                             accent_meta_fg: hsla_bits(accent_meta_fg),
                         };
+
+                        let date_fmt_str = if date_is_iso { "iso" } else { "readable" };
 
                         let mut cache = cache_paint.borrow_mut();
                         cache.sync_epoch(epoch, &ui_font, window);
@@ -676,43 +725,29 @@ impl Render for SftpFileListView {
 
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
                             for (vis_offset, idx) in vis_range.enumerate() {
-                                let (
-                                    display_name,
-                                    formatted_size,
-                                    formatted_mtime,
-                                    kind_label,
-                                    formatted_perms,
-                                    icon_kind,
-                                    is_dir,
-                                    is_symlink,
-                                ) = match &rows_arc {
-                                    RowsArc::Remote(rows) => {
-                                        let r = &rows[idx];
-                                        (
-                                            &r.display_name,
-                                            &r.formatted_size,
-                                            &r.formatted_mtime,
-                                            r.kind_label,
-                                            &r.formatted_perms,
-                                            r.icon_kind,
-                                            r.entry.is_dir,
-                                            r.entry.is_symlink,
-                                        )
-                                    }
-                                    RowsArc::Local(rows) => {
-                                        let r = &rows[idx];
-                                        (
-                                            &r.display_name,
-                                            &r.formatted_size,
-                                            &r.formatted_mtime,
-                                            r.kind_label,
-                                            &r.formatted_perms,
-                                            r.icon_kind,
-                                            r.entry.is_dir,
-                                            r.entry.is_symlink,
-                                        )
-                                    }
-                                };
+                                let (kind_label, icon_kind, is_dir, is_symlink, mtime) =
+                                    match &rows_arc {
+                                        RowsArc::Remote(rows) => {
+                                            let r = &rows[idx];
+                                            (
+                                                r.kind_label,
+                                                r.icon_kind,
+                                                r.entry.is_dir,
+                                                r.entry.is_symlink,
+                                                r.entry.mtime,
+                                            )
+                                        }
+                                        RowsArc::Local(rows) => {
+                                            let r = &rows[idx];
+                                            (
+                                                r.kind_label,
+                                                r.icon_kind,
+                                                r.entry.is_dir,
+                                                r.entry.is_symlink,
+                                                r.entry.mtime,
+                                            )
+                                        }
+                                    };
 
                                 let selected = vis_selected[vis_offset];
                                 let active_sel = selected && pane_focused;
@@ -753,11 +788,18 @@ impl Render for SftpFileListView {
                                 let name_color = if active_sel { accent_fg } else { file_fg };
                                 let col_meta_color = if active_sel { accent_meta_fg } else { meta_fg };
 
-                                // Name column
+                                // Name column (lazily sanitized on cache miss only)
                                 let shaped_name = cache.get_or_shape_name(
                                     idx,
                                     active_sel,
-                                    display_name,
+                                    || match &rows_arc {
+                                        RowsArc::Remote(rows) => {
+                                            SharedString::from(rows[idx].entry.display_name())
+                                        }
+                                        RowsArc::Local(rows) => {
+                                            SharedString::from(rows[idx].entry.display_name())
+                                        }
+                                    },
                                     name_max_w,
                                     &ui_font,
                                     name_color,
@@ -774,13 +816,20 @@ impl Render for SftpFileListView {
                                     cx,
                                 );
 
-                                // Size column (right-aligned)
+                                // Size column (right-aligned, lazily formatted on cache miss)
                                 if let Some(sx) = size_x {
-                                    let shaped_size = cache.get_or_shape_meta(
-                                        formatted_size,
+                                    let shaped_size = cache.get_or_shape_row_meta(
+                                        idx,
                                         0,
                                         active_sel,
-                                        None,
+                                        || match &rows_arc {
+                                            RowsArc::Remote(rows) => {
+                                                SharedString::from(rows[idx].entry.formatted_size())
+                                            }
+                                            RowsArc::Local(rows) => {
+                                                SharedString::from(rows[idx].entry.formatted_size())
+                                            }
+                                        },
                                         px(11.5),
                                         &ui_font,
                                         col_meta_color,
@@ -799,13 +848,13 @@ impl Render for SftpFileListView {
                                     );
                                 }
 
-                                // Date column
+                                // Date column (lazily formatted via localtime_r on cache miss only)
                                 if let Some(dx) = date_x {
-                                    let shaped_date = cache.get_or_shape_meta(
-                                        formatted_mtime,
+                                    let shaped_date = cache.get_or_shape_row_meta(
+                                        idx,
                                         1,
                                         active_sel,
-                                        None,
+                                        || SharedString::from(format_sftp_mtime(mtime, date_fmt_str)),
                                         px(11.5),
                                         &ui_font,
                                         col_meta_color,
@@ -823,7 +872,7 @@ impl Render for SftpFileListView {
                                     );
                                 }
 
-                                // Kind column
+                                // Kind column (small static label set shared across rows)
                                 if let Some(kx) = kind_x {
                                     let kind_shared = SharedString::from(kind_label);
                                     let shaped_kind = cache.get_or_shape_meta(
@@ -848,13 +897,20 @@ impl Render for SftpFileListView {
                                     );
                                 }
 
-                                // Permissions column
+                                // Permissions column (lazily formatted on cache miss only)
                                 if let Some(px_col) = perms_x {
-                                    let shaped_perms = cache.get_or_shape_meta(
-                                        formatted_perms,
+                                    let shaped_perms = cache.get_or_shape_row_meta(
+                                        idx,
                                         3,
                                         active_sel,
-                                        None,
+                                        || match &rows_arc {
+                                            RowsArc::Remote(rows) => SharedString::from(
+                                                rows[idx].entry.formatted_permissions(),
+                                            ),
+                                            RowsArc::Local(rows) => SharedString::from(
+                                                rows[idx].entry.formatted_permissions(),
+                                            ),
+                                        },
                                         px(10.5),
                                         &mono_font,
                                         col_meta_color,

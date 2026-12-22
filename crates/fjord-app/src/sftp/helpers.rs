@@ -212,37 +212,75 @@ pub(super) enum FileIconKind {
     Generic,
 }
 
-pub(super) fn classify_file_icon(name: &str) -> FileIconKind {
-    let lower = name.to_ascii_lowercase();
-    if lower == ".env"
-        || lower.starts_with(".env.")
-        || matches!(
-            lower.as_str(),
-            ".gitignore" | ".gitattributes" | ".htaccess" | ".bashrc" | ".zshrc" | ".profile"
-                | ".npmrc" | ".editorconfig" | "dockerfile" | "makefile"
-        )
+/// Zero-allocation classification of both icon kind and human-readable file type label.
+pub(super) fn classify_file_icon_and_kind(
+    name: &str,
+    is_dir: bool,
+    is_symlink: bool,
+) -> (FileIconKind, &'static str) {
+    if is_symlink {
+        return (
+            FileIconKind::Generic,
+            if is_dir { "Folder Alias" } else { "Alias" },
+        );
+    }
+    if is_dir {
+        return (FileIconKind::Generic, "Folder");
+    }
+
+    if name.eq_ignore_ascii_case(".env")
+        || (name.len() > 5 && name.as_bytes()[..5].eq_ignore_ascii_case(b".env."))
+        || name.eq_ignore_ascii_case(".gitignore")
+        || name.eq_ignore_ascii_case(".gitattributes")
+        || name.eq_ignore_ascii_case(".htaccess")
+        || name.eq_ignore_ascii_case(".bashrc")
+        || name.eq_ignore_ascii_case(".zshrc")
+        || name.eq_ignore_ascii_case(".profile")
+        || name.eq_ignore_ascii_case(".npmrc")
+        || name.eq_ignore_ascii_case(".editorconfig")
+        || name.eq_ignore_ascii_case("dockerfile")
+        || name.eq_ignore_ascii_case("makefile")
     {
-        return FileIconKind::Config;
+        return (FileIconKind::Config, "Configuration");
     }
-    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+
+    let Some((_, raw_ext)) = name.rsplit_once('.') else {
+        return (FileIconKind::Generic, "File");
+    };
+    if raw_ext.is_empty() || raw_ext.len() > 16 || !raw_ext.is_ascii() {
+        return (FileIconKind::Generic, "File");
+    }
+    let mut ext_buf = [0u8; 16];
+    for (dst, &src) in ext_buf.iter_mut().zip(raw_ext.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let ext = &ext_buf[..raw_ext.len()];
     match ext {
-        "csv" | "tsv" | "xlsx" | "xls" | "ods" | "numbers" => FileIconKind::Spreadsheet,
-        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "php" | "py" | "go" | "rb"
-        | "java" | "c" | "cpp" | "cc" | "h" | "hpp" | "swift" | "kt" | "vue" | "svelte"
-        | "html" | "htm" | "css" | "scss" | "sass" | "less" | "sql" | "graphql" => {
-            FileIconKind::Code
+        b"csv" | b"tsv" => (FileIconKind::Spreadsheet, "CSV File"),
+        b"xlsx" | b"xls" | b"ods" | b"numbers" => (FileIconKind::Spreadsheet, "Spreadsheet"),
+        b"rs" | b"ts" | b"tsx" | b"js" | b"jsx" | b"mjs" | b"cjs" | b"php" | b"py" | b"go"
+        | b"rb" | b"java" | b"c" | b"cpp" | b"cc" | b"h" | b"hpp" | b"swift" | b"kt" | b"vue"
+        | b"svelte" | b"html" | b"htm" | b"css" | b"scss" | b"sass" | b"less" | b"sql"
+        | b"graphql" => (FileIconKind::Code, "Source Code"),
+        b"json" | b"toml" | b"yaml" | b"yml" | b"xml" | b"ini" | b"conf" | b"cfg" | b"env"
+        | b"lock" | b"properties" | b"plist" => (FileIconKind::Config, "Configuration"),
+        b"sh" | b"bash" | b"zsh" | b"fish" | b"ps1" | b"bat" | b"cmd" => {
+            (FileIconKind::Shell, "Shell Script")
         }
-        "json" | "toml" | "yaml" | "yml" | "xml" | "ini" | "conf" | "cfg" | "env" | "lock"
-        | "properties" | "plist" => FileIconKind::Config,
-        "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" => FileIconKind::Shell,
-        "pdf" => FileIconKind::Pdf,
-        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "dmg" | "pkg" | "deb"
-        | "rpm" | "iso" => FileIconKind::Archive,
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "heic" | "avif"
-        | "tif" | "tiff" => FileIconKind::Image,
-        "md" | "markdown" | "txt" | "log" | "rtf" | "doc" | "docx" => FileIconKind::Document,
-        _ => FileIconKind::Generic,
+        b"pdf" => (FileIconKind::Pdf, "PDF Document"),
+        b"zip" | b"tar" | b"gz" | b"tgz" | b"bz2" | b"xz" | b"7z" | b"rar" | b"dmg" | b"pkg"
+        | b"deb" | b"rpm" | b"iso" => (FileIconKind::Archive, "Archive"),
+        b"png" | b"jpg" | b"jpeg" | b"gif" | b"webp" | b"svg" | b"ico" | b"bmp" | b"heic"
+        | b"avif" | b"tif" | b"tiff" => (FileIconKind::Image, "Image"),
+        b"md" | b"markdown" | b"txt" | b"log" | b"rtf" | b"doc" | b"docx" => {
+            (FileIconKind::Document, "Document")
+        }
+        _ => (FileIconKind::Generic, "File"),
     }
+}
+
+pub(super) fn classify_file_icon(name: &str) -> FileIconKind {
+    classify_file_icon_and_kind(name, false, false).0
 }
 
 /// Crisp 16x15 GPU-painted folder and file-type icons for SFTP file lists and menus.
@@ -576,28 +614,53 @@ pub(super) fn format_sftp_mtime(mtime: Option<u64>, date_format: &str) -> String
 }
 
 pub(super) fn entry_kind_label(name: &str, is_dir: bool, is_symlink: bool) -> &'static str {
-    if is_symlink {
-        return if is_dir { "Folder Alias" } else { "Alias" };
+    classify_file_icon_and_kind(name, is_dir, is_symlink).1
+}
+
+/// Fast lowercase key: uses SIMD-friendly ASCII fast path without full Unicode case tables.
+#[inline]
+fn lowercase_sort_key(s: &str) -> String {
+    if s.is_ascii() {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_lowercase()
     }
-    if is_dir {
-        return "Folder";
+}
+
+/// Zero-allocation ASCII case-insensitive ordering used as tie-breaker for Size/Modified/Kind sorts.
+#[inline]
+fn cmp_name_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        a.bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
     }
-    let lower = name.to_ascii_lowercase();
-    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-    match ext {
-        "csv" | "tsv" => "CSV File",
-        "xlsx" | "xls" | "ods" | "numbers" => "Spreadsheet",
-        _ => match classify_file_icon(name) {
-            FileIconKind::Spreadsheet => "Spreadsheet",
-            FileIconKind::Code => "Source Code",
-            FileIconKind::Config => "Configuration",
-            FileIconKind::Shell => "Shell Script",
-            FileIconKind::Pdf => "PDF Document",
-            FileIconKind::Archive => "Archive",
-            FileIconKind::Image => "Image",
-            FileIconKind::Document => "Document",
-            FileIconKind::Generic => "File",
-        },
+}
+
+/// Zero-allocation ASCII case-insensitive substring check with Unicode fallback.
+#[inline]
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        let first = n[0];
+        let limit = h.len() - n.len();
+        for i in 0..=limit {
+            if h[i].to_ascii_lowercase() == first && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+        }
+        false
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
     }
 }
 
@@ -609,37 +672,57 @@ pub(super) fn sort_remote_entries(
     asc: bool,
     folders_first: bool,
 ) -> Vec<SftpEntry> {
-    let query = filter_text.trim().to_ascii_lowercase();
-    let mut keyed: Vec<(bool, String, &'static str, SftpEntry)> = entries
+    let query = lowercase_sort_key(filter_text.trim());
+    if col == SortColumn::Name {
+        // Schwartzian transform over compact indices: O(N) lowercase + SIMD `str::cmp` without
+        // moving full `SftpEntry` structs during O(N log N) comparisons.
+        let mut keyed: Vec<(bool, String, usize)> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| show_hidden || !e.name.starts_with('.'))
+            .filter(|(_, e)| contains_ci(&e.name, &query))
+            .map(|(idx, e)| (!e.is_dir, lowercase_sort_key(&e.name), idx))
+            .collect();
+        keyed.sort_unstable_by(|a, b| {
+            if folders_first {
+                let dir_ord = a.0.cmp(&b.0);
+                if dir_ord != std::cmp::Ordering::Equal {
+                    return dir_ord;
+                }
+            }
+            let ord = a.1.cmp(&b.1);
+            if asc { ord } else { ord.reverse() }
+        });
+        return keyed.into_iter().map(|(_, _, idx)| entries[idx].clone()).collect();
+    }
+
+    let mut indices: Vec<usize> = entries
         .iter()
-        .filter(|e| show_hidden || !e.name.starts_with('.'))
-        .filter(|e| query.is_empty() || e.name.to_ascii_lowercase().contains(&query))
-        .map(|e| {
-            (
-                !e.is_dir,
-                e.name.to_lowercase(),
-                entry_kind_label(&e.name, e.is_dir, e.is_symlink),
-                e.clone(),
-            )
-        })
+        .enumerate()
+        .filter(|(_, e)| show_hidden || !e.name.starts_with('.'))
+        .filter(|(_, e)| contains_ci(&e.name, &query))
+        .map(|(idx, _)| idx)
         .collect();
-    keyed.sort_by(|a, b| {
+    indices.sort_unstable_by(|&ai, &bi| {
+        let a = &entries[ai];
+        let b = &entries[bi];
         if folders_first {
-            let dir_ord = a.0.cmp(&b.0);
+            let dir_ord = (!a.is_dir).cmp(&(!b.is_dir));
             if dir_ord != std::cmp::Ordering::Equal {
                 return dir_ord;
             }
         }
         let ord = match col {
-            SortColumn::Name => a.1.cmp(&b.1),
-            SortColumn::Size => a.3.size.cmp(&b.3.size),
-            SortColumn::Modified => a.3.mtime.unwrap_or(0).cmp(&b.3.mtime.unwrap_or(0)),
-            SortColumn::Kind => a.2.cmp(b.2),
+            SortColumn::Name => cmp_name_ci(&a.name, &b.name),
+            SortColumn::Size => a.size.cmp(&b.size),
+            SortColumn::Modified => a.mtime.unwrap_or(0).cmp(&b.mtime.unwrap_or(0)),
+            SortColumn::Kind => entry_kind_label(&a.name, a.is_dir, a.is_symlink)
+                .cmp(entry_kind_label(&b.name, b.is_dir, b.is_symlink)),
         };
         let ord = if asc { ord } else { ord.reverse() };
-        ord.then_with(|| a.1.cmp(&b.1))
+        ord.then_with(|| cmp_name_ci(&a.name, &b.name))
     });
-    keyed.into_iter().map(|(_, _, _, e)| e).collect()
+    indices.into_iter().map(|idx| entries[idx].clone()).collect()
 }
 
 pub(super) fn sort_local_entries(
@@ -650,37 +733,55 @@ pub(super) fn sort_local_entries(
     asc: bool,
     folders_first: bool,
 ) -> Vec<LocalEntry> {
-    let query = filter_text.trim().to_ascii_lowercase();
-    let mut keyed: Vec<(bool, String, &'static str, LocalEntry)> = entries
+    let query = lowercase_sort_key(filter_text.trim());
+    if col == SortColumn::Name {
+        let mut keyed: Vec<(bool, String, usize)> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| show_hidden || !e.name.starts_with('.'))
+            .filter(|(_, e)| contains_ci(&e.name, &query))
+            .map(|(idx, e)| (!e.is_dir, lowercase_sort_key(&e.name), idx))
+            .collect();
+        keyed.sort_unstable_by(|a, b| {
+            if folders_first {
+                let dir_ord = a.0.cmp(&b.0);
+                if dir_ord != std::cmp::Ordering::Equal {
+                    return dir_ord;
+                }
+            }
+            let ord = a.1.cmp(&b.1);
+            if asc { ord } else { ord.reverse() }
+        });
+        return keyed.into_iter().map(|(_, _, idx)| entries[idx].clone()).collect();
+    }
+
+    let mut indices: Vec<usize> = entries
         .iter()
-        .filter(|e| show_hidden || !e.name.starts_with('.'))
-        .filter(|e| query.is_empty() || e.name.to_ascii_lowercase().contains(&query))
-        .map(|e| {
-            (
-                !e.is_dir,
-                e.name.to_lowercase(),
-                entry_kind_label(&e.name, e.is_dir, e.is_symlink),
-                e.clone(),
-            )
-        })
+        .enumerate()
+        .filter(|(_, e)| show_hidden || !e.name.starts_with('.'))
+        .filter(|(_, e)| contains_ci(&e.name, &query))
+        .map(|(idx, _)| idx)
         .collect();
-    keyed.sort_by(|a, b| {
+    indices.sort_unstable_by(|&ai, &bi| {
+        let a = &entries[ai];
+        let b = &entries[bi];
         if folders_first {
-            let dir_ord = a.0.cmp(&b.0);
+            let dir_ord = (!a.is_dir).cmp(&(!b.is_dir));
             if dir_ord != std::cmp::Ordering::Equal {
                 return dir_ord;
             }
         }
         let ord = match col {
-            SortColumn::Name => a.1.cmp(&b.1),
-            SortColumn::Size => a.3.size.cmp(&b.3.size),
-            SortColumn::Modified => a.3.mtime.unwrap_or(0).cmp(&b.3.mtime.unwrap_or(0)),
-            SortColumn::Kind => a.2.cmp(b.2),
+            SortColumn::Name => cmp_name_ci(&a.name, &b.name),
+            SortColumn::Size => a.size.cmp(&b.size),
+            SortColumn::Modified => a.mtime.unwrap_or(0).cmp(&b.mtime.unwrap_or(0)),
+            SortColumn::Kind => entry_kind_label(&a.name, a.is_dir, a.is_symlink)
+                .cmp(entry_kind_label(&b.name, b.is_dir, b.is_symlink)),
         };
         let ord = if asc { ord } else { ord.reverse() };
-        ord.then_with(|| a.1.cmp(&b.1))
+        ord.then_with(|| cmp_name_ci(&a.name, &b.name))
     });
-    keyed.into_iter().map(|(_, _, _, e)| e).collect()
+    indices.into_iter().map(|idx| entries[idx].clone()).collect()
 }
 
 /// Return a normalized `(start, end)` pair in visual top-to-bottom, left-to-right order,
@@ -1097,4 +1198,5 @@ mod tests {
         assert!(is_sftp_connection_error("Authentication failed: invalid password"));
         assert!(is_sftp_connection_error("Failed to start SFTP subsystem: channel closed"));
     }
+
 }

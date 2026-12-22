@@ -470,28 +470,23 @@ enum ActiveTextField {
     DialogInput,
 }
 
-/// Pre-formatted SFTP remote row cached once per directory/sort/filter/prefs change so
-/// 120Hz `uniform_list` scrolling performs zero syscalls (`localtime_r`) and zero string allocations.
+/// Lightweight sorted/filtered SFTP remote row metadata.
+///
+/// Display strings (`display_name`, `formatted_size`, `formatted_mtime`, `formatted_perms`) are
+/// formatted lazily on visible-row cache misses inside `SftpFileListView` so filtering/sorting
+/// 50,000+ entries performs zero `localtime_r` syscalls and zero string formatting allocations.
 #[derive(Debug, Clone)]
 struct CachedRemoteRow {
     entry: SftpEntry,
-    display_name: SharedString,
-    formatted_size: SharedString,
-    formatted_mtime: SharedString,
     kind_label: &'static str,
-    formatted_perms: SharedString,
     icon_kind: FileIconKind,
 }
 
-/// Pre-formatted local file row cached once per directory/sort/filter/prefs change.
+/// Lightweight sorted/filtered local file row metadata.
 #[derive(Debug, Clone)]
 struct CachedLocalRow {
     entry: LocalEntry,
-    display_name: SharedString,
-    formatted_size: SharedString,
-    formatted_mtime: SharedString,
     kind_label: &'static str,
-    formatted_perms: SharedString,
     icon_kind: FileIconKind,
 }
 
@@ -1389,27 +1384,14 @@ impl SftpBrowserView {
             self.remote_sort_asc,
             self.prefs.folders_first,
         );
-        let date_fmt = &self.prefs.date_format;
         entries
             .into_iter()
             .map(|entry| {
-                let icon_kind = if entry.is_dir {
-                    FileIconKind::Generic
-                } else {
-                    classify_file_icon(&entry.name)
-                };
-                let display_name = SharedString::from(entry.display_name());
-                let formatted_size = SharedString::from(entry.formatted_size());
-                let formatted_mtime = SharedString::from(format_sftp_mtime(entry.mtime, date_fmt));
-                let kind_label = entry_kind_label(&entry.name, entry.is_dir, entry.is_symlink);
-                let formatted_perms = SharedString::from(entry.formatted_permissions());
+                let (icon_kind, kind_label) =
+                    classify_file_icon_and_kind(&entry.name, entry.is_dir, entry.is_symlink);
                 CachedRemoteRow {
                     entry,
-                    display_name,
-                    formatted_size,
-                    formatted_mtime,
                     kind_label,
-                    formatted_perms,
                     icon_kind,
                 }
             })
@@ -1425,27 +1407,14 @@ impl SftpBrowserView {
             self.local_sort_asc,
             self.prefs.folders_first,
         );
-        let date_fmt = &self.prefs.date_format;
         entries
             .into_iter()
             .map(|entry| {
-                let icon_kind = if entry.is_dir {
-                    FileIconKind::Generic
-                } else {
-                    classify_file_icon(&entry.name)
-                };
-                let display_name = SharedString::from(entry.display_name());
-                let formatted_size = SharedString::from(entry.formatted_size());
-                let formatted_mtime = SharedString::from(format_sftp_mtime(entry.mtime, date_fmt));
-                let kind_label = entry_kind_label(&entry.name, entry.is_dir, entry.is_symlink);
-                let formatted_perms = SharedString::from(entry.formatted_permissions());
+                let (icon_kind, kind_label) =
+                    classify_file_icon_and_kind(&entry.name, entry.is_dir, entry.is_symlink);
                 CachedLocalRow {
                     entry,
-                    display_name,
-                    formatted_size,
-                    formatted_mtime,
                     kind_label,
-                    formatted_perms,
                     icon_kind,
                 }
             })

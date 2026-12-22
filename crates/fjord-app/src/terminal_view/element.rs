@@ -143,7 +143,6 @@ impl InputHandler for TerminalInputHandler {
 }
 
 pub(super) struct ShapedChunk {
-    row: usize,
     start_col: usize,
     line: ShapedLine,
     synthetic_bold: bool,
@@ -370,7 +369,8 @@ impl Element for TerminalElement {
                 prev_rows,
             } => {
                 // Dirty-row GPU text shaping: reuse cached ShapedLines for unchanged rows in O(1),
-                // and only invoke CoreText/DirectWrite shaping on rows whose content hash changed.
+                // including rows that shifted vertically during scrolling (by matching `row_hash`
+                // across the previous frame's rows), so scrolling 1 line only shapes the 1 new row.
                 // If the chosen font family lacks a distinct Bold face (e.g. Monaco, Andale Mono),
                 // synthesize bold by double-striking bold chunks offset by 1 physical pixel.
                 let synth_bold = window.text_system().resolve_font(&fonts[0])
@@ -379,6 +379,7 @@ impl Element for TerminalElement {
                 let mut next_rows = Vec::with_capacity(snap.rows);
                 let mut scratch_text = String::with_capacity(snap.cols);
                 let mut scratch_runs = Vec::with_capacity(16);
+                let mut prev_by_hash: Option<HashMap<u64, &Arc<Vec<ShapedChunk>>>> = None;
 
                 for row_idx in 0..snap.rows {
                     let row_hash = snap.row_hash(row_idx);
@@ -401,9 +402,29 @@ impl Element for TerminalElement {
                         continue;
                     }
 
+                    // Scroll-resilient lookup: reuse shaped chunks from any matching row in the
+                    // previous frame so scrolling shifts hit cache instead of re-shaping all rows.
+                    if let Some(prev_vec) = prev_rows.as_ref() {
+                        let map = prev_by_hash.get_or_insert_with(|| {
+                            let mut m = HashMap::with_capacity(prev_vec.len());
+                            for prev in prev_vec.iter() {
+                                if !prev.chunks.is_empty() {
+                                    m.entry(prev.hash).or_insert(&prev.chunks);
+                                }
+                            }
+                            m
+                        });
+                        if let Some(reused) = map.get(&row_hash) {
+                            next_rows.push(CachedRow {
+                                hash: row_hash,
+                                chunks: Arc::clone(reused),
+                            });
+                            continue;
+                        }
+                    }
+
                     let mut row_chunks = Vec::with_capacity(4);
                     shape_row_chunks(
-                        row_idx,
                         row_cells,
                         snap.row_base_index(row_idx),
                         &snap,
@@ -674,10 +695,10 @@ impl Element for TerminalElement {
 
         // Paint shaped text runs from per-row cache.
         let synth_bold_dx = px(1.0 / scale);
-        for cached_row in prepaint.shaped_rows.iter() {
+        for (row_idx, cached_row) in prepaint.shaped_rows.iter().enumerate() {
+            let y = origin.y + line_h * row_idx as f32;
             for chunk in cached_row.chunks.iter() {
                 let x = origin.x + cell_w * chunk.start_col as f32;
-                let y = origin.y + line_h * chunk.row as f32;
                 let _ = chunk
                     .line
                     .paint(point(x, y), line_h, TextAlign::Left, None, window, cx);
@@ -947,7 +968,6 @@ fn make_font(
 
 #[allow(clippy::too_many_arguments)]
 fn shape_row_chunks(
-    row_idx: usize,
     cells: &[RenderCell],
     row_base_idx: usize,
     snapshot: &RenderSnapshot,
@@ -1060,7 +1080,6 @@ fn shape_row_chunks(
                     .text_system()
                     .shape_line(text.clone().into(), font_size, runs, force_width);
             out.push(ShapedChunk {
-                row: row_idx,
                 start_col,
                 line: shaped,
                 synthetic_bold: synth_bold && chunk_bold,
