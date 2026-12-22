@@ -1,0 +1,991 @@
+//! High-performance GPU-painted virtual file list view for SFTP Remote & Local panes.
+//!
+//! Renders visible rows directly via a single `canvas` element with a long-lived
+//! `ShapedLine` cache, zero per-row Taffy layout nodes, zero per-row hitboxes, and
+//! isolated per-pane GPUI `Entity` caching so scrolling one pane never re-renders the other.
+
+use super::*;
+use std::ops::Range;
+
+pub(super) const ROW_HEIGHT: f32 = 22.0;
+pub(super) const LIST_PAD_Y: f32 = 6.0;
+const ROW_OUTER_PAD_X: f32 = 6.0;
+const ROW_INNER_PAD_X: f32 = 6.0;
+const ROW_PILL_HEIGHT: f32 = 21.0;
+const COL_GAP: f32 = 8.0;
+const ICON_W: f32 = 16.0;
+const ICON_H: f32 = 15.0;
+const ICON_GAP: f32 = 6.0;
+const SIZE_COL_W: f32 = 74.0;
+const DATE_COL_W_ISO: f32 = 118.0;
+const DATE_COL_W_READABLE: f32 = 144.0;
+const DATE_PAD_L: f32 = 8.0;
+const KIND_COL_W: f32 = 106.0;
+const PERMS_COL_W: f32 = 72.0;
+const MAX_SHAPED_CACHE_ENTRIES: usize = 4_096;
+
+#[derive(Debug, Default)]
+struct FileListScrollState {
+    scroll_y: f32,
+    viewport_h: f32,
+    origin: Point<Pixels>,
+    last_count: usize,
+    pending_scroll_to: Option<usize>,
+    pending_scroll_since: Option<Instant>,
+    scroll_events_since_paint: u32,
+    last_scroll_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShapeCacheEpoch {
+    view_gen: u64,
+    name_max_w_i32: i32,
+    kind_max_w_i32: i32,
+    ui_font: SharedString,
+    mono_font: SharedString,
+    file_fg: [u32; 4],
+    meta_fg: [u32; 4],
+    accent_fg: [u32; 4],
+    accent_meta_fg: [u32; 4],
+}
+
+#[inline]
+fn hsla_bits(c: Hsla) -> [u32; 4] {
+    [c.h.to_bits(), c.s.to_bits(), c.l.to_bits(), c.a.to_bits()]
+}
+
+#[derive(Default)]
+struct FileListShapeCache {
+    epoch: Option<ShapeCacheEpoch>,
+    ellipsis_w_name: f32,
+    ellipsis_w_kind: f32,
+    names: HashMap<(usize, bool), ShapedLine>,
+    meta: HashMap<(SharedString, u8, bool), ShapedLine>,
+}
+
+impl FileListShapeCache {
+    fn sync_epoch(
+        &mut self,
+        next: ShapeCacheEpoch,
+        ui_font: &Font,
+        window: &mut Window,
+    ) {
+        if self.epoch.as_ref() == Some(&next) {
+            return;
+        }
+        self.names.clear();
+        self.meta.clear();
+        let ellipsis = SharedString::from("…");
+        let name_run = TextRun {
+            len: ellipsis.len(),
+            font: ui_font.clone(),
+            color: gpui::white(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let e_name = window
+            .text_system()
+            .shape_line(ellipsis.clone(), px(12.5), std::slice::from_ref(&name_run), None);
+        let e_kind = window
+            .text_system()
+            .shape_line(ellipsis, px(11.5), &[name_run], None);
+        self.ellipsis_w_name = f32::from(e_name.width);
+        self.ellipsis_w_kind = f32::from(e_kind.width);
+        self.epoch = Some(next);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_shape_name(
+        &mut self,
+        idx: usize,
+        active_sel: bool,
+        text: &SharedString,
+        max_w: f32,
+        font: &Font,
+        color: Hsla,
+        window: &mut Window,
+        hits: &mut u32,
+        misses: &mut u32,
+    ) -> &ShapedLine {
+        if self.names.len() >= MAX_SHAPED_CACHE_ENTRIES && !self.names.contains_key(&(idx, active_sel)) {
+            self.names.clear();
+        }
+        let ellipsis_w = self.ellipsis_w_name;
+        if self.names.contains_key(&(idx, active_sel)) {
+            *hits += 1;
+        } else {
+            *misses += 1;
+        }
+        self.names.entry((idx, active_sel)).or_insert_with(|| {
+            shape_truncated_line(text, max_w, ellipsis_w, px(12.5), font, color, window)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_shape_meta(
+        &mut self,
+        text: &SharedString,
+        col_kind: u8,
+        active_sel: bool,
+        max_w: Option<f32>,
+        font_size: Pixels,
+        font: &Font,
+        color: Hsla,
+        window: &mut Window,
+        hits: &mut u32,
+        misses: &mut u32,
+    ) -> &ShapedLine {
+        let key = (text.clone(), col_kind, active_sel);
+        if self.meta.len() >= MAX_SHAPED_CACHE_ENTRIES && !self.meta.contains_key(&key) {
+            self.meta.clear();
+        }
+        if self.meta.contains_key(&key) {
+            *hits += 1;
+        } else {
+            *misses += 1;
+        }
+        let ellipsis_w = self.ellipsis_w_kind;
+        self.meta.entry(key).or_insert_with(|| match max_w {
+            Some(limit) => {
+                shape_truncated_line(text, limit, ellipsis_w, font_size, font, color, window)
+            }
+            None => {
+                let run = TextRun {
+                    len: text.len(),
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                window
+                    .text_system()
+                    .shape_line(text.clone(), font_size, &[run], None)
+            }
+        })
+    }
+}
+
+/// Shape `text` once and truncate with `…` via binary search over glyph positions when wider
+/// than `max_w`, avoiding GPUI's per-frame `line_wrapper` pool locks and double-shaping.
+fn shape_truncated_line(
+    text: &SharedString,
+    max_w: f32,
+    ellipsis_w: f32,
+    font_size: Pixels,
+    font: &Font,
+    color: Hsla,
+    window: &mut Window,
+) -> ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font: font.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(text.clone(), font_size, &[run], None);
+    if f32::from(shaped.width) <= max_w || text.is_empty() {
+        return shaped;
+    }
+
+    let budget = (max_w - ellipsis_w).max(0.0);
+    let raw_cut = shaped.closest_index_for_x(px(budget));
+    let mut prefix = truncate_utf8_prefix_for_ellipsis(text.as_ref(), raw_cut);
+
+    // Build and shape truncated line once; if the last glyph slightly crosses `max_w`, trim one char.
+    let make_line = |s: &str, window: &mut Window| -> ShapedLine {
+        let mut out = String::with_capacity(s.len() + 3);
+        out.push_str(s);
+        out.push('…');
+        let shared = SharedString::from(out);
+        let run = TextRun {
+            len: shared.len(),
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window.text_system().shape_line(shared, font_size, &[run], None)
+    };
+
+    let mut truncated = make_line(prefix, window);
+    if f32::from(truncated.width) > max_w
+        && let Some((last_idx, _)) = prefix.char_indices().next_back()
+    {
+        prefix = &prefix[..last_idx];
+        truncated = make_line(prefix, window);
+    }
+    truncated
+}
+
+pub(super) fn truncate_utf8_prefix_for_ellipsis(text: &str, raw_byte_idx: usize) -> &str {
+    let mut cut = raw_byte_idx.min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    // Always drop at least one character when we know the full string overflowed.
+    if cut >= text.len()
+        && let Some((last_idx, _)) = text.char_indices().next_back()
+    {
+        cut = last_idx;
+    }
+    text[..cut].trim_end()
+}
+
+pub(super) fn max_scroll_for(count: usize, viewport_h: f32) -> f32 {
+    if count == 0 || viewport_h <= 0.0 {
+        return 0.0;
+    }
+    let total_h = LIST_PAD_Y * 2.0 + count as f32 * ROW_HEIGHT;
+    (total_h - viewport_h).max(0.0)
+}
+
+pub(super) fn visible_row_range(count: usize, scroll_y: f32, viewport_h: f32) -> Range<usize> {
+    if count == 0 || viewport_h <= 0.0 {
+        return 0..0;
+    }
+    let first = ((scroll_y - LIST_PAD_Y) / ROW_HEIGHT).floor().max(0.0) as usize;
+    let last = (((scroll_y + viewport_h - LIST_PAD_Y) / ROW_HEIGHT).ceil().max(0.0) as usize)
+        .min(count);
+    if first >= last {
+        0..0
+    } else {
+        first..last
+    }
+}
+
+pub(super) fn row_index_at_y(
+    local_y: f32,
+    scroll_y: f32,
+    count: usize,
+) -> Option<usize> {
+    let content_y = local_y + scroll_y - LIST_PAD_Y;
+    if content_y < 0.0 {
+        return None;
+    }
+    let idx = (content_y / ROW_HEIGHT).floor() as usize;
+    (idx < count).then_some(idx)
+}
+
+pub(super) fn compute_scroll_to_item_nearest(
+    idx: usize,
+    count: usize,
+    current_scroll_y: f32,
+    viewport_h: f32,
+) -> f32 {
+    if count == 0 || viewport_h <= 0.0 {
+        return 0.0;
+    }
+    let clamped_idx = idx.min(count - 1);
+    let item_top = LIST_PAD_Y + clamped_idx as f32 * ROW_HEIGHT;
+    let item_bottom = item_top + ROW_HEIGHT;
+    let mut next = current_scroll_y;
+    if item_top < current_scroll_y + LIST_PAD_Y {
+        next = (item_top - LIST_PAD_Y).max(0.0);
+    } else if item_bottom > current_scroll_y + viewport_h - LIST_PAD_Y {
+        next = (item_bottom - viewport_h + LIST_PAD_Y).max(0.0);
+    }
+    next.clamp(0.0, max_scroll_for(count, viewport_h))
+}
+
+/// Isolated GPUI view for a single SFTP pane's virtualized file list.
+pub(super) struct SftpFileListView {
+    side: PaneSide,
+    parent: WeakEntity<SftpBrowserView>,
+    state: Rc<RefCell<FileListScrollState>>,
+    shape_cache: Rc<RefCell<FileListShapeCache>>,
+}
+
+impl SftpFileListView {
+    pub(super) fn new(
+        side: PaneSide,
+        parent: &Entity<SftpBrowserView>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Re-render automatically whenever parent SftpBrowserView updates selection, entries,
+        // focus, theme, or column prefs, while keeping scrolling isolated to this entity.
+        cx.observe(parent, |_, _, cx| cx.notify()).detach();
+        Self {
+            side,
+            parent: parent.downgrade(),
+            state: Rc::new(RefCell::new(FileListScrollState::default())),
+            shape_cache: Rc::new(RefCell::new(FileListShapeCache::default())),
+        }
+    }
+
+    pub(super) fn scroll_to_top(&mut self, cx: &mut Context<Self>) {
+        let mut st = self.state.borrow_mut();
+        st.scroll_y = 0.0;
+        st.pending_scroll_to = None;
+        drop(st);
+        cx.notify();
+    }
+
+    pub(super) fn scroll_to_item_nearest(
+        &mut self,
+        idx: usize,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut st = self.state.borrow_mut();
+        st.last_count = count;
+        if st.viewport_h > 0.0 {
+            st.scroll_y = compute_scroll_to_item_nearest(idx, count, st.scroll_y, st.viewport_h);
+            st.pending_scroll_to = None;
+        } else {
+            st.pending_scroll_to = Some(idx);
+        }
+        drop(st);
+        cx.notify();
+    }
+
+    fn on_scroll(&mut self, ev: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let delta = ev.delta.pixel_delta(px(ROW_HEIGHT));
+        let dx = f32::from(delta.x);
+        let dy = f32::from(delta.y);
+        // Ignore horizontal-dominant swipes on touch mice / trackpads so vertical scrolling stays locked.
+        if ev.delta.precise() && dx.abs() > dy.abs() * 1.5 {
+            return;
+        }
+        if dy.abs() < f32::EPSILON {
+            return;
+        }
+        let mut st = self.state.borrow_mut();
+        if crate::perf::is_enabled() {
+            let now = Instant::now();
+            if let Some(prev) = st.last_scroll_at {
+                let gap_us = now.saturating_duration_since(prev).as_micros() as u64;
+                if gap_us < 500_000 {
+                    crate::perf::record_us("sftp.list.scroll_gap", gap_us, 32_000, None);
+                }
+            }
+            st.last_scroll_at = Some(now);
+            if st.pending_scroll_since.is_none() {
+                st.pending_scroll_since = Some(now);
+            }
+            st.scroll_events_since_paint = st.scroll_events_since_paint.saturating_add(1);
+        }
+        let max_s = max_scroll_for(st.last_count, st.viewport_h);
+        let next_y = (st.scroll_y - dy).clamp(0.0, max_s);
+        if (next_y - st.scroll_y).abs() > 0.001 {
+            st.scroll_y = next_y;
+            st.pending_scroll_to = None;
+            drop(st);
+            cx.notify();
+        }
+    }
+
+    fn on_left_mouse_down(
+        &mut self,
+        ev: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (local_y, scroll_y, count) = {
+            let st = self.state.borrow();
+            (f32::from(ev.position.y - st.origin.y), st.scroll_y, st.last_count)
+        };
+        let Some(idx) = row_index_at_y(local_y, scroll_y, count) else {
+            return;
+        };
+        let side = self.side;
+        if let Some(parent) = self.parent.upgrade() {
+            parent.update(cx, |sftp, cx| {
+                sftp.handle_file_row_left_click(side, idx, ev, window, cx);
+            });
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_right_mouse_down(
+        &mut self,
+        ev: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (local_y, scroll_y, count) = {
+            let st = self.state.borrow();
+            (f32::from(ev.position.y - st.origin.y), st.scroll_y, st.last_count)
+        };
+        let Some(idx) = row_index_at_y(local_y, scroll_y, count) else {
+            return;
+        };
+        let side = self.side;
+        if let Some(parent) = self.parent.upgrade() {
+            parent.update(cx, |sftp, cx| {
+                sftp.handle_file_row_right_click(side, idx, ev, window, cx);
+            });
+            cx.stop_propagation();
+        }
+    }
+}
+
+impl Render for SftpFileListView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(parent_entity) = self.parent.upgrade() else {
+            return div().size_full().into_any_element();
+        };
+        let side = self.side;
+        let is_remote = side == PaneSide::Remote;
+
+        // Read count once so GPUI's `.cached()` records `parent_entity` as an accessed entity.
+        let count = {
+            let sftp = parent_entity.read(cx);
+            if is_remote {
+                sftp.cached_remote_view.len()
+            } else {
+                sftp.cached_local_view.len()
+            }
+        };
+        self.state.borrow_mut().last_count = count;
+
+        let state_prepaint = Rc::clone(&self.state);
+        let state_paint = Rc::clone(&self.state);
+        let cache_paint = Rc::clone(&self.shape_cache);
+        let parent_for_paint = parent_entity.clone();
+
+        let list_id = if is_remote {
+            "sftp-remote-list"
+        } else {
+            "sftp-local-list"
+        };
+
+        div()
+            .id(list_id)
+            .size_full()
+            .overflow_hidden()
+            .cursor_default()
+            .on_scroll(cx.listener(Self::on_scroll))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+            .child(
+                canvas(
+                    move |bounds, _window, _cx| {
+                        let mut st = state_prepaint.borrow_mut();
+                        let vh = f32::from(bounds.size.height).max(0.0);
+                        st.origin = bounds.origin;
+                        st.viewport_h = vh;
+                        st.last_count = count;
+                        if let Some(target_idx) = st.pending_scroll_to.take() {
+                            st.scroll_y =
+                                compute_scroll_to_item_nearest(target_idx, count, st.scroll_y, vh);
+                        } else {
+                            st.scroll_y = st.scroll_y.clamp(0.0, max_scroll_for(count, vh));
+                        }
+                        bounds
+                    },
+                    move |bounds, _, window, cx| {
+                        let perf_t0 = if crate::perf::is_enabled() {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
+                        let vh = f32::from(bounds.size.height).max(0.0);
+                        let vw = f32::from(bounds.size.width).max(0.0);
+                        if vh <= 0.0 || vw <= 0.0 {
+                            return;
+                        }
+
+                        // Snapshot cheap `Arc` rows, scalar theme/prefs, and per-visible-row
+                        // selection flags so `cx` is released before `ShapedLine::paint(&mut App)`.
+                        enum RowsArc {
+                            Remote(Arc<Vec<CachedRemoteRow>>),
+                            Local(Arc<Vec<CachedLocalRow>>),
+                        }
+                        let (
+                            rows_arc,
+                            row_count,
+                            view_gen,
+                            scroll_y,
+                            vis_range,
+                            vis_selected,
+                            is_dark,
+                            pane_focused,
+                            accent,
+                            accent_fg,
+                            accent_meta_fg,
+                            file_fg,
+                            meta_fg,
+                            unfocused_sel_bg,
+                            scrollbar_color,
+                            show_size,
+                            show_date,
+                            show_kind,
+                            show_perms,
+                            date_w,
+                            ui_font_family,
+                            mono_font_family,
+                        ) = {
+                            let sftp = parent_for_paint.read(cx);
+                            let (rows_arc, row_count, view_gen) = if is_remote {
+                                let arc = Arc::clone(&sftp.cached_remote_view);
+                                let len = arc.len();
+                                (RowsArc::Remote(arc), len, sftp.remote_view_gen)
+                            } else {
+                                let arc = Arc::clone(&sftp.cached_local_view);
+                                let len = arc.len();
+                                (RowsArc::Local(arc), len, sftp.local_view_gen)
+                            };
+                            if row_count == 0 {
+                                return;
+                            }
+                            let scroll_y = state_paint
+                                .borrow()
+                                .scroll_y
+                                .clamp(0.0, max_scroll_for(row_count, vh));
+                            let vis_range = visible_row_range(row_count, scroll_y, vh);
+                            if vis_range.is_empty() {
+                                return;
+                            }
+                            let vis_selected: Vec<bool> = match &rows_arc {
+                                RowsArc::Remote(rows) => vis_range
+                                    .clone()
+                                    .map(|i| sftp.remote_selected.contains(&rows[i].entry.name))
+                                    .collect(),
+                                RowsArc::Local(rows) => vis_range
+                                    .clone()
+                                    .map(|i| sftp.local_selected.contains(&rows[i].entry.name))
+                                    .collect(),
+                            };
+                            let is_dark = sftp.theme.is_ui_dark();
+                            let pane_focused = sftp.focused_pane == side;
+                            let accent = sftp.theme.accent;
+                            let accent_fg = sftp.theme.accent_fg;
+                            let accent_meta_fg = accent_fg.opacity(0.86);
+                            let file_fg: Hsla = if is_dark {
+                                sftp.theme.text_primary
+                            } else {
+                                rgb(0x111827).into()
+                            };
+                            let meta_fg: Hsla = if is_dark {
+                                rgb(0x7c8597).into()
+                            } else {
+                                rgb(0x8a919e).into()
+                            };
+                            let unfocused_sel_bg: Hsla = if is_dark {
+                                rgba(0xffffff1a).into()
+                            } else {
+                                rgb(0xe5e7eb).into()
+                            };
+                            let scrollbar_color = sftp.theme.text_muted.opacity(0.32);
+                            let date_w = if sftp.prefs.date_format == "iso" {
+                                DATE_COL_W_ISO
+                            } else {
+                                DATE_COL_W_READABLE
+                            };
+                            (
+                                rows_arc,
+                                row_count,
+                                view_gen,
+                                scroll_y,
+                                vis_range,
+                                vis_selected,
+                                is_dark,
+                                pane_focused,
+                                accent,
+                                accent_fg,
+                                accent_meta_fg,
+                                file_fg,
+                                meta_fg,
+                                unfocused_sel_bg,
+                                scrollbar_color,
+                                sftp.prefs.show_size,
+                                sftp.prefs.show_date,
+                                sftp.prefs.show_kind,
+                                sftp.prefs.show_permissions,
+                                date_w,
+                                sftp.ui_font_family.clone(),
+                                sftp.mono_font_family.clone(),
+                            )
+                        };
+
+                        let x0 = f32::from(bounds.origin.x);
+                        let y0 = f32::from(bounds.origin.y);
+                        let inner_left = x0 + ROW_OUTER_PAD_X + ROW_INNER_PAD_X;
+                        let inner_right = x0 + vw - ROW_OUTER_PAD_X - ROW_INNER_PAD_X;
+                        let mut cursor_right = inner_right;
+
+                        let perms_x = if show_perms {
+                            let x = cursor_right - PERMS_COL_W;
+                            cursor_right = x - COL_GAP;
+                            Some(x)
+                        } else {
+                            None
+                        };
+                        let kind_x = if show_kind {
+                            let x = cursor_right - KIND_COL_W;
+                            cursor_right = x - COL_GAP;
+                            Some(x)
+                        } else {
+                            None
+                        };
+                        let date_x = if show_date {
+                            let x = cursor_right - date_w;
+                            cursor_right = x - COL_GAP;
+                            Some(x)
+                        } else {
+                            None
+                        };
+                        let size_x = if show_size {
+                            let x = cursor_right - SIZE_COL_W;
+                            cursor_right = x - COL_GAP;
+                            Some(x)
+                        } else {
+                            None
+                        };
+
+                        let icon_x = inner_left;
+                        let name_x = inner_left + ICON_W + ICON_GAP;
+                        let name_max_w = (cursor_right - name_x).max(20.0);
+
+                        let ui_font = Font {
+                            family: ui_font_family.clone(),
+                            ..Font::default()
+                        };
+                        let mono_font = Font {
+                            family: mono_font_family.clone(),
+                            ..Font::default()
+                        };
+
+                        let epoch = ShapeCacheEpoch {
+                            view_gen,
+                            name_max_w_i32: name_max_w.round() as i32,
+                            kind_max_w_i32: KIND_COL_W as i32,
+                            ui_font: ui_font_family,
+                            mono_font: mono_font_family,
+                            file_fg: hsla_bits(file_fg),
+                            meta_fg: hsla_bits(meta_fg),
+                            accent_fg: hsla_bits(accent_fg),
+                            accent_meta_fg: hsla_bits(accent_meta_fg),
+                        };
+
+                        let mut cache = cache_paint.borrow_mut();
+                        cache.sync_epoch(epoch, &ui_font, window);
+
+                        let row_pill_w = (vw - ROW_OUTER_PAD_X * 2.0).max(0.0);
+                        let row_line_h = px(ROW_HEIGHT);
+                        let vis_count = vis_range.len();
+                        let mut cache_hits = 0u32;
+                        let mut cache_misses = 0u32;
+
+                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                            for (vis_offset, idx) in vis_range.enumerate() {
+                                let (
+                                    display_name,
+                                    formatted_size,
+                                    formatted_mtime,
+                                    kind_label,
+                                    formatted_perms,
+                                    icon_kind,
+                                    is_dir,
+                                    is_symlink,
+                                ) = match &rows_arc {
+                                    RowsArc::Remote(rows) => {
+                                        let r = &rows[idx];
+                                        (
+                                            &r.display_name,
+                                            &r.formatted_size,
+                                            &r.formatted_mtime,
+                                            r.kind_label,
+                                            &r.formatted_perms,
+                                            r.icon_kind,
+                                            r.entry.is_dir,
+                                            r.entry.is_symlink,
+                                        )
+                                    }
+                                    RowsArc::Local(rows) => {
+                                        let r = &rows[idx];
+                                        (
+                                            &r.display_name,
+                                            &r.formatted_size,
+                                            &r.formatted_mtime,
+                                            r.kind_label,
+                                            &r.formatted_perms,
+                                            r.icon_kind,
+                                            r.entry.is_dir,
+                                            r.entry.is_symlink,
+                                        )
+                                    }
+                                };
+
+                                let selected = vis_selected[vis_offset];
+                                let active_sel = selected && pane_focused;
+
+                                let row_y = y0 + LIST_PAD_Y + idx as f32 * ROW_HEIGHT - scroll_y;
+
+                                // Row selection background pill
+                                if selected {
+                                    let bg = if active_sel { accent } else { unfocused_sel_bg };
+                                    window.paint_quad(gpui::quad(
+                                        Bounds::new(
+                                            point(
+                                                px(x0 + ROW_OUTER_PAD_X),
+                                                px(row_y + (ROW_HEIGHT - ROW_PILL_HEIGHT) * 0.5),
+                                            ),
+                                            size(px(row_pill_w), px(ROW_PILL_HEIGHT)),
+                                        ),
+                                        px(5.0),
+                                        bg,
+                                        px(0.0),
+                                        gpui::transparent_black(),
+                                        gpui::BorderStyle::Solid,
+                                    ));
+                                }
+
+                                // File/folder icon
+                                paint_entry_icon(
+                                    px(icon_x),
+                                    px(row_y + (ROW_HEIGHT - ICON_H) * 0.5),
+                                    icon_kind,
+                                    is_dir,
+                                    is_symlink,
+                                    is_dark,
+                                    active_sel,
+                                    window,
+                                );
+
+                                let name_color = if active_sel { accent_fg } else { file_fg };
+                                let col_meta_color = if active_sel { accent_meta_fg } else { meta_fg };
+
+                                // Name column
+                                let shaped_name = cache.get_or_shape_name(
+                                    idx,
+                                    active_sel,
+                                    display_name,
+                                    name_max_w,
+                                    &ui_font,
+                                    name_color,
+                                    window,
+                                    &mut cache_hits,
+                                    &mut cache_misses,
+                                );
+                                let _ = shaped_name.paint(
+                                    point(px(name_x), px(row_y)),
+                                    row_line_h,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+
+                                // Size column (right-aligned)
+                                if let Some(sx) = size_x {
+                                    let shaped_size = cache.get_or_shape_meta(
+                                        formatted_size,
+                                        0,
+                                        active_sel,
+                                        None,
+                                        px(11.5),
+                                        &ui_font,
+                                        col_meta_color,
+                                        window,
+                                        &mut cache_hits,
+                                        &mut cache_misses,
+                                    );
+                                    let draw_x = (sx + SIZE_COL_W - f32::from(shaped_size.width)).max(sx);
+                                    let _ = shaped_size.paint(
+                                        point(px(draw_x), px(row_y)),
+                                        row_line_h,
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
+
+                                // Date column
+                                if let Some(dx) = date_x {
+                                    let shaped_date = cache.get_or_shape_meta(
+                                        formatted_mtime,
+                                        1,
+                                        active_sel,
+                                        None,
+                                        px(11.5),
+                                        &ui_font,
+                                        col_meta_color,
+                                        window,
+                                        &mut cache_hits,
+                                        &mut cache_misses,
+                                    );
+                                    let _ = shaped_date.paint(
+                                        point(px(dx + DATE_PAD_L), px(row_y)),
+                                        row_line_h,
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
+
+                                // Kind column
+                                if let Some(kx) = kind_x {
+                                    let kind_shared = SharedString::from(kind_label);
+                                    let shaped_kind = cache.get_or_shape_meta(
+                                        &kind_shared,
+                                        2,
+                                        active_sel,
+                                        Some(KIND_COL_W),
+                                        px(11.5),
+                                        &ui_font,
+                                        col_meta_color,
+                                        window,
+                                        &mut cache_hits,
+                                        &mut cache_misses,
+                                    );
+                                    let _ = shaped_kind.paint(
+                                        point(px(kx), px(row_y)),
+                                        row_line_h,
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
+
+                                // Permissions column
+                                if let Some(px_col) = perms_x {
+                                    let shaped_perms = cache.get_or_shape_meta(
+                                        formatted_perms,
+                                        3,
+                                        active_sel,
+                                        None,
+                                        px(10.5),
+                                        &mono_font,
+                                        col_meta_color,
+                                        window,
+                                        &mut cache_hits,
+                                        &mut cache_misses,
+                                    );
+                                    let _ = shaped_perms.paint(
+                                        point(px(px_col), px(row_y)),
+                                        row_line_h,
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+
+                            // Subtle overlay scrollbar thumb when content exceeds viewport
+                            let total_h = LIST_PAD_Y * 2.0 + row_count as f32 * ROW_HEIGHT;
+                            if total_h > vh + 1.0 {
+                                let max_s = (total_h - vh).max(1.0);
+                                let track_h = (vh - 8.0).max(0.0);
+                                if track_h > 12.0 {
+                                    let thumb_h = ((vh / total_h) * track_h).clamp(24.0, track_h);
+                                    let thumb_y =
+                                        y0 + 4.0 + (scroll_y / max_s) * (track_h - thumb_h);
+                                    window.paint_quad(gpui::quad(
+                                        Bounds::new(
+                                            point(px(x0 + vw - 6.0), px(thumb_y)),
+                                            size(px(4.0), px(thumb_h)),
+                                        ),
+                                        px(2.0),
+                                        scrollbar_color,
+                                        px(0.0),
+                                        gpui::transparent_black(),
+                                        gpui::BorderStyle::Solid,
+                                    ));
+                                }
+                            }
+                        });
+
+                        if let Some(t0) = perf_t0 {
+                            let paint_us = t0.elapsed().as_micros() as u64;
+                            let side_label = if is_remote { "remote" } else { "local" };
+                            let (scroll_since, events_in_frame) = {
+                                let mut st = state_paint.borrow_mut();
+                                let since = st.pending_scroll_since.take();
+                                let evs = st.scroll_events_since_paint;
+                                st.scroll_events_since_paint = 0;
+                                (since, evs)
+                            };
+                            crate::perf::record_us(
+                                "sftp.list.paint",
+                                paint_us,
+                                4_000,
+                                Some(format!(
+                                    "side={side_label} vis={vis_count}/{row_count} hits={cache_hits} misses={cache_misses} evs={events_in_frame}"
+                                )),
+                            );
+                            if let Some(since) = scroll_since {
+                                let e2p_us = since.elapsed().as_micros() as u64;
+                                crate::perf::record_us(
+                                    "sftp.list.scroll_to_paint",
+                                    e2p_us,
+                                    16_000,
+                                    Some(format!(
+                                        "side={side_label} paint_us={paint_us} evs={events_in_frame} misses={cache_misses}"
+                                    )),
+                                );
+                            }
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_range_and_hit_testing_account_for_padding_and_scroll() {
+        assert_eq!(visible_row_range(0, 0.0, 200.0), 0..0);
+        // At scroll_y = 0, top padding is 6px, viewport 100px shows rows 0..5.
+        assert_eq!(visible_row_range(50, 0.0, 100.0), 0..5);
+        // Clicking inside top padding returns None.
+        assert_eq!(row_index_at_y(2.0, 0.0, 50), None);
+        // Clicking at y = 6.0 hits row 0; y = 28.0 hits row 1.
+        assert_eq!(row_index_at_y(6.0, 0.0, 50), Some(0));
+        assert_eq!(row_index_at_y(28.0, 0.0, 50), Some(1));
+        // Scrolled down by 220px (10 rows), y = 6.0 hits row 10.
+        assert_eq!(row_index_at_y(6.0, 220.0, 50), Some(10));
+        // Clicking past the last row returns None.
+        assert_eq!(row_index_at_y(80.0, 0.0, 2), None);
+    }
+
+    #[test]
+    fn scroll_to_item_nearest_scrolls_minimally_and_clamps() {
+        let count = 100;
+        let vh = 220.0; // ~9-10 rows visible
+        let max_s = max_scroll_for(count, vh);
+        assert!(max_s > 0.0);
+
+        // Item 2 is already visible at scroll_y = 0 -> stays 0.
+        assert_eq!(compute_scroll_to_item_nearest(2, count, 0.0, vh), 0.0);
+
+        // Item 20 is below viewport -> scrolls just enough to reveal bottom of row 20.
+        let s = compute_scroll_to_item_nearest(20, count, 0.0, vh);
+        assert!(s > 0.0 && s <= max_s);
+        let vis = visible_row_range(count, s, vh);
+        assert!(vis.contains(&20));
+
+        // Scrolling back up to item 3 reveals row 3 at the top.
+        let s_up = compute_scroll_to_item_nearest(3, count, s, vh);
+        assert_eq!(s_up, 3.0 * ROW_HEIGHT);
+    }
+
+    #[test]
+    fn utf8_truncation_prefix_never_splits_multibyte_chars() {
+        let name = "Sökningar - åäö.xlsx";
+        // Byte 2 is in the middle of 'ö' (bytes 1..3).
+        assert_eq!(truncate_utf8_prefix_for_ellipsis(name, 2), "S");
+        // Full length still trims at least one char so ellipsis shortens it.
+        assert_eq!(
+            truncate_utf8_prefix_for_ellipsis("abc", 3),
+            "ab"
+        );
+        assert_eq!(truncate_utf8_prefix_for_ellipsis("a", 1), "");
+    }
+}

@@ -33,6 +33,7 @@ pub enum PaletteCommand {
     OpenSnippetsAndForwards,
     ImportSshConfig,
     ToggleSidebar,
+    ToggleFullScreen,
     FindInTerminal,
     ClearTerminal,
     ResetTerminal,
@@ -257,6 +258,12 @@ impl CommandPalette {
             "Toggle Hosts Sidebar",
             "Show or hide the encrypted hosts panel",
             PaletteCommand::ToggleSidebar,
+        ));
+        entries.push(PaletteEntry::new(
+            "VIEW",
+            "Toggle Full Screen",
+            "Enter or exit full screen mode",
+            PaletteCommand::ToggleFullScreen,
         ));
         entries.push(PaletteEntry::new(
             "SHELL",

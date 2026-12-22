@@ -677,6 +677,21 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut _perf_guard = crate::perf::span("workspace.render");
+        if crate::perf::is_enabled() {
+            let tab_kind = self.tabs.get(self.active_tab).map_or("none", |t| {
+                if t.is_sftp() {
+                    "sftp"
+                } else if t.is_settings() {
+                    "settings"
+                } else if t.is_connections() {
+                    "connections"
+                } else {
+                    "terminal"
+                }
+            });
+            _perf_guard.set_detail(format!("tab={tab_kind} tabs={}", self.tabs.len()));
+        }
         let is_fullscreen = window.is_fullscreen();
         // On macOS, WindowServer draws the native 1px continuous-corner window rim automatically
         // via `sync_native_window_appearance`; draw a clean 1px fallback border on other OSes.

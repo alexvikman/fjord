@@ -9,6 +9,7 @@ publish = false
 [features]
 default = []
 runtime-shaders = ["gpui_platform/runtime_shaders"]
+perf-log = []
 
 [dependencies]
 anyhow.workspace = true

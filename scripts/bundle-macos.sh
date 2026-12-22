@@ -6,6 +6,7 @@ set -euo pipefail
 # Usage:
 #   ./scripts/bundle-macos.sh                            # Release build -> dist/Fjord.app
 #   ./scripts/bundle-macos.sh --debug                    # Debug build   -> dist/Fjord.app
+#   ./scripts/bundle-macos.sh --perf                     # Release + perf telemetry -> dist/Fjord.app
 #   ./scripts/bundle-macos.sh --dmg dist/Fjord.dmg       # Also create drag-to-Applications DMG
 #   ./scripts/bundle-macos.sh --install                  # Release build + install to /Applications/Fjord.app
 #   ./scripts/bundle-macos.sh --sign "Developer ID ..."  # Sign with macOS Hardened Runtime
@@ -13,6 +14,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="release"
+PERF_LOG=0
 INSTALL=0
 SIGN_IDENTITY=""
 NOTARIZE=0
@@ -22,6 +24,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --debug) PROFILE="debug"; shift ;;
         --release) PROFILE="release"; shift ;;
+        --perf) PROFILE="release"; PERF_LOG=1; shift ;;
         --install) INSTALL=1; shift ;;
         --dmg)
             DMG_OUT="${2:-}"
@@ -52,12 +55,25 @@ done
 VERSION="$(awk -F'"' '/^version *= *"/ { print $2; exit }' "$ROOT_DIR/Cargo.toml")"
 VERSION="${VERSION:-0.1.0}"
 
-echo "==> Building fjord-app ($PROFILE, v$VERSION)..."
+FEATURE_LIST=()
+if [[ "$PERF_LOG" -eq 1 ]]; then
+    FEATURE_LIST+=("fjord-app/perf-log")
+fi
+if ! xcrun -sdk macosx metal -v >/dev/null 2>&1; then
+    echo "==> Metal Toolchain CLI not available; enabling fjord-app/runtime-shaders"
+    FEATURE_LIST+=("fjord-app/runtime-shaders")
+fi
+CARGO_FEATURES=()
+if [[ "${#FEATURE_LIST[@]}" -gt 0 ]]; then
+    CARGO_FEATURES=(--features "${FEATURE_LIST[*]}")
+fi
+
+echo "==> Building fjord-app ($PROFILE, perf=$PERF_LOG, v$VERSION)..."
 if [[ "$PROFILE" == "release" ]]; then
-    cargo build --locked --release -p fjord-app --manifest-path "$ROOT_DIR/Cargo.toml"
+    cargo build --locked --release -p fjord-app "${CARGO_FEATURES[@]}" --manifest-path "$ROOT_DIR/Cargo.toml"
     BIN_PATH="$ROOT_DIR/target/release/fjord-app"
 else
-    cargo build --locked -p fjord-app --manifest-path "$ROOT_DIR/Cargo.toml"
+    cargo build --locked -p fjord-app "${CARGO_FEATURES[@]}" --manifest-path "$ROOT_DIR/Cargo.toml"
     BIN_PATH="$ROOT_DIR/target/debug/fjord-app"
 fi
 

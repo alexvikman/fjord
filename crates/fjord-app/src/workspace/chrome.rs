@@ -951,7 +951,8 @@ impl Workspace {
             .border_color(theme.chrome_border)
             .font_family(self.ui_font_family.clone())
             .when(cfg!(target_os = "macos"), |s| {
-                s.child(div().flex_none().w(px(78.0)).h_full())
+                let left_pad = if window.is_fullscreen() { 8.0 } else { 78.0 };
+                s.child(div().flex_none().w(px(left_pad)).h_full())
             })
             .when(!cfg!(target_os = "macos"), |s| {
                 let menu_open = self.app_menu_open;

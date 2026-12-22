@@ -10,6 +10,7 @@ mod ipc;
 mod mfa_modal;
 mod native_menu;
 mod pane_tree;
+mod perf;
 mod quick_connect;
 mod security;
 mod session_state;
@@ -44,7 +45,7 @@ use crate::actions::{
     MoveTabRight, NewTab, NewWindow, NextTab, OpenCommandPalette, OpenConnectionManager,
     OpenSettings, OpenSftp, OpenTools, Paste, PrevTab, QuickConnect, Quit, RenameTab,
     ReopenClosedTab, ResetTerminal, SplitDown, SplitRight, SplitRightSsh, ToggleBroadcastInput,
-    TogglePaneZoom, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
+    ToggleFullScreen, TogglePaneZoom, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::ipc::{CliAction, DispatchedCommand};
 use crate::workspace::Workspace;
@@ -65,6 +66,9 @@ fn main() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+
+    perf::init();
+    let startup_t0 = std::time::Instant::now();
 
     let initial_command = match ipc::parse_cli_args(std::env::args().skip(1)) {
         Ok(CliAction::LaunchGui) => None,
@@ -102,8 +106,19 @@ fn main() {
         }
     };
 
-    let startup_config = LocalAppConfig::load();
+    let startup_config = {
+        let _g = perf::span_with_threshold("startup.config_load", 20_000);
+        LocalAppConfig::load()
+    };
     theme::init_macos_thin_strokes(startup_config.macos_thin_strokes);
+    if perf::is_enabled() {
+        perf::record_us(
+            "startup.pre_run",
+            startup_t0.elapsed().as_micros() as u64,
+            50_000,
+            perf::log_path().map(|p| format!("log={}", p.display())),
+        );
+    }
 
     let app = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
     let url_tx = ipc_tx.clone();
@@ -125,6 +140,7 @@ fn main() {
         cx.on_action(|_: &Quit, cx| {
             session_state::mark_app_quitting();
             security::set_secure_keyboard_entry(false);
+            perf::flush();
             cx.quit();
         });
         cx.on_action(|_: &CloseWindow, cx| {
@@ -133,12 +149,18 @@ fn main() {
             } else {
                 session_state::mark_app_quitting();
                 security::set_secure_keyboard_entry(false);
+                perf::flush();
                 cx.quit();
             }
         });
         cx.on_action(|_: &NewWindow, cx| {
             let hint = session_state::latest_live_window_state();
             open_fjord_window(cx, None, hint.as_ref(), None, true);
+        });
+        cx.on_action(|_: &ToggleFullScreen, cx| {
+            if let Some(window) = cx.active_window() {
+                let _ = window.update(cx, |_, window, _| window.toggle_fullscreen());
+            }
         });
         configure_menus(cx);
 
@@ -420,6 +442,7 @@ fn configure_menus(cx: &mut App) {
             name: "View".into(),
             items: vec![
                 MenuItem::action("Toggle Hosts Sidebar", ToggleSidebar),
+                MenuItem::action("Toggle Full Screen", ToggleFullScreen),
                 MenuItem::separator(),
                 MenuItem::action("Zoom In", ZoomIn),
                 MenuItem::action("Zoom Out", ZoomOut),

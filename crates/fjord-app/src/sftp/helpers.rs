@@ -245,10 +245,7 @@ pub(super) fn classify_file_icon(name: &str) -> FileIconKind {
     }
 }
 
-/// Crisp 16x15 single-element GPU-painted folder and file-type icons for SFTP file lists.
-///
-/// Using a single `canvas` element instead of 10-14 nested flexbox `div`s eliminates hundreds
-/// of Taffy layout nodes per scroll frame while keeping identical razor-sharp geometry.
+/// Crisp 16x15 GPU-painted folder and file-type icons for SFTP file lists and menus.
 pub(super) fn render_entry_icon(
     name: &str,
     is_dir: bool,
@@ -261,204 +258,215 @@ pub(super) fn render_entry_icon(
     } else {
         classify_file_icon(name)
     };
-    render_entry_icon_kind(kind, is_dir, is_symlink, is_dark, on_accent_bg)
-}
-
-pub(super) fn render_entry_icon_kind(
-    kind: FileIconKind,
-    is_dir: bool,
-    is_symlink: bool,
-    is_dark: bool,
-    on_accent_bg: bool,
-) -> AnyElement {
     canvas(
         |_bounds, _window, _cx| {},
         move |bounds, _, window, _cx| {
-            let x0 = bounds.origin.x;
-            let y0 = bounds.origin.y;
-            let paint_rect =
-                |window: &mut Window, x: f32, y: f32, w: f32, h: f32, r: f32, bg: Hsla| {
-                    window.paint_quad(gpui::quad(
-                        Bounds::new(point(x0 + px(x), y0 + px(y)), size(px(w), px(h))),
-                        px(r),
-                        bg,
-                        px(0.0),
-                        gpui::transparent_black(),
-                        gpui::BorderStyle::Solid,
-                    ));
-                };
-            let paint_bordered = |window: &mut Window,
-                                  x: f32,
-                                  y: f32,
-                                  w: f32,
-                                  h: f32,
-                                  r: f32,
-                                  bg: Hsla,
-                                  border: Hsla| {
-                window.paint_quad(gpui::quad(
-                    Bounds::new(point(x0 + px(x), y0 + px(y)), size(px(w), px(h))),
-                    px(r),
-                    bg,
-                    px(1.0),
-                    border,
-                    gpui::BorderStyle::Solid,
-                ));
-            };
-
-            if is_dir {
-                let tab_bg: Hsla = if on_accent_bg {
-                    rgb(0xdbeafe).into()
-                } else if is_dark {
-                    rgb(0x3b82f6).into()
-                } else {
-                    rgb(0x4ba3ee).into()
-                };
-                let body_bg: Hsla = if on_accent_bg {
-                    rgb(0x93c5fd).into()
-                } else if is_dark {
-                    rgb(0x60a5fa).into()
-                } else {
-                    rgb(0x69bdf9).into()
-                };
-                let body_border: Hsla = if on_accent_bg {
-                    rgb(0xeff6ff).into()
-                } else if is_dark {
-                    rgb(0x3b82f6).into()
-                } else {
-                    rgb(0x479ae4).into()
-                };
-                paint_rect(window, 1.0, 1.5, 6.5, 3.0, 1.5, tab_bg);
-                paint_bordered(window, 0.5, 3.5, 14.5, 10.0, 2.0, body_bg, body_border);
-            } else if kind == FileIconKind::Shell {
-                let shell_border: Hsla = if on_accent_bg {
-                    rgba(0xffffff99).into()
-                } else {
-                    rgb(0x334155).into()
-                };
-                paint_bordered(
-                    window,
-                    1.0,
-                    1.25,
-                    13.5,
-                    12.5,
-                    2.5,
-                    rgb(0x1e2430).into(),
-                    shell_border,
-                );
-                paint_rect(window, 3.5, 6.5, 3.5, 2.0, 0.5, rgb(0x10b981).into());
-                paint_rect(window, 8.5, 6.75, 4.0, 1.5, 0.5, rgb(0xe2e8f0).into());
-            } else {
-                let page_bg: Hsla = if is_dark {
-                    rgb(0x232834).into()
-                } else {
-                    rgb(0xffffff).into()
-                };
-                let page_border: Hsla = if on_accent_bg {
-                    rgba(0xffffffaa).into()
-                } else if is_dark {
-                    rgb(0x475569).into()
-                } else {
-                    rgb(0xcbd5e1).into()
-                };
-                let muted_line: Hsla = if is_dark {
-                    rgb(0x64748b).into()
-                } else {
-                    rgb(0x94a3b8).into()
-                };
-
-                let accent_bar: Hsla = match kind {
-                    FileIconKind::Spreadsheet => {
-                        if is_dark { rgb(0x22c55e) } else { rgb(0x16a34a) }.into()
-                    }
-                    FileIconKind::Code => {
-                        if is_dark { rgb(0x60a5fa) } else { rgb(0x2563eb) }.into()
-                    }
-                    FileIconKind::Config => {
-                        if is_dark { rgb(0xf59e0b) } else { rgb(0xd97706) }.into()
-                    }
-                    FileIconKind::Pdf => {
-                        if is_dark { rgb(0xf87171) } else { rgb(0xdc2626) }.into()
-                    }
-                    FileIconKind::Archive => {
-                        if is_dark { rgb(0xd97706) } else { rgb(0xb45309) }.into()
-                    }
-                    FileIconKind::Image => {
-                        if is_dark { rgb(0xc084fc) } else { rgb(0x9333ea) }.into()
-                    }
-                    FileIconKind::Document => {
-                        if is_dark { rgb(0x94a3b8) } else { rgb(0x64748b) }.into()
-                    }
-                    FileIconKind::Generic | FileIconKind::Shell => {
-                        if is_dark { rgb(0x475569) } else { rgb(0xcbd5e1) }.into()
-                    }
-                };
-
-                paint_bordered(window, 1.75, 0.25, 12.5, 14.5, 2.0, page_bg, page_border);
-                paint_rect(window, 2.75, 1.25, 10.5, 2.25, 0.5, accent_bar);
-
-                match kind {
-                    FileIconKind::Spreadsheet => {
-                        paint_rect(window, 4.0, 5.25, 3.5, 2.0, 0.4, accent_bar);
-                        paint_rect(window, 8.75, 5.25, 3.5, 2.0, 0.4, accent_bar.opacity(0.55));
-                        paint_rect(window, 4.0, 8.75, 3.5, 2.0, 0.4, accent_bar.opacity(0.75));
-                        paint_rect(window, 8.75, 8.75, 3.5, 2.0, 0.4, accent_bar.opacity(0.4));
-                    }
-                    FileIconKind::Code => {
-                        paint_rect(window, 4.0, 5.25, 6.0, 1.5, 0.4, accent_bar);
-                        paint_rect(window, 6.0, 8.25, 5.5, 1.5, 0.4, muted_line);
-                        paint_rect(window, 4.0, 11.25, 4.5, 1.5, 0.4, accent_bar.opacity(0.75));
-                    }
-                    FileIconKind::Config => {
-                        paint_rect(window, 4.0, 5.25, 7.5, 1.5, 0.4, accent_bar);
-                        paint_rect(window, 4.0, 8.25, 5.5, 1.5, 0.4, muted_line);
-                        paint_rect(window, 4.0, 11.25, 6.5, 1.5, 0.4, muted_line);
-                    }
-                    FileIconKind::Pdf => {
-                        paint_rect(window, 4.0, 5.25, 7.5, 1.5, 0.4, accent_bar);
-                        paint_rect(window, 4.0, 8.25, 6.0, 1.5, 0.4, muted_line);
-                        paint_rect(window, 4.0, 11.25, 5.0, 1.5, 0.4, muted_line);
-                    }
-                    FileIconKind::Archive => {
-                        paint_rect(window, 6.75, 5.0, 2.5, 7.0, 1.0, accent_bar.opacity(0.85));
-                    }
-                    FileIconKind::Image => {
-                        paint_rect(window, 4.0, 5.0, 3.0, 3.0, 1.5, accent_bar);
-                        paint_rect(window, 4.0, 9.5, 7.5, 2.5, 1.0, accent_bar.opacity(0.55));
-                    }
-                    FileIconKind::Document | FileIconKind::Generic | FileIconKind::Shell => {
-                        paint_rect(window, 4.0, 5.25, 7.5, 1.5, 0.4, muted_line);
-                        paint_rect(window, 4.0, 8.25, 7.5, 1.5, 0.4, muted_line);
-                        paint_rect(window, 4.0, 11.25, 5.0, 1.5, 0.4, muted_line.opacity(0.75));
-                    }
-                }
-            }
-
-            if is_symlink {
-                let badge_bg: Hsla = if is_dark {
-                    rgb(0x1f2937).into()
-                } else {
-                    rgb(0xffffff).into()
-                };
-                let badge_border: Hsla = if is_dark {
-                    rgb(0x64748b).into()
-                } else {
-                    rgb(0x9ca3af).into()
-                };
-                let arrow: Hsla = if is_dark {
-                    rgb(0xe2e8f0).into()
-                } else {
-                    rgb(0x111827).into()
-                };
-                paint_bordered(window, 9.0, 8.0, 7.0, 7.0, 2.0, badge_bg, badge_border);
-                paint_rect(window, 11.2, 10.2, 3.0, 1.2, 0.3, arrow);
-                paint_rect(window, 13.0, 10.2, 1.2, 3.0, 0.3, arrow);
-            }
+            paint_entry_icon(
+                bounds.origin.x,
+                bounds.origin.y,
+                kind,
+                is_dir,
+                is_symlink,
+                is_dark,
+                on_accent_bg,
+                window,
+            );
         },
     )
     .flex_none()
     .w(px(16.0))
     .h(px(15.0))
     .into_any_element()
+}
+
+/// Directly paint a 16x15 folder or file-type icon at `(x0, y0)` inside an existing paint pass.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_entry_icon(
+    x0: Pixels,
+    y0: Pixels,
+    kind: FileIconKind,
+    is_dir: bool,
+    is_symlink: bool,
+    is_dark: bool,
+    on_accent_bg: bool,
+    window: &mut Window,
+) {
+    let paint_rect = |window: &mut Window, x: f32, y: f32, w: f32, h: f32, r: f32, bg: Hsla| {
+        window.paint_quad(gpui::quad(
+            Bounds::new(point(x0 + px(x), y0 + px(y)), size(px(w), px(h))),
+            px(r),
+            bg,
+            px(0.0),
+            gpui::transparent_black(),
+            gpui::BorderStyle::Solid,
+        ));
+    };
+    let paint_bordered = |window: &mut Window,
+                          x: f32,
+                          y: f32,
+                          w: f32,
+                          h: f32,
+                          r: f32,
+                          bg: Hsla,
+                          border: Hsla| {
+        window.paint_quad(gpui::quad(
+            Bounds::new(point(x0 + px(x), y0 + px(y)), size(px(w), px(h))),
+            px(r),
+            bg,
+            px(1.0),
+            border,
+            gpui::BorderStyle::Solid,
+        ));
+    };
+
+    if is_dir {
+        let tab_bg: Hsla = if on_accent_bg {
+            rgb(0xdbeafe).into()
+        } else if is_dark {
+            rgb(0x3b82f6).into()
+        } else {
+            rgb(0x4ba3ee).into()
+        };
+        let body_bg: Hsla = if on_accent_bg {
+            rgb(0x93c5fd).into()
+        } else if is_dark {
+            rgb(0x60a5fa).into()
+        } else {
+            rgb(0x69bdf9).into()
+        };
+        let body_border: Hsla = if on_accent_bg {
+            rgb(0xeff6ff).into()
+        } else if is_dark {
+            rgb(0x3b82f6).into()
+        } else {
+            rgb(0x479ae4).into()
+        };
+        paint_rect(window, 1.0, 1.5, 6.5, 3.0, 1.5, tab_bg);
+        paint_bordered(window, 0.5, 3.5, 14.5, 10.0, 2.0, body_bg, body_border);
+    } else if kind == FileIconKind::Shell {
+        let shell_border: Hsla = if on_accent_bg {
+            rgba(0xffffff99).into()
+        } else {
+            rgb(0x334155).into()
+        };
+        paint_bordered(
+            window,
+            1.0,
+            1.25,
+            13.5,
+            12.5,
+            2.5,
+            rgb(0x1e2430).into(),
+            shell_border,
+        );
+        paint_rect(window, 3.5, 6.5, 3.5, 2.0, 0.5, rgb(0x10b981).into());
+        paint_rect(window, 8.5, 6.75, 4.0, 1.5, 0.5, rgb(0xe2e8f0).into());
+    } else {
+        let page_bg: Hsla = if is_dark {
+            rgb(0x232834).into()
+        } else {
+            rgb(0xffffff).into()
+        };
+        let page_border: Hsla = if on_accent_bg {
+            rgba(0xffffffaa).into()
+        } else if is_dark {
+            rgb(0x475569).into()
+        } else {
+            rgb(0xcbd5e1).into()
+        };
+        let muted_line: Hsla = if is_dark {
+            rgb(0x64748b).into()
+        } else {
+            rgb(0x94a3b8).into()
+        };
+
+        let accent_bar: Hsla = match kind {
+            FileIconKind::Spreadsheet => {
+                if is_dark { rgb(0x22c55e) } else { rgb(0x16a34a) }.into()
+            }
+            FileIconKind::Code => {
+                if is_dark { rgb(0x60a5fa) } else { rgb(0x2563eb) }.into()
+            }
+            FileIconKind::Config => {
+                if is_dark { rgb(0xf59e0b) } else { rgb(0xd97706) }.into()
+            }
+            FileIconKind::Pdf => {
+                if is_dark { rgb(0xf87171) } else { rgb(0xdc2626) }.into()
+            }
+            FileIconKind::Archive => {
+                if is_dark { rgb(0xd97706) } else { rgb(0xb45309) }.into()
+            }
+            FileIconKind::Image => {
+                if is_dark { rgb(0xc084fc) } else { rgb(0x9333ea) }.into()
+            }
+            FileIconKind::Document => {
+                if is_dark { rgb(0x94a3b8) } else { rgb(0x64748b) }.into()
+            }
+            FileIconKind::Generic | FileIconKind::Shell => {
+                if is_dark { rgb(0x475569) } else { rgb(0xcbd5e1) }.into()
+            }
+        };
+
+        paint_bordered(window, 1.75, 0.25, 12.5, 14.5, 2.0, page_bg, page_border);
+        paint_rect(window, 2.75, 1.25, 10.5, 2.25, 0.5, accent_bar);
+
+        match kind {
+            FileIconKind::Spreadsheet => {
+                paint_rect(window, 4.0, 5.25, 3.5, 2.0, 0.4, accent_bar);
+                paint_rect(window, 8.75, 5.25, 3.5, 2.0, 0.4, accent_bar.opacity(0.55));
+                paint_rect(window, 4.0, 8.75, 3.5, 2.0, 0.4, accent_bar.opacity(0.75));
+                paint_rect(window, 8.75, 8.75, 3.5, 2.0, 0.4, accent_bar.opacity(0.4));
+            }
+            FileIconKind::Code => {
+                paint_rect(window, 4.0, 5.25, 6.0, 1.5, 0.4, accent_bar);
+                paint_rect(window, 6.0, 8.25, 5.5, 1.5, 0.4, muted_line);
+                paint_rect(window, 4.0, 11.25, 4.5, 1.5, 0.4, accent_bar.opacity(0.75));
+            }
+            FileIconKind::Config => {
+                paint_rect(window, 4.0, 5.25, 7.5, 1.5, 0.4, accent_bar);
+                paint_rect(window, 4.0, 8.25, 5.5, 1.5, 0.4, muted_line);
+                paint_rect(window, 4.0, 11.25, 6.5, 1.5, 0.4, muted_line);
+            }
+            FileIconKind::Pdf => {
+                paint_rect(window, 4.0, 5.25, 7.5, 1.5, 0.4, accent_bar);
+                paint_rect(window, 4.0, 8.25, 6.0, 1.5, 0.4, muted_line);
+                paint_rect(window, 4.0, 11.25, 5.0, 1.5, 0.4, muted_line);
+            }
+            FileIconKind::Archive => {
+                paint_rect(window, 6.75, 5.0, 2.5, 7.0, 1.0, accent_bar.opacity(0.85));
+            }
+            FileIconKind::Image => {
+                paint_rect(window, 4.0, 5.0, 3.0, 3.0, 1.5, accent_bar);
+                paint_rect(window, 4.0, 9.5, 7.5, 2.5, 1.0, accent_bar.opacity(0.55));
+            }
+            FileIconKind::Document | FileIconKind::Generic | FileIconKind::Shell => {
+                paint_rect(window, 4.0, 5.25, 7.5, 1.5, 0.4, muted_line);
+                paint_rect(window, 4.0, 8.25, 7.5, 1.5, 0.4, muted_line);
+                paint_rect(window, 4.0, 11.25, 5.0, 1.5, 0.4, muted_line.opacity(0.75));
+            }
+        }
+    }
+
+    if is_symlink {
+        let badge_bg: Hsla = if is_dark {
+            rgb(0x1f2937).into()
+        } else {
+            rgb(0xffffff).into()
+        };
+        let badge_border: Hsla = if is_dark {
+            rgb(0x64748b).into()
+        } else {
+            rgb(0x9ca3af).into()
+        };
+        let arrow: Hsla = if is_dark {
+            rgb(0xe2e8f0).into()
+        } else {
+            rgb(0x111827).into()
+        };
+        paint_bordered(window, 9.0, 8.0, 7.0, 7.0, 2.0, badge_bg, badge_border);
+        paint_rect(window, 11.2, 10.2, 3.0, 1.2, 0.3, arrow);
+        paint_rect(window, 13.0, 10.2, 1.2, 3.0, 0.3, arrow);
+    }
 }
 
 pub(super) fn truncate_menu_name(raw: &str, max_chars: usize) -> String {

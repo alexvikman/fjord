@@ -931,6 +931,7 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let _perf = crate::perf::span("terminal.scroll");
         let now = Instant::now();
         // Reset stale sub-line scroll remainders after a gesture pause so the next scroll feels
         // immediately responsive without carrying leftover momentum from an earlier gesture.

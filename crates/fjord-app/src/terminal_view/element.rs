@@ -201,6 +201,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        let _perf = crate::perf::span("terminal.prepaint");
         let (
             font_size_f32,
             line_height_ratio,
@@ -505,6 +506,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let _perf = crate::perf::span("terminal.paint");
         let (
             cursor_color,
             accent_color,

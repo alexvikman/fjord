@@ -63,6 +63,7 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
+        ToggleFullScreen,
         Quit,
     ]
 );
@@ -114,6 +115,14 @@ pub const KEYBINDING_SPECS: &[KeybindingSpec] = &[
         category: "Window & Tabs",
         default_macos: "cmd-n",
         default_other: "ctrl-shift-n",
+        context: None,
+    },
+    KeybindingSpec {
+        id: "toggle_fullscreen",
+        label: "Toggle Full Screen",
+        category: "Window & Tabs",
+        default_macos: "cmd-enter",
+        default_other: "alt-enter",
         context: None,
     },
     KeybindingSpec {
@@ -402,6 +411,7 @@ fn boxed_action_for_id(id: &str) -> Option<Box<dyn Action>> {
     Some(match id {
         "new_tab" => Box::new(NewTab),
         "new_window" => Box::new(NewWindow),
+        "toggle_fullscreen" => Box::new(ToggleFullScreen),
         "close_tab" => Box::new(CloseTab),
         "reopen_closed_tab" => Box::new(ReopenClosedTab),
         "next_tab" => Box::new(NextTab),
@@ -494,6 +504,7 @@ pub fn bind_keys_with_overrides(cx: &mut App, overrides: &BTreeMap<String, Strin
         KeyBinding::new("shift-pagedown", ScrollPageDown, Some("Terminal")),
         KeyBinding::new("shift-end", ScrollToBottom, Some("Terminal")),
         KeyBinding::new("cmd-+", ZoomIn, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
 
@@ -516,6 +527,7 @@ pub fn bind_keys_with_overrides(cx: &mut App, overrides: &BTreeMap<String, Strin
         KeyBinding::new("shift-pagedown", ScrollPageDown, Some("Terminal")),
         KeyBinding::new("shift-end", ScrollToBottom, Some("Terminal")),
         KeyBinding::new("ctrl-+", ZoomIn, None),
+        KeyBinding::new("f11", ToggleFullScreen, None),
         KeyBinding::new("alt-f4", CloseWindow, None),
     ]);
 

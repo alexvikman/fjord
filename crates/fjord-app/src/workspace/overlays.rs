@@ -1031,6 +1031,9 @@ impl Workspace {
             PaletteCommand::ToggleSidebar => {
                 self.on_toggle_sidebar(&ToggleSidebar, window, cx);
             }
+            PaletteCommand::ToggleFullScreen => {
+                window.toggle_fullscreen();
+            }
             PaletteCommand::FindInTerminal => {
                 if let Some(view) = self.active_pane_view() {
                     view.update(cx, |v, cx| v.open_search(window, cx));

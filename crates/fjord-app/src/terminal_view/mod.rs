@@ -1459,6 +1459,7 @@ impl TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _perf = crate::perf::span("terminal.render");
         self.is_focused = window.is_window_active() && self.focus_handle.is_focused(window);
         let theme = self.theme.clone();
         let display_offset = self.display_offset;
