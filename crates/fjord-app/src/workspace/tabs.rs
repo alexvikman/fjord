@@ -69,8 +69,12 @@ impl Workspace {
                 TerminalViewEvent::RequestClose => {
                     this.close_pane_by_id(tab_id, pane_id, window, cx);
                 }
-                TerminalViewEvent::RequestReconnect => {
-                    this.reconnect_pane_by_id(tab_id, pane_id, window, cx);
+                TerminalViewEvent::RequestReconnect { quiet } => {
+                    this.reconnect_pane_by_id(tab_id, pane_id, *quiet, window, cx);
+                }
+                TerminalViewEvent::RequestEditHost => {
+                    this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                    this.open_connection_manager_for_pane(Some((tab_id, pane_id)), window, cx);
                 }
                 TerminalViewEvent::RequestConnectSsh => {
                     this.focus_pane_by_id(tab_id, pane_id, window, cx);
@@ -1330,27 +1334,51 @@ impl Workspace {
         &mut self,
         tab_id: Uuid,
         pane_id: Uuid,
+        quiet: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
-        let (ssh_config, prev_host_color, prev_env_badge) = self.tabs[tab_idx]
+        let Some((view, base_cfg)) = self.tabs[tab_idx]
             .root
             .as_ref()
             .and_then(|r| r.find(pane_id))
-            .map(|entry| {
-                let v = entry.view.read(cx);
-                (
-                    v.ssh_config().cloned(),
-                    v.host_color().map(ToString::to_string),
-                    v.env_badge().map(|b| b.to_string()),
-                )
+            .and_then(|entry| {
+                let cfg = entry.view.read(cx).ssh_config().cloned()?;
+                Some((entry.view.clone(), cfg))
             })
-            .unwrap_or((None, None, None));
-        let Some(mut ssh_cfg) = ssh_config else {
+        else {
             return;
+        };
+
+        // Re-resolve credentials from the unlocked Vault when this session matches a saved host
+        // profile (so stored Vault passwords, identity files, and jump hosts work seamlessly on
+        // auto-reconnect without keeping plaintext passwords in TerminalView memory).
+        let matched_profile = {
+            let default_user = self.config.default_ssh_user.as_deref();
+            self.sidebar
+                .read(cx)
+                .snapshot()
+                .hosts
+                .iter()
+                .find(|h| {
+                    h.hostname.eq_ignore_ascii_case(&base_cfg.host)
+                        && h.port == base_cfg.port
+                        && h.username
+                            .as_deref()
+                            .filter(|u| !u.is_empty())
+                            .or(default_user)
+                            .is_none_or(|u| u == base_cfg.username)
+                })
+                .cloned()
+        };
+
+        let mut ssh_cfg = if let Some(profile) = matched_profile {
+            self.ssh_config_for_host(&profile, cx)
+        } else {
+            base_cfg
         };
         ssh_cfg.keepalive_interval_secs = self.config.ssh_keepalive_secs;
         ssh_cfg.host_key_policy = if self.config.host_key_policy == "strict" {
@@ -1358,57 +1386,15 @@ impl Workspace {
         } else {
             HostKeyPolicy::TrustOnFirstUse
         };
-        let font_config = self.current_font_config();
-        let theme = self.theme.clone();
-        let cursor_style = self.config.cursor_style.clone();
-        let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
 
-        let Ok(created) = TerminalView::spawn_ssh_entity(
-            ssh_cfg,
-            font_config,
-            theme,
-            &cursor_style,
-            scrollback,
-            cx,
-        ) else {
-            error!("failed to spawn reconnected SSH session");
-            return;
-        };
-
-        let new_pane_id = created.read(cx).id();
-        let broadcast = self.tabs[tab_idx].broadcast_input;
-        self.configure_terminal_view(&created, cx);
-        let preserved_tags: Vec<String> = prev_env_badge.into_iter().collect();
-        created.update(cx, |v, cx| {
-            v.set_broadcast_enabled(broadcast);
-            if prev_host_color.is_some() || !preserved_tags.is_empty() {
-                v.set_host_environment(prev_host_color, &preserved_tags, cx);
+        view.update(cx, |v, cx| {
+            v.reconnect_in_place(ssh_cfg, quiet, cx);
+            if tab_idx == self.active_tab {
+                v.focus(window, cx);
             }
         });
-        let sub = self.subscribe_pane(tab_id, new_pane_id, &created, window, cx);
-
-        if let Some(root) = self.tabs[tab_idx].root.as_mut()
-            && root.replace_leaf(
-                pane_id,
-                new_pane_id,
-                PaneEntry {
-                    view: created.clone(),
-                    _subscription: sub,
-                },
-            )
-        {
-            if self.tabs[tab_idx].active_pane == pane_id {
-                self.tabs[tab_idx].active_pane = new_pane_id;
-            }
-            if self.tabs[tab_idx].zoomed_pane == Some(pane_id) {
-                self.tabs[tab_idx].zoomed_pane = Some(new_pane_id);
-            }
-            if tab_idx == self.active_tab {
-                created.update(cx, |v, cx| v.focus(window, cx));
-            }
-            self.sync_window_title(window, cx);
-            cx.notify();
-        }
+        self.sync_window_title(window, cx);
+        cx.notify();
     }
 
     #[allow(clippy::too_many_arguments)]

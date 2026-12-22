@@ -595,10 +595,8 @@ impl Workspace {
                     rgb(0xf0a040).into()
                 } else if is_cmd_failed {
                     rgb(0xe06c75).into()
-                } else if is_cmd_ok {
+                } else if is_cmd_ok || is_activity {
                     rgb(0x4ade80).into()
-                } else if is_activity {
-                    rgb(0x38bdf8).into()
                 } else if let Some(hex) = host_color_hex(tab.color_tag.as_deref()) {
                     rgb(hex).into()
                 } else {
@@ -698,11 +696,7 @@ impl Workspace {
                     })
                     .when(!tab_drop_highlight && !is_active, |s| {
                         s.border_color(rgba(0x00000000))
-                            .text_color(if has_attention {
-                                tab_theme.text_primary
-                            } else {
-                                tab_theme.text_secondary
-                            })
+                            .text_color(tab_theme.text_secondary)
                             .hover(|h| {
                                 h.bg(tab_theme.tab_hover_bg)
                                     .text_color(tab_theme.text_primary)
@@ -770,27 +764,6 @@ impl Workspace {
                             cx.stop_propagation();
                         }),
                     )
-                    .when(!is_active && has_attention && progress_bar.is_none(), |s| {
-                        let bar_color = if is_bell {
-                            rgb(0xf0a040)
-                        } else if is_cmd_failed {
-                            rgb(0xe06c75)
-                        } else if is_cmd_ok {
-                            rgb(0x4ade80)
-                        } else {
-                            rgb(0x38bdf8)
-                        };
-                        s.child(
-                            div()
-                                .absolute()
-                                .bottom(px(0.0))
-                                .left(px(10.0))
-                                .right(px(10.0))
-                                .h(px(2.0))
-                                .rounded_t(px(1.5))
-                                .bg(bar_color),
-                        )
-                    })
                     .when_some(progress_bar, |s, (fraction, color)| {
                         s.child(
                             div()
@@ -862,6 +835,24 @@ impl Workspace {
                                     .text_color(badge_color)
                                     .child(badge_text)
                                     .into_any_element()
+                            } else if is_activity && !is_active {
+                                let green: gpui::Hsla = rgb(0x4ade80).into();
+                                div()
+                                    .w(px(13.0))
+                                    .h(px(13.0))
+                                    .rounded_full()
+                                    .bg(green.opacity(0.22))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded_full()
+                                            .bg(green),
+                                    )
+                                    .into_any_element()
                             } else if any_busy && !has_attention && !is_exited && !is_settings {
                                 div()
                                     .w(px(8.0))
@@ -876,7 +867,7 @@ impl Workspace {
                                     .h(px(6.0))
                                     .rounded_full()
                                     .bg(dot_color)
-                                    .when(!is_active && !has_attention, |d| d.opacity(0.75))
+                                    .when(!is_active, |d| d.opacity(0.5))
                                     .into_any_element()
                             }),
                     )

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use fjord_ssh::pty::LocalPtyConfig;
 use fjord_ssh::ssh::{SshConfig, sanitize_terminal_text};
-use fjord_ssh::{SessionExit, SessionSize};
+use fjord_ssh::{SessionExit, SessionExitKind, SessionSize};
 use fjord_term::input::{OptionAsAlt, encode_key_with_options, should_defer_to_os_text_input};
 use fjord_term::{
     CellSide, KeyModifiers, MouseButton as TermMouseButton, MouseEventKind, ProgressState,
@@ -27,9 +27,9 @@ use gpui::{
     FocusHandle, Focusable, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId,
     InputHandler, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathBuilder, Pixels, Point, PromptButton, PromptLevel, RenderImage, ScrollDelta, ScrollEvent,
-    ShapedLine, SharedString, StrikethroughStyle, Style, Task, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, div, fill, point, prelude::*, px, quad, relative, rgb, rgba, size,
-    transparent_black,
+    ScrollHandle, ShapedLine, SharedString, StrikethroughStyle, Style, Task, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, div, fill, point, prelude::*, px, quad, relative, rgb,
+    rgba, size, transparent_black,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -96,7 +96,8 @@ pub enum TerminalViewEvent {
     TitleChanged,
     Exited,
     RequestClose,
-    RequestReconnect,
+    RequestReconnect { quiet: bool },
+    RequestEditHost,
     RequestConnectSsh,
     RequestQuickConnectSsh,
     RequestExportScrollback,
@@ -174,6 +175,43 @@ struct CachedFrame {
     shaped_rows: Arc<Vec<CachedRow>>,
 }
 
+/// Backoff delays (in seconds) between automatic SSH reconnection attempts after an unexpected
+/// disconnect (e.g. server reboot or network drop). Total window spans ~40s + connect timeouts,
+/// comfortably covering typical Linux/cloud server reboots without looping forever.
+const AUTO_RECONNECT_BACKOFF_SECS: &[u8] = &[2, 4, 6, 10, 15];
+const MAX_SSH_LOG_LINES: usize = 80;
+
+/// Automatic & manual reconnection lifecycle for an SSH terminal pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SshReconnectState {
+    /// Connected (or initial connection still in flight before any error).
+    Idle,
+    /// Unexpected disconnect detected — counting down before attempting automatic reconnect.
+    Countdown {
+        attempt: u8,
+        max_attempts: u8,
+        seconds_left: u8,
+        reason: String,
+    },
+    /// Actively dialing & authenticating a reconnection attempt in-place.
+    Reconnecting {
+        attempt: u8,
+        max_attempts: u8,
+    },
+    /// Automatic reconnection exhausted, initial connection failed, or hit a non-retryable
+    /// auth/host-key error. Displays the Connection Failed card with connection logs unless
+    /// dismissed to inspect scrollback.
+    Failed {
+        reason: String,
+        attempts_made: u8,
+        dismissed_to_scrollback: bool,
+    },
+    /// User cancelled the automatic reconnect countdown while keeping the terminal open.
+    Paused {
+        reason: String,
+    },
+}
+
 /// Interactive GPUI entity owning one terminal session.
 pub struct TerminalView {
     id: Uuid,
@@ -182,6 +220,11 @@ pub struct TerminalView {
     terminal: Terminal,
     title: SharedString,
     exited: Option<SessionExit>,
+    ever_connected: bool,
+    ssh_reconnect: SshReconnectState,
+    ssh_connection_log: Vec<String>,
+    ssh_log_scroll: ScrollHandle,
+    _reconnect_timer_task: Option<Task<()>>,
     focus_handle: FocusHandle,
     theme: Theme,
     font_config: TerminalFontConfig,
@@ -560,17 +603,22 @@ impl TerminalView {
                                 TerminalEvent::TriggerMatched(ev) => {
                                     cx.emit(TerminalViewEvent::TriggerMatched(ev));
                                 }
+                                TerminalEvent::Connected => {
+                                    this.ever_connected = true;
+                                    this.exited = None;
+                                    this.ssh_reconnect = SshReconnectState::Idle;
+                                    this._reconnect_timer_task = None;
+                                    cx.emit(TerminalViewEvent::TitleChanged);
+                                    needs_chrome_redraw = true;
+                                }
                                 TerminalEvent::Exit(exit) => {
-                                    let keep_open_for_ssh_error = this.kind == SessionKind::Ssh
-                                        && (exit.code == Some(255) || exit.signal.is_some());
-                                    this.exited = Some(exit);
-                                    if keep_open_for_ssh_error {
-                                        // Keep SSH transport/auth failures visible so the error can be read.
-                                        cx.emit(TerminalViewEvent::Exited);
+                                    if this.kind == SessionKind::Ssh {
+                                        this.handle_ssh_exit(exit, cx);
                                         needs_chrome_redraw = true;
                                     } else {
-                                        // Interactive shells return the last command's status (e.g. 130 after Ctrl+C)
-                                        // on Ctrl+D / exit; close the pane/tab immediately.
+                                        // Interactive local shells return the last command's status
+                                        // (e.g. 130 after Ctrl+C) on Ctrl+D / exit; close immediately.
+                                        this.exited = Some(exit);
                                         cx.emit(TerminalViewEvent::RequestClose);
                                     }
                                 }
@@ -695,6 +743,11 @@ impl TerminalView {
             terminal,
             title: initial_title,
             exited: None,
+            ever_connected: false,
+            ssh_reconnect: SshReconnectState::Idle,
+            ssh_connection_log: Vec::new(),
+            ssh_log_scroll: ScrollHandle::new(),
+            _reconnect_timer_task: None,
             focus_handle,
             theme,
             font_config,
@@ -808,6 +861,225 @@ impl TerminalView {
 
     pub fn is_exited(&self) -> bool {
         self.exited.is_some()
+            && !matches!(self.ssh_reconnect, SshReconnectState::Reconnecting { .. })
+    }
+
+    fn append_ssh_log_lines(&mut self, lines: &[String]) {
+        for line in lines {
+            if !line.is_empty() {
+                if self.ssh_connection_log.len() >= MAX_SSH_LOG_LINES {
+                    self.ssh_connection_log.remove(0);
+                }
+                self.ssh_connection_log.push(line.clone());
+            }
+        }
+    }
+
+    fn handle_ssh_exit(&mut self, exit: SessionExit, cx: &mut Context<Self>) {
+        match exit.kind {
+            SessionExitKind::Clean | SessionExitKind::ClosedByUser => {
+                self._reconnect_timer_task = None;
+                self.ssh_reconnect = SshReconnectState::Idle;
+                self.exited = Some(exit);
+                cx.emit(TerminalViewEvent::RequestClose);
+            }
+            SessionExitKind::Disconnected => {
+                self.ssh_connection_log.clear();
+                self.append_ssh_log_lines(&exit.log_lines);
+                let reason = exit
+                    .error_summary
+                    .clone()
+                    .unwrap_or_else(|| "Connection closed by remote host".to_string());
+                self.exited = Some(exit);
+                if self.ssh_config.is_some() {
+                    let max_attempts = AUTO_RECONNECT_BACKOFF_SECS.len() as u8;
+                    self.start_reconnect_countdown(1, max_attempts, reason, cx);
+                } else {
+                    self.ssh_reconnect = SshReconnectState::Failed {
+                        reason,
+                        attempts_made: 0,
+                        dismissed_to_scrollback: false,
+                    };
+                }
+                cx.emit(TerminalViewEvent::Exited);
+            }
+            SessionExitKind::ConnectionFailed => {
+                self.append_ssh_log_lines(&exit.log_lines);
+                let reason = exit
+                    .error_summary
+                    .clone()
+                    .unwrap_or_else(|| "Connection failed".to_string());
+                self.exited = Some(exit);
+                if let SshReconnectState::Reconnecting {
+                    attempt,
+                    max_attempts,
+                } = self.ssh_reconnect
+                {
+                    if attempt < max_attempts {
+                        self.start_reconnect_countdown(attempt + 1, max_attempts, reason, cx);
+                    } else {
+                        self._reconnect_timer_task = None;
+                        self.ssh_reconnect = SshReconnectState::Failed {
+                            reason,
+                            attempts_made: attempt,
+                            dismissed_to_scrollback: false,
+                        };
+                    }
+                } else {
+                    // Initial connection failed before ever establishing a session.
+                    self._reconnect_timer_task = None;
+                    self.ssh_reconnect = SshReconnectState::Failed {
+                        reason,
+                        attempts_made: 1,
+                        dismissed_to_scrollback: false,
+                    };
+                }
+                cx.emit(TerminalViewEvent::Exited);
+            }
+            SessionExitKind::AuthOrPolicyFailed => {
+                self.append_ssh_log_lines(&exit.log_lines);
+                let reason = exit
+                    .error_summary
+                    .clone()
+                    .unwrap_or_else(|| "Authentication or host verification failed".to_string());
+                let attempts_made = match self.ssh_reconnect {
+                    SshReconnectState::Reconnecting { attempt, .. } => attempt,
+                    _ => 1,
+                };
+                self._reconnect_timer_task = None;
+                self.exited = Some(exit);
+                self.ssh_reconnect = SshReconnectState::Failed {
+                    reason,
+                    attempts_made,
+                    dismissed_to_scrollback: false,
+                };
+                cx.emit(TerminalViewEvent::Exited);
+            }
+        }
+    }
+
+    fn start_reconnect_countdown(
+        &mut self,
+        attempt: u8,
+        max_attempts: u8,
+        reason: String,
+        cx: &mut Context<Self>,
+    ) {
+        let idx = (attempt.saturating_sub(1) as usize)
+            .min(AUTO_RECONNECT_BACKOFF_SECS.len().saturating_sub(1));
+        let seconds = AUTO_RECONNECT_BACKOFF_SECS[idx];
+        self.ssh_reconnect = SshReconnectState::Countdown {
+            attempt,
+            max_attempts,
+            seconds_left: seconds,
+            reason,
+        };
+        let task = cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                let keep_ticking = cx.update(|cx| {
+                    let Some(view) = weak.upgrade() else {
+                        return false;
+                    };
+                    view.update(cx, |this, cx| {
+                        let next_action = match &mut this.ssh_reconnect {
+                            SshReconnectState::Countdown {
+                                attempt: cur_attempt,
+                                max_attempts: cur_max,
+                                seconds_left,
+                                ..
+                            } if *cur_attempt == attempt => {
+                                if *seconds_left > 1 {
+                                    *seconds_left -= 1;
+                                    None
+                                } else {
+                                    Some((*cur_attempt, *cur_max))
+                                }
+                            }
+                            _ => return false,
+                        };
+                        if let Some((a, max_a)) = next_action {
+                            this._reconnect_timer_task = None;
+                            this.ssh_reconnect = SshReconnectState::Reconnecting {
+                                attempt: a,
+                                max_attempts: max_a,
+                            };
+                            cx.emit(TerminalViewEvent::RequestReconnect { quiet: true });
+                            cx.notify();
+                            false
+                        } else {
+                            cx.notify();
+                            true
+                        }
+                    })
+                });
+                if !keep_ticking {
+                    break;
+                }
+            }
+        });
+        self._reconnect_timer_task = Some(task);
+        cx.notify();
+    }
+
+    /// Trigger an immediate reconnection attempt (e.g. user clicked Reconnect / pressed Enter).
+    pub fn trigger_manual_reconnect(&mut self, cx: &mut Context<Self>) {
+        if self.kind != SessionKind::Ssh || self.ssh_config.is_none() {
+            return;
+        }
+        self._reconnect_timer_task = None;
+        let max_attempts = AUTO_RECONNECT_BACKOFF_SECS.len() as u8;
+        let (attempt, quiet) = match &self.ssh_reconnect {
+            SshReconnectState::Countdown { attempt, .. } => (*attempt, true),
+            SshReconnectState::Reconnecting { .. } => return,
+            SshReconnectState::Failed { .. } | SshReconnectState::Paused { .. } | SshReconnectState::Idle => {
+                self.ssh_connection_log.clear();
+                (1, self.ever_connected)
+            }
+        };
+        self.ssh_reconnect = SshReconnectState::Reconnecting {
+            attempt,
+            max_attempts,
+        };
+        cx.emit(TerminalViewEvent::RequestReconnect { quiet });
+        cx.notify();
+    }
+
+    /// Cancel automatic reconnection while keeping the pane open so scrollback remains readable.
+    pub fn cancel_auto_reconnect(&mut self, cx: &mut Context<Self>) {
+        self._reconnect_timer_task = None;
+        let reason = match &self.ssh_reconnect {
+            SshReconnectState::Countdown { reason, .. }
+            | SshReconnectState::Failed { reason, .. }
+            | SshReconnectState::Paused { reason } => reason.clone(),
+            _ => "Session disconnected".to_string(),
+        };
+        self.ssh_reconnect = SshReconnectState::Paused { reason };
+        cx.notify();
+    }
+
+    /// Reconnect this SSH pane in-place using freshly resolved credentials/config, preserving
+    /// all terminal scrollback and screen state.
+    pub fn reconnect_in_place(
+        &mut self,
+        config: SshConfig,
+        quiet_connecting: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.ssh_config = Some(config.without_password());
+        if let Err(err) = self.terminal.reconnect_ssh(config, quiet_connecting) {
+            let reason = format!("Failed to start SSH reconnect: {err}");
+            self.append_ssh_log_lines(std::slice::from_ref(&reason));
+            self._reconnect_timer_task = None;
+            self.ssh_reconnect = SshReconnectState::Failed {
+                reason,
+                attempts_made: 1,
+                dismissed_to_scrollback: false,
+            };
+        }
+        cx.notify();
     }
 
     /// Returns a concise, human-friendly tab title when the user has not set a custom tab name.
@@ -838,7 +1110,9 @@ impl TerminalView {
 
     /// Returns cached O(1) metadata for rendering this pane's rounded card header.
     pub fn pane_header_info(&self) -> PaneHeaderInfo {
-        let is_exited = self.exited.is_some();
+        let is_reconnecting =
+            matches!(self.ssh_reconnect, SshReconnectState::Reconnecting { .. });
+        let is_exited = self.exited.is_some() && !is_reconnecting;
         let default_label = sanitize_terminal_text(self.terminal.default_label());
         let raw_title = self.title.as_ref();
 
@@ -883,7 +1157,8 @@ impl TerminalView {
             .last_output_at
             .is_some_and(|t| t.elapsed() < Duration::from_millis(1600));
         let is_busy = !is_exited
-            && (self.terminal.is_command_running()
+            && (is_reconnecting
+                || self.terminal.is_command_running()
                 || self.progress != ProgressState::None
                 || (!is_idle_shell(&app_name) && recent_output));
 
@@ -1653,71 +1928,824 @@ impl Render for TerminalView {
                         .child(format!("↑ {display_offset} lines · Bottom")),
                 )
             })
-            .when_some(exited, |this, exit| {
-                let can_reconnect = self.kind == SessionKind::Ssh && self.ssh_config.is_some();
-                let msg = if can_reconnect {
-                    format!("Session {exit}. Press R to reconnect or Enter to close.")
-                } else {
-                    format!("Session {exit}. Press Enter to close.")
-                };
-                this.child(
+            .when_some(self.render_ssh_reconnect_overlay(cx), |this, ov| this.child(ov))
+            .when_some(
+                exited.filter(|_| self.kind != SessionKind::Ssh),
+                |this, exit| {
+                    let msg = format!("Session {exit}. Press Enter to close.");
+                    this.child(
+                        div()
+                            .absolute()
+                            .bottom(px(12.0))
+                            .left(px(12.0))
+                            .right(px(12.0))
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded(px(7.0))
+                            .bg(theme.badge_bg)
+                            .border_1()
+                            .border_color(theme.tab_border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .child(msg)
+                            .child(
+                                div()
+                                    .id("close-exited-tab")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.button_hover_bg)
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(TerminalViewEvent::RequestClose);
+                                    }))
+                                    .child("Close"),
+                            ),
+                    )
+                },
+            )
+    }
+}
+
+impl TerminalView {
+    fn render_ssh_reconnect_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if self.kind != SessionKind::Ssh {
+            return None;
+        }
+        let theme = self.theme.clone();
+        let id_seed = self.id.as_u128() as usize;
+
+        match &self.ssh_reconnect {
+            SshReconnectState::Idle => None,
+            SshReconnectState::Countdown {
+                attempt,
+                max_attempts,
+                seconds_left,
+                ..
+            } => {
+                let attempt = *attempt;
+                let max_attempts = *max_attempts;
+                let seconds_left = *seconds_left;
+                let ring_color: gpui::Hsla = rgb(0xf0a040).into();
+                Some(
                     div()
+                        .id(("ssh-reconnect-toast", id_seed))
+                        .occlude()
                         .absolute()
-                        .bottom(px(12.0))
-                        .left(px(12.0))
-                        .right(px(12.0))
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(7.0))
-                        .bg(theme.badge_bg)
+                        .bottom(px(16.0))
+                        .left(px(16.0))
+                        .w(px(348.0))
+                        .p(px(14.0))
+                        .rounded(px(10.0))
+                        .bg(theme.modal_bg())
                         .border_1()
-                        .border_color(theme.tab_border)
+                        .border_color(theme.modal_border())
+                        .shadow_lg()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .text_size(px(12.0))
-                        .text_color(theme.text_secondary)
-                        .child(msg)
+                        .items_start()
+                        .gap(px(12.0))
+                        .cursor_default()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
+                                .flex_none()
+                                .mt(px(2.0))
+                                .w(px(34.0))
+                                .h(px(34.0))
+                                .rounded_full()
+                                .border_2()
+                                .border_color(ring_color)
+                                .bg(ring_color.opacity(0.12))
                                 .flex()
-                                .flex_row()
                                 .items_center()
-                                .gap(px(6.0))
-                                .when(can_reconnect, |el| {
-                                    el.child(
-                                        div()
-                                            .id("reconnect-exited-tab")
-                                            .px(px(10.0))
-                                            .py(px(3.0))
-                                            .rounded(px(4.0))
-                                            .bg(theme.accent)
-                                            .text_color(rgb(0x0b0e14))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|_, _, _, cx| {
-                                                cx.emit(TerminalViewEvent::RequestReconnect);
-                                            }))
-                                            .child("Reconnect"),
-                                    )
-                                })
+                                .justify_center()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.text_primary)
+                                .child(seconds_left.to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
                                 .child(
                                     div()
-                                        .id("close-exited-tab")
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(4.0))
-                                        .bg(theme.button_hover_bg)
-                                        .text_color(theme.text_primary)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|_, _, _, cx| {
-                                            cx.emit(TerminalViewEvent::RequestClose);
-                                        }))
-                                        .child("Close"),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .child("Session disconnected."),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("ssh-reconnect-dismiss", id_seed))
+                                                .w(px(20.0))
+                                                .h(px(20.0))
+                                                .rounded(px(4.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .text_size(px(13.0))
+                                                .text_color(theme.text_muted)
+                                                .hover(|h| {
+                                                    h.bg(theme.button_hover_bg)
+                                                        .text_color(theme.text_primary)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.cancel_auto_reconnect(cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("×"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_secondary)
+                                        .child(format!(
+                                            "Initiating reconnection… (attempt {attempt}/{max_attempts})"
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .mt(px(8.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .id(("ssh-reconnect-now", id_seed))
+                                                .px(px(12.0))
+                                                .py(px(5.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.accent)
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.accent_fg)
+                                                .cursor_pointer()
+                                                .hover(|h| h.opacity(0.92))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.trigger_manual_reconnect(cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Reconnect ↵"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("ssh-reconnect-close", id_seed))
+                                                .px(px(11.0))
+                                                .py(px(5.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.button_hover_bg)
+                                                .border_1()
+                                                .border_color(theme.tab_border)
+                                                .text_size(px(12.0))
+                                                .text_color(theme.text_primary)
+                                                .cursor_pointer()
+                                                .hover(|h| h.opacity(0.88))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|_, _, _, cx| {
+                                                        cx.emit(TerminalViewEvent::RequestClose);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Close terminal"),
+                                        ),
                                 ),
-                        ),
+                        )
+                        .into_any_element(),
                 )
-            })
+            }
+            SshReconnectState::Reconnecting {
+                attempt,
+                max_attempts,
+            } => {
+                let attempt = *attempt;
+                let max_attempts = *max_attempts;
+                let host_label = self
+                    .ssh_config
+                    .as_ref()
+                    .map(|c| sanitize_terminal_text(&c.display_target()))
+                    .unwrap_or_else(|| self.title.to_string());
+                Some(
+                    div()
+                        .id(("ssh-reconnecting-toast", id_seed))
+                        .occlude()
+                        .absolute()
+                        .bottom(px(16.0))
+                        .left(px(16.0))
+                        .w(px(348.0))
+                        .p(px(14.0))
+                        .rounded(px(10.0))
+                        .bg(theme.modal_bg())
+                        .border_1()
+                        .border_color(theme.modal_border())
+                        .shadow_lg()
+                        .flex()
+                        .items_start()
+                        .gap(px(12.0))
+                        .cursor_default()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex_none()
+                                .mt(px(2.0))
+                                .w(px(34.0))
+                                .h(px(34.0))
+                                .rounded_full()
+                                .border_2()
+                                .border_color(theme.accent)
+                                .bg(theme.accent.opacity(0.14))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(15.0))
+                                .text_color(theme.accent)
+                                .child("↻"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .child(format!("Reconnecting ({attempt}/{max_attempts})…")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("ssh-reconnecting-cancel", id_seed))
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(theme.button_hover_bg)
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(|h| h.text_color(theme.text_primary))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|_, _, _, cx| {
+                                                        cx.emit(TerminalViewEvent::RequestClose);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Close"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_secondary)
+                                        .child(host_label),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            SshReconnectState::Failed {
+                reason,
+                attempts_made,
+                dismissed_to_scrollback,
+            } => {
+                let reason_text = reason.clone();
+                let attempts_made = *attempts_made;
+                if *dismissed_to_scrollback {
+                    return Some(self.render_disconnected_bottom_bar(
+                        &reason_text,
+                        true,
+                        id_seed,
+                        &theme,
+                        cx,
+                    ));
+                }
+                let host_title = self
+                    .ssh_config
+                    .as_ref()
+                    .map(|c| sanitize_terminal_text(&c.host))
+                    .unwrap_or_else(|| self.title.to_string());
+                let host_subtitle = self
+                    .ssh_config
+                    .as_ref()
+                    .map(|c| format!("SSH {}@{}:{}", sanitize_terminal_text(&c.username), sanitize_terminal_text(&c.host), c.port))
+                    .unwrap_or_else(|| "SSH session".to_string());
+                let heading = if attempts_made > 1 {
+                    format!("Reconnection failed after {attempts_made} attempts:")
+                } else {
+                    "Connection failed with connection log:".to_string()
+                };
+                let log_lines: Vec<String> = if self.ssh_connection_log.is_empty() {
+                    vec![reason_text.clone()]
+                } else {
+                    self.ssh_connection_log.clone()
+                };
+                let copy_payload = log_lines.join("\n");
+                let err_red: gpui::Hsla = rgb(0xe06c75).into();
+                let show_view_output = self.ever_connected;
+
+                Some(
+                    div()
+                        .id(("ssh-failed-backdrop", id_seed))
+                        .occlude()
+                        .absolute()
+                        .inset_0()
+                        .bg(theme.overlay_backdrop)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p(px(20.0))
+                        .cursor_default()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .id(("ssh-failed-card", id_seed))
+                                .w(px(456.0))
+                                .max_w(relative(0.95))
+                                .rounded(px(12.0))
+                                .bg(theme.modal_bg())
+                                .border_1()
+                                .border_color(theme.modal_border())
+                                .shadow_lg()
+                                .p(px(18.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(14.0))
+                                // Header row: host icon + title + Copy logs
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .w(px(34.0))
+                                                        .h(px(34.0))
+                                                        .rounded(px(8.0))
+                                                        .bg(err_red.opacity(0.18))
+                                                        .border_1()
+                                                        .border_color(err_red.opacity(0.55))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(14.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(err_red)
+                                                        .child("⇄"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .child(
+                                                            div()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_ellipsis()
+                                                                .text_size(px(13.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme.text_primary)
+                                                                .child(host_title),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_ellipsis()
+                                                                .text_size(px(11.0))
+                                                                .text_color(theme.text_muted)
+                                                                .child(host_subtitle),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("ssh-failed-copy-logs", id_seed))
+                                                .flex_none()
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.button_hover_bg)
+                                                .border_1()
+                                                .border_color(theme.tab_border)
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.text_primary)
+                                                .cursor_pointer()
+                                                .hover(|h| h.opacity(0.88))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                copy_payload.clone(),
+                                                            ),
+                                                        );
+                                                        this.show_toast(
+                                                            "Connection logs copied",
+                                                            cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Copy logs"),
+                                        ),
+                                )
+                                // Disconnected visual link bar
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(0.0))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .w(px(22.0))
+                                                .h(px(22.0))
+                                                .rounded_full()
+                                                .bg(err_red)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(gpui::white())
+                                                .child("!"),
+                                        )
+                                        .child(div().flex_1().h(px(2.0)).bg(err_red))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .w(px(22.0))
+                                                .h(px(22.0))
+                                                .rounded_full()
+                                                .bg(err_red)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(gpui::white())
+                                                .child(">_"),
+                                        ),
+                                )
+                                // Error headline
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(err_red)
+                                        .child(heading),
+                                )
+                                // Scrollable connection log box
+                                .child(
+                                    div()
+                                        .id(("ssh-failed-log-scroll", id_seed))
+                                        .track_scroll(&self.ssh_log_scroll)
+                                        .overflow_y_scroll()
+                                        .max_h(px(210.0))
+                                        .p(px(12.0))
+                                        .rounded(px(8.0))
+                                        .bg(theme.modal_input_bg())
+                                        .border_1()
+                                        .border_color(theme.chrome_border)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .children(log_lines.into_iter().map(|line| {
+                                            let lower = line.to_ascii_lowercase();
+                                            let is_err = lower.contains("failed")
+                                                || lower.contains("error")
+                                                || lower.contains("timed out")
+                                                || lower.contains("refused")
+                                                || lower.contains("closed")
+                                                || lower.contains("terminated")
+                                                || lower.contains("denied");
+                                            let dot_color: gpui::Hsla = if is_err {
+                                                err_red
+                                            } else {
+                                                theme.text_muted
+                                            };
+                                            div()
+                                                .flex()
+                                                .items_start()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .mt(px(5.0))
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(dot_color),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(11.5))
+                                                        .text_color(if is_err {
+                                                            theme.text_primary
+                                                        } else {
+                                                            theme.text_secondary
+                                                        })
+                                                        .child(line),
+                                                )
+                                        })),
+                                )
+                                // Action buttons row
+                                .child(
+                                    div()
+                                        .pt(px(2.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .id(("ssh-failed-close", id_seed))
+                                                        .px(px(12.0))
+                                                        .py(px(6.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(theme.button_hover_bg)
+                                                        .border_1()
+                                                        .border_color(theme.tab_border)
+                                                        .text_size(px(12.0))
+                                                        .text_color(theme.text_primary)
+                                                        .cursor_pointer()
+                                                        .hover(|h| h.opacity(0.88))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|_, _, _, cx| {
+                                                                cx.emit(
+                                                                    TerminalViewEvent::RequestClose,
+                                                                );
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        )
+                                                        .child("Close"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(("ssh-failed-edit-host", id_seed))
+                                                        .px(px(12.0))
+                                                        .py(px(6.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(theme.button_hover_bg)
+                                                        .border_1()
+                                                        .border_color(theme.tab_border)
+                                                        .text_size(px(12.0))
+                                                        .text_color(theme.text_primary)
+                                                        .cursor_pointer()
+                                                        .hover(|h| h.opacity(0.88))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|_, _, _, cx| {
+                                                                cx.emit(
+                                                                    TerminalViewEvent::RequestEditHost,
+                                                                );
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        )
+                                                        .child("Edit host"),
+                                                )
+                                                .when(show_view_output, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .id(("ssh-failed-view-output", id_seed))
+                                                            .px(px(10.0))
+                                                            .py(px(6.0))
+                                                            .rounded(px(6.0))
+                                                            .text_size(px(12.0))
+                                                            .text_color(theme.text_secondary)
+                                                            .cursor_pointer()
+                                                            .hover(|h| {
+                                                                h.bg(theme.button_hover_bg)
+                                                                    .text_color(theme.text_primary)
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    if let SshReconnectState::Failed {
+                                                                        dismissed_to_scrollback,
+                                                                        ..
+                                                                    } = &mut this.ssh_reconnect
+                                                                    {
+                                                                        *dismissed_to_scrollback =
+                                                                            true;
+                                                                    }
+                                                                    cx.notify();
+                                                                    cx.stop_propagation();
+                                                                }),
+                                                            )
+                                                            .child("View output"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("ssh-failed-retry", id_seed))
+                                                .px(px(14.0))
+                                                .py(px(6.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.accent)
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.accent_fg)
+                                                .cursor_pointer()
+                                                .hover(|h| h.opacity(0.92))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.trigger_manual_reconnect(cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Start over"),
+                                        ),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            SshReconnectState::Paused { reason } => Some(self.render_disconnected_bottom_bar(
+                reason,
+                !self.ssh_connection_log.is_empty(),
+                id_seed,
+                &theme,
+                cx,
+            )),
+        }
+    }
+
+    fn render_disconnected_bottom_bar(
+        &self,
+        reason: &str,
+        can_show_log: bool,
+        id_seed: usize,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        div()
+            .id(("ssh-paused-bar", id_seed))
+            .occlude()
+            .absolute()
+            .bottom(px(12.0))
+            .left(px(12.0))
+            .right(px(12.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(7.0))
+            .bg(theme.modal_bg())
+            .border_1()
+            .border_color(theme.modal_border())
+            .shadow_md()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .text_size(px(12.0))
+            .text_color(theme.text_secondary)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(format!("{reason} · Press Enter or R to reconnect.")),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when(can_show_log, |row| {
+                        row.child(
+                            div()
+                                .id(("ssh-paused-show-log", id_seed))
+                                .px(px(9.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(theme.button_hover_bg)
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .hover(|h| h.text_color(theme.text_primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        let r = match &this.ssh_reconnect {
+                                            SshReconnectState::Paused { reason }
+                                            | SshReconnectState::Failed { reason, .. } => {
+                                                reason.clone()
+                                            }
+                                            _ => "Connection failed".to_string(),
+                                        };
+                                        this.ssh_reconnect = SshReconnectState::Failed {
+                                            reason: r,
+                                            attempts_made: 1,
+                                            dismissed_to_scrollback: false,
+                                        };
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Log"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("ssh-paused-reconnect", id_seed))
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(theme.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.accent_fg)
+                            .cursor_pointer()
+                            .hover(|h| h.opacity(0.92))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_manual_reconnect(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Reconnect"),
+                    )
+                    .child(
+                        div()
+                            .id(("ssh-paused-close", id_seed))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(theme.button_hover_bg)
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| {
+                                    cx.emit(TerminalViewEvent::RequestClose);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Close"),
+                    ),
+            )
+            .into_any_element()
     }
 }
 

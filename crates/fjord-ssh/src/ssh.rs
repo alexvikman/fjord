@@ -28,7 +28,7 @@ use crate::known_hosts::{
     CertCheckOutcome, KnownHostCheck, check_known_host_key, has_cert_authority_for_host,
     known_algorithms_for_host, learn_known_hosts_safe, verify_server_certificate,
 };
-use crate::{SessionError, SessionExit, SessionSize, SessionTransport};
+use crate::{SessionError, SessionExit, SessionExitKind, SessionSize, SessionTransport};
 
 static SSH_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
@@ -60,7 +60,7 @@ const MAX_KBD_INT_NAME_BYTES: usize = 256;
 const MAX_KBD_INT_PROMPT_BYTES: usize = 512;
 const SSH_AUTH_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const SSH_AGENT_SIGN_TIMEOUT: Duration = Duration::from_secs(90);
-const SSH_DATA_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const SSH_DATA_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const AGENT_FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const AGENT_FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const AGENT_FORWARD_MAX_LIFETIME: Duration = Duration::from_secs(600);
@@ -822,11 +822,30 @@ impl SshSession {
     /// Spawn a background SSH connection and stream terminal output to `on_output`.
     pub fn spawn<F, E>(
         config: SshConfig,
-        mut on_output: F,
+        on_output: F,
         on_exit: E,
     ) -> Result<Arc<Self>, SessionError>
     where
         F: FnMut(&[u8]) + Send + 'static,
+        E: FnOnce(SessionExit) + Send + 'static,
+    {
+        Self::spawn_with_hooks(config, false, on_output, || {}, on_exit)
+    }
+
+    /// Spawn a background SSH connection with an `on_connected` notification fired once the remote
+    /// interactive shell is live. When `quiet_connecting` is `true` (used during automatic
+    /// reconnect retries), status/error banners are recorded into `SessionExit::log_lines` instead
+    /// of spamming the existing terminal scrollback.
+    pub fn spawn_with_hooks<F, C, E>(
+        config: SshConfig,
+        quiet_connecting: bool,
+        mut on_output: F,
+        on_connected: C,
+        on_exit: E,
+    ) -> Result<Arc<Self>, SessionError>
+    where
+        F: FnMut(&[u8]) + Send + 'static,
+        C: FnOnce() + Send + 'static,
         E: FnOnce(SessionExit) + Send + 'static,
     {
         let label = config.display_target();
@@ -835,7 +854,15 @@ impl SshSession {
         let task_closed = Arc::clone(&closed);
 
         runtime().spawn(async move {
-            let exit = run_ssh_session(config, cmd_rx, &mut on_output, &task_closed).await;
+            let exit = run_ssh_session(
+                config,
+                quiet_connecting,
+                cmd_rx,
+                &mut on_output,
+                on_connected,
+                &task_closed,
+            )
+            .await;
             task_closed.store(true, Ordering::SeqCst);
             on_exit(exit);
         });
@@ -1937,38 +1964,121 @@ where
     ))
 }
 
-async fn run_ssh_session<F>(
+/// Strip basic ANSI CSI escape sequences and control characters for structured connection log lines.
+fn strip_ansi_for_log(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c == '\r' || c == '\n' {
+            continue;
+        }
+        out.push(c);
+    }
+    sanitize_terminal_text(out.trim())
+}
+
+/// Returns `true` for authentication, host-key verification, or configuration errors that should
+/// NOT be automatically retried (prevents fail2ban lockouts and repeated auth prompts).
+pub(crate) fn is_non_retryable_ssh_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("authentication failed")
+        || lower.contains("host key")
+        || lower.contains("verification failed")
+        || lower.contains("invalid ssh")
+        || lower.contains("permission denied")
+        || lower.contains("cancelled")
+        || lower.contains("canceled")
+        || lower.contains("too many authentication")
+        || lower.contains("key mismatch")
+}
+
+async fn run_ssh_session<F, C>(
     mut config: SshConfig,
+    quiet_connecting: bool,
     mut cmd_rx: mpsc::UnboundedReceiver<SshCommand>,
     on_output: &mut F,
+    on_connected: C,
     closed: &AtomicBool,
 ) -> SessionExit
 where
     F: FnMut(&[u8]),
+    C: FnOnce(),
 {
+    let mut log_lines: Vec<String> = Vec::with_capacity(16);
+    let push_log = |logs: &mut Vec<String>, line: String| {
+        if logs.len() < 64 && !line.is_empty() {
+            logs.push(line);
+        }
+    };
+
     if let Err(err) = config.validate() {
         let safe_err = sanitize_terminal_text(&err);
-        emit_line(
-            on_output,
-            &format!("\x1b[31mInvalid SSH target:\x1b[0m {safe_err}\r\n"),
+        push_log(&mut log_lines, format!("Invalid SSH target: {safe_err}"));
+        if !quiet_connecting {
+            emit_line(
+                on_output,
+                &format!("\x1b[31mInvalid SSH target:\x1b[0m {safe_err}\r\n"),
+            );
+        }
+        return SessionExit::connection_failed(
+            false,
+            format!("Invalid SSH target: {safe_err}"),
+            log_lines,
         );
-        return SessionExit::from_code(Some(255));
     }
 
     let target = sanitize_terminal_text(&config.display_target());
-    emit_line(
-        on_output,
-        &format!("\x1b[36m[Fjord]\x1b[0m Connecting to \x1b[1m{target}\x1b[0m...\r\n"),
+    push_log(
+        &mut log_lines,
+        format!(
+            "Starting SSH connection to {}:{} as {}",
+            sanitize_terminal_text(&config.host),
+            config.port,
+            sanitize_terminal_text(&config.username)
+        ),
     );
+    if !quiet_connecting {
+        emit_line(
+            on_output,
+            &format!("\x1b[36m[Fjord]\x1b[0m Connecting to \x1b[1m{target}\x1b[0m...\r\n"),
+        );
+    }
 
     let mut initial_size = config.size;
     let mut pending_writes: Vec<Vec<u8>> = Vec::new();
     let mut cancelled_while_connecting = false;
 
+    // Capture connection/auth status lines into `log_lines` (and forward to terminal output only
+    // when not in quiet background auto-reconnect mode).
+    let mut capture_connect_output = |chunk: &[u8]| {
+        if !quiet_connecting {
+            on_output(chunk);
+        }
+        if let Ok(text) = std::str::from_utf8(chunk) {
+            for raw_line in text.lines() {
+                let clean = strip_ansi_for_log(raw_line);
+                if !clean.is_empty() {
+                    push_log(&mut log_lines, clean);
+                }
+            }
+        }
+    };
+
     // Race connection + authentication against `SshCommand::Close` so closing a tab that is
     // connecting to an unreachable host cancels immediately instead of hanging until timeout.
     let open_res = {
-        let open_fut = open_pooled_session_channel(&config, on_output);
+        let open_fut = open_pooled_session_channel(&config, &mut capture_connect_output);
         tokio::pin!(open_fut);
         loop {
             tokio::select! {
@@ -1992,17 +2102,37 @@ where
     config = config.without_password();
 
     if cancelled_while_connecting || closed.load(Ordering::Relaxed) {
-        return SessionExit::from_code(Some(0));
+        return SessionExit::closed_by_user();
     }
 
     let (acquired, mut channel) = match open_res.expect("connect future resolved") {
         Ok(pair) => pair,
         Err(err) => {
             let safe_err = sanitize_terminal_text(&err);
-            emit_line(on_output, &format!("\x1b[31m{safe_err}\x1b[0m\r\n"));
-            return SessionExit::from_code(Some(255));
+            push_log(&mut log_lines, safe_err.clone());
+            if !quiet_connecting {
+                emit_line(on_output, &format!("\x1b[31m{safe_err}\x1b[0m\r\n"));
+            }
+            let retryable = !is_non_retryable_ssh_error(&safe_err);
+            return SessionExit::connection_failed(retryable, safe_err, log_lines);
         }
     };
+
+    if acquired.reused {
+        push_log(
+            &mut log_lines,
+            "Opened multiplexed channel on existing SSH transport".to_string(),
+        );
+    } else {
+        push_log(
+            &mut log_lines,
+            format!(
+                "SSH transport established to {}:{}",
+                sanitize_terminal_text(&config.host),
+                config.port
+            ),
+        );
+    }
 
     info!(
         %target,
@@ -2022,7 +2152,7 @@ where
             SshCommand::Close => {
                 let _ = channel.close().await;
                 acquired.release().await;
-                return SessionExit::from_code(Some(0));
+                return SessionExit::closed_by_user();
             }
         }
     }
@@ -2047,22 +2177,30 @@ where
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
             let safe_err = sanitize_terminal_text(&err.to_string());
-            emit_line(
-                on_output,
-                &format!("\x1b[31mFailed to allocate remote PTY:\x1b[0m {safe_err}\r\n"),
-            );
+            let summary = format!("Failed to allocate remote PTY: {safe_err}");
+            push_log(&mut log_lines, summary.clone());
+            if !quiet_connecting {
+                emit_line(
+                    on_output,
+                    &format!("\x1b[31mFailed to allocate remote PTY:\x1b[0m {safe_err}\r\n"),
+                );
+            }
             acquired.mark_broken();
             acquired.release().await;
-            return SessionExit::from_code(Some(255));
+            return SessionExit::connection_failed(true, summary, log_lines);
         }
         Err(_) => {
-            emit_line(
-                on_output,
-                "\x1b[31mTimed out allocating remote PTY.\x1b[0m\r\n",
-            );
+            let summary = "Timed out allocating remote PTY.".to_string();
+            push_log(&mut log_lines, summary.clone());
+            if !quiet_connecting {
+                emit_line(
+                    on_output,
+                    "\x1b[31mTimed out allocating remote PTY.\x1b[0m\r\n",
+                );
+            }
             acquired.mark_broken();
             acquired.release().await;
-            return SessionExit::from_code(Some(255));
+            return SessionExit::connection_failed(true, summary, log_lines);
         }
     }
 
@@ -2086,30 +2224,43 @@ where
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
             let safe_err = sanitize_terminal_text(&err.to_string());
-            emit_line(
-                on_output,
-                &format!("\x1b[31mFailed to start remote shell:\x1b[0m {safe_err}\r\n"),
-            );
+            let summary = format!("Failed to start remote shell: {safe_err}");
+            push_log(&mut log_lines, summary.clone());
+            if !quiet_connecting {
+                emit_line(
+                    on_output,
+                    &format!("\x1b[31mFailed to start remote shell:\x1b[0m {safe_err}\r\n"),
+                );
+            }
             acquired.mark_broken();
             acquired.release().await;
-            return SessionExit::from_code(Some(255));
+            return SessionExit::connection_failed(true, summary, log_lines);
         }
         Err(_) => {
-            emit_line(
-                on_output,
-                "\x1b[31mTimed out starting remote shell.\x1b[0m\r\n",
-            );
+            let summary = "Timed out starting remote shell.".to_string();
+            push_log(&mut log_lines, summary.clone());
+            if !quiet_connecting {
+                emit_line(
+                    on_output,
+                    "\x1b[31mTimed out starting remote shell.\x1b[0m\r\n",
+                );
+            }
             acquired.mark_broken();
             acquired.release().await;
-            return SessionExit::from_code(Some(255));
+            return SessionExit::connection_failed(true, summary, log_lines);
         }
     }
 
+    push_log(&mut log_lines, "Interactive shell started".to_string());
+    on_connected();
+
+    let mut write_timed_out = false;
     for bytes in pending_writes {
         if !matches!(
             tokio::time::timeout(SSH_DATA_WRITE_TIMEOUT, channel.data(bytes.as_slice())).await,
             Ok(Ok(()))
         ) {
+            write_timed_out = true;
             break;
         }
     }
@@ -2117,75 +2268,93 @@ where
     let mut exit_code: Option<u32> = None;
     let mut exit_signal: Option<String> = None;
 
-    loop {
-        tokio::select! {
-            msg = channel.wait() => {
-                match msg {
-                    Some(ChannelMsg::Data { data }) => {
-                        on_output(data.as_ref());
-                    }
-                    Some(ChannelMsg::ExtendedData { data, .. }) => {
-                        on_output(data.as_ref());
-                    }
-                    Some(ChannelMsg::ExitStatus { exit_status }) => {
-                        exit_code = Some(exit_status);
-                    }
-                    Some(ChannelMsg::ExitSignal {
-                        signal_name,
-                        core_dumped,
-                        error_message,
-                        ..
-                    }) => {
-                        let sig = format_ssh_signal(&signal_name);
-                        let dumped = if core_dumped { " (core dumped)" } else { "" };
-                        let detail = sanitize_terminal_text(&error_message);
-                        if detail.is_empty() {
-                            emit_line(
-                                on_output,
-                                &format!("\r\n\x1b[31m[Remote process terminated by SIG{sig}{dumped}]\x1b[0m\r\n"),
-                            );
-                        } else {
-                            emit_line(
-                                on_output,
-                                &format!("\r\n\x1b[31m[Remote process terminated by SIG{sig}{dumped}: {detail}]\x1b[0m\r\n"),
-                            );
+    if !write_timed_out {
+        loop {
+            tokio::select! {
+                msg = channel.wait() => {
+                    match msg {
+                        Some(ChannelMsg::Data { data }) => {
+                            on_output(data.as_ref());
                         }
-                        exit_signal = Some(sig);
-                    }
-                    Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(SshCommand::Write(mut bytes)) => {
-                        // Coalesce any immediately queued writes (e.g. burst paste) into one SSH packet.
-                        let mut deferred_resize: Option<SessionSize> = None;
-                        let mut should_close = false;
-                        while bytes.len() < 32 * 1024 {
-                            match cmd_rx.try_recv() {
-                                Ok(SshCommand::Write(more)) => bytes.extend_from_slice(&more),
-                                Ok(SshCommand::Resize(sz)) => deferred_resize = Some(sz),
-                                Ok(SshCommand::Close) => {
-                                    should_close = true;
-                                    break;
-                                }
-                                Err(_) => break,
+                        Some(ChannelMsg::ExtendedData { data, .. }) => {
+                            on_output(data.as_ref());
+                        }
+                        Some(ChannelMsg::ExitStatus { exit_status }) => {
+                            exit_code = Some(exit_status);
+                        }
+                        Some(ChannelMsg::ExitSignal {
+                            signal_name,
+                            core_dumped,
+                            error_message,
+                            ..
+                        }) => {
+                            let sig = format_ssh_signal(&signal_name);
+                            let dumped = if core_dumped { " (core dumped)" } else { "" };
+                            let detail = sanitize_terminal_text(&error_message);
+                            if detail.is_empty() {
+                                push_log(
+                                    &mut log_lines,
+                                    format!("Remote process terminated by SIG{sig}{dumped}"),
+                                );
+                            } else {
+                                push_log(
+                                    &mut log_lines,
+                                    format!("Remote process terminated by SIG{sig}{dumped}: {detail}"),
+                                );
                             }
+                            exit_signal = Some(sig);
                         }
-                        if !matches!(
-                            tokio::time::timeout(
-                                SSH_DATA_WRITE_TIMEOUT,
-                                channel.data(bytes.as_slice()),
-                            )
-                            .await,
-                            Ok(Ok(()))
-                        ) {
+                        Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
                             break;
                         }
-                        if let Some(sz) = deferred_resize {
+                        _ => {}
+                    }
+                }
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(SshCommand::Write(mut bytes)) => {
+                            // Coalesce any immediately queued writes (e.g. burst paste) into one SSH packet.
+                            let mut deferred_resize: Option<SessionSize> = None;
+                            let mut should_close = false;
+                            while bytes.len() < 32 * 1024 {
+                                match cmd_rx.try_recv() {
+                                    Ok(SshCommand::Write(more)) => bytes.extend_from_slice(&more),
+                                    Ok(SshCommand::Resize(sz)) => deferred_resize = Some(sz),
+                                    Ok(SshCommand::Close) => {
+                                        should_close = true;
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if !matches!(
+                                tokio::time::timeout(
+                                    SSH_DATA_WRITE_TIMEOUT,
+                                    channel.data(bytes.as_slice()),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
+                                write_timed_out = true;
+                                break;
+                            }
+                            if let Some(sz) = deferred_resize {
+                                let _ = channel
+                                    .window_change(
+                                        sz.cols.max(2) as u32,
+                                        sz.rows.max(1) as u32,
+                                        sz.pixel_width as u32,
+                                        sz.pixel_height as u32,
+                                    )
+                                    .await;
+                            }
+                            if should_close {
+                                let _ = channel.eof().await;
+                                let _ = channel.close().await;
+                                break;
+                            }
+                        }
+                        Some(SshCommand::Resize(sz)) => {
                             let _ = channel
                                 .window_change(
                                     sz.cols.max(2) as u32,
@@ -2195,51 +2364,53 @@ where
                                 )
                                 .await;
                         }
-                        if should_close {
+                        Some(SshCommand::Close) | None => {
                             let _ = channel.eof().await;
                             let _ = channel.close().await;
                             break;
                         }
                     }
-                    Some(SshCommand::Resize(sz)) => {
-                        let _ = channel
-                            .window_change(
-                                sz.cols.max(2) as u32,
-                                sz.rows.max(1) as u32,
-                                sz.pixel_width as u32,
-                                sz.pixel_height as u32,
-                            )
-                            .await;
-                    }
-                    Some(SshCommand::Close) | None => {
-                        let _ = channel.eof().await;
-                        let _ = channel.close().await;
-                        break;
-                    }
                 }
             }
-        }
 
-        if closed.load(Ordering::Relaxed) {
-            break;
+            if closed.load(Ordering::Relaxed) {
+                break;
+            }
         }
     }
 
-    if acquired.handle.is_closed() {
+    let transport_closed = acquired.handle.is_closed();
+    if transport_closed || write_timed_out {
         acquired.mark_broken();
-        if exit_code.is_none() && exit_signal.is_none() && !closed.load(Ordering::Relaxed) {
-            emit_line(
-                on_output,
-                "\r\n\x1b[33m[Connection closed by remote host or network interrupted]\x1b[0m\r\n",
-            );
-        }
     }
     acquired.release().await;
 
-    SessionExit {
-        code: exit_code,
-        signal: exit_signal,
+    if closed.load(Ordering::Relaxed) {
+        return SessionExit::closed_by_user();
     }
+
+    if exit_code.is_some() && exit_signal.is_none() && !write_timed_out {
+        return SessionExit {
+            code: exit_code,
+            signal: None,
+            kind: SessionExitKind::Clean,
+            error_summary: None,
+            log_lines,
+        };
+    }
+
+    let reason = if let Some(ref sig) = exit_signal {
+        format!("Remote session terminated by SIG{sig}")
+    } else if write_timed_out {
+        "Connection timed out while sending input (network unresponsive)".to_string()
+    } else if transport_closed {
+        "Connection closed by remote host or network interrupted".to_string()
+    } else {
+        "Remote SSH channel closed unexpectedly".to_string()
+    };
+    push_log(&mut log_lines, reason.clone());
+
+    SessionExit::disconnected(exit_signal, reason, log_lines)
 }
 
 fn format_ssh_signal(sig: &Sig) -> String {
@@ -3099,6 +3270,22 @@ mod tests {
         assert_eq!(
             format_ssh_signal(&Sig::Custom("USR2\x1b[31m".to_string())),
             "USR2[31m"
+        );
+    }
+
+    #[test]
+    fn classifies_retryable_vs_fatal_ssh_errors_and_strips_ansi_logs() {
+        assert!(is_non_retryable_ssh_error("Authentication failed: all methods rejected"));
+        assert!(is_non_retryable_ssh_error("Host key verification failed for example.com"));
+        assert!(is_non_retryable_ssh_error("Authentication cancelled by user"));
+        assert!(!is_non_retryable_ssh_error("Connection failed: Connection refused (os error 61)"));
+        assert!(!is_non_retryable_ssh_error("Connection failed: Connection reset by peer"));
+        assert!(!is_non_retryable_ssh_error("Connection timed out after 15 seconds."));
+        assert!(!is_non_retryable_ssh_error("DNS resolution failed for prod.internal"));
+
+        assert_eq!(
+            strip_ansi_for_log("\x1b[36m[Fjord]\x1b[0m Connecting to \x1b[1mroot@10.0.0.23\x1b[0m...\r\n"),
+            "[Fjord] Connecting to root@10.0.0.23..."
         );
     }
 }

@@ -206,6 +206,8 @@ pub enum TerminalEvent {
     },
     /// Emitted when a configured `Notify` or `Bell` output trigger matches live terminal output.
     TriggerMatched(TriggerMatchEvent),
+    /// Emitted when a remote SSH interactive shell becomes live (on initial connect or reconnect).
+    Connected,
     Exit(SessionExit),
 }
 
@@ -699,10 +701,38 @@ struct CommandRange {
     end_line: Option<i32>,
 }
 
+#[derive(Clone)]
+struct IoPipelineState {
+    term: Arc<Mutex<Term<EventProxy>>>,
+    on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync>,
+    generation: Arc<AtomicU64>,
+    wakeup_pending: Arc<AtomicBool>,
+    deferred_wakeup_pending: Arc<AtomicBool>,
+    deferred_until: Arc<Mutex<Option<std::time::Instant>>>,
+    transport_slot: Arc<Mutex<TransportSlot>>,
+    current_working_dir: Arc<Mutex<Option<PathBuf>>>,
+    prompt_marks: Arc<Mutex<VecDeque<i32>>>,
+    command_ranges: Arc<Mutex<VecDeque<CommandRange>>>,
+    command_running: Arc<AtomicBool>,
+    color_scheme_reporting: Arc<AtomicBool>,
+    is_dark_theme: Arc<AtomicBool>,
+    in_band_resize_reporting: Arc<AtomicBool>,
+    graphics: Arc<Mutex<graphics::GraphicsStore>>,
+    session_logger: Arc<Mutex<Option<session_extras::SessionLogger>>>,
+    triggers: Arc<Mutex<session_extras::TriggerEngine>>,
+    size: Arc<Mutex<SessionSize>>,
+    pending_chunk_replies: Arc<Mutex<Vec<Vec<u8>>>>,
+    exited: Arc<AtomicBool>,
+    session_gen: Arc<AtomicU64>,
+}
+
+type ConnectedCallback = Box<dyn FnOnce() + Send + 'static>;
+
 /// Active terminal emulator instance paired with a transport (local PTY or SSH).
 pub struct Terminal {
     term: Arc<Mutex<Term<EventProxy>>>,
-    transport: Arc<dyn SessionTransport>,
+    transport: Arc<Mutex<Arc<dyn SessionTransport>>>,
+    io_state: IoPipelineState,
     paste_write_lock: Arc<Mutex<()>>,
     palette: Arc<Mutex<TerminalPalette>>,
     size: Arc<Mutex<SessionSize>>,
@@ -742,7 +772,7 @@ impl Terminal {
             initial_size,
             initial_cwd,
             on_event,
-            move |on_output, on_exit| {
+            move |on_output, _on_connected, on_exit| {
                 let session = LocalPtySession::spawn(config, on_output, on_exit)?;
                 let label = session.label();
                 Ok((session as Arc<dyn SessionTransport>, label))
@@ -756,11 +786,74 @@ impl Terminal {
         F: Fn(TerminalEvent) + Send + Sync + 'static,
     {
         let initial_size = config.size;
-        Self::spawn_with(initial_size, None, on_event, move |on_output, on_exit| {
-            let session = SshSession::spawn(config, on_output, on_exit)?;
-            let label = session.label();
-            Ok((session as Arc<dyn SessionTransport>, label))
-        })
+        Self::spawn_with(
+            initial_size,
+            None,
+            on_event,
+            move |on_output, on_connected, on_exit| {
+                let session =
+                    SshSession::spawn_with_hooks(config, false, on_output, on_connected, on_exit)?;
+                let label = session.label();
+                Ok((session as Arc<dyn SessionTransport>, label))
+            },
+        )
+    }
+
+    /// Reconnect an SSH session in-place on the same `Terminal`, preserving all screen contents,
+    /// scrollback history, session logging, and pane identity.
+    pub fn reconnect_ssh(
+        &self,
+        mut config: SshConfig,
+        quiet_connecting: bool,
+    ) -> Result<(), SessionError> {
+        config.size = self.size();
+        let next_gen = self.io_state.session_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let old_transport = Arc::clone(&*self.transport.lock());
+        old_transport.close();
+
+        self.exited.store(false, Ordering::SeqCst);
+        self.command_running.store(false, Ordering::Release);
+        self.io_state.pending_chunk_replies.lock().clear();
+
+        // Exit any stale alternate screen / mouse reporting left active when the remote dropped.
+        {
+            let mut locked = self.term.lock();
+            let mode = *locked.mode();
+            if mode.contains(TermMode::ALT_SCREEN) {
+                locked.unset_private_mode(ansi::PrivateMode::Named(
+                    ansi::NamedPrivateMode::SwapScreenAndSetRestoreCursor,
+                ));
+            }
+            if mode.intersects(TermMode::MOUSE_MODE) {
+                locked.unset_private_mode(ansi::PrivateMode::Named(
+                    ansi::NamedPrivateMode::ReportMouseClicks,
+                ));
+                locked.unset_private_mode(ansi::PrivateMode::Named(
+                    ansi::NamedPrivateMode::ReportCellMouseMotion,
+                ));
+                locked.unset_private_mode(ansi::PrivateMode::Named(
+                    ansi::NamedPrivateMode::ReportAllMouseMotion,
+                ));
+                locked.unset_private_mode(ansi::PrivateMode::Named(
+                    ansi::NamedPrivateMode::SgrMouse,
+                ));
+            }
+            locked.scroll_display(Scroll::Bottom);
+        }
+
+        let (on_output, on_connected, on_exit) = self.io_state.build_callbacks(next_gen);
+        let session =
+            SshSession::spawn_with_hooks(config, quiet_connecting, on_output, on_connected, on_exit)?;
+        let new_transport: Arc<dyn SessionTransport> = session;
+        *self.transport.lock() = Arc::clone(&new_transport);
+        TransportSlot::attach(&self.io_state.transport_slot, new_transport);
+        self.bump_generation();
+        (self.on_event)(TerminalEvent::Wakeup);
+        Ok(())
+    }
+
+    fn current_transport(&self) -> Arc<dyn SessionTransport> {
+        Arc::clone(&*self.transport.lock())
     }
 
     fn spawn_with<F, S>(
@@ -771,7 +864,7 @@ impl Terminal {
     ) -> Result<Self, SessionError>
     where
         F: Fn(TerminalEvent) + Send + Sync + 'static,
-        S: FnOnce(OutputCallback, ExitCallback) -> Result<SpawnedTransport, SessionError>,
+        S: FnOnce(OutputCallback, ConnectedCallback, ExitCallback) -> Result<SpawnedTransport, SessionError>,
     {
         let initial_size = SessionSize::with_pixels(
             raw_size.cols.max(2),
@@ -818,45 +911,128 @@ impl Terminal {
         let term = Arc::new(Mutex::new(Term::new(term_config, &dims, proxy)));
         let exited = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicU64::new(1));
+        let session_gen = Arc::new(AtomicU64::new(1));
         let wakeup_pending = Arc::new(AtomicBool::new(false));
         let deferred_wakeup_pending = Arc::new(AtomicBool::new(false));
         let deferred_until: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
 
-        let reader_term = Arc::clone(&term);
-        let reader_on_event = Arc::clone(&on_event);
-        let reader_gen = Arc::clone(&generation);
-        let reader_wakeup = Arc::clone(&wakeup_pending);
-        let reader_deferred = Arc::clone(&deferred_wakeup_pending);
-        let reader_deferred_until = Arc::clone(&deferred_until);
-        let reader_transport = Arc::clone(&transport_slot);
-        let reader_cwd = Arc::clone(&current_working_dir);
-        let reader_prompts = Arc::clone(&prompt_marks);
-        let reader_cmd_ranges = Arc::clone(&command_ranges);
-        let reader_cmd_running = Arc::clone(&command_running);
-        let reader_graphics = Arc::clone(&graphics);
-        let reader_logger = Arc::clone(&session_logger);
-        let reader_triggers = Arc::clone(&triggers);
-        let reader_size = Arc::clone(&size);
-        let reader_proxy_replies = Arc::clone(&pending_chunk_replies);
+        let io_state = IoPipelineState {
+            term: Arc::clone(&term),
+            on_event: Arc::clone(&on_event),
+            generation: Arc::clone(&generation),
+            wakeup_pending: Arc::clone(&wakeup_pending),
+            deferred_wakeup_pending: Arc::clone(&deferred_wakeup_pending),
+            deferred_until: Arc::clone(&deferred_until),
+            transport_slot: Arc::clone(&transport_slot),
+            current_working_dir: Arc::clone(&current_working_dir),
+            prompt_marks: Arc::clone(&prompt_marks),
+            command_ranges: Arc::clone(&command_ranges),
+            command_running: Arc::clone(&command_running),
+            color_scheme_reporting: Arc::clone(&color_scheme_reporting),
+            is_dark_theme: Arc::clone(&is_dark_theme),
+            in_band_resize_reporting: Arc::clone(&in_band_resize_reporting),
+            graphics: Arc::clone(&graphics),
+            session_logger: Arc::clone(&session_logger),
+            triggers: Arc::clone(&triggers),
+            size: Arc::clone(&size),
+            pending_chunk_replies,
+            exited: Arc::clone(&exited),
+            session_gen,
+        };
+
+        let (on_output, on_connected, on_exit) = io_state.build_callbacks(1);
+        let (transport, default_label) = spawn_transport(on_output, on_connected, on_exit)?;
+        TransportSlot::attach(&transport_slot, Arc::clone(&transport));
+
+        Ok(Self {
+            term,
+            transport: Arc::new(Mutex::new(transport)),
+            io_state,
+            paste_write_lock: Arc::new(Mutex::new(())),
+            palette,
+            size,
+            scrollback_lines: Mutex::new(10_000),
+            cursor_shape: Mutex::new(CursorShape::Block),
+            minimum_contrast: Mutex::new(3.0),
+            semantic_escape_chars: Mutex::new(SMART_SEMANTIC_ESCAPE_CHARS.to_string()),
+            current_working_dir,
+            initial_working_dir,
+            prompt_marks,
+            command_ranges,
+            command_running,
+            color_scheme_reporting,
+            is_dark_theme,
+            in_band_resize_reporting,
+            graphics,
+            session_logger,
+            triggers,
+            exited,
+            generation,
+            wakeup_pending,
+            deferred_wakeup_pending,
+            deferred_until,
+            default_label,
+            on_event,
+        })
+    }
+}
+
+impl IoPipelineState {
+    fn build_callbacks(
+        &self,
+        expected_gen: u64,
+    ) -> (OutputCallback, ConnectedCallback, ExitCallback) {
+        let reader_term = Arc::clone(&self.term);
+        let reader_on_event = Arc::clone(&self.on_event);
+        let reader_gen = Arc::clone(&self.generation);
+        let reader_wakeup = Arc::clone(&self.wakeup_pending);
+        let reader_deferred = Arc::clone(&self.deferred_wakeup_pending);
+        let reader_deferred_until = Arc::clone(&self.deferred_until);
+        let reader_transport = Arc::clone(&self.transport_slot);
+        let reader_cwd = Arc::clone(&self.current_working_dir);
+        let reader_prompts = Arc::clone(&self.prompt_marks);
+        let reader_cmd_ranges = Arc::clone(&self.command_ranges);
+        let reader_cmd_running = Arc::clone(&self.command_running);
+        let reader_graphics = Arc::clone(&self.graphics);
+        let reader_logger = Arc::clone(&self.session_logger);
+        let reader_triggers = Arc::clone(&self.triggers);
+        let reader_size = Arc::clone(&self.size);
+        let reader_proxy_replies = Arc::clone(&self.pending_chunk_replies);
+        let reader_session_gen = Arc::clone(&self.session_gen);
         let mut parser: ansi::Processor = ansi::Processor::new();
         let mut osc_guard = OscLengthGuard::default();
         let mut osc_scratch = Vec::new();
         let mut trigger_events = Vec::new();
         let mut interceptor = protocol::ProtocolInterceptor::new(
-            Arc::clone(&color_scheme_reporting),
-            Arc::clone(&is_dark_theme),
-            Arc::clone(&in_band_resize_reporting),
-            Arc::clone(&size),
+            Arc::clone(&self.color_scheme_reporting),
+            Arc::clone(&self.is_dark_theme),
+            Arc::clone(&self.in_band_resize_reporting),
+            Arc::clone(&self.size),
         );
 
         let mut cmd_started_at: Option<std::time::Instant> = None;
         let mut has_active_progress = false;
 
-        let exit_flag = Arc::clone(&exited);
-        let exit_logger = Arc::clone(&session_logger);
-        let exit_on_event = Arc::clone(&on_event);
+        let connected_session_gen = Arc::clone(&self.session_gen);
+        let connected_exited = Arc::clone(&self.exited);
+        let connected_on_event = Arc::clone(&self.on_event);
+        let on_connected: ConnectedCallback = Box::new(move || {
+            if connected_session_gen.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
+            connected_exited.store(false, Ordering::SeqCst);
+            (connected_on_event)(TerminalEvent::Connected);
+        });
+
+        let exit_flag = Arc::clone(&self.exited);
+        let exit_logger = Arc::clone(&self.session_logger);
+        let exit_on_event = Arc::clone(&self.on_event);
+        let exit_session_gen = Arc::clone(&self.session_gen);
 
         let on_output: OutputCallback = Box::new(move |bytes| {
+            if reader_session_gen.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
             if let Some(logger) = reader_logger.lock().as_mut() {
                 logger.write_chunk(bytes);
             }
@@ -1204,46 +1380,23 @@ impl Terminal {
         });
 
         let on_exit: ExitCallback = Box::new(move |exit| {
+            if exit_session_gen.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
             exit_flag.store(true, Ordering::SeqCst);
-            if let Some(mut logger) = exit_logger.lock().take() {
+            if exit.kind == fjord_ssh::SessionExitKind::Clean
+                && let Some(mut logger) = exit_logger.lock().take()
+            {
                 logger.finish();
             }
             (exit_on_event)(TerminalEvent::Exit(exit));
         });
 
-        let (transport, default_label) = spawn_transport(on_output, on_exit)?;
-        TransportSlot::attach(&transport_slot, Arc::clone(&transport));
-
-        Ok(Self {
-            term,
-            transport,
-            paste_write_lock: Arc::new(Mutex::new(())),
-            palette,
-            size,
-            scrollback_lines: Mutex::new(10_000),
-            cursor_shape: Mutex::new(CursorShape::Block),
-            minimum_contrast: Mutex::new(3.0),
-            semantic_escape_chars: Mutex::new(SMART_SEMANTIC_ESCAPE_CHARS.to_string()),
-            current_working_dir,
-            initial_working_dir,
-            prompt_marks,
-            command_ranges,
-            command_running,
-            color_scheme_reporting,
-            is_dark_theme,
-            in_band_resize_reporting,
-            graphics,
-            session_logger,
-            triggers,
-            exited,
-            generation,
-            wakeup_pending,
-            deferred_wakeup_pending,
-            deferred_until,
-            default_label,
-            on_event,
-        })
+        (on_output, on_connected, on_exit)
     }
+}
+
+impl Terminal {
 
     /// Monotonically increasing revision counter incremented whenever visual grid state changes.
     #[inline]
@@ -1341,7 +1494,7 @@ impl Terminal {
         if changed {
             self.bump_generation();
         }
-        if let Err(err) = self.transport.write(bytes) {
+        if let Err(err) = self.current_transport().write(bytes) {
             debug!("write to terminal transport failed: {err}");
         }
     }
@@ -1369,7 +1522,7 @@ impl Terminal {
         let Some(bytes) = encode_mouse_event(mode, button, kind, col, row, modifiers) else {
             return false;
         };
-        let _ = self.transport.write(&bytes);
+        let _ = self.current_transport().write(&bytes);
         true
     }
 
@@ -1399,7 +1552,7 @@ impl Terminal {
             }
         }
 
-        let transport = Arc::clone(&self.transport);
+        let transport = self.current_transport();
         let exited = Arc::clone(&self.exited);
         let write_lock = Arc::clone(&self.paste_write_lock);
         let _ = std::thread::Builder::new()
@@ -1448,12 +1601,13 @@ impl Terminal {
         };
         self.term.lock().resize(dims);
         self.bump_generation();
-        if let Err(err) = self.transport.resize(clamped) {
+        let transport = self.current_transport();
+        if let Err(err) = transport.resize(clamped) {
             debug!("failed to resize session transport: {err}");
         }
         if !self.is_exited() && self.in_band_resize_reporting.load(Ordering::Acquire) {
             let report = protocol::format_in_band_resize_report(clamped);
-            let _ = self.transport.write(&report);
+            let _ = transport.write(&report);
         }
     }
 
@@ -1555,7 +1709,7 @@ impl Terminal {
             for _ in 0..steps {
                 buf.extend_from_slice(seq);
             }
-            let _ = self.transport.write(&buf);
+            let _ = self.current_transport().write(&buf);
             return;
         }
 
@@ -1687,7 +1841,7 @@ impl Terminal {
         {
             return Some(osc_cwd);
         }
-        if let Some(os_cwd) = self.transport.working_dir().filter(is_valid_local_dir) {
+        if let Some(os_cwd) = self.current_transport().working_dir().filter(is_valid_local_dir) {
             return Some(os_cwd);
         }
         #[cfg(windows)]
@@ -1759,7 +1913,7 @@ fn parse_windows_prompt_cwd(line: &str) -> Option<PathBuf> {
 /// on a background thread without blocking the UI thread.
 #[derive(Clone)]
 pub struct TerminalMetadataProbe {
-    transport: Arc<dyn SessionTransport>,
+    transport: Arc<Mutex<Arc<dyn SessionTransport>>>,
     osc_cwd: Arc<Mutex<Option<PathBuf>>>,
     initial_cwd: Option<PathBuf>,
     exited: Arc<AtomicBool>,
@@ -1772,7 +1926,8 @@ impl TerminalMetadataProbe {
         if self.exited.load(Ordering::Acquire) {
             return (None, None);
         }
-        let app = self.transport.foreground_process();
+        let transport = Arc::clone(&*self.transport.lock());
+        let app = transport.foreground_process();
         let is_valid_local_dir = |p: &PathBuf| {
             #[cfg(not(windows))]
             if !p.is_absolute() {
@@ -1787,7 +1942,7 @@ impl TerminalMetadataProbe {
             .lock()
             .clone()
             .filter(is_valid_local_dir)
-            .or_else(|| self.transport.working_dir().filter(is_valid_local_dir))
+            .or_else(|| transport.working_dir().filter(is_valid_local_dir))
             .or_else(|| self.initial_cwd.clone().filter(is_valid_local_dir));
         (app, cwd)
     }
@@ -1812,7 +1967,7 @@ impl Terminal {
 
     /// Best-effort OS-level foreground process name (e.g. `zsh`, `nvim`, `cargo test`).
     pub fn foreground_process(&self) -> Option<String> {
-        self.transport.foreground_process()
+        self.current_transport().foreground_process()
     }
 
     /// Update the live terminal palette used to answer `OSC 10 / 11 / 12` color queries.
@@ -1829,7 +1984,7 @@ impl Terminal {
             && self.color_scheme_reporting.load(Ordering::Acquire)
         {
             let _ = self
-                .transport
+                .current_transport()
                 .write(protocol::format_color_scheme_report(is_dark));
         }
     }
@@ -2094,7 +2249,7 @@ impl Terminal {
         self.bump_generation();
         if should_report {
             let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
-            let _ = self.transport.write(seq);
+            let _ = self.current_transport().write(seq);
         }
         (self.on_event)(TerminalEvent::Wakeup);
     }
@@ -2216,7 +2371,7 @@ impl Terminal {
         if let Some(mut logger) = self.session_logger.lock().take() {
             logger.finish();
         }
-        self.transport.close();
+        self.current_transport().close();
     }
 }
 
@@ -3823,7 +3978,7 @@ mod tests {
             move |ev| {
                 events_cb.lock().unwrap().push(ev);
             },
-            move |on_output, _on_exit| {
+            move |on_output, _on_connected, _on_exit| {
                 *sink_slot.lock().unwrap() = Some(on_output);
                 Ok((Arc::new(NoopTransport), "zsh".to_string()))
             },
@@ -3996,7 +4151,7 @@ mod tests {
             SessionSize::new(40, 12),
             None,
             |_| {},
-            move |on_output, _on_exit| {
+            move |on_output, _on_connected, _on_exit| {
                 *sink_slot.lock().unwrap() = Some(on_output);
                 Ok((Arc::new(NoopTransport), "zsh".to_string()))
             },

@@ -58,34 +58,115 @@ impl Default for SessionSize {
     }
 }
 
+/// Classification of how a local or remote session terminated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionExitKind {
+    /// Normal shell / process exit (e.g. `exit`, `Ctrl+D`, or remote RFC 4254 `exit-status`).
+    #[default]
+    Clean,
+    /// Established remote session dropped unexpectedly (server reboot, network/VPN interruption,
+    /// keepalive timeout, or remote `exit-signal`). Eligible for automatic reconnection.
+    Disconnected,
+    /// Network / transport connection failed before establishing a shell (retryable).
+    ConnectionFailed,
+    /// Non-retryable failure (authentication rejected, host key verification failed, invalid target).
+    AuthOrPolicyFailed,
+    /// Explicitly closed by the local user.
+    ClosedByUser,
+}
+
 /// Exit information reported when a session terminates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionExit {
     pub code: Option<u32>,
     /// Optional POSIX signal name (without `SIG` prefix) from RFC 4254 `exit-signal`.
     pub signal: Option<String>,
+    /// Why the session ended (clean exit vs unexpected disconnect vs connection failure).
+    pub kind: SessionExitKind,
+    /// Concise human-readable reason for disconnect or connection failure, if any.
+    pub error_summary: Option<String>,
+    /// Structured, sanitized connection / disconnect log lines captured for this attempt.
+    pub log_lines: Vec<String>,
 }
 
 impl SessionExit {
     pub const fn from_code(code: Option<u32>) -> Self {
-        Self { code, signal: None }
+        Self {
+            code,
+            signal: None,
+            kind: SessionExitKind::Clean,
+            error_summary: None,
+            log_lines: Vec::new(),
+        }
     }
 
     pub fn from_signal(signal: impl Into<String>) -> Self {
+        let sig = signal.into();
+        let summary = format!("Remote process terminated by SIG{sig}");
         Self {
             code: None,
-            signal: Some(signal.into()),
+            signal: Some(sig),
+            kind: SessionExitKind::Disconnected,
+            error_summary: Some(summary),
+            log_lines: Vec::new(),
+        }
+    }
+
+    pub fn disconnected(
+        signal: Option<String>,
+        reason: impl Into<String>,
+        log_lines: Vec<String>,
+    ) -> Self {
+        Self {
+            code: None,
+            signal,
+            kind: SessionExitKind::Disconnected,
+            error_summary: Some(reason.into()),
+            log_lines,
+        }
+    }
+
+    pub fn connection_failed(
+        retryable: bool,
+        reason: impl Into<String>,
+        log_lines: Vec<String>,
+    ) -> Self {
+        Self {
+            code: Some(255),
+            signal: None,
+            kind: if retryable {
+                SessionExitKind::ConnectionFailed
+            } else {
+                SessionExitKind::AuthOrPolicyFailed
+            },
+            error_summary: Some(reason.into()),
+            log_lines,
+        }
+    }
+
+    pub const fn closed_by_user() -> Self {
+        Self {
+            code: Some(0),
+            signal: None,
+            kind: SessionExitKind::ClosedByUser,
+            error_summary: None,
+            log_lines: Vec::new(),
         }
     }
 }
 
 impl fmt::Display for SessionExit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(summary) = &self.error_summary
+            && !summary.is_empty()
+        {
+            return write!(f, "{summary}");
+        }
         match (&self.signal, self.code) {
             (Some(sig), Some(code)) => write!(f, "terminated by SIG{sig} (status {code})"),
             (Some(sig), None) => write!(f, "terminated by SIG{sig}"),
             (None, Some(code)) => write!(f, "exited with status {code}"),
-            (None, None) => write!(f, "exited"),
+            (None, None) => write!(f, "disconnected"),
         }
     }
 }

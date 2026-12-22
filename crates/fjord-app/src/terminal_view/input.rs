@@ -398,7 +398,9 @@ impl TerminalView {
             self.context_menu = None;
         }
 
-        if self.exited.is_some() {
+        if self.exited.is_some()
+            || !matches!(self.ssh_reconnect, SshReconnectState::Idle)
+        {
             if cfg!(target_os = "windows")
                 && event.keystroke.modifiers.alt
                 && !event.keystroke.modifiers.control
@@ -407,12 +409,29 @@ impl TerminalView {
             {
                 return;
             }
-            if self.kind == SessionKind::Ssh
-                && event.keystroke.key.eq_ignore_ascii_case("r")
-                && !event.keystroke.modifiers.platform
-                && !event.keystroke.modifiers.control
-            {
-                cx.emit(TerminalViewEvent::RequestReconnect);
+            if self.kind == SessionKind::Ssh {
+                if !event.keystroke.modifiers.platform
+                    && !event.keystroke.modifiers.control
+                    && (event.keystroke.key == "enter"
+                        || event.keystroke.key.eq_ignore_ascii_case("r"))
+                {
+                    self.trigger_manual_reconnect(cx);
+                } else if event.keystroke.key == "escape" {
+                    match &mut self.ssh_reconnect {
+                        SshReconnectState::Countdown { .. } => {
+                            self.cancel_auto_reconnect(cx);
+                        }
+                        SshReconnectState::Failed {
+                            dismissed_to_scrollback,
+                            ..
+                        } if self.ever_connected && !*dismissed_to_scrollback => {
+                            *dismissed_to_scrollback = true;
+                            cx.notify();
+                        }
+                        SshReconnectState::Reconnecting { .. } => {}
+                        _ => cx.emit(TerminalViewEvent::RequestClose),
+                    }
+                }
             } else if event.keystroke.key == "enter" || event.keystroke.key == "escape" {
                 cx.emit(TerminalViewEvent::RequestClose);
             }
