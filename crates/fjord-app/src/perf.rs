@@ -1,16 +1,18 @@
 //! Opt-in, non-blocking performance telemetry logger (`perf.jsonl`).
 //!
-//! Activated when compiled with `--features perf-log` or when `FJORD_PERF_LOG=1`
-//! (or a custom file path) is set in the environment. When disabled, every call
-//! reduces to a single relaxed atomic load with zero syscalls and zero allocations.
+//! Can be activated at startup via Settings (`perf_profiler_enabled`), the
+//! `--features perf-log` build flag, or `FJORD_PERF_LOG=1` (or a custom file
+//! path), and can be toggled live at runtime via [`set_enabled`] without
+//! restarting Fjord. When disabled, every call reduces to a single relaxed
+//! atomic load with zero syscalls and zero allocations.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CHANNEL_CAPACITY: usize = 4_096;
@@ -23,6 +25,7 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static SENDER: OnceLock<SyncSender<PerfMsg>> = OnceLock::new();
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+static START_LOCK: Mutex<()> = Mutex::new(());
 
 enum PerfMsg {
     Sample {
@@ -31,7 +34,9 @@ enum PerfMsg {
         spike_threshold_us: u64,
         detail: Option<String>,
     },
+    Marker(&'static str),
     Flush,
+    Clear,
 }
 
 #[inline]
@@ -41,6 +46,18 @@ pub fn is_enabled() -> bool {
 
 pub fn log_path() -> Option<&'static PathBuf> {
     LOG_PATH.get()
+}
+
+pub fn display_log_path() -> PathBuf {
+    LOG_PATH
+        .get()
+        .cloned()
+        .or_else(resolve_configured_path)
+        .unwrap_or_else(default_log_path)
+}
+
+pub fn log_file_size_bytes() -> Option<u64> {
+    fs::metadata(display_log_path()).ok().map(|m| m.len())
 }
 
 fn default_log_path() -> PathBuf {
@@ -96,48 +113,55 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Initialize the background perf logger if `perf-log` feature or `FJORD_PERF_LOG` is active.
-pub fn init() {
-    let Some(path) = resolve_configured_path() else {
-        return;
-    };
-
+fn open_append_writer(path: &Path) -> Option<BufWriter<fs::File>> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-
-    // Rotate oversized previous log file so disk usage stays bounded.
-    if let Ok(meta) = fs::metadata(&path)
+    if let Ok(meta) = fs::metadata(path)
         && meta.len() >= MAX_LOG_FILE_BYTES
     {
         let prev = path.with_extension("prev.jsonl");
-        let _ = fs::rename(&path, prev);
+        let _ = fs::rename(path, prev);
     }
-
-    let file = match OpenOptions::new().create(true).append(true).open(&path) {
-        Ok(f) => f,
+    match OpenOptions::new().create(true).append(true).open(path) {
+        Ok(file) => Some(BufWriter::with_capacity(64 * 1024, file)),
         Err(err) => {
             tracing::warn!(path = %path.display(), "Failed to open perf log: {err}");
-            return;
+            None
         }
+    }
+}
+
+fn ensure_worker_started(path: PathBuf) -> bool {
+    if SENDER.get().is_some() {
+        return true;
+    }
+    let _guard = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if SENDER.get().is_some() {
+        return true;
+    }
+
+    let Some(mut writer) = open_append_writer(&path) else {
+        return false;
     };
 
     let (tx, rx) = mpsc::sync_channel::<PerfMsg>(CHANNEL_CAPACITY);
     let _ = LOG_PATH.set(path.clone());
     if SENDER.set(tx).is_err() {
-        return;
+        return true;
     }
-    ENABLED.store(true, Ordering::Release);
 
     let build_profile = if cfg!(debug_assertions) {
         "debug"
     } else {
         "release"
     };
-    let build_features = if cfg!(feature = "perf-log") {
+    let build_mode = if cfg!(feature = "perf-log") {
         "perf-log"
-    } else {
+    } else if std::env::var("FJORD_PERF_LOG").is_ok() {
         "env"
+    } else {
+        "settings"
     };
     let pid = std::process::id();
     let cpus = std::thread::available_parallelism()
@@ -147,16 +171,16 @@ pub fn init() {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
 
+    let worker_path = path.clone();
     let _ = std::thread::Builder::new()
         .name("fjord-perf-log".to_string())
         .spawn(move || {
-            let mut writer = BufWriter::with_capacity(64 * 1024, file);
             let start_line = serde_json::json!({
                 "ts_ms": now_unix_ms(),
                 "kind": "session_start",
                 "version": version,
                 "profile": build_profile,
-                "mode": build_features,
+                "mode": build_mode,
                 "os": os,
                 "arch": arch,
                 "cpus": cpus,
@@ -193,10 +217,47 @@ pub fn init() {
                             let _ = writeln!(writer, "{line}");
                         }
                     }
+                    Ok(PerfMsg::Marker(event)) => {
+                        let line = serde_json::json!({
+                            "ts_ms": now_unix_ms(),
+                            "kind": "marker",
+                            "event": event,
+                        });
+                        let _ = writeln!(writer, "{line}");
+                        let _ = writer.flush();
+                    }
                     Ok(PerfMsg::Flush) => {
                         flush_summary(&mut writer, &mut buckets, last_summary.elapsed());
                         last_summary = Instant::now();
                         let _ = writer.flush();
+                    }
+                    Ok(PerfMsg::Clear) => {
+                        buckets.clear();
+                        DROPPED.store(0, Ordering::Relaxed);
+                        let _ = writer.flush();
+                        let prev = worker_path.with_extension("prev.jsonl");
+                        let _ = fs::remove_file(prev);
+                        if let Ok(trunc) = OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .open(&worker_path)
+                        {
+                            drop(trunc);
+                        }
+                        if let Some(reopened) = open_append_writer(&worker_path) {
+                            writer = reopened;
+                            if is_enabled() {
+                                let line = serde_json::json!({
+                                    "ts_ms": now_unix_ms(),
+                                    "kind": "marker",
+                                    "event": "log_cleared",
+                                });
+                                let _ = writeln!(writer, "{line}");
+                                let _ = writer.flush();
+                            }
+                        }
+                        last_summary = Instant::now();
                     }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => {
@@ -215,6 +276,89 @@ pub fn init() {
         });
 
     tracing::info!(path = %path.display(), "Performance telemetry enabled");
+    true
+}
+
+/// Initialize the background perf logger early at startup if `perf-log` feature or `FJORD_PERF_LOG` is active.
+pub fn init() {
+    let Some(path) = resolve_configured_path() else {
+        return;
+    };
+    if ensure_worker_started(path) {
+        ENABLED.store(true, Ordering::Release);
+    }
+}
+
+/// Enable or disable performance profiling live at runtime (used by Settings → Updates → Diagnostics).
+pub fn set_enabled(enabled: bool) {
+    let was_enabled = ENABLED.load(Ordering::Acquire);
+    if enabled {
+        let path = display_log_path();
+        if ensure_worker_started(path) {
+            ENABLED.store(true, Ordering::Release);
+            if !was_enabled
+                && let Some(tx) = SENDER.get()
+            {
+                let _ = tx.try_send(PerfMsg::Marker("profiler_enabled"));
+            }
+        }
+    } else if was_enabled {
+        ENABLED.store(false, Ordering::Release);
+        if let Some(tx) = SENDER.get() {
+            let _ = tx.try_send(PerfMsg::Flush);
+            let _ = tx.try_send(PerfMsg::Marker("profiler_disabled"));
+        }
+    }
+}
+
+/// Clear `perf.jsonl` (and rotated `perf.prev.jsonl`).
+pub fn clear_log() {
+    if let Some(tx) = SENDER.get() {
+        let _ = tx.try_send(PerfMsg::Clear);
+    } else {
+        let path = display_log_path();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("prev.jsonl"));
+    }
+}
+
+/// Open Finder / Explorer / file manager pointing at `perf.jsonl` (or its parent directory).
+pub fn reveal_log_in_file_manager() {
+    let path = display_log_path();
+    let parent = path.parent().map(Path::to_path_buf);
+    if let Some(dir) = &parent {
+        let _ = fs::create_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if path.exists() {
+            let _ = std::process::Command::new("open")
+                .arg("-R")
+                .arg(&path)
+                .spawn();
+        } else if let Some(dir) = parent {
+            let _ = std::process::Command::new("open").arg(dir).spawn();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if path.exists() {
+            let _ = std::process::Command::new("explorer")
+                .arg(format!("/select,{}", path.display()))
+                .spawn();
+        } else if let Some(dir) = parent {
+            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(dir) = parent {
+            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+        }
+    }
 }
 
 fn percentile(sorted: &[u64], pct: f64) -> u64 {

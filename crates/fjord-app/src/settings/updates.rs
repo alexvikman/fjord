@@ -519,6 +519,216 @@ impl SettingsModal {
                     .border_color(theme.modal_border())
                     .child(status_card),
             )
+            .child({
+                let profiler_on = self.draft.perf_profiler_enabled;
+                let profiler_live = crate::perf::is_enabled();
+                let log_path_display = crate::perf::display_log_path().display().to_string();
+                let log_size_label = crate::perf::log_file_size_bytes().map(|bytes| {
+                    if bytes >= 1024 * 1024 {
+                        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+                    } else if bytes >= 1024 {
+                        format!("{} KB", (bytes + 512) / 1024)
+                    } else {
+                        format!("{bytes} B")
+                    }
+                });
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .pt(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .child("Diagnostics"),
+                            )
+                            .when(profiler_live, |hdr| {
+                                hdr.child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(1.5))
+                                        .rounded(px(10.0))
+                                        .bg(theme.accent.opacity(0.16))
+                                        .text_size(px(10.0))
+                                        .text_color(theme.accent)
+                                        .child("Recording"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(theme.modal_card_bg())
+                            .border_1()
+                            .border_color(theme.modal_border())
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .id("updates-perf-profiler-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.draft.perf_profiler_enabled =
+                                                !this.draft.perf_profiler_enabled;
+                                            this.mark_dirty(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_primary)
+                                                    .child("Enable performance profiler (perf.jsonl)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child("Logs render timings, scroll latency, and >8 ms frame spikes locally. Per-device only (never synced) and applies live on Save."),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(10.0))
+                                            .py(px(3.0))
+                                            .rounded(px(12.0))
+                                            .bg(if profiler_on {
+                                                theme.accent
+                                            } else {
+                                                theme.chrome_bg
+                                            })
+                                            .text_size(px(11.0))
+                                            .text_color(if profiler_on {
+                                                theme.accent_fg
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child(if profiler_on { "On" } else { "Off" }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pt(px(8.0))
+                                    .border_t_1()
+                                    .border_color(theme.chrome_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_muted)
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .child(log_path_display),
+                                            )
+                                            .when_some(log_size_label, |row, sz| {
+                                                row.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(theme.chrome_bg)
+                                                        .text_size(px(10.0))
+                                                        .text_color(theme.text_secondary)
+                                                        .child(sz),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id("updates-perf-reveal-log")
+                                                    .px(px(9.0))
+                                                    .h(px(24.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.chrome_bg)
+                                                    .border_1()
+                                                    .border_color(theme.chrome_border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_primary)
+                                                    .cursor_pointer()
+                                                    .hover(|h| h.bg(theme.button_hover_bg))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|_, _, _, cx| {
+                                                            crate::perf::reveal_log_in_file_manager();
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child("Reveal Log"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("updates-perf-clear-log")
+                                                    .px(px(9.0))
+                                                    .h(px(24.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.chrome_bg)
+                                                    .border_1()
+                                                    .border_color(theme.chrome_border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .cursor_pointer()
+                                                    .hover(|h| {
+                                                        h.bg(theme.button_hover_bg)
+                                                            .text_color(theme.text_primary)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|_, _, _, cx| {
+                                                            crate::perf::clear_log();
+                                                            cx.notify();
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child("Clear Log"),
+                                            ),
+                                    ),
+                            ),
+                    )
+            })
             .into_any_element()
     }
 }

@@ -110,6 +110,9 @@ fn main() {
         let _g = perf::span_with_threshold("startup.config_load", 20_000);
         LocalAppConfig::load()
     };
+    if startup_config.perf_profiler_enabled {
+        perf::set_enabled(true);
+    }
     theme::init_macos_thin_strokes(startup_config.macos_thin_strokes);
     if perf::is_enabled() {
         perf::record_us(

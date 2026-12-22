@@ -29,6 +29,7 @@ pub enum PaletteCommand {
     ClosePane,
     RenameTab,
     OpenSettings,
+    CheckForUpdates,
     OpenSftp,
     OpenSnippetsAndForwards,
     ImportSshConfig,
@@ -252,6 +253,12 @@ impl CommandPalette {
             "Import ~/.ssh/config",
             "Import host definitions from OpenSSH config into your vault",
             PaletteCommand::ImportSshConfig,
+        ));
+        entries.push(PaletteEntry::new(
+            "APP",
+            "Check for Updates",
+            "Check GitHub Releases for a newer version of Fjord",
+            PaletteCommand::CheckForUpdates,
         ));
         entries.push(PaletteEntry::new(
             "VIEW",

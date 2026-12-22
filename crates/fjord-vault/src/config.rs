@@ -224,6 +224,9 @@ pub struct LocalAppConfig {
     /// Automatically check GitHub Releases for updates in the background on startup.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Enable local non-blocking performance profiler logging (`perf.jsonl`, per-device only).
+    #[serde(default)]
+    pub perf_profiler_enabled: bool,
     /// Stable per-machine UUID identifying this computer's encrypted backup in `devices/<id>.fjord`.
     #[serde(default = "Uuid::new_v4")]
     pub device_id: Uuid,
@@ -340,6 +343,7 @@ struct LocalMachineFile<'a> {
     confirm_multiline_paste: bool,
     update_channel: &'a str,
     auto_check_updates: bool,
+    perf_profiler_enabled: bool,
     onboarding_completed: bool,
     device_id: Uuid,
     device_name: &'a str,
@@ -550,6 +554,7 @@ impl Default for LocalAppConfig {
             keybindings: BTreeMap::new(),
             update_channel: default_update_channel(),
             auto_check_updates: true,
+            perf_profiler_enabled: false,
             device_id: Uuid::new_v4(),
             device_name: default_device_name(),
         }
@@ -716,6 +721,7 @@ impl LocalAppConfig {
         self.confirm_multiline_paste = other.confirm_multiline_paste;
         self.update_channel = other.update_channel.clone();
         self.auto_check_updates = other.auto_check_updates;
+        self.perf_profiler_enabled = other.perf_profiler_enabled;
         self.device_name = other.device_name.clone();
     }
 
@@ -1218,6 +1224,7 @@ impl LocalAppConfig {
             confirm_multiline_paste: self.confirm_multiline_paste,
             update_channel: &self.update_channel,
             auto_check_updates: self.auto_check_updates,
+            perf_profiler_enabled: self.perf_profiler_enabled,
             onboarding_completed: self.onboarding_completed,
             device_id: self.device_id,
             device_name: &self.device_name,
@@ -1896,7 +1903,8 @@ mod tests {
                 "vault_auto_lock_mins": 0,
                 "confirm_multiline_paste": false,
                 "update_channel": "nightly",
-                "auto_check_updates": false
+                "auto_check_updates": false,
+                "perf_profiler_enabled": true
             }"#,
         )
         .unwrap();
@@ -1923,6 +1931,7 @@ mod tests {
         assert!(loaded.confirm_multiline_paste);
         assert_eq!(loaded.update_channel, "stable");
         assert!(loaded.auto_check_updates);
+        assert!(!loaded.perf_profiler_enabled);
         // Arbitrary shell path is rejected:
         assert_eq!(loaded.default_shell, None);
 

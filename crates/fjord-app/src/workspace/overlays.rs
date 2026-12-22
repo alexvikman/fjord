@@ -438,6 +438,7 @@ impl Workspace {
                         this.config.apply_os_profile_from(config);
                     }
                     this.config.sanitize();
+                    crate::perf::set_enabled(this.config.perf_profiler_enabled);
                     let _ = this.config.save_local();
                     if *global_settings_edited {
                         let _ = this.config.save_global_settings();
@@ -1025,6 +1026,9 @@ impl Workspace {
             PaletteCommand::ClosePane => self.close_active_pane(window, cx),
             PaletteCommand::RenameTab => self.start_rename_active_tab(window, cx),
             PaletteCommand::OpenSettings => self.open_settings(window, cx),
+            PaletteCommand::CheckForUpdates => {
+                self.on_check_for_updates(&CheckForUpdates, window, cx);
+            }
             PaletteCommand::OpenSftp => self.open_sftp(window, cx),
             PaletteCommand::OpenSnippetsAndForwards => self.open_tools(window, cx),
             PaletteCommand::ImportSshConfig => self.import_ssh_config(window, cx),
