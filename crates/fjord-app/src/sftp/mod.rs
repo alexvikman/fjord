@@ -27,9 +27,9 @@ use fjord_vault::SftpViewPrefs;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, DispatchPhase, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, Font, FontWeight, Hsla, KeyDownEvent, MouseButton,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapedLine, SharedString, Task, TextAlign,
-    TextRun, UniformListScrollHandle, Window, anchored, canvas, div, fill, point, prelude::*, px,
-    rgb, rgba, size, uniform_list,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine, SharedString, Task,
+    TextAlign, TextRun, TouchPhase, UniformListScrollHandle, Window, anchored, canvas, div, fill,
+    point, prelude::*, px, rgb, rgba, size, uniform_list,
 };
 use uuid::Uuid;
 
@@ -468,6 +468,31 @@ enum ActiveTextField {
     DialogInput,
 }
 
+/// Pre-formatted SFTP remote row cached once per directory/sort/filter/prefs change so
+/// 120Hz `uniform_list` scrolling performs zero syscalls (`localtime_r`) and zero string allocations.
+#[derive(Debug, Clone)]
+struct CachedRemoteRow {
+    entry: SftpEntry,
+    display_name: SharedString,
+    formatted_size: SharedString,
+    formatted_mtime: SharedString,
+    kind_label: &'static str,
+    formatted_perms: SharedString,
+    icon_kind: FileIconKind,
+}
+
+/// Pre-formatted local file row cached once per directory/sort/filter/prefs change.
+#[derive(Debug, Clone)]
+struct CachedLocalRow {
+    entry: LocalEntry,
+    display_name: SharedString,
+    formatted_size: SharedString,
+    formatted_mtime: SharedString,
+    kind_label: &'static str,
+    formatted_perms: SharedString,
+    icon_kind: FileIconKind,
+}
+
 /// Standalone dual-pane SFTP file manager tab view.
 pub struct SftpBrowserView {
     theme: Theme,
@@ -506,8 +531,10 @@ pub struct SftpBrowserView {
     remote_loading: bool,
     remote_error: Option<String>,
     remote_scroll: UniformListScrollHandle,
+    remote_bounce: OverscrollBounce,
 
     // Local pane state
+    local_home: Option<PathBuf>,
     local_path: PathBuf,
     local_path_editing: bool,
     local_path_buf: TextFieldState,
@@ -518,6 +545,8 @@ pub struct SftpBrowserView {
     local_sort_asc: bool,
     local_error: Option<String>,
     local_scroll: UniformListScrollHandle,
+    local_bounce: OverscrollBounce,
+    _bounce_task: Option<Task<()>>,
 
     // Transfer queue & conflict handling (O(1) lookup, persistent worker pool, virtualized list)
     worker_sessions: Vec<SftpSession>,
@@ -541,10 +570,10 @@ pub struct SftpBrowserView {
     last_auto_refresh: Instant,
     last_state_emit: Instant,
 
-    // Cached sorted/filtered directory snapshots (avoids O(N log N) work on every frame)
+    // Cached sorted/filtered, pre-formatted directory snapshots (rebuilt only on dir/filter/sort/date change)
     cached_filter_text: String,
-    cached_remote_view: Arc<Vec<SftpEntry>>,
-    cached_local_view: Arc<Vec<LocalEntry>>,
+    cached_remote_view: Arc<Vec<CachedRemoteRow>>,
+    cached_local_view: Arc<Vec<CachedLocalRow>>,
     remote_view_dirty: bool,
     local_view_dirty: bool,
 
@@ -701,6 +730,8 @@ impl SftpBrowserView {
             remote_loading: true,
             remote_error: None,
             remote_scroll: UniformListScrollHandle::new(),
+            remote_bounce: OverscrollBounce::default(),
+            local_home: dirs::home_dir(),
             local_path: local_home.clone(),
             local_path_editing: false,
             local_path_buf: TextFieldState::new(),
@@ -711,6 +742,8 @@ impl SftpBrowserView {
             local_sort_asc: true,
             local_error: None,
             local_scroll: UniformListScrollHandle::new(),
+            local_bounce: OverscrollBounce::default(),
+            _bounce_task: None,
             worker_sessions,
             worker_busy,
             queue: Vec::new(),
@@ -780,10 +813,11 @@ impl SftpBrowserView {
     }
 
     pub fn set_prefs(&mut self, prefs: SftpViewPrefs, cx: &mut Context<Self>) {
-        let sort_changed = self.prefs.folders_first != prefs.folders_first;
+        let view_changed = self.prefs.folders_first != prefs.folders_first
+            || self.prefs.date_format != prefs.date_format;
         let concurrency_increased = prefs.max_concurrent > self.prefs.max_concurrent;
         self.prefs = prefs;
-        if sort_changed {
+        if view_changed {
             self.remote_view_dirty = true;
             self.local_view_dirty = true;
         }
@@ -799,8 +833,11 @@ impl SftpBrowserView {
         cx: &mut Context<Self>,
     ) {
         let prev_folders_first = self.prefs.folders_first;
+        let prev_date_format = self.prefs.date_format.clone();
         f(&mut self.prefs);
-        if self.prefs.folders_first != prev_folders_first {
+        if self.prefs.folders_first != prev_folders_first
+            || self.prefs.date_format != prev_date_format
+        {
             self.remote_view_dirty = true;
             self.local_view_dirty = true;
         }
@@ -1300,11 +1337,11 @@ impl SftpBrowserView {
             self.local_view_dirty = true;
         }
         if self.remote_view_dirty {
-            self.cached_remote_view = Arc::new(self.compute_filtered_remote_entries());
+            self.cached_remote_view = Arc::new(self.compute_filtered_remote_rows());
             self.remote_view_dirty = false;
         }
         if self.local_view_dirty {
-            self.cached_local_view = Arc::new(self.compute_filtered_local_entries());
+            self.cached_local_view = Arc::new(self.compute_filtered_local_rows());
             self.local_view_dirty = false;
         }
     }
@@ -1334,31 +1371,84 @@ impl SftpBrowserView {
         });
     }
 
-    fn compute_filtered_remote_entries(&self) -> Vec<SftpEntry> {
-        sort_remote_entries(
+    fn compute_filtered_remote_rows(&self) -> Vec<CachedRemoteRow> {
+        let entries = sort_remote_entries(
             &self.remote_entries,
             self.show_hidden,
             &self.cached_filter_text,
             self.remote_sort_col,
             self.remote_sort_asc,
             self.prefs.folders_first,
-        )
+        );
+        let date_fmt = &self.prefs.date_format;
+        entries
+            .into_iter()
+            .map(|entry| {
+                let icon_kind = if entry.is_dir {
+                    FileIconKind::Generic
+                } else {
+                    classify_file_icon(&entry.name)
+                };
+                let display_name = SharedString::from(entry.display_name());
+                let formatted_size = SharedString::from(entry.formatted_size());
+                let formatted_mtime = SharedString::from(format_sftp_mtime(entry.mtime, date_fmt));
+                let kind_label = entry_kind_label(&entry.name, entry.is_dir, entry.is_symlink);
+                let formatted_perms = SharedString::from(entry.formatted_permissions());
+                CachedRemoteRow {
+                    entry,
+                    display_name,
+                    formatted_size,
+                    formatted_mtime,
+                    kind_label,
+                    formatted_perms,
+                    icon_kind,
+                }
+            })
+            .collect()
     }
 
-    fn compute_filtered_local_entries(&self) -> Vec<LocalEntry> {
-        sort_local_entries(
+    fn compute_filtered_local_rows(&self) -> Vec<CachedLocalRow> {
+        let entries = sort_local_entries(
             &self.local_entries,
             self.show_hidden,
             &self.cached_filter_text,
             self.local_sort_col,
             self.local_sort_asc,
             self.prefs.folders_first,
-        )
+        );
+        let date_fmt = &self.prefs.date_format;
+        entries
+            .into_iter()
+            .map(|entry| {
+                let icon_kind = if entry.is_dir {
+                    FileIconKind::Generic
+                } else {
+                    classify_file_icon(&entry.name)
+                };
+                let display_name = SharedString::from(entry.display_name());
+                let formatted_size = SharedString::from(entry.formatted_size());
+                let formatted_mtime = SharedString::from(format_sftp_mtime(entry.mtime, date_fmt));
+                let kind_label = entry_kind_label(&entry.name, entry.is_dir, entry.is_symlink);
+                let formatted_perms = SharedString::from(entry.formatted_permissions());
+                CachedLocalRow {
+                    entry,
+                    display_name,
+                    formatted_size,
+                    formatted_mtime,
+                    kind_label,
+                    formatted_perms,
+                    icon_kind,
+                }
+            })
+            .collect()
     }
 
     fn filtered_remote_entries(&self) -> Vec<SftpEntry> {
         if !self.remote_view_dirty && self.filter_buf.text() == self.cached_filter_text {
-            (*self.cached_remote_view).clone()
+            self.cached_remote_view
+                .iter()
+                .map(|r| r.entry.clone())
+                .collect()
         } else {
             sort_remote_entries(
                 &self.remote_entries,
@@ -1373,7 +1463,10 @@ impl SftpBrowserView {
 
     fn filtered_local_entries(&self) -> Vec<LocalEntry> {
         if !self.local_view_dirty && self.filter_buf.text() == self.cached_filter_text {
-            (*self.cached_local_view).clone()
+            self.cached_local_view
+                .iter()
+                .map(|r| r.entry.clone())
+                .collect()
         } else {
             sort_local_entries(
                 &self.local_entries,
@@ -1452,12 +1545,130 @@ impl SftpBrowserView {
             self.type_ahead_buf.clear();
             self.local_scroll
                 .scroll_to_item(0, gpui::ScrollStrategy::Top);
+            self.local_bounce.reset();
         }
         self.refresh_local();
         cx.notify();
     }
 
+    fn handle_list_overscroll(
+        &mut self,
+        side: PaneSide,
+        ev: &ScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let dy = f32::from(ev.delta.pixel_delta(px(22.0)).y);
+        let (scroll, bounce) = match side {
+            PaneSide::Remote => (&self.remote_scroll, &mut self.remote_bounce),
+            PaneSide::Local => (&self.local_scroll, &mut self.local_bounce),
+        };
+        let state = scroll.0.borrow();
+        let offset = state.base_handle.offset();
+        let max_y = f32::from(state.base_handle.max_offset().y).max(0.0);
+        let offset_y = f32::from(offset.y);
+
+        match ev.touch_phase {
+            TouchPhase::Started => {
+                bounce.finger_down = true;
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                bounce.finger_down = false;
+                drop(state);
+                if bounce.is_active() {
+                    self.ensure_bounce_animation(cx);
+                }
+                cx.notify();
+                return;
+            }
+            TouchPhase::Moved => {}
+        }
+
+        let mut changed = false;
+        if bounce.visual > 0.0 || bounce.raw > 0.0 {
+            if dy < 0.0 {
+                let rem = bounce.unwind(dy, now);
+                state
+                    .base_handle
+                    .set_offset(point(offset.x, px(rem.clamp(-max_y, 0.0))));
+                changed = true;
+            } else if dy > 0.0 {
+                let excess = offset_y.max(dy);
+                state.base_handle.set_offset(point(offset.x, px(0.0)));
+                bounce.push_edge_excess(excess, now);
+                changed = true;
+            }
+        } else if bounce.visual < 0.0 || bounce.raw < 0.0 {
+            if dy > 0.0 {
+                let rem = bounce.unwind(dy, now);
+                state
+                    .base_handle
+                    .set_offset(point(offset.x, px((-max_y + rem).clamp(-max_y, 0.0))));
+                changed = true;
+            } else if dy < 0.0 {
+                let excess = (offset_y + max_y).min(dy);
+                state.base_handle.set_offset(point(offset.x, px(-max_y)));
+                bounce.push_edge_excess(excess, now);
+                changed = true;
+            }
+        } else if offset_y > 0.0 {
+            state.base_handle.set_offset(point(offset.x, px(0.0)));
+            bounce.push_edge_excess(offset_y, now);
+            changed = true;
+        } else if offset_y < -max_y {
+            let excess = offset_y + max_y;
+            state.base_handle.set_offset(point(offset.x, px(-max_y)));
+            bounce.push_edge_excess(excess, now);
+            changed = true;
+        }
+
+        let needs_spring = !bounce.finger_down && bounce.is_active();
+        drop(state);
+
+        if needs_spring {
+            self.ensure_bounce_animation(cx);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn ensure_bounce_animation(&mut self, cx: &mut Context<Self>) {
+        if self._bounce_task.is_some() {
+            return;
+        }
+        let task = cx.spawn(async move |weak, cx| {
+            let mut last = Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                let now = Instant::now();
+                let dt = now.saturating_duration_since(last).as_secs_f32();
+                last = now;
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        let r = this.remote_bounce.tick(dt, now);
+                        let l = this.local_bounce.tick(dt, now);
+                        cx.notify();
+                        if !r && !l {
+                            this._bounce_task = None;
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        self._bounce_task = Some(task);
+    }
+
     fn navigate_remote(&mut self, path: String, cx: &mut Context<Self>) {
+        self.remote_bounce.reset();
         self.remote_loading = true;
         self.remote_error = None;
         self.remote_path_editing = false;
@@ -1877,13 +2088,13 @@ impl SftpBrowserView {
         match self.focused_pane {
             PaneSide::Remote => {
                 let items = Arc::clone(&self.cached_remote_view);
-                let names: Vec<&str> = items.iter().map(|e| e.name.as_str()).collect();
+                let names: Vec<&str> = items.iter().map(|r| r.entry.name.as_str()).collect();
                 let cur_idx = self
                     .remote_anchor
                     .as_ref()
-                    .and_then(|a| items.iter().position(|e| &e.name == a));
+                    .and_then(|a| items.iter().position(|r| &r.entry.name == a));
                 if let Some(idx) = find_type_ahead_match(&names, &self.type_ahead_buf, cur_idx) {
-                    let name = items[idx].name.clone();
+                    let name = items[idx].entry.name.clone();
                     self.remote_selected.clear();
                     self.remote_selected.insert(name.clone());
                     self.remote_anchor = Some(name);
@@ -1894,13 +2105,13 @@ impl SftpBrowserView {
             }
             PaneSide::Local => {
                 let items = Arc::clone(&self.cached_local_view);
-                let names: Vec<&str> = items.iter().map(|e| e.name.as_str()).collect();
+                let names: Vec<&str> = items.iter().map(|r| r.entry.name.as_str()).collect();
                 let cur_idx = self
                     .local_anchor
                     .as_ref()
-                    .and_then(|a| items.iter().position(|e| &e.name == a));
+                    .and_then(|a| items.iter().position(|r| &r.entry.name == a));
                 if let Some(idx) = find_type_ahead_match(&names, &self.type_ahead_buf, cur_idx) {
-                    let name = items[idx].name.clone();
+                    let name = items[idx].entry.name.clone();
                     self.local_selected.clear();
                     self.local_selected.insert(name.clone());
                     self.local_anchor = Some(name);
@@ -1913,22 +2124,23 @@ impl SftpBrowserView {
     }
 
     fn move_selection(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.ensure_filtered_views_fresh();
         match self.focused_pane {
             PaneSide::Remote => {
-                let items = self.filtered_remote_entries();
+                let items = Arc::clone(&self.cached_remote_view);
                 if items.is_empty() {
                     return;
                 }
                 let cur_idx = self
                     .remote_anchor
                     .as_ref()
-                    .and_then(|a| items.iter().position(|e| &e.name == a));
+                    .and_then(|a| items.iter().position(|r| &r.entry.name == a));
                 let next_idx = match cur_idx {
                     None => 0,
                     Some(i) if down => (i + 1).min(items.len() - 1),
                     Some(i) => i.saturating_sub(1),
                 };
-                let name = items[next_idx].name.clone();
+                let name = items[next_idx].entry.name.clone();
                 self.remote_selected.clear();
                 self.remote_selected.insert(name.clone());
                 self.remote_anchor = Some(name);
@@ -1936,20 +2148,20 @@ impl SftpBrowserView {
                     .scroll_to_item(next_idx, gpui::ScrollStrategy::Nearest);
             }
             PaneSide::Local => {
-                let items = self.filtered_local_entries();
+                let items = Arc::clone(&self.cached_local_view);
                 if items.is_empty() {
                     return;
                 }
                 let cur_idx = self
                     .local_anchor
                     .as_ref()
-                    .and_then(|a| items.iter().position(|e| &e.name == a));
+                    .and_then(|a| items.iter().position(|r| &r.entry.name == a));
                 let next_idx = match cur_idx {
                     None => 0,
                     Some(i) if down => (i + 1).min(items.len() - 1),
                     Some(i) => i.saturating_sub(1),
                 };
-                let name = items[next_idx].name.clone();
+                let name = items[next_idx].entry.name.clone();
                 self.local_selected.clear();
                 self.local_selected.insert(name.clone());
                 self.local_anchor = Some(name);

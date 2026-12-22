@@ -118,54 +118,74 @@ impl SftpBrowserView {
             } else {
                 self.active_field == ActiveTextField::LocalPath
             };
-            render_text_field(
-                if is_remote {
-                    "sftp-remote-path-input"
-                } else {
-                    "sftp-local-path-input"
-                },
-                field,
-                if is_remote {
-                    "/path/on/server"
-                } else {
-                    "~/folder"
-                },
-                active,
-                TextFieldStyle {
-                    font_family: self.mono_font_family.clone(),
-                    font_size: px(11.5),
-                    height: px(24.0),
-                    padding_x: px(7.0),
-                    radius: px(5.0),
-                    bg: theme.modal_input_bg(),
-                    border: theme.modal_border(),
-                    focused_border: theme.accent,
-                    text_color: theme.text_primary,
-                    placeholder_color: theme.text_muted,
-                    caret_color: theme.accent,
-                    selection_bg: theme.accent.opacity(0.32),
-                    masked: false,
-                },
-                move |window, cx| {
-                    if let Some(entity) = weak_for_path.upgrade() {
-                        entity.update(cx, |this, cx| {
-                            this.focused_pane = side;
-                            this.active_field = if is_remote {
-                                ActiveTextField::RemotePath
-                            } else {
-                                ActiveTextField::LocalPath
-                            };
-                            this.focus_handle.focus(window, cx);
+            div()
+                .id(SharedString::from(format!("sftp-{side_id}-path-input-wrap")))
+                .flex_1()
+                .min_w_0()
+                .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                    if is_remote {
+                        if this.remote_path_editing {
+                            this.remote_path_editing = false;
+                            if this.active_field == ActiveTextField::RemotePath {
+                                this.active_field = ActiveTextField::None;
+                            }
                             cx.notify();
-                        });
+                        }
+                    } else if this.local_path_editing {
+                        this.local_path_editing = false;
+                        if this.active_field == ActiveTextField::LocalPath {
+                            this.active_field = ActiveTextField::None;
+                        }
+                        cx.notify();
                     }
-                },
-            )
-            .into_any_element()
+                }))
+                .child(render_text_field(
+                    if is_remote {
+                        "sftp-remote-path-input"
+                    } else {
+                        "sftp-local-path-input"
+                    },
+                    field,
+                    if is_remote {
+                        "/path/on/server"
+                    } else {
+                        "~/folder"
+                    },
+                    active,
+                    TextFieldStyle {
+                        font_family: self.mono_font_family.clone(),
+                        font_size: px(11.5),
+                        height: px(24.0),
+                        padding_x: px(7.0),
+                        radius: px(5.0),
+                        bg: theme.modal_input_bg(),
+                        border: theme.modal_border(),
+                        focused_border: theme.accent,
+                        text_color: theme.text_primary,
+                        placeholder_color: theme.text_muted,
+                        caret_color: theme.accent,
+                        selection_bg: theme.accent.opacity(0.32),
+                        masked: false,
+                    },
+                    move |window, cx| {
+                        if let Some(entity) = weak_for_path.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                this.focused_pane = side;
+                                this.active_field = if is_remote {
+                                    ActiveTextField::RemotePath
+                                } else {
+                                    ActiveTextField::LocalPath
+                                };
+                                this.focus_handle.focus(window, cx);
+                                cx.notify();
+                            });
+                        }
+                    },
+                ))
+                .into_any_element()
         } else {
             // Clickable breadcrumb bar (e.g. `forge › ifg-general-worker › storage ⌄`) with
             // single-click jump to any parent/home folder and dropdown for full hierarchy.
-            let local_home = dirs::home_dir();
             enum CrumbTarget {
                 Remote(String),
                 Local(PathBuf),
@@ -177,7 +197,8 @@ impl SftpBrowserView {
                     .map(|(label, target)| (sanitize_terminal_text(&label), CrumbTarget::Remote(target)))
                     .collect()
             } else {
-                let (vis, _) = build_local_breadcrumbs(&self.local_path, local_home.as_deref());
+                let (vis, _) =
+                    build_local_breadcrumbs(&self.local_path, self.local_home.as_deref());
                 vis.into_iter()
                     .map(|(label, target)| (sanitize_terminal_text(&label), CrumbTarget::Local(target)))
                     .collect()
@@ -368,15 +389,24 @@ impl SftpBrowserView {
                             this.focused_pane = side;
                             this.path_menu = None;
                             if is_remote {
-                                this.remote_path_buf.set_text(this.remote_path.clone());
+                                let initial = if (this.remote_path.is_empty() || this.remote_path == ".")
+                                    && let Some(home) = this.remote_home.as_ref()
+                                {
+                                    home.clone()
+                                } else {
+                                    this.remote_path.clone()
+                                };
+                                this.remote_path_buf.set_text(initial);
                                 this.remote_path_buf.select_all();
                                 this.remote_path_editing = true;
+                                this.local_path_editing = false;
                                 this.active_field = ActiveTextField::RemotePath;
                             } else {
                                 this.local_path_buf
                                     .set_text(this.local_path.display().to_string());
                                 this.local_path_buf.select_all();
                                 this.local_path_editing = true;
+                                this.remote_path_editing = false;
                                 this.active_field = ActiveTextField::LocalPath;
                             }
                             this.focus_handle.focus(window, cx);
@@ -478,15 +508,21 @@ impl SftpBrowserView {
                             } else {
                                 rgb(0xe5e7eb).into()
                             };
+                            let show_size = this.prefs.show_size;
+                            let show_date = this.prefs.show_date;
+                            let show_kind = this.prefs.show_kind;
+                            let show_perms = this.prefs.show_permissions;
+                            let date_w = if this.prefs.date_format == "iso" {
+                                px(118.0)
+                            } else {
+                                px(144.0)
+                            };
                             range
                                 .map(|idx| {
-                                    let entry = &list_items[idx];
+                                    let row_data = &list_items[idx];
+                                    let entry = &row_data.entry;
                                     let selected = this.remote_selected.contains(&entry.name);
                                     let active_sel = selected && pane_focused;
-                                    let entry_name = entry.name.clone();
-                                    let entry_is_dir = entry.is_dir;
-                                    let entry_clone = entry.clone();
-                                    let list_for_shift = Arc::clone(&list_items);
                                     let name_color = if active_sel {
                                         row_theme.accent_fg
                                     } else {
@@ -497,12 +533,11 @@ impl SftpBrowserView {
                                     } else {
                                         meta_fg
                                     };
-                                    let name_for_ctx = entry.name.clone();
                                     div()
                                         .id(("sftp-r-row", idx))
                                         .h(px(22.0))
                                         .w_full()
-                                        .px(px(5.0))
+                                        .px(px(6.0))
                                         .flex()
                                         .items_center()
                                         .cursor_default()
@@ -510,6 +545,13 @@ impl SftpBrowserView {
                                             MouseButton::Left,
                                             cx.listener(
                                                 move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                                    let Some(clicked) =
+                                                        this.cached_remote_view.get(idx).cloned()
+                                                    else {
+                                                        return;
+                                                    };
+                                                    let entry_name = clicked.entry.name.clone();
+                                                    let entry_is_dir = clicked.entry.is_dir;
                                                     this.focus_handle.focus(window, cx);
                                                     this.focused_pane = PaneSide::Remote;
                                                     this.log_focused = false;
@@ -526,15 +568,16 @@ impl SftpBrowserView {
                                                             this.navigate_remote(next, cx);
                                                         } else {
                                                             this.enqueue_remote_entries_for_download(
-                                                                vec![entry_clone.clone()],
+                                                                vec![clicked.entry],
                                                                 cx,
                                                             );
                                                         }
                                                     } else if ev.modifiers.shift
                                                         && let Some(anchor) = &this.remote_anchor
-                                                        && let Some(a_idx) = list_for_shift
+                                                        && let Some(a_idx) = this
+                                                            .cached_remote_view
                                                             .iter()
-                                                            .position(|e| &e.name == anchor)
+                                                            .position(|r| &r.entry.name == anchor)
                                                     {
                                                         let (lo, hi) = if a_idx <= idx {
                                                             (a_idx, idx)
@@ -542,9 +585,9 @@ impl SftpBrowserView {
                                                             (idx, a_idx)
                                                         };
                                                         this.remote_selected.clear();
-                                                        for e in &list_for_shift[lo..=hi] {
+                                                        for r in &this.cached_remote_view[lo..=hi] {
                                                             this.remote_selected
-                                                                .insert(e.name.clone());
+                                                                .insert(r.entry.name.clone());
                                                         }
                                                     } else if multi {
                                                         if !this
@@ -554,14 +597,12 @@ impl SftpBrowserView {
                                                             this.remote_selected
                                                                 .insert(entry_name.clone());
                                                         }
-                                                        this.remote_anchor =
-                                                            Some(entry_name.clone());
+                                                        this.remote_anchor = Some(entry_name);
                                                     } else {
                                                         this.remote_selected.clear();
                                                         this.remote_selected
                                                             .insert(entry_name.clone());
-                                                        this.remote_anchor =
-                                                            Some(entry_name.clone());
+                                                        this.remote_anchor = Some(entry_name);
                                                     }
                                                     cx.notify();
                                                     cx.stop_propagation();
@@ -572,6 +613,13 @@ impl SftpBrowserView {
                                             MouseButton::Right,
                                             cx.listener(
                                                 move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                                    let Some(clicked) =
+                                                        this.cached_remote_view.get(idx)
+                                                    else {
+                                                        return;
+                                                    };
+                                                    let name_for_ctx = clicked.entry.name.clone();
+                                                    let entry_is_dir = clicked.entry.is_dir;
                                                     this.focus_handle.focus(window, cx);
                                                     this.focused_pane = PaneSide::Remote;
                                                     this.log_focused = false;
@@ -586,7 +634,7 @@ impl SftpBrowserView {
                                                     }
                                                     this.open_context_menu(
                                                         PaneSide::Remote,
-                                                        Some(name_for_ctx.clone()),
+                                                        Some(name_for_ctx),
                                                         entry_is_dir,
                                                         ev.position,
                                                         window,
@@ -612,15 +660,6 @@ impl SftpBrowserView {
                                                 } else {
                                                     Hsla::from(rgba(0x00000000))
                                                 })
-                                                .hover(|h| {
-                                                    if active_sel {
-                                                        h.bg(row_theme.accent)
-                                                    } else if selected {
-                                                        h.bg(unfocused_sel_bg)
-                                                    } else {
-                                                        h.bg(row_theme.tab_hover_bg.opacity(0.65))
-                                                    }
-                                                })
                                                 .child(
                                                     div()
                                                         .flex_1()
@@ -629,8 +668,8 @@ impl SftpBrowserView {
                                                         .items_center()
                                                         .gap(px(6.0))
                                                         .overflow_hidden()
-                                                        .child(render_entry_icon(
-                                                            &entry.name,
+                                                        .child(render_entry_icon_kind(
+                                                            row_data.icon_kind,
                                                             entry.is_dir,
                                                             entry.is_symlink,
                                                             is_dark,
@@ -643,10 +682,10 @@ impl SftpBrowserView {
                                                                 .overflow_hidden()
                                                                 .whitespace_nowrap()
                                                                 .text_ellipsis()
-                                                                .child(entry.display_name()),
+                                                                .child(row_data.display_name.clone()),
                                                         ),
                                                 )
-                                                .when(this.prefs.show_size, |row| {
+                                                .when(show_size, |row| {
                                                     row.child(
                                                         div()
                                                             .w(px(74.0))
@@ -655,16 +694,10 @@ impl SftpBrowserView {
                                                             .text_size(px(11.5))
                                                             .text_color(col_meta_color)
                                                             .whitespace_nowrap()
-                                                            .child(entry.formatted_size()),
+                                                            .child(row_data.formatted_size.clone()),
                                                     )
                                                 })
-                                                .when(this.prefs.show_date, |row| {
-                                                    let date_w = if this.prefs.date_format == "iso"
-                                                    {
-                                                        px(118.0)
-                                                    } else {
-                                                        px(144.0)
-                                                    };
+                                                .when(show_date, |row| {
                                                     row.child(
                                                         div()
                                                             .w(date_w)
@@ -674,13 +707,10 @@ impl SftpBrowserView {
                                                             .text_size(px(11.5))
                                                             .text_color(col_meta_color)
                                                             .whitespace_nowrap()
-                                                            .child(format_sftp_mtime(
-                                                                entry.mtime,
-                                                                &this.prefs.date_format,
-                                                            )),
+                                                            .child(row_data.formatted_mtime.clone()),
                                                     )
                                                 })
-                                                .when(this.prefs.show_kind, |row| {
+                                                .when(show_kind, |row| {
                                                     row.child(
                                                         div()
                                                             .w(px(106.0))
@@ -691,14 +721,10 @@ impl SftpBrowserView {
                                                             .overflow_hidden()
                                                             .whitespace_nowrap()
                                                             .text_ellipsis()
-                                                            .child(entry_kind_label(
-                                                                &entry.name,
-                                                                entry.is_dir,
-                                                                entry.is_symlink,
-                                                            )),
+                                                            .child(row_data.kind_label),
                                                     )
                                                 })
-                                                .when(this.prefs.show_permissions, |row| {
+                                                .when(show_perms, |row| {
                                                     row.child(
                                                         div()
                                                             .w(px(72.0))
@@ -708,7 +734,7 @@ impl SftpBrowserView {
                                                             .text_size(px(10.5))
                                                             .text_color(col_meta_color)
                                                             .whitespace_nowrap()
-                                                            .child(entry.formatted_permissions()),
+                                                            .child(row_data.formatted_perms.clone()),
                                                     )
                                                 }),
                                         )
@@ -718,6 +744,7 @@ impl SftpBrowserView {
                         }),
                     )
                     .track_scroll(&self.remote_scroll)
+                    .py(px(6.0))
                     .size_full();
                     list.interactivity().base_style.restrict_scroll_to_axis = Some(true);
                     list.into_any_element()
@@ -776,15 +803,21 @@ impl SftpBrowserView {
                         } else {
                             rgb(0xe5e7eb).into()
                         };
+                        let show_size = this.prefs.show_size;
+                        let show_date = this.prefs.show_date;
+                        let show_kind = this.prefs.show_kind;
+                        let show_perms = this.prefs.show_permissions;
+                        let date_w = if this.prefs.date_format == "iso" {
+                            px(118.0)
+                        } else {
+                            px(144.0)
+                        };
                         range
                             .map(|idx| {
-                                let entry = &list_items[idx];
+                                let row_data = &list_items[idx];
+                                let entry = &row_data.entry;
                                 let selected = this.local_selected.contains(&entry.name);
                                 let active_sel = selected && pane_focused;
-                                let entry_name = entry.name.clone();
-                                let entry_is_dir = entry.is_dir;
-                                let entry_path = entry.path.clone();
-                                let list_for_shift = Arc::clone(&list_items);
                                 let name_color = if active_sel {
                                     row_theme.accent_fg
                                 } else {
@@ -795,12 +828,11 @@ impl SftpBrowserView {
                                 } else {
                                     meta_fg
                                 };
-                                let name_for_ctx = entry.name.clone();
                                 div()
                                     .id(("sftp-l-row", idx))
                                     .h(px(22.0))
                                     .w_full()
-                                    .px(px(5.0))
+                                    .px(px(6.0))
                                     .flex()
                                     .items_center()
                                     .cursor_default()
@@ -808,6 +840,14 @@ impl SftpBrowserView {
                                         MouseButton::Left,
                                         cx.listener(
                                             move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                                let Some(clicked) =
+                                                    this.cached_local_view.get(idx).cloned()
+                                                else {
+                                                    return;
+                                                };
+                                                let entry_name = clicked.entry.name.clone();
+                                                let entry_is_dir = clicked.entry.is_dir;
+                                                let entry_path = clicked.entry.path;
                                                 this.focus_handle.focus(window, cx);
                                                 this.focused_pane = PaneSide::Local;
                                                 this.log_focused = false;
@@ -817,21 +857,19 @@ impl SftpBrowserView {
                                                     || ev.modifiers.control;
                                                 if ev.click_count >= 2 {
                                                     if entry_is_dir {
-                                                        this.navigate_local(
-                                                            entry_path.clone(),
-                                                            cx,
-                                                        );
+                                                        this.navigate_local(entry_path, cx);
                                                     } else {
                                                         this.enqueue_local_paths_for_upload(
-                                                            vec![entry_path.clone()],
+                                                            vec![entry_path],
                                                             cx,
                                                         );
                                                     }
                                                 } else if ev.modifiers.shift
                                                     && let Some(anchor) = &this.local_anchor
-                                                    && let Some(a_idx) = list_for_shift
+                                                    && let Some(a_idx) = this
+                                                        .cached_local_view
                                                         .iter()
-                                                        .position(|e| &e.name == anchor)
+                                                        .position(|r| &r.entry.name == anchor)
                                                 {
                                                     let (lo, hi) = if a_idx <= idx {
                                                         (a_idx, idx)
@@ -839,19 +877,21 @@ impl SftpBrowserView {
                                                         (idx, a_idx)
                                                     };
                                                     this.local_selected.clear();
-                                                    for e in &list_for_shift[lo..=hi] {
-                                                        this.local_selected.insert(e.name.clone());
+                                                    for r in &this.cached_local_view[lo..=hi] {
+                                                        this.local_selected
+                                                            .insert(r.entry.name.clone());
                                                     }
                                                 } else if multi {
                                                     if !this.local_selected.remove(&entry_name) {
                                                         this.local_selected
                                                             .insert(entry_name.clone());
                                                     }
-                                                    this.local_anchor = Some(entry_name.clone());
+                                                    this.local_anchor = Some(entry_name);
                                                 } else {
                                                     this.local_selected.clear();
-                                                    this.local_selected.insert(entry_name.clone());
-                                                    this.local_anchor = Some(entry_name.clone());
+                                                    this.local_selected
+                                                        .insert(entry_name.clone());
+                                                    this.local_anchor = Some(entry_name);
                                                 }
                                                 cx.notify();
                                                 cx.stop_propagation();
@@ -862,6 +902,13 @@ impl SftpBrowserView {
                                         MouseButton::Right,
                                         cx.listener(
                                             move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                                let Some(clicked) =
+                                                    this.cached_local_view.get(idx)
+                                                else {
+                                                    return;
+                                                };
+                                                let name_for_ctx = clicked.entry.name.clone();
+                                                let entry_is_dir = clicked.entry.is_dir;
                                                 this.focus_handle.focus(window, cx);
                                                 this.focused_pane = PaneSide::Local;
                                                 this.log_focused = false;
@@ -874,7 +921,7 @@ impl SftpBrowserView {
                                                 }
                                                 this.open_context_menu(
                                                     PaneSide::Local,
-                                                    Some(name_for_ctx.clone()),
+                                                    Some(name_for_ctx),
                                                     entry_is_dir,
                                                     ev.position,
                                                     window,
@@ -900,15 +947,6 @@ impl SftpBrowserView {
                                             } else {
                                                 Hsla::from(rgba(0x00000000))
                                             })
-                                            .hover(|h| {
-                                                if active_sel {
-                                                    h.bg(row_theme.accent)
-                                                } else if selected {
-                                                    h.bg(unfocused_sel_bg)
-                                                } else {
-                                                    h.bg(row_theme.tab_hover_bg.opacity(0.65))
-                                                }
-                                            })
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -917,8 +955,8 @@ impl SftpBrowserView {
                                                     .items_center()
                                                     .gap(px(6.0))
                                                     .overflow_hidden()
-                                                    .child(render_entry_icon(
-                                                        &entry.name,
+                                                    .child(render_entry_icon_kind(
+                                                        row_data.icon_kind,
                                                         entry.is_dir,
                                                         entry.is_symlink,
                                                         is_dark,
@@ -931,10 +969,10 @@ impl SftpBrowserView {
                                                             .overflow_hidden()
                                                             .whitespace_nowrap()
                                                             .text_ellipsis()
-                                                            .child(entry.display_name()),
+                                                            .child(row_data.display_name.clone()),
                                                     ),
                                             )
-                                            .when(this.prefs.show_size, |row| {
+                                            .when(show_size, |row| {
                                                 row.child(
                                                     div()
                                                         .w(px(74.0))
@@ -943,15 +981,10 @@ impl SftpBrowserView {
                                                         .text_size(px(11.5))
                                                         .text_color(col_meta_color)
                                                         .whitespace_nowrap()
-                                                        .child(entry.formatted_size()),
+                                                        .child(row_data.formatted_size.clone()),
                                                 )
                                             })
-                                            .when(this.prefs.show_date, |row| {
-                                                let date_w = if this.prefs.date_format == "iso" {
-                                                    px(118.0)
-                                                } else {
-                                                    px(144.0)
-                                                };
+                                            .when(show_date, |row| {
                                                 row.child(
                                                     div()
                                                         .w(date_w)
@@ -961,13 +994,10 @@ impl SftpBrowserView {
                                                         .text_size(px(11.5))
                                                         .text_color(col_meta_color)
                                                         .whitespace_nowrap()
-                                                        .child(format_sftp_mtime(
-                                                            entry.mtime,
-                                                            &this.prefs.date_format,
-                                                        )),
+                                                        .child(row_data.formatted_mtime.clone()),
                                                 )
                                             })
-                                            .when(this.prefs.show_kind, |row| {
+                                            .when(show_kind, |row| {
                                                 row.child(
                                                     div()
                                                         .w(px(106.0))
@@ -978,14 +1008,10 @@ impl SftpBrowserView {
                                                         .overflow_hidden()
                                                         .whitespace_nowrap()
                                                         .text_ellipsis()
-                                                        .child(entry_kind_label(
-                                                            &entry.name,
-                                                            entry.is_dir,
-                                                            entry.is_symlink,
-                                                        )),
+                                                        .child(row_data.kind_label),
                                                 )
                                             })
-                                            .when(this.prefs.show_permissions, |row| {
+                                            .when(show_perms, |row| {
                                                 row.child(
                                                     div()
                                                         .w(px(72.0))
@@ -995,7 +1021,7 @@ impl SftpBrowserView {
                                                         .text_size(px(10.5))
                                                         .text_color(col_meta_color)
                                                         .whitespace_nowrap()
-                                                        .child(entry.formatted_permissions()),
+                                                        .child(row_data.formatted_perms.clone()),
                                                 )
                                             }),
                                     )
@@ -1005,6 +1031,7 @@ impl SftpBrowserView {
                     }),
                 )
                 .track_scroll(&self.local_scroll)
+                .py(px(6.0))
                 .size_full();
                 list.interactivity().base_style.restrict_scroll_to_axis = Some(true);
                 list.into_any_element()
@@ -1073,6 +1100,7 @@ impl SftpBrowserView {
                 .gap(px(6.0))
                 .child(
                     div()
+                        .flex_none()
                         .px(px(6.0))
                         .py(px(2.0))
                         .rounded(px(4.0))
@@ -1214,8 +1242,8 @@ impl SftpBrowserView {
             div()
                 .id(SharedString::from(format!("sftp-{side_id}-col-header")))
                 .flex_none()
-                .h(px(24.0))
-                .px(px(11.0))
+                .h(px(26.0))
+                .px(px(12.0))
                 .bg(theme.modal_sidebar_bg())
                 .border_b_1()
                 .border_color(theme.chrome_border)
@@ -1278,7 +1306,32 @@ impl SftpBrowserView {
                     )
                 })
         })
-        .child(div().flex_1().min_h_0().w_full().child(list_body))
+        .child({
+            let bounce_y = if is_remote {
+                self.remote_bounce.visual
+            } else {
+                self.local_bounce.visual
+            };
+            div()
+                .id(SharedString::from(format!("sftp-{side_id}-list-clip")))
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
+                    this.handle_list_overscroll(side, ev, cx);
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(bounce_y))
+                        .bottom(px(-bounce_y))
+                        .child(list_body),
+                )
+        })
         .into_any_element()
     }
 

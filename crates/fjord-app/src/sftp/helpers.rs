@@ -245,7 +245,10 @@ pub(super) fn classify_file_icon(name: &str) -> FileIconKind {
     }
 }
 
-/// Crisp 16x16 vector-style folder and file-type icons for SFTP file lists.
+/// Crisp 16x15 single-element GPU-painted folder and file-type icons for SFTP file lists.
+///
+/// Using a single `canvas` element instead of 10-14 nested flexbox `div`s eliminates hundreds
+/// of Taffy layout nodes per scroll frame while keeping identical razor-sharp geometry.
 pub(super) fn render_entry_icon(
     name: &str,
     is_dir: bool,
@@ -253,295 +256,209 @@ pub(super) fn render_entry_icon(
     is_dark: bool,
     on_accent_bg: bool,
 ) -> AnyElement {
-    let symlink_badge = || {
-        div()
-            .absolute()
-            .right(px(0.0))
-            .bottom(px(0.0))
-            .w(px(7.0))
-            .h(px(7.0))
-            .rounded(px(2.0))
-            .bg(if is_dark { rgb(0x1f2937) } else { rgb(0xffffff) })
-            .border_1()
-            .border_color(if is_dark { rgb(0x64748b) } else { rgb(0x9ca3af) })
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(6.5))
-            .text_color(if is_dark { rgb(0xe2e8f0) } else { rgb(0x111827) })
-            .child("↗")
-    };
-
-    if is_dir {
-        let tab_bg = if on_accent_bg {
-            rgb(0xdbeafe)
-        } else if is_dark {
-            rgb(0x3b82f6)
-        } else {
-            rgb(0x4ba3ee)
-        };
-        let body_bg = if on_accent_bg {
-            rgb(0x93c5fd)
-        } else if is_dark {
-            rgb(0x60a5fa)
-        } else {
-            rgb(0x69bdf9)
-        };
-        let body_border = if on_accent_bg {
-            rgb(0xeff6ff)
-        } else if is_dark {
-            rgb(0x3b82f6)
-        } else {
-            rgb(0x479ae4)
-        };
-
-        return div()
-            .flex_none()
-            .relative()
-            .w(px(16.0))
-            .h(px(15.0))
-            .flex()
-            .flex_col()
-            .justify_center()
-            .child(
-                div()
-                    .w(px(6.5))
-                    .h(px(2.5))
-                    .ml(px(1.0))
-                    .rounded_t(px(1.5))
-                    .bg(tab_bg),
-            )
-            .child(
-                div()
-                    .w(px(14.5))
-                    .h(px(10.0))
-                    .ml(px(0.5))
-                    .rounded(px(2.0))
-                    .bg(body_bg)
-                    .border_1()
-                    .border_color(body_border),
-            )
-            .when(is_symlink, |el| el.child(symlink_badge()))
-            .into_any_element();
-    }
-
-    let kind = classify_file_icon(name);
-    let page_bg: Hsla = if is_dark {
-        rgb(0x232834).into()
+    let kind = if is_dir {
+        FileIconKind::Generic
     } else {
-        rgb(0xffffff).into()
+        classify_file_icon(name)
     };
-    let page_border: Hsla = if on_accent_bg {
-        rgba(0xffffffaa).into()
-    } else if is_dark {
-        rgb(0x475569).into()
-    } else {
-        rgb(0xcbd5e1).into()
-    };
-    let muted_line: Hsla = if is_dark {
-        rgb(0x64748b).into()
-    } else {
-        rgb(0x94a3b8).into()
-    };
+    render_entry_icon_kind(kind, is_dir, is_symlink, is_dark, on_accent_bg)
+}
 
-    let (accent_bar, body_graphic): (Hsla, AnyElement) = match kind {
-        FileIconKind::Spreadsheet => {
-            let green: Hsla = if is_dark {
-                rgb(0x22c55e).into()
-            } else {
-                rgb(0x16a34a).into()
+pub(super) fn render_entry_icon_kind(
+    kind: FileIconKind,
+    is_dir: bool,
+    is_symlink: bool,
+    is_dark: bool,
+    on_accent_bg: bool,
+) -> AnyElement {
+    canvas(
+        |_bounds, _window, _cx| {},
+        move |bounds, _, window, _cx| {
+            let x0 = bounds.origin.x;
+            let y0 = bounds.origin.y;
+            let paint_rect =
+                |window: &mut Window, x: f32, y: f32, w: f32, h: f32, r: f32, bg: Hsla| {
+                    window.paint_quad(gpui::quad(
+                        Bounds::new(point(x0 + px(x), y0 + px(y)), size(px(w), px(h))),
+                        px(r),
+                        bg,
+                        px(0.0),
+                        gpui::transparent_black(),
+                        gpui::BorderStyle::Solid,
+                    ));
+                };
+            let paint_bordered = |window: &mut Window,
+                                  x: f32,
+                                  y: f32,
+                                  w: f32,
+                                  h: f32,
+                                  r: f32,
+                                  bg: Hsla,
+                                  border: Hsla| {
+                window.paint_quad(gpui::quad(
+                    Bounds::new(point(x0 + px(x), y0 + px(y)), size(px(w), px(h))),
+                    px(r),
+                    bg,
+                    px(1.0),
+                    border,
+                    gpui::BorderStyle::Solid,
+                ));
             };
-            let grid = div()
-                .flex()
-                .flex_col()
-                .gap(px(1.5))
-                .px(px(2.0))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(1.5))
-                        .child(div().w(px(3.5)).h(px(2.0)).bg(green))
-                        .child(div().w(px(3.5)).h(px(2.0)).bg(green.opacity(0.55))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(1.5))
-                        .child(div().w(px(3.5)).h(px(2.0)).bg(green.opacity(0.75)))
-                        .child(div().w(px(3.5)).h(px(2.0)).bg(green.opacity(0.4))),
-                )
-                .into_any_element();
-            (green, grid)
-        }
-        FileIconKind::Code => {
-            let blue: Hsla = if is_dark {
-                rgb(0x60a5fa).into()
-            } else {
-                rgb(0x2563eb).into()
-            };
-            let lines = div()
-                .flex()
-                .flex_col()
-                .gap(px(1.5))
-                .px(px(2.0))
-                .child(div().w(px(6.0)).h(px(1.5)).bg(blue))
-                .child(div().ml(px(2.0)).w(px(5.5)).h(px(1.5)).bg(muted_line))
-                .child(div().w(px(4.5)).h(px(1.5)).bg(blue.opacity(0.75)))
-                .into_any_element();
-            (blue, lines)
-        }
-        FileIconKind::Config => {
-            let amber: Hsla = if is_dark {
-                rgb(0xf59e0b).into()
-            } else {
-                rgb(0xd97706).into()
-            };
-            let lines = div()
-                .flex()
-                .flex_col()
-                .gap(px(1.5))
-                .px(px(2.0))
-                .child(div().w(px(7.5)).h(px(1.5)).bg(amber))
-                .child(div().w(px(5.5)).h(px(1.5)).bg(muted_line))
-                .child(div().w(px(6.5)).h(px(1.5)).bg(muted_line))
-                .into_any_element();
-            (amber, lines)
-        }
-        FileIconKind::Shell => {
-            let emerald: Hsla = rgb(0x10b981).into();
-            return div()
-                .flex_none()
-                .relative()
-                .w(px(16.0))
-                .h(px(15.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(13.5))
-                        .h(px(12.5))
-                        .rounded(px(2.5))
-                        .bg(rgb(0x1e2430))
-                        .border_1()
-                        .border_color(if on_accent_bg {
-                            rgba(0xffffff99).into()
-                        } else {
-                            Hsla::from(rgb(0x334155))
-                        })
-                        .px(px(2.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(1.5))
-                        .child(div().w(px(3.5)).h(px(2.0)).bg(emerald))
-                        .child(div().w(px(4.0)).h(px(1.5)).bg(rgb(0xe2e8f0))),
-                )
-                .when(is_symlink, |el| el.child(symlink_badge()))
-                .into_any_element();
-        }
-        FileIconKind::Pdf => {
-            let red: Hsla = if is_dark {
-                rgb(0xf87171).into()
-            } else {
-                rgb(0xdc2626).into()
-            };
-            let lines = div()
-                .flex()
-                .flex_col()
-                .gap(px(1.5))
-                .px(px(2.0))
-                .child(div().w(px(7.5)).h(px(1.5)).bg(red))
-                .child(div().w(px(6.0)).h(px(1.5)).bg(muted_line))
-                .child(div().w(px(5.0)).h(px(1.5)).bg(muted_line))
-                .into_any_element();
-            (red, lines)
-        }
-        FileIconKind::Archive => {
-            let bronze: Hsla = if is_dark {
-                rgb(0xd97706).into()
-            } else {
-                rgb(0xb45309).into()
-            };
-            let zip = div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(2.5))
-                        .h(px(7.0))
-                        .rounded(px(1.0))
-                        .bg(bronze.opacity(0.85)),
-                )
-                .into_any_element();
-            (bronze, zip)
-        }
-        FileIconKind::Image => {
-            let purple: Hsla = if is_dark {
-                rgb(0xc084fc).into()
-            } else {
-                rgb(0x9333ea).into()
-            };
-            let frame = div()
-                .flex()
-                .flex_col()
-                .gap(px(1.5))
-                .px(px(2.0))
-                .child(div().w(px(3.0)).h(px(3.0)).rounded_full().bg(purple))
-                .child(div().w(px(7.5)).h(px(2.5)).rounded(px(1.0)).bg(purple.opacity(0.55)))
-                .into_any_element();
-            (purple, frame)
-        }
-        FileIconKind::Document | FileIconKind::Generic => {
-            let slate: Hsla = if kind == FileIconKind::Document {
-                if is_dark {
-                    rgb(0x94a3b8).into()
+
+            if is_dir {
+                let tab_bg: Hsla = if on_accent_bg {
+                    rgb(0xdbeafe).into()
+                } else if is_dark {
+                    rgb(0x3b82f6).into()
                 } else {
-                    rgb(0x64748b).into()
-                }
-            } else if is_dark {
-                rgb(0x475569).into()
+                    rgb(0x4ba3ee).into()
+                };
+                let body_bg: Hsla = if on_accent_bg {
+                    rgb(0x93c5fd).into()
+                } else if is_dark {
+                    rgb(0x60a5fa).into()
+                } else {
+                    rgb(0x69bdf9).into()
+                };
+                let body_border: Hsla = if on_accent_bg {
+                    rgb(0xeff6ff).into()
+                } else if is_dark {
+                    rgb(0x3b82f6).into()
+                } else {
+                    rgb(0x479ae4).into()
+                };
+                paint_rect(window, 1.0, 1.5, 6.5, 3.0, 1.5, tab_bg);
+                paint_bordered(window, 0.5, 3.5, 14.5, 10.0, 2.0, body_bg, body_border);
+            } else if kind == FileIconKind::Shell {
+                let shell_border: Hsla = if on_accent_bg {
+                    rgba(0xffffff99).into()
+                } else {
+                    rgb(0x334155).into()
+                };
+                paint_bordered(
+                    window,
+                    1.0,
+                    1.25,
+                    13.5,
+                    12.5,
+                    2.5,
+                    rgb(0x1e2430).into(),
+                    shell_border,
+                );
+                paint_rect(window, 3.5, 6.5, 3.5, 2.0, 0.5, rgb(0x10b981).into());
+                paint_rect(window, 8.5, 6.75, 4.0, 1.5, 0.5, rgb(0xe2e8f0).into());
             } else {
-                rgb(0xcbd5e1).into()
-            };
-            let lines = div()
-                .flex()
-                .flex_col()
-                .gap(px(1.5))
-                .px(px(2.0))
-                .child(div().w(px(7.5)).h(px(1.5)).bg(muted_line))
-                .child(div().w(px(7.5)).h(px(1.5)).bg(muted_line))
-                .child(div().w(px(5.0)).h(px(1.5)).bg(muted_line.opacity(0.75)))
-                .into_any_element();
-            (slate, lines)
-        }
-    };
+                let page_bg: Hsla = if is_dark {
+                    rgb(0x232834).into()
+                } else {
+                    rgb(0xffffff).into()
+                };
+                let page_border: Hsla = if on_accent_bg {
+                    rgba(0xffffffaa).into()
+                } else if is_dark {
+                    rgb(0x475569).into()
+                } else {
+                    rgb(0xcbd5e1).into()
+                };
+                let muted_line: Hsla = if is_dark {
+                    rgb(0x64748b).into()
+                } else {
+                    rgb(0x94a3b8).into()
+                };
 
-    div()
-        .flex_none()
-        .relative()
-        .w(px(16.0))
-        .h(px(15.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .w(px(12.5))
-                .h(px(14.5))
-                .rounded(px(2.0))
-                .overflow_hidden()
-                .bg(page_bg)
-                .border_1()
-                .border_color(page_border)
-                .flex()
-                .flex_col()
-                .gap(px(1.5))
-                .child(div().w_full().h(px(2.5)).bg(accent_bar))
-                .child(body_graphic),
-        )
-        .when(is_symlink, |el| el.child(symlink_badge()))
-        .into_any_element()
+                let accent_bar: Hsla = match kind {
+                    FileIconKind::Spreadsheet => {
+                        if is_dark { rgb(0x22c55e) } else { rgb(0x16a34a) }.into()
+                    }
+                    FileIconKind::Code => {
+                        if is_dark { rgb(0x60a5fa) } else { rgb(0x2563eb) }.into()
+                    }
+                    FileIconKind::Config => {
+                        if is_dark { rgb(0xf59e0b) } else { rgb(0xd97706) }.into()
+                    }
+                    FileIconKind::Pdf => {
+                        if is_dark { rgb(0xf87171) } else { rgb(0xdc2626) }.into()
+                    }
+                    FileIconKind::Archive => {
+                        if is_dark { rgb(0xd97706) } else { rgb(0xb45309) }.into()
+                    }
+                    FileIconKind::Image => {
+                        if is_dark { rgb(0xc084fc) } else { rgb(0x9333ea) }.into()
+                    }
+                    FileIconKind::Document => {
+                        if is_dark { rgb(0x94a3b8) } else { rgb(0x64748b) }.into()
+                    }
+                    FileIconKind::Generic | FileIconKind::Shell => {
+                        if is_dark { rgb(0x475569) } else { rgb(0xcbd5e1) }.into()
+                    }
+                };
+
+                paint_bordered(window, 1.75, 0.25, 12.5, 14.5, 2.0, page_bg, page_border);
+                paint_rect(window, 2.75, 1.25, 10.5, 2.25, 0.5, accent_bar);
+
+                match kind {
+                    FileIconKind::Spreadsheet => {
+                        paint_rect(window, 4.0, 5.25, 3.5, 2.0, 0.4, accent_bar);
+                        paint_rect(window, 8.75, 5.25, 3.5, 2.0, 0.4, accent_bar.opacity(0.55));
+                        paint_rect(window, 4.0, 8.75, 3.5, 2.0, 0.4, accent_bar.opacity(0.75));
+                        paint_rect(window, 8.75, 8.75, 3.5, 2.0, 0.4, accent_bar.opacity(0.4));
+                    }
+                    FileIconKind::Code => {
+                        paint_rect(window, 4.0, 5.25, 6.0, 1.5, 0.4, accent_bar);
+                        paint_rect(window, 6.0, 8.25, 5.5, 1.5, 0.4, muted_line);
+                        paint_rect(window, 4.0, 11.25, 4.5, 1.5, 0.4, accent_bar.opacity(0.75));
+                    }
+                    FileIconKind::Config => {
+                        paint_rect(window, 4.0, 5.25, 7.5, 1.5, 0.4, accent_bar);
+                        paint_rect(window, 4.0, 8.25, 5.5, 1.5, 0.4, muted_line);
+                        paint_rect(window, 4.0, 11.25, 6.5, 1.5, 0.4, muted_line);
+                    }
+                    FileIconKind::Pdf => {
+                        paint_rect(window, 4.0, 5.25, 7.5, 1.5, 0.4, accent_bar);
+                        paint_rect(window, 4.0, 8.25, 6.0, 1.5, 0.4, muted_line);
+                        paint_rect(window, 4.0, 11.25, 5.0, 1.5, 0.4, muted_line);
+                    }
+                    FileIconKind::Archive => {
+                        paint_rect(window, 6.75, 5.0, 2.5, 7.0, 1.0, accent_bar.opacity(0.85));
+                    }
+                    FileIconKind::Image => {
+                        paint_rect(window, 4.0, 5.0, 3.0, 3.0, 1.5, accent_bar);
+                        paint_rect(window, 4.0, 9.5, 7.5, 2.5, 1.0, accent_bar.opacity(0.55));
+                    }
+                    FileIconKind::Document | FileIconKind::Generic | FileIconKind::Shell => {
+                        paint_rect(window, 4.0, 5.25, 7.5, 1.5, 0.4, muted_line);
+                        paint_rect(window, 4.0, 8.25, 7.5, 1.5, 0.4, muted_line);
+                        paint_rect(window, 4.0, 11.25, 5.0, 1.5, 0.4, muted_line.opacity(0.75));
+                    }
+                }
+            }
+
+            if is_symlink {
+                let badge_bg: Hsla = if is_dark {
+                    rgb(0x1f2937).into()
+                } else {
+                    rgb(0xffffff).into()
+                };
+                let badge_border: Hsla = if is_dark {
+                    rgb(0x64748b).into()
+                } else {
+                    rgb(0x9ca3af).into()
+                };
+                let arrow: Hsla = if is_dark {
+                    rgb(0xe2e8f0).into()
+                } else {
+                    rgb(0x111827).into()
+                };
+                paint_bordered(window, 9.0, 8.0, 7.0, 7.0, 2.0, badge_bg, badge_border);
+                paint_rect(window, 11.2, 10.2, 3.0, 1.2, 0.3, arrow);
+                paint_rect(window, 13.0, 10.2, 1.2, 3.0, 0.3, arrow);
+            }
+        },
+    )
+    .flex_none()
+    .w(px(16.0))
+    .h(px(15.0))
+    .into_any_element()
 }
 
 pub(super) fn truncate_menu_name(raw: &str, max_chars: usize) -> String {
@@ -915,6 +832,131 @@ pub(super) fn is_sftp_connection_error(err: &str) -> bool {
         || err.contains("channel closed")
 }
 
+/// Elastic rubber-band overscroll state for SFTP file lists (top/bottom bounce).
+#[derive(Debug, Default)]
+pub(super) struct OverscrollBounce {
+    pub(super) raw: f32,
+    pub(super) visual: f32,
+    pub(super) velocity: f32,
+    pub(super) finger_down: bool,
+    pub(super) last_input: Option<Instant>,
+}
+
+impl OverscrollBounce {
+    const MAX_STRETCH: f32 = 52.0;
+    const RUBBER_DAMPING: f32 = 0.55;
+    const RUBBER_DIMENSION: f32 = 110.0;
+    const SPRING_STIFFNESS: f32 = 280.0;
+    const SPRING_DAMPING: f32 = 33.5;
+
+    pub(super) fn rubber_band(raw: f32) -> f32 {
+        let abs = raw.abs();
+        if abs < f32::EPSILON {
+            return 0.0;
+        }
+        let stretched = ((abs * Self::RUBBER_DAMPING * Self::RUBBER_DIMENSION)
+            / (Self::RUBBER_DIMENSION + Self::RUBBER_DAMPING * abs))
+            .min(Self::MAX_STRETCH);
+        raw.signum() * stretched
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.raw = 0.0;
+        self.visual = 0.0;
+        self.velocity = 0.0;
+        self.finger_down = false;
+        self.last_input = None;
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        self.visual.abs() >= 0.25 || self.velocity.abs() >= 2.0
+    }
+
+    /// Feed vertical edge overscroll (`> 0` past top, `< 0` past bottom).
+    pub(super) fn push_edge_excess(&mut self, excess: f32, now: Instant) {
+        self.last_input = Some(now);
+        if self.finger_down {
+            self.raw = (self.raw + excess).clamp(-420.0, 420.0);
+            self.visual = Self::rubber_band(self.raw);
+            self.velocity = 0.0;
+        } else {
+            // Inertial momentum flick or discrete scroll wheel: give a crisp elastic impulse
+            // that visibly stretches past the edge and immediately rebounds via the spring.
+            let dampened = (excess * 0.35).clamp(-22.0, 22.0);
+            self.velocity = (self.velocity + dampened * 18.0).clamp(-620.0, 620.0);
+            self.visual = (self.visual + dampened * 0.45).clamp(-Self::MAX_STRETCH, Self::MAX_STRETCH);
+            self.raw = self.visual;
+        }
+    }
+
+    /// Unwind active overscroll when the user reverses scroll direction before leaving the edge.
+    /// Returns any leftover delta that should resume normal scrolling.
+    pub(super) fn unwind(&mut self, delta: f32, now: Instant) -> f32 {
+        self.last_input = Some(now);
+        if self.raw > 0.0 && delta < 0.0 {
+            let next = self.raw + delta;
+            if next > 0.0 {
+                self.raw = next;
+                self.visual = Self::rubber_band(self.raw);
+                self.velocity = 0.0;
+                0.0
+            } else {
+                self.raw = 0.0;
+                self.visual = 0.0;
+                self.velocity = 0.0;
+                next
+            }
+        } else if self.raw < 0.0 && delta > 0.0 {
+            let next = self.raw + delta;
+            if next < 0.0 {
+                self.raw = next;
+                self.visual = Self::rubber_band(self.raw);
+                self.velocity = 0.0;
+                0.0
+            } else {
+                self.raw = 0.0;
+                self.visual = 0.0;
+                self.velocity = 0.0;
+                next
+            }
+        } else {
+            delta
+        }
+    }
+
+    /// Advance the critically-damped return spring by `dt_secs`. Returns `true` if still animating.
+    pub(super) fn tick(&mut self, dt_secs: f32, now: Instant) -> bool {
+        if self.finger_down {
+            if self
+                .last_input
+                .is_some_and(|t| now.saturating_duration_since(t) > Duration::from_millis(1200))
+            {
+                self.finger_down = false;
+            } else {
+                return false;
+            }
+        }
+        if !self.is_active() {
+            self.raw = 0.0;
+            self.visual = 0.0;
+            self.velocity = 0.0;
+            return false;
+        }
+        let dt = dt_secs.clamp(0.001, 0.032);
+        let accel = -Self::SPRING_STIFFNESS * self.visual - Self::SPRING_DAMPING * self.velocity;
+        self.velocity += accel * dt;
+        self.visual = (self.visual + self.velocity * dt).clamp(-Self::MAX_STRETCH, Self::MAX_STRETCH);
+        self.raw = self.visual;
+        if !self.is_active() {
+            self.raw = 0.0;
+            self.visual = 0.0;
+            self.velocity = 0.0;
+            return false;
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1171,5 +1213,39 @@ mod tests {
         assert!(is_sftp_connection_error("Connection failed: Connection refused"));
         assert!(is_sftp_connection_error("Authentication failed: invalid password"));
         assert!(is_sftp_connection_error("Failed to start SFTP subsystem: channel closed"));
+    }
+
+    #[test]
+    fn overscroll_bounce_stretches_asymptotically_and_springs_back_to_zero() {
+        let now = Instant::now();
+        let mut bounce = OverscrollBounce {
+            finger_down: true,
+            ..Default::default()
+        };
+        bounce.push_edge_excess(40.0, now);
+        assert!(bounce.visual > 10.0 && bounce.visual < 40.0);
+
+        // Pulling even further stays strictly bounded by MAX_STRETCH.
+        bounce.push_edge_excess(500.0, now);
+        assert!(bounce.visual <= OverscrollBounce::MAX_STRETCH);
+
+        // Lifting fingers triggers critically-damped spring return back to 0.
+        bounce.finger_down = false;
+        let mut ticks = 0;
+        while bounce.tick(0.016, now) && ticks < 200 {
+            ticks += 1;
+        }
+        assert!(ticks > 5 && ticks < 120);
+        assert_eq!(bounce.visual, 0.0);
+        assert_eq!(bounce.velocity, 0.0);
+
+        // Momentum flick (finger_down = false) produces a visible impulse and returns to 0.
+        bounce.push_edge_excess(-30.0, now);
+        assert!(bounce.visual < 0.0);
+        let mut ticks2 = 0;
+        while bounce.tick(0.016, now) && ticks2 < 200 {
+            ticks2 += 1;
+        }
+        assert_eq!(bounce.visual, 0.0);
     }
 }
