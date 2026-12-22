@@ -689,7 +689,7 @@ impl Render for SettingsModal {
 
         let body = match self.section {
             SettingsSection::Appearance => self.render_appearance(cx),
-            SettingsSection::Terminal => self.render_terminal(cx),
+            SettingsSection::Terminal => self.render_terminal(window, cx),
             SettingsSection::Keybindings => self.render_keybindings(cx),
             SettingsSection::Vault => self.render_vault(cx),
             SettingsSection::Ssh => self.render_ssh(cx),

@@ -146,6 +146,7 @@ pub(super) struct ShapedChunk {
     row: usize,
     start_col: usize,
     line: ShapedLine,
+    synthetic_bold: bool,
 }
 
 struct PaintedImage {
@@ -369,6 +370,10 @@ impl Element for TerminalElement {
             } => {
                 // Dirty-row GPU text shaping: reuse cached ShapedLines for unchanged rows in O(1),
                 // and only invoke CoreText/DirectWrite shaping on rows whose content hash changed.
+                // If the chosen font family lacks a distinct Bold face (e.g. Monaco, Andale Mono),
+                // synthesize bold by double-striking bold chunks offset by 1 physical pixel.
+                let synth_bold = window.text_system().resolve_font(&fonts[0])
+                    == window.text_system().resolve_font(&fonts[1]);
                 let empty_chunks = Arc::new(Vec::new());
                 let mut next_rows = Vec::with_capacity(snap.rows);
                 let mut scratch_text = String::with_capacity(snap.cols);
@@ -407,6 +412,7 @@ impl Element for TerminalElement {
                         &fonts[1],
                         &fonts[2],
                         &fonts[3],
+                        synth_bold,
                         window,
                         &mut scratch_text,
                         &mut scratch_runs,
@@ -665,6 +671,7 @@ impl Element for TerminalElement {
         }
 
         // Paint shaped text runs from per-row cache.
+        let synth_bold_dx = px(1.0 / scale);
         for cached_row in prepaint.shaped_rows.iter() {
             for chunk in cached_row.chunks.iter() {
                 let x = origin.x + cell_w * chunk.start_col as f32;
@@ -672,6 +679,16 @@ impl Element for TerminalElement {
                 let _ = chunk
                     .line
                     .paint(point(x, y), line_h, TextAlign::Left, None, window, cx);
+                if chunk.synthetic_bold {
+                    let _ = chunk.line.paint(
+                        point(x + synth_bold_dx, y),
+                        line_h,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
             }
         }
 
@@ -938,6 +955,7 @@ fn shape_row_chunks(
     bold_font: &Font,
     italic_font: &Font,
     bold_italic_font: &Font,
+    synth_bold: bool,
     window: &mut Window,
     text: &mut String,
     runs: &mut Vec<TextRun>,
@@ -946,6 +964,7 @@ fn shape_row_chunks(
     let mut i = 0;
     while i < cells.len() {
         let start_col = cells[i].col_usize();
+        let chunk_bold = cells[i].bold();
         let mut expected_col = start_col;
         text.clear();
         runs.clear();
@@ -956,9 +975,10 @@ fn shape_row_chunks(
             let cell_col = cell.col_usize();
             let cell_wide = cell.wide();
             let cell_has_zw = cell.has_zerowidth();
-            // Break into a new grid-aligned chunk when there is a column gap, wide glyph, or
-            // multi-codepoint combining cluster (NFD diacritics / emoji variation selectors).
-            if cell_col != expected_col {
+            // Break into a new grid-aligned chunk when there is a column gap, bold transition under
+            // synthetic bold, wide glyph, or multi-codepoint combining cluster (NFD diacritics /
+            // emoji variation selectors).
+            if cell_col != expected_col || (synth_bold && cell.bold() != chunk_bold) {
                 break;
             }
             if (cell_wide || cell_has_zw) && !text.is_empty() {
@@ -1041,6 +1061,7 @@ fn shape_row_chunks(
                 row: row_idx,
                 start_col,
                 line: shaped,
+                synthetic_bold: synth_bold && chunk_bold,
             });
         }
     }

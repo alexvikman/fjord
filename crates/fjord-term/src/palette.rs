@@ -105,33 +105,33 @@ impl TerminalPalette {
         p
     }
 
-    /// Pitch-black high-contrast palette: pure `#000000` canvas with crisp vibrant ANSI accents.
+    /// Pitch-black high-contrast palette: pure `#000000` canvas with crisp vibrant sRGB ANSI accents.
     pub fn pitch_black() -> Self {
         Self {
             background: RgbColor::from_hex(0x000000),
-            foreground: RgbColor::from_hex(0xd9d9d9),
+            foreground: RgbColor::from_hex(0xe0e0e0),
             cursor: RgbColor::from_hex(0xe5e7eb),
             cursor_text: RgbColor::from_hex(0x000000),
-            selection_bg: RgbColor::from_hex(0x343434),
+            selection_bg: RgbColor::from_hex(0x444444),
             ansi: [
                 // Normal 0..7
-                RgbColor::from_hex(0x1a1a1a),
-                RgbColor::from_hex(0xf4005f),
-                RgbColor::from_hex(0x98e024),
-                RgbColor::from_hex(0xfd971f),
-                RgbColor::from_hex(0x9d65ff),
-                RgbColor::from_hex(0xf4005f),
-                RgbColor::from_hex(0x58d1eb),
-                RgbColor::from_hex(0xc4c5b5),
+                RgbColor::from_hex(0x222222),
+                RgbColor::from_hex(0xf92a72),
+                RgbColor::from_hex(0xa6e22e),
+                RgbColor::from_hex(0xffa827),
+                RgbColor::from_hex(0xae81ff),
+                RgbColor::from_hex(0xf92a72),
+                RgbColor::from_hex(0x66d9ef),
+                RgbColor::from_hex(0xcfcfc2),
                 // Bright 8..15
-                RgbColor::from_hex(0x625e4c),
-                RgbColor::from_hex(0xf4005f),
-                RgbColor::from_hex(0x98e024),
-                RgbColor::from_hex(0xe0d561),
-                RgbColor::from_hex(0x9d65ff),
-                RgbColor::from_hex(0xf4005f),
-                RgbColor::from_hex(0x58d1eb),
-                RgbColor::from_hex(0xf6f6ef),
+                RgbColor::from_hex(0x75715e),
+                RgbColor::from_hex(0xf92a72),
+                RgbColor::from_hex(0xa6e22e),
+                RgbColor::from_hex(0xe6db74),
+                RgbColor::from_hex(0xae81ff),
+                RgbColor::from_hex(0xf92a72),
+                RgbColor::from_hex(0x66d9ef),
+                RgbColor::from_hex(0xf8f8f2),
             ],
         }
     }

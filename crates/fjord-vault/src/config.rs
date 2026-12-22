@@ -137,9 +137,10 @@ pub struct LocalAppConfig {
     pub font_weight: String,
     #[serde(default)]
     pub font_ligatures: bool,
-    /// Enable macOS CoreGraphics font-smoothing glyph dilation (`false` = crisp thin strokes on Retina).
+    /// Disable macOS CoreGraphics font-smoothing dilation for thinner strokes on Retina displays
+    /// (`false` = native macOS font smoothing, recommended on standard 1x displays).
     #[serde(default)]
-    pub font_smoothing: bool,
+    pub macos_thin_strokes: bool,
     #[serde(default = "default_scrollback_lines")]
     pub scrollback_lines: usize,
     /// Inherit the active terminal's working directory when opening a new local tab or split pane.
@@ -310,7 +311,7 @@ pub struct SyncedOsSettings {
     #[serde(default = "default_font_size")]
     pub font_size: f32,
     #[serde(default)]
-    pub font_smoothing: bool,
+    pub macos_thin_strokes: bool,
     #[serde(default)]
     pub keybindings: BTreeMap<String, String>,
     #[serde(default = "default_option_as_alt")]
@@ -519,7 +520,7 @@ impl Default for LocalAppConfig {
             line_height: default_line_height(),
             font_weight: default_font_weight(),
             font_ligatures: false,
-            font_smoothing: false,
+            macos_thin_strokes: false,
             scrollback_lines: default_scrollback_lines(),
             open_new_tab_in_cwd: true,
             restore_session_on_startup: true,
@@ -664,7 +665,7 @@ impl LocalAppConfig {
         SyncedOsSettings {
             font_family: self.font_family.clone(),
             font_size: self.font_size.clamp(8.0, 48.0),
-            font_smoothing: self.font_smoothing,
+            macos_thin_strokes: self.macos_thin_strokes,
             keybindings: self.keybindings.clone(),
             option_as_alt: self.option_as_alt.clone(),
             default_shell: self.default_shell.clone(),
@@ -676,7 +677,7 @@ impl LocalAppConfig {
     pub fn apply_os_settings(&mut self, os: SyncedOsSettings) {
         self.font_family = os.font_family;
         self.font_size = os.font_size;
-        self.font_smoothing = os.font_smoothing;
+        self.macos_thin_strokes = os.macos_thin_strokes;
         self.keybindings = os.keybindings;
         self.option_as_alt = os.option_as_alt;
         self.default_shell = os.default_shell;
@@ -1967,25 +1968,25 @@ mod tests {
     }
 
     #[test]
-    fn font_smoothing_defaults_false_and_roundtrips_in_os_settings() {
+    fn macos_thin_strokes_defaults_false_and_roundtrips_in_os_settings() {
         let mut cfg = LocalAppConfig::default();
-        assert!(!cfg.font_smoothing);
+        assert!(!cfg.macos_thin_strokes);
 
-        cfg.font_smoothing = true;
+        cfg.macos_thin_strokes = true;
         let os = cfg.to_os_settings();
-        assert!(os.font_smoothing);
+        assert!(os.macos_thin_strokes);
 
         let json = serde_json::to_string(&os).unwrap();
         let parsed: SyncedOsSettings = serde_json::from_str(&json).unwrap();
-        assert!(parsed.font_smoothing);
+        assert!(parsed.macos_thin_strokes);
 
         let mut target = LocalAppConfig::default();
         target.apply_os_settings(parsed);
-        assert!(target.font_smoothing);
+        assert!(target.macos_thin_strokes);
 
-        // Existing os/*.json files without `font_smoothing` default cleanly to false.
+        // Existing os/*.json files without `macos_thin_strokes` default cleanly to false.
         let legacy: SyncedOsSettings =
             serde_json::from_str(r#"{"font_family": "Monaco", "font_size": 13.0}"#).unwrap();
-        assert!(!legacy.font_smoothing);
+        assert!(!legacy.macos_thin_strokes);
     }
 }

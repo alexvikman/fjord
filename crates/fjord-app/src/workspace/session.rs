@@ -440,7 +440,7 @@ impl Workspace {
             &self.schemes,
         );
         sync_native_window_appearance(window, self.theme.is_ui_dark());
-        crate::theme::sync_macos_font_smoothing(self.config.font_smoothing);
+        crate::theme::sync_macos_thin_strokes(self.config.macos_thin_strokes);
         self.font_size = self.config.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         self.mono_font_family =
             resolve_mono_font_family(window, self.config.font_family.as_deref()).into();

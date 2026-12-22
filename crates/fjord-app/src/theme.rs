@@ -441,7 +441,7 @@ impl Theme {
                 text_secondary: rgb(0xa3a3a3).into(),
                 text_muted: rgb(0x666666).into(),
                 button_hover_bg: rgb(0x1e1e1e).into(),
-                status_active: rgb(0x98e024).into(),
+                status_active: rgb(0xa6e22e).into(),
                 status_exited: rgb(0x625e4c).into(),
                 badge_bg: rgba(0x121212eb).into(),
                 overlay_backdrop: rgba(0x000000c8).into(),
@@ -1136,41 +1136,47 @@ pub fn sync_native_window_appearance(window: &Window, is_dark: bool) {
 pub fn sync_native_window_appearance(_window: &Window, _is_dark: bool) {}
 
 #[cfg(target_os = "macos")]
-static BOOT_MACOS_FONT_SMOOTHING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static BOOT_MACOS_THIN_STROKES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// Configure Fjord's macOS `AppleFontSmoothing` user default at process startup before GPUI
 /// caches the preference in its text rasterizer.
 ///
-/// Disabling font smoothing (`0`) turns off CoreGraphics glyph-dilation thickening on light text
-/// over dark backgrounds, yielding crisp thin strokes on Retina displays.
-pub fn init_macos_font_smoothing(enabled: bool) {
+/// When `thin_strokes` is `false` (default), any app-level override is removed so macOS uses its
+/// native font smoothing across both standard (1x) and Retina displays. When `true`, setting
+/// `AppleFontSmoothing = 0` disables CoreGraphics glyph-dilation thickening for thinner strokes on
+/// Retina displays (affects the entire window).
+pub fn init_macos_thin_strokes(thin_strokes: bool) {
     #[cfg(target_os = "macos")]
     {
-        let _ = BOOT_MACOS_FONT_SMOOTHING.set(enabled);
-        sync_macos_font_smoothing(enabled);
+        let _ = BOOT_MACOS_THIN_STROKES.set(thin_strokes);
+        sync_macos_thin_strokes(thin_strokes);
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = enabled;
+    let _ = thin_strokes;
 }
 
 /// Update Fjord's per-app `AppleFontSmoothing` default so the next launch uses the new preference.
-pub fn sync_macos_font_smoothing(enabled: bool) {
+pub fn sync_macos_thin_strokes(thin_strokes: bool) {
     #[cfg(target_os = "macos")]
     {
         use objc2_foundation::{NSString, NSUserDefaults};
 
         let defaults = NSUserDefaults::standardUserDefaults();
         let key = NSString::from_str("AppleFontSmoothing");
-        defaults.setInteger_forKey(if enabled { 1 } else { 0 }, &key);
+        if thin_strokes {
+            defaults.setInteger_forKey(0, &key);
+        } else {
+            defaults.removeObjectForKey(&key);
+        }
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = enabled;
+    let _ = thin_strokes;
 }
 
-/// Return the macOS font-smoothing state that was active when this process booted.
+/// Return the macOS thin-strokes state that was active when this process booted.
 #[cfg(target_os = "macos")]
-pub fn boot_macos_font_smoothing() -> bool {
-    *BOOT_MACOS_FONT_SMOOTHING.get().unwrap_or(&false)
+pub fn boot_macos_thin_strokes() -> bool {
+    *BOOT_MACOS_THIN_STROKES.get().unwrap_or(&false)
 }
 
 /// Query the native CoreText/AppKit line-gap (`leading`) for a font family at `font_size` on macOS.
@@ -1247,7 +1253,7 @@ mod tests {
         let pitch = Theme::compose("minimal", "pitch-black", &schemes);
         assert_eq!(pitch.terminal_palette.background, RgbColor::from_hex(0x000000));
         assert_eq!(pitch.terminal_palette.cursor, RgbColor::from_hex(0xe5e7eb));
-        assert_eq!(pitch.terminal_palette.ansi[2], RgbColor::from_hex(0x98e024));
+        assert_eq!(pitch.terminal_palette.ansi[2], RgbColor::from_hex(0xa6e22e));
     }
 
     #[test]

@@ -103,7 +103,7 @@ fn main() {
     };
 
     let startup_config = LocalAppConfig::load();
-    theme::init_macos_font_smoothing(startup_config.font_smoothing);
+    theme::init_macos_thin_strokes(startup_config.macos_thin_strokes);
 
     let app = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
     let url_tx = ipc_tx.clone();

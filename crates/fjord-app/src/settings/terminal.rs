@@ -3,7 +3,7 @@
 use super::*;
 
 impl SettingsModal {
-    pub(super) fn render_terminal(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_terminal(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let font_size = self.draft.font_size;
         let line_height = self.draft.line_height.clamp(1.0, 1.8);
@@ -149,14 +149,29 @@ impl SettingsModal {
             );
         }
 
+        let probe_font_id = |w: FontWeight| {
+            window.text_system().resolve_font(&gpui::Font {
+                family: preview_font.clone(),
+                features: gpui::FontFeatures::default(),
+                fallbacks: None,
+                weight: w,
+                style: gpui::FontStyle::Normal,
+            })
+        };
+        let regular_font_id = probe_font_id(FontWeight::NORMAL);
         let weights = [
-            ("light", "Light"),
-            ("normal", "Regular"),
-            ("medium", "Medium"),
-            ("semibold", "Semibold"),
+            ("light", "Light", FontWeight::LIGHT),
+            ("normal", "Regular", FontWeight::NORMAL),
+            ("medium", "Medium", FontWeight::MEDIUM),
+            ("semibold", "Semibold", FontWeight::SEMIBOLD),
         ];
+        let mut supported_weight_count = 0usize;
         let mut weight_pills = Vec::new();
-        for (idx, (id, label)) in weights.into_iter().enumerate() {
+        for (idx, (id, label, fw)) in weights.into_iter().enumerate() {
+            let supported = id == "normal" || probe_font_id(fw) != regular_font_id;
+            if supported {
+                supported_weight_count += 1;
+            }
             let selected = self.draft.font_weight == id;
             let id_str = id.to_string();
             let t = theme.clone();
@@ -176,21 +191,32 @@ impl SettingsModal {
                     .text_size(px(11.5))
                     .text_color(if selected {
                         t.text_primary
-                    } else {
+                    } else if supported {
                         t.text_secondary
+                    } else {
+                        t.text_muted
                     })
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.draft.font_weight = id_str.clone();
-                            this.mark_dirty(cx);
-                            cx.stop_propagation();
-                        }),
-                    )
+                    .when(!supported && !selected, |el| el.opacity(0.45))
+                    .when(supported, |el| {
+                        el.cursor_pointer().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.draft.font_weight = id_str.clone();
+                                this.mark_dirty(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                    })
                     .child(label),
             );
         }
+        let weight_availability_note: Option<String> = if supported_weight_count <= 1 {
+            Some(format!("{preview_font} only includes Regular"))
+        } else if supported_weight_count < weights.len() {
+            Some(format!("Limited weights in {preview_font}"))
+        } else {
+            None
+        };
 
         let scrollback_presets: [(usize, &str); 4] = [
             (2_000, "2,000"),
@@ -719,9 +745,23 @@ impl SettingsModal {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
-                            .text_color(theme.text_primary)
-                            .child("Font Weight"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Font Weight"),
+                            )
+                            .when_some(weight_availability_note, |row, note| {
+                                row.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child(note),
+                                )
+                            }),
                     )
                     .child(div().flex().gap(px(6.0)).children(weight_pills))
                     .child(
@@ -771,9 +811,9 @@ impl SettingsModal {
                             ),
                     )
                     .when(cfg!(target_os = "macos"), |el| {
-                        let smoothing = self.draft.font_smoothing;
+                        let thin_strokes = self.draft.macos_thin_strokes;
                         #[cfg(target_os = "macos")]
-                        let needs_restart = smoothing != crate::theme::boot_macos_font_smoothing();
+                        let needs_restart = thin_strokes != crate::theme::boot_macos_thin_strokes();
                         #[cfg(not(target_os = "macos"))]
                         let needs_restart = false;
                         el.child(
@@ -783,7 +823,7 @@ impl SettingsModal {
                                 .gap(px(4.0))
                                 .child(
                                     div()
-                                        .id("settings-font-smoothing-toggle")
+                                        .id("settings-thin-strokes-toggle")
                                         .flex()
                                         .items_center()
                                         .gap(px(8.0))
@@ -792,8 +832,8 @@ impl SettingsModal {
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
-                                                this.draft.font_smoothing =
-                                                    !this.draft.font_smoothing;
+                                                this.draft.macos_thin_strokes =
+                                                    !this.draft.macos_thin_strokes;
                                                 this.mark_dirty(cx);
                                                 cx.stop_propagation();
                                             }),
@@ -804,12 +844,12 @@ impl SettingsModal {
                                                 .h(px(14.0))
                                                 .rounded(px(3.5))
                                                 .border_1()
-                                                .border_color(if smoothing {
+                                                .border_color(if thin_strokes {
                                                     theme.accent
                                                 } else {
                                                     theme.tab_border
                                                 })
-                                                .bg(if smoothing {
+                                                .bg(if thin_strokes {
                                                     theme.accent
                                                 } else {
                                                     theme.chrome_bg
@@ -819,14 +859,21 @@ impl SettingsModal {
                                                 .justify_center()
                                                 .text_size(px(10.0))
                                                 .text_color(theme.accent_fg)
-                                                .when(smoothing, |c| c.child("✓")),
+                                                .when(thin_strokes, |c| c.child("✓")),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(11.5))
                                                 .text_color(theme.text_secondary)
-                                                .child("Use macOS font smoothing (thicker strokes)"),
+                                                .child("Thin strokes on macOS (disable font smoothing)"),
                                         ),
+                                )
+                                .child(
+                                    div()
+                                        .pl(px(22.0))
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_muted)
+                                        .child("Best on Retina displays. Affects UI and terminal text; can look thin on standard (1x) monitors."),
                                 )
                                 .when(needs_restart, |col| {
                                     col.child(
