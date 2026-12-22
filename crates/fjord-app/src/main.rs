@@ -102,6 +102,9 @@ fn main() {
         }
     };
 
+    let startup_config = LocalAppConfig::load();
+    theme::init_macos_font_smoothing(startup_config.font_smoothing);
+
     let app = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
     let url_tx = ipc_tx.clone();
     app.on_open_urls(move |urls| {
@@ -118,7 +121,6 @@ fn main() {
     });
 
     app.run(move |cx: &mut App| {
-        let startup_config = LocalAppConfig::load();
         actions::bind_keys_with_overrides(cx, &startup_config.keybindings);
         cx.on_action(|_: &Quit, cx| {
             session_state::mark_app_quitting();

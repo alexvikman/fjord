@@ -1135,6 +1135,67 @@ pub fn sync_native_window_appearance(window: &Window, is_dark: bool) {
 #[cfg(not(target_os = "macos"))]
 pub fn sync_native_window_appearance(_window: &Window, _is_dark: bool) {}
 
+#[cfg(target_os = "macos")]
+static BOOT_MACOS_FONT_SMOOTHING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Configure Fjord's macOS `AppleFontSmoothing` user default at process startup before GPUI
+/// caches the preference in its text rasterizer.
+///
+/// Disabling font smoothing (`0`) turns off CoreGraphics glyph-dilation thickening on light text
+/// over dark backgrounds, yielding crisp thin strokes on Retina displays.
+pub fn init_macos_font_smoothing(enabled: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = BOOT_MACOS_FONT_SMOOTHING.set(enabled);
+        sync_macos_font_smoothing(enabled);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = enabled;
+}
+
+/// Update Fjord's per-app `AppleFontSmoothing` default so the next launch uses the new preference.
+pub fn sync_macos_font_smoothing(enabled: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSString, NSUserDefaults};
+
+        let defaults = NSUserDefaults::standardUserDefaults();
+        let key = NSString::from_str("AppleFontSmoothing");
+        defaults.setInteger_forKey(if enabled { 1 } else { 0 }, &key);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = enabled;
+}
+
+/// Return the macOS font-smoothing state that was active when this process booted.
+#[cfg(target_os = "macos")]
+pub fn boot_macos_font_smoothing() -> bool {
+    *BOOT_MACOS_FONT_SMOOTHING.get().unwrap_or(&false)
+}
+
+/// Query the native CoreText/AppKit line-gap (`leading`) for a font family at `font_size` on macOS.
+///
+/// Fonts like `Monaco` specify a positive typographic leading (~1.1 px at 13 pt) that GPUI's
+/// `ShapedLine` ascent/descent excludes; including it matches native macOS terminal row spacing
+/// without altering zero-leading fonts such as `Menlo`.
+pub fn macos_font_leading(family: &str, font_size: f32) -> f32 {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSFont;
+        use objc2_foundation::NSString;
+
+        let name = NSString::from_str(family);
+        NSFont::fontWithName_size(&name, f64::from(font_size))
+            .map(|font| (font.leading() as f32).max(0.0))
+            .unwrap_or(0.0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (family, font_size);
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,5 +1287,19 @@ mod tests {
         assert_eq!(scheme.name, "Evil[31mThemeName");
         assert!(!scheme.name.contains('\u{202e}'));
         assert!(!scheme.name.contains('\x1b'));
+    }
+
+    #[test]
+    fn macos_font_leading_reports_positive_leading_for_monaco() {
+        #[cfg(target_os = "macos")]
+        {
+            assert!(macos_font_leading("Monaco", 13.0) > 0.5);
+            assert_eq!(macos_font_leading("Menlo", 13.0), 0.0);
+            assert_eq!(macos_font_leading("NonExistentFjordFontXYZ", 13.0), 0.0);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(macos_font_leading("Monaco", 13.0), 0.0);
+        }
     }
 }

@@ -769,7 +769,76 @@ impl SettingsModal {
                                     .text_color(theme.text_secondary)
                                     .child("Enable font ligatures (calt)"),
                             ),
-                    ),
+                    )
+                    .when(cfg!(target_os = "macos"), |el| {
+                        let smoothing = self.draft.font_smoothing;
+                        #[cfg(target_os = "macos")]
+                        let needs_restart = smoothing != crate::theme::boot_macos_font_smoothing();
+                        #[cfg(not(target_os = "macos"))]
+                        let needs_restart = false;
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id("settings-font-smoothing-toggle")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .pt(px(2.0))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.draft.font_smoothing =
+                                                    !this.draft.font_smoothing;
+                                                this.mark_dirty(cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(14.0))
+                                                .h(px(14.0))
+                                                .rounded(px(3.5))
+                                                .border_1()
+                                                .border_color(if smoothing {
+                                                    theme.accent
+                                                } else {
+                                                    theme.tab_border
+                                                })
+                                                .bg(if smoothing {
+                                                    theme.accent
+                                                } else {
+                                                    theme.chrome_bg
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.0))
+                                                .text_color(theme.accent_fg)
+                                                .when(smoothing, |c| c.child("✓")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_secondary)
+                                                .child("Use macOS font smoothing (thicker strokes)"),
+                                        ),
+                                )
+                                .when(needs_restart, |col| {
+                                    col.child(
+                                        div()
+                                            .pl(px(22.0))
+                                            .text_size(px(10.5))
+                                            .text_color(theme.accent)
+                                            .child("Restart Fjord to apply font smoothing change."),
+                                    )
+                                }),
+                        )
+                    }),
             )
             // Cursor Style & Blink
             .child({

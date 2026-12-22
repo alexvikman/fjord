@@ -253,12 +253,15 @@ impl Element for TerminalElement {
                 // Snap cell width to physical device pixels so grid columns never drift onto
                 // arbitrary fractional subpixels.
                 let cw = snap_px(shaped_m.width.max(px(4.0)), scale).max(px(4.0));
-                // Derive natural line height from the font's ascent + descent, scaled by the
-                // user's line_height multiplier and snapped upward to exact physical device pixels
-                // so fractional HiDPI scales (125%/150%/175%) have zero horizontal row seams.
-                let natural_h =
-                    (f32::from(shaped_m.ascent) + f32::from(shaped_m.descent).abs())
-                        .max(font_size_f32 * 1.15);
+                // Derive natural line height from the font's ascent + descent + native leading,
+                // scaled by the user's line_height multiplier and snapped upward to exact physical
+                // device pixels so fractional HiDPI scales (125%/150%/175%) have zero horizontal
+                // row seams.
+                let font_leading = crate::theme::macos_font_leading(&fonts[0].family, font_size_f32);
+                let natural_h = (f32::from(shaped_m.ascent)
+                    + f32::from(shaped_m.descent).abs()
+                    + font_leading)
+                    .max(font_size_f32 * 1.15);
                 let lh = snap_px_ceil(px(natural_h * line_height_ratio), scale).max(px(10.0));
                 (cw, lh)
             }
