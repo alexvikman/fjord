@@ -100,6 +100,12 @@ struct SftpTabEntry {
     _sub: Subscription,
 }
 
+struct ConnectionsTabEntry {
+    view: Entity<ConnectionManagerModal>,
+    _sub: Subscription,
+    return_to_tab: Option<Uuid>,
+}
+
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppMenuSubmenu {
@@ -113,6 +119,7 @@ struct Tab {
     root: Option<PaneNode<PaneEntry>>,
     settings: Option<SettingsTabEntry>,
     sftp: Option<SftpTabEntry>,
+    connections: Option<ConnectionsTabEntry>,
     active_pane: Uuid,
     custom_title: Option<String>,
     color_tag: Option<String>,
@@ -246,8 +253,12 @@ impl Tab {
         self.sftp.is_some()
     }
 
+    fn is_connections(&self) -> bool {
+        self.connections.is_some()
+    }
+
     fn is_special(&self) -> bool {
-        self.is_settings() || self.is_sftp()
+        self.is_settings() || self.is_sftp() || self.is_connections()
     }
 
     fn active_view(&self) -> Option<&Entity<TerminalView>> {
@@ -336,10 +347,6 @@ pub(super) enum SshLaunchTarget {
 }
 
 enum ActiveOverlay {
-    ConnectionManager {
-        view: Entity<ConnectionManagerModal>,
-        _sub: Subscription,
-    },
     QuickConnect {
         view: Entity<QuickConnectModal>,
         _sub: Subscription,
@@ -755,6 +762,9 @@ impl Render for Workspace {
             }
             if let Some(sftp) = &tab.sftp {
                 return Some(sftp.view.clone().into_any_element());
+            }
+            if let Some(connections) = &tab.connections {
+                return Some(connections.view.clone().into_any_element());
             }
             tab.root.as_ref().map(|root| {
                 if let Some(zoomed_id) = tab.zoomed_pane

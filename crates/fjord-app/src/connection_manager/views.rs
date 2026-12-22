@@ -2,6 +2,103 @@
 
 use super::*;
 
+/// Crisp 14x14 stacked-server icon for the built-in "All Connections" view.
+fn render_all_connections_icon(color: Hsla) -> AnyElement {
+    let bar = || {
+        div()
+            .w(px(13.0))
+            .h(px(4.5))
+            .rounded(px(1.5))
+            .border_1()
+            .border_color(color)
+            .px(px(2.0))
+            .flex()
+            .items_center()
+            .child(div().w(px(2.0)).h(px(2.0)).rounded_full().bg(color))
+    };
+    div()
+        .flex_none()
+        .w(px(15.0))
+        .h(px(14.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(2.0))
+        .child(bar())
+        .child(bar())
+        .into_any_element()
+}
+
+/// Crisp 14x14 tray/unassigned icon for the built-in "Ungrouped" view.
+fn render_ungrouped_icon(color: Hsla) -> AnyElement {
+    div()
+        .flex_none()
+        .w(px(15.0))
+        .h(px(14.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(px(13.0))
+                .h(px(10.5))
+                .rounded(px(2.5))
+                .border_1()
+                .border_color(color)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(5.0)).h(px(1.5)).rounded_full().bg(color)),
+        )
+        .into_any_element()
+}
+
+/// Crisp 14x13 vector folder icon for user-created connection groups.
+fn render_group_folder_icon(is_dark: bool, is_selected: bool, accent: Hsla) -> AnyElement {
+    let (tab_bg, body_bg, body_border): (Hsla, Hsla, Hsla) = if is_selected {
+        (accent, accent.opacity(0.72), accent)
+    } else if is_dark {
+        (
+            rgb(0x3b82f6).into(),
+            rgb(0x60a5fa).into(),
+            rgb(0x3b82f6).into(),
+        )
+    } else {
+        (
+            rgb(0x4ba3ee).into(),
+            rgb(0x69bdf9).into(),
+            rgb(0x479ae4).into(),
+        )
+    };
+    div()
+        .flex_none()
+        .w(px(15.0))
+        .h(px(14.0))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .child(
+            div()
+                .w(px(6.0))
+                .h(px(2.5))
+                .ml(px(1.0))
+                .rounded_t(px(1.5))
+                .bg(tab_bg),
+        )
+        .child(
+            div()
+                .w(px(13.5))
+                .h(px(9.0))
+                .ml(px(0.5))
+                .rounded(px(2.0))
+                .bg(body_bg)
+                .border_1()
+                .border_color(body_border),
+        )
+        .into_any_element()
+}
+
 impl ConnectionManagerModal {
     pub(super) fn render_input_field(
         &self,
@@ -663,25 +760,33 @@ impl Render for ConnectionManagerModal {
         let body: AnyElement = if !unlocked {
             self.render_locked_state(cx)
         } else {
-            // Left group rail
-            let mut group_rows: Vec<AnyElement> = Vec::new();
+            let is_dark = theme.is_ui_dark();
+
+            // Built-in views (separate from user-created groups)
+            let mut builtin_rows: Vec<AnyElement> = Vec::new();
 
             let all_selected = self.group_filter == GroupFilter::All;
-            group_rows.push(
+            let all_icon_color = if all_selected {
+                theme.accent
+            } else {
+                theme.text_muted
+            };
+            builtin_rows.push(
                 div()
                     .id("conn-group-all")
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .px(px(10.0))
-                    .py(px(6.0))
+                    .py(px(7.0))
                     .rounded(px(6.0))
                     .bg(if all_selected {
                         theme.button_hover_bg
                     } else {
                         Hsla::from(rgba(0x00000000))
                     })
-                    .text_size(px(12.0))
+                    .text_size(px(12.5))
                     .text_color(if all_selected {
                         theme.text_primary
                     } else {
@@ -700,10 +805,18 @@ impl Render for ConnectionManagerModal {
                             cx.stop_propagation();
                         }),
                     )
-                    .child("All Connections")
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .child(render_all_connections_icon(all_icon_color))
+                            .child("All Connections"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
                             .text_color(theme.text_muted)
                             .child(total_count.to_string()),
                     )
@@ -712,21 +825,27 @@ impl Render for ConnectionManagerModal {
 
             if ungrouped_count > 0 || !groups.is_empty() {
                 let ungrouped_selected = self.group_filter == GroupFilter::Ungrouped;
-                group_rows.push(
+                let ungrouped_icon_color = if ungrouped_selected {
+                    theme.accent
+                } else {
+                    theme.text_muted
+                };
+                builtin_rows.push(
                     div()
                         .id("conn-group-ungrouped")
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.0))
                         .px(px(10.0))
-                        .py(px(6.0))
+                        .py(px(7.0))
                         .rounded(px(6.0))
                         .bg(if ungrouped_selected {
                             theme.button_hover_bg
                         } else {
                             Hsla::from(rgba(0x00000000))
                         })
-                        .text_size(px(12.0))
+                        .text_size(px(12.5))
                         .text_color(if ungrouped_selected {
                             theme.text_primary
                         } else {
@@ -745,10 +864,18 @@ impl Render for ConnectionManagerModal {
                                 cx.stop_propagation();
                             }),
                         )
-                        .child("Ungrouped")
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .min_w_0()
+                                .child(render_ungrouped_icon(ungrouped_icon_color))
+                                .child("Ungrouped"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
                                 .text_color(theme.text_muted)
                                 .child(ungrouped_count.to_string()),
                         )
@@ -756,6 +883,8 @@ impl Render for ConnectionManagerModal {
                 );
             }
 
+            // User-created groups with folder icons
+            let mut group_rows: Vec<AnyElement> = Vec::new();
             for (idx, group) in groups.iter().enumerate() {
                 let gid = group.id;
                 let gname = group.name.clone();
@@ -770,16 +899,16 @@ impl Render for ConnectionManagerModal {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(4.0))
+                        .gap(px(6.0))
                         .px(px(10.0))
-                        .py(px(6.0))
+                        .py(px(7.0))
                         .rounded(px(6.0))
                         .bg(if is_sel {
                             theme.button_hover_bg
                         } else {
                             Hsla::from(rgba(0x00000000))
                         })
-                        .text_size(px(12.0))
+                        .text_size(px(12.5))
                         .text_color(if is_sel {
                             theme.text_primary
                         } else {
@@ -820,10 +949,19 @@ impl Render for ConnectionManagerModal {
                         .child(
                             div()
                                 .flex_1()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(gname),
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(render_group_folder_icon(is_dark, is_sel, theme.accent))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(gname),
+                                ),
                         )
                         .child(if confirming {
                             div()
@@ -853,7 +991,7 @@ impl Render for ConnectionManagerModal {
                                 .into_any_element()
                         } else {
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(11.0))
                                 .text_color(theme.text_muted)
                                 .child(count.to_string())
                                 .into_any_element()
@@ -863,37 +1001,100 @@ impl Render for ConnectionManagerModal {
             }
 
             let left_rail = div()
-                .w(px(210.0))
+                .flex_none()
+                .w(px(228.0))
                 .h_full()
                 .flex()
                 .flex_col()
-                .rounded_bl(px(9.0))
                 .border_r_1()
                 .border_color(theme.modal_border())
-                .bg(theme.modal_sidebar_bg())
+                .bg(theme.chrome_bg)
+                // Built-in views (All Connections / Ungrouped)
                 .child(
                     div()
-                        .px(px(12.0))
+                        .px(px(10.0))
+                        .pt(px(14.0))
+                        .pb(px(10.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .children(builtin_rows),
+                )
+                // Visual separator between built-in views and user-created groups
+                .child(div().h(px(1.0)).mx(px(12.0)).bg(theme.modal_border()))
+                // User-created Groups section header
+                .child(
+                    div()
+                        .px(px(14.0))
                         .pt(px(12.0))
                         .pb(px(6.0))
-                        .text_size(px(10.5))
-                        .text_color(theme.text_muted)
-                        .child("GROUPS"),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_muted)
+                                .child("GROUPS"),
+                        )
+                        .child(
+                            div()
+                                .id("conn-groups-header-add")
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(13.0))
+                                .text_color(theme.text_muted)
+                                .cursor_pointer()
+                                .hover(|h| {
+                                    h.bg(theme.button_hover_bg)
+                                        .text_color(theme.text_primary)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.context_menu = None;
+                                        this.new_group_buf.clear();
+                                        this.group_dialog = Some(GroupDialog::Create);
+                                        this.active_field = ActiveField::NewGroup;
+                                        this.error = None;
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("+"),
+                        ),
                 )
                 .child(
                     div()
                         .id("conn-groups-scroll")
                         .flex_1()
-                        .overflow_y_scroll().restrict_scroll_to_axis()
-                        .px(px(6.0))
+                        .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
+                        .px(px(10.0))
+                        .pb(px(10.0))
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(3.0))
+                        .when(group_rows.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child("No groups yet"),
+                            )
+                        })
                         .children(group_rows),
                 )
                 .child(
                     div()
-                        .p(px(8.0))
+                        .p(px(12.0))
                         .border_t_1()
                         .border_color(theme.modal_border())
                         .flex()
@@ -902,13 +1103,16 @@ impl Render for ConnectionManagerModal {
                         .child(
                             div()
                                 .id("conn-add-group-btn")
-                                .h(px(28.0))
+                                .h(px(30.0))
                                 .px(px(10.0))
-                                .rounded(px(5.0))
-                                .bg(theme.tab_hover_bg)
+                                .rounded(px(6.0))
+                                .bg(theme.modal_card_bg())
+                                .border_1()
+                                .border_color(theme.modal_border())
                                 .flex()
                                 .items_center()
-                                .text_size(px(11.5))
+                                .justify_center()
+                                .text_size(px(12.0))
                                 .text_color(theme.text_secondary)
                                 .cursor_pointer()
                                 .hover(|h| {
@@ -1375,68 +1579,74 @@ impl Render for ConnectionManagerModal {
                         .flex()
                         .flex_col()
                         .flex_1()
+                        .min_w_0()
                         .overflow_hidden()
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .px(px(14.0))
-                                .py(px(10.0))
+                                .px(px(28.0))
+                                .py(px(14.0))
                                 .border_b_1()
                                 .border_color(theme.modal_border())
                                 .child(
-                                    div().flex_1().min_w_0().child(render_text_field(
-                                        "conn-search-box",
-                                        &self.search_buf,
-                                        "Search connections, hostname, user, or tag…",
-                                        search_active,
-                                        TextFieldStyle {
-                                            font_family: self.ui_font_family.clone(),
-                                            font_size: px(12.5),
-                                            height: px(32.0),
-                                            padding_x: px(10.0),
-                                            radius: px(6.0),
-                                            bg: theme.modal_input_bg(),
-                                            border: theme.modal_border(),
-                                            focused_border: theme.accent,
-                                            text_color: theme.text_primary,
-                                            placeholder_color: theme.text_muted,
-                                            caret_color: theme.accent,
-                                            selection_bg: theme.accent.opacity(0.32),
-                                            masked: false,
-                                        },
-                                        move |window, cx| {
-                                            if let Some(entity) = search_weak.upgrade() {
-                                                entity.update(cx, |this, cx| {
-                                                    this.active_field = ActiveField::Search;
-                                                    this.focus_handle.focus(window, cx);
-                                                    cx.notify();
-                                                });
-                                            }
-                                        },
-                                    )),
-                                )
-                                .child(
                                     div()
-                                        .id("conn-new-host-btn")
-                                        .px(px(12.0))
-                                        .h(px(32.0))
-                                        .rounded(px(6.0))
-                                        .bg(theme.accent)
+                                        .w_full()
+                                        .max_w(px(920.0))
                                         .flex()
                                         .items_center()
-                                        .text_size(px(12.0))
-                                        .text_color(theme.accent_fg)
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.open_new_editor(cx);
-                                                cx.stop_propagation();
-                                            }),
+                                        .gap(px(10.0))
+                                        .child(
+                                            div().flex_1().min_w_0().child(render_text_field(
+                                                "conn-search-box",
+                                                &self.search_buf,
+                                                "Search connections, hostname, user, or tag…",
+                                                search_active,
+                                                TextFieldStyle {
+                                                    font_family: self.ui_font_family.clone(),
+                                                    font_size: px(12.5),
+                                                    height: px(34.0),
+                                                    padding_x: px(10.0),
+                                                    radius: px(6.0),
+                                                    bg: theme.modal_input_bg(),
+                                                    border: theme.modal_border(),
+                                                    focused_border: theme.accent,
+                                                    text_color: theme.text_primary,
+                                                    placeholder_color: theme.text_muted,
+                                                    caret_color: theme.accent,
+                                                    selection_bg: theme.accent.opacity(0.32),
+                                                    masked: false,
+                                                },
+                                                move |window, cx| {
+                                                    if let Some(entity) = search_weak.upgrade() {
+                                                        entity.update(cx, |this, cx| {
+                                                            this.active_field = ActiveField::Search;
+                                                            this.focus_handle.focus(window, cx);
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                },
+                                            )),
                                         )
-                                        .child("+ New Connection"),
+                                        .child(
+                                            div()
+                                                .id("conn-new-host-btn")
+                                                .px(px(14.0))
+                                                .h(px(34.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.accent)
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.accent_fg)
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.open_new_editor(cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("+ New Connection"),
+                                        ),
                                 ),
                         )
                         .child(if rows.is_empty() {
@@ -1496,12 +1706,19 @@ impl Render for ConnectionManagerModal {
                             div()
                                 .id("conn-mgr-hosts-scroll")
                                 .flex_1()
-                                .overflow_y_scroll().restrict_scroll_to_axis()
-                                .p(px(12.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(7.0))
-                                .children(rows)
+                                .overflow_y_scroll()
+                                .restrict_scroll_to_axis()
+                                .px(px(28.0))
+                                .py(px(18.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(920.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(8.0))
+                                        .children(rows),
+                                )
                                 .into_any_element()
                         })
                         .when_some(
@@ -1512,12 +1729,11 @@ impl Render for ConnectionManagerModal {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .px(px(14.0))
-                                        .py(px(8.0))
-                                        .rounded_br(px(9.0))
+                                        .px(px(28.0))
+                                        .py(px(9.0))
                                         .border_t_1()
                                         .border_color(theme.modal_border())
-                                        .text_size(px(11.0))
+                                        .text_size(px(11.5))
                                         .text_color(if is_err {
                                             Hsla::from(rgb(0xe06c75))
                                         } else {
@@ -1534,14 +1750,33 @@ impl Render for ConnectionManagerModal {
             div()
                 .flex()
                 .flex_1()
+                .min_h_0()
+                .w_full()
                 .overflow_hidden()
                 .child(left_rail)
                 .child(right_panel)
                 .into_any_element()
         };
 
+        let breadcrumb_title: String = if !unlocked {
+            "Locked".to_string()
+        } else {
+            match &self.view {
+                ManagerView::Editor { editing_id: Some(_) } => "Edit Connection".to_string(),
+                ManagerView::Editor { editing_id: None } => "New Connection".to_string(),
+                ManagerView::List => match self.group_filter {
+                    GroupFilter::All => "All Connections".to_string(),
+                    GroupFilter::Ungrouped => "Ungrouped".to_string(),
+                    GroupFilter::Group(gid) => group_names
+                        .get(&gid)
+                        .cloned()
+                        .unwrap_or_else(|| "Group".to_string()),
+                },
+            }
+        };
+
         div()
-            .id("conn-mgr-backdrop")
+            .id("conn-mgr-full-view")
             .occlude()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -1571,138 +1806,110 @@ impl Render for ConnectionManagerModal {
                     cx.stop_propagation();
                 }),
             )
-            .absolute()
-            .inset_0()
-            .bg(theme.overlay_backdrop)
-            .flex()
-            .items_center()
-            .justify_center()
+            .relative()
+            .size_full()
+            .bg(theme.modal_bg())
             .font_family(ui_font)
+            .flex()
+            .flex_col()
+            // Full-width Header matching Settings full view
             .child(
                 div()
-                    .id("conn-mgr-card")
-                    .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.focus_handle.focus(window, cx);
-                            let mut changed = false;
-                            if this.active_field != ActiveField::None {
-                                this.active_field = ActiveField::None;
-                                changed = true;
-                            }
-                            if this.open_dropdown.take().is_some() {
-                                changed = true;
-                            }
-                            if this.context_menu.take().is_some() {
-                                changed = true;
-                            }
-                            if this.confirm_delete_host.take().is_some()
-                                || this.confirm_delete_group.take().is_some()
-                            {
-                                changed = true;
-                            }
-                            if changed {
-                                cx.notify();
-                            }
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .w(px(860.0))
-                    .h(px(580.0))
-                    .max_w(px(940.0))
-                    .max_h(px(640.0))
-                    .rounded(px(10.0))
-                    .bg(theme.modal_bg())
-                    .border_1()
+                    .flex_none()
+                    .h(px(52.0))
+                    .px(px(24.0))
+                    .bg(theme.modal_sidebar_bg())
+                    .border_b_1()
                     .border_color(theme.modal_border())
-                    .shadow_lg()
                     .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    // Modal title bar
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .px(px(16.0))
-                            .py(px(11.0))
-                            .rounded_t(px(9.0))
-                            .border_b_1()
-                            .border_color(theme.modal_border())
-                            .bg(theme.modal_sidebar_bg())
+                            .gap(px(8.0))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(14.0))
-                                            .text_color(theme.text_primary)
-                                            .child("Connection Manager"),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .bg(theme.modal_card_bg())
-                                            .border_1()
-                                            .border_color(theme.modal_border())
-                                            .text_size(px(10.5))
-                                            .text_color(theme.text_secondary)
-                                            .child(if unlocked {
-                                                "Encrypted Vault"
-                                            } else {
-                                                "Vault Locked"
-                                            }),
-                                    )
-                                    .when(
-                                        matches!(self.target, ConnectionManagerTarget::ReplacePane),
-                                        |row| {
-                                            row.child(
-                                                div()
-                                                    .px(px(6.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(theme.accent.opacity(0.16))
-                                                    .border_1()
-                                                    .border_color(theme.accent.opacity(0.45))
-                                                    .text_size(px(10.5))
-                                                    .text_color(theme.accent)
-                                                    .child("Connect in This Pane"),
-                                            )
-                                        },
-                                    ),
+                                    .text_size(px(15.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Connection Manager"),
                             )
                             .child(
                                 div()
-                                    .id("conn-mgr-close")
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .text_size(px(14.0))
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_muted)
+                                    .child("/"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
                                     .text_color(theme.text_secondary)
-                                    .cursor_pointer()
-                                    .hover(|h| {
-                                        h.bg(theme.button_hover_bg)
-                                            .text_color(theme.text_primary)
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.passphrase_buf.zeroize();
-                                            cx.emit(ConnectionManagerEvent::Close);
-                                            cx.stop_propagation();
-                                        }),
+                                    .child(breadcrumb_title),
+                            )
+                            .child(
+                                div()
+                                    .ml(px(4.0))
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.modal_card_bg())
+                                    .border_1()
+                                    .border_color(theme.modal_border())
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_secondary)
+                                    .child(if unlocked {
+                                        "Encrypted Vault"
+                                    } else {
+                                        "Vault Locked"
+                                    }),
+                            )
+                            .when(
+                                matches!(self.target, ConnectionManagerTarget::ReplacePane),
+                                |row| {
+                                    row.child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.accent.opacity(0.16))
+                                            .border_1()
+                                            .border_color(theme.accent.opacity(0.45))
+                                            .text_size(px(10.5))
+                                            .text_color(theme.accent)
+                                            .child("Connect in This Pane"),
                                     )
-                                    .child("×"),
+                                },
                             ),
                     )
-                    .child(body),
+                    .child(
+                        div()
+                            .id("conn-mgr-close")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(theme.modal_card_bg())
+                            .border_1()
+                            .border_color(theme.modal_border())
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .hover(|h| {
+                                h.bg(theme.button_hover_bg)
+                                    .text_color(theme.text_primary)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.passphrase_buf.zeroize();
+                                    cx.emit(ConnectionManagerEvent::Close);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Close"),
+                    ),
             )
+            .child(body)
             .when_some(self.group_dialog.clone(), |el, dialog| {
                 let active = self.active_field == ActiveField::NewGroup;
                 let group_weak = cx.entity().downgrade();

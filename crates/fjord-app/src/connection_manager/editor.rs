@@ -66,61 +66,78 @@ impl ConnectionManagerModal {
             .flex()
             .flex_col()
             .flex_1()
+            .min_w_0()
             .overflow_hidden()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(18.0))
-                    .py(px(12.0))
+                    .px(px(28.0))
+                    .py(px(14.0))
                     .border_b_1()
                     .border_color(theme.modal_border())
                     .child(
                         div()
-                            .text_size(px(13.5))
-                            .text_color(theme.text_primary)
-                            .child(if is_editing {
-                                "Edit Connection"
-                            } else {
-                                "New SSH Connection"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("conn-editor-back")
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(5.0))
-                            .bg(theme.tab_hover_bg)
-                            .text_size(px(11.5))
-                            .text_color(theme.text_secondary)
-                            .cursor_pointer()
-                            .hover(|h| h.bg(theme.button_hover_bg))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.edit_password.zeroize();
-                                    this.view = ManagerView::List;
-                                    this.active_field = ActiveField::None;
-                                    this.open_dropdown = None;
-                                    this.error = None;
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }),
+                            .w_full()
+                            .max_w(px(760.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .text_color(theme.text_primary)
+                                    .child(if is_editing {
+                                        "Edit Connection"
+                                    } else {
+                                        "New SSH Connection"
+                                    }),
                             )
-                            .child("Back to list"),
+                            .child(
+                                div()
+                                    .id("conn-editor-back")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.modal_card_bg())
+                                    .border_1()
+                                    .border_color(theme.modal_border())
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|h| {
+                                        h.bg(theme.button_hover_bg)
+                                            .text_color(theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.edit_password.zeroize();
+                                            this.view = ManagerView::List;
+                                            this.active_field = ActiveField::None;
+                                            this.open_dropdown = None;
+                                            this.error = None;
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Back to list"),
+                            ),
                     ),
             )
             .child(
                 div()
                     .id("conn-editor-scroll")
                     .flex_1()
-                    .overflow_y_scroll().restrict_scroll_to_axis()
-                    .p(px(18.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .px(px(28.0))
+                    .py(px(20.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(760.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
                     .child(self.render_input_field(
                         "conn-edit-name",
                         "Display Name",
@@ -1249,20 +1266,26 @@ impl ConnectionManagerModal {
                                 .child(err),
                         )
                     }),
+                ),
             )
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .px(px(18.0))
+                    .px(px(28.0))
                     .py(px(12.0))
+                    .bg(theme.modal_sidebar_bg())
                     .border_t_1()
                     .border_color(theme.modal_border())
                     .child(
                         div()
+                            .w_full()
+                            .max_w(px(760.0))
                             .flex()
                             .items_center()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
@@ -1335,6 +1358,7 @@ impl ConnectionManagerModal {
                                     )
                                     .child("Save & Connect"),
                             ),
+                        ),
                     ),
             )
             .into_any_element()

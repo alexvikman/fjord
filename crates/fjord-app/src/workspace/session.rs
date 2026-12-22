@@ -222,6 +222,7 @@ impl Workspace {
                 root: Some(root),
                 settings: None,
                 sftp: None,
+                connections: None,
                 active_pane,
                 custom_title: saved_tab.custom_title,
                 color_tag: saved_tab.color_tag,
@@ -472,9 +473,6 @@ impl Workspace {
             &self.config.color_scheme,
             &self.schemes,
         );
-        if let Some(ActiveOverlay::ConnectionManager { view, .. }) = &self.overlay {
-            view.update(cx, |modal, cx| modal.set_theme(settings_theme.clone(), cx));
-        }
         let sftp_prefs = self.config.sftp_view_prefs();
         for tab in &self.tabs {
             if let Some(sftp) = &tab.sftp {
@@ -482,6 +480,11 @@ impl Workspace {
                     view.set_theme(sftp_theme.clone(), cx);
                     view.set_prefs(sftp_prefs.clone(), cx);
                 });
+            }
+            if let Some(connections) = &tab.connections {
+                connections
+                    .view
+                    .update(cx, |modal, cx| modal.set_theme(settings_theme.clone(), cx));
             }
             tab.for_each_view(&mut |view_entity| {
                 view_entity.update(cx, |view, cx| {
@@ -544,12 +547,11 @@ impl Workspace {
             .get(self.active_tab)
             .and_then(|t| t.settings.as_ref())
             .is_some_and(|s| s.view.read(cx).is_entering_secret());
-        let conn_mgr_entering_secret = match &self.overlay {
-            Some(ActiveOverlay::ConnectionManager { view, .. }) => {
-                view.read(cx).is_entering_secret(cx)
-            }
-            _ => false,
-        };
+        let conn_mgr_entering_secret = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.connections.as_ref())
+            .is_some_and(|c| c.view.read(cx).is_entering_secret(cx));
         let sensitive_overlay = self.setup_screen.is_some()
             || self.mfa_modal.is_some()
             || settings_entering_secret

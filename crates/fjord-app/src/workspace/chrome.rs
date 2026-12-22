@@ -540,9 +540,12 @@ impl Workspace {
                 let is_active = idx == active_idx;
                 let is_settings = tab.is_settings();
                 let is_sftp = tab.is_sftp();
+                let is_connections = tab.is_connections();
                 let is_special = tab.is_special();
                 let (auto_title, is_exited, kind, any_busy) = if is_settings {
                     ("Settings".into(), false, SessionKind::Local, false)
+                } else if is_connections {
+                    ("Connections".into(), false, SessionKind::Local, false)
                 } else if let Some(sftp) = &tab.sftp {
                     let sftp_ref = sftp.view.read(cx);
                     let active_xfers = sftp_ref.active_transfer_count();
@@ -593,7 +596,7 @@ impl Workspace {
                 let is_activity = !is_active && show_activity && tab.has_activity;
                 let has_attention = is_bell || is_cmd_failed || is_cmd_ok || is_activity;
                 let tab_progress = tab.progress;
-                let dot_color = if is_settings {
+                let dot_color = if is_settings || is_connections {
                     theme.accent
                 } else if is_sftp && is_exited {
                     rgb(0xe06c75).into()
@@ -863,7 +866,12 @@ impl Workspace {
                                             .bg(green),
                                     )
                                     .into_any_element()
-                            } else if any_busy && !has_attention && !is_exited && !is_settings {
+                            } else if any_busy
+                                && !has_attention
+                                && !is_exited
+                                && !is_settings
+                                && !is_connections
+                            {
                                 div()
                                     .w(px(8.0))
                                     .h(px(8.0))

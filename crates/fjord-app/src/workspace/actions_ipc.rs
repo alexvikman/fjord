@@ -147,8 +147,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.overlay, Some(ActiveOverlay::ConnectionManager { .. })) {
-            self.close_overlay(window, cx);
+        if self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(Tab::is_connections)
+        {
+            self.close_connections_tab(true, window, cx);
         } else {
             self.open_connection_manager(window, cx);
         }

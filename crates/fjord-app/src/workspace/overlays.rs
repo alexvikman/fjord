@@ -9,6 +9,44 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn find_connections_tab_index(&self) -> Option<usize> {
+        self.tabs.iter().position(Tab::is_connections)
+    }
+
+    pub(super) fn close_connections_tab(
+        &mut self,
+        spawn_fallback_if_empty: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.find_connections_tab_index() else {
+            return;
+        };
+        let return_to = self.tabs[idx]
+            .connections
+            .as_ref()
+            .and_then(|c| c.return_to_tab);
+        self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            if spawn_fallback_if_empty {
+                self.add_local_tab(window, cx);
+            }
+            return;
+        }
+        if let Some(ret_id) = return_to
+            && let Some(ret_idx) = self.tabs.iter().position(|t| t.id == ret_id)
+        {
+            self.active_tab = ret_idx;
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        } else if idx < self.active_tab {
+            self.active_tab -= 1;
+        }
+        self.focus_active_terminal(window, cx);
+        self.sync_window_title(window, cx);
+        cx.notify();
+    }
+
     pub(super) fn open_connection_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_connection_manager_for_pane(None, window, cx);
     }
@@ -21,6 +59,25 @@ impl Workspace {
     ) {
         if self.setup_screen.is_some() {
             return;
+        }
+        self.overlay = None;
+        if target_pane.is_none()
+            && let Some(idx) = self.find_connections_tab_index()
+        {
+            self.select_tab(idx, window, cx);
+            return;
+        }
+        let return_to_tab = target_pane
+            .map(|(tab_id, _)| tab_id)
+            .or_else(|| {
+                self.tabs
+                    .get(self.active_tab)
+                    .filter(|t| !t.is_connections())
+                    .map(|t| t.id)
+            });
+        // If already open with a different target mode, replace cleanly so pane target updates.
+        if self.find_connections_tab_index().is_some() {
+            self.close_connections_tab(false, window, cx);
         }
         let active_terminal_pane = self
             .tabs
@@ -52,7 +109,7 @@ impl Workspace {
             move |this, _, event: &ConnectionManagerEvent, window, cx| match event {
                 ConnectionManagerEvent::Connect(profile) => {
                     let profile = profile.clone();
-                    this.overlay = None;
+                    this.close_connections_tab(false, window, cx);
                     this.connect_saved_host(&profile, window, cx);
                 }
                 ConnectionManagerEvent::ConnectInPane(profile) => {
@@ -60,7 +117,7 @@ impl Workspace {
                     let config = this.ssh_config_for_host(&profile, cx);
                     let color_tag = profile.color.clone();
                     let tags = profile.tags.clone();
-                    this.overlay = None;
+                    this.close_connections_tab(false, window, cx);
                     if let Some((tab_id, pane_id)) = resolved_pane {
                         this.replace_pane_with_ssh(
                             tab_id, pane_id, config, color_tag, &tags, window, cx,
@@ -71,28 +128,71 @@ impl Workspace {
                 }
                 ConnectionManagerEvent::SplitRight(profile) => {
                     let config = this.ssh_config_for_host(profile, cx);
-                    this.overlay = None;
-                    this.split_active_pane_ssh_with_env(
-                        SplitAxis::Vertical,
-                        config,
-                        profile.color.clone(),
-                        &profile.tags,
-                        window,
-                        cx,
-                    );
+                    let color_tag = profile.color.clone();
+                    let tags = profile.tags.clone();
+                    this.close_connections_tab(false, window, cx);
+                    if let Some((tab_id, _)) = resolved_pane
+                        && let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id)
+                    {
+                        this.active_tab = tab_idx;
+                        this.split_active_pane_ssh_with_env(
+                            SplitAxis::Vertical,
+                            config,
+                            color_tag,
+                            &tags,
+                            window,
+                            cx,
+                        );
+                    } else if this
+                        .tabs
+                        .get(this.active_tab)
+                        .is_some_and(|t| !t.is_special() && t.root.is_some())
+                    {
+                        this.split_active_pane_ssh_with_env(
+                            SplitAxis::Vertical,
+                            config,
+                            color_tag,
+                            &tags,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        this.add_ssh_tab_with_env(config, None, color_tag, &tags, window, cx);
+                    }
                 }
                 ConnectionManagerEvent::OpenSftp(profile) => {
                     let config = this.ssh_config_for_host(profile, cx);
                     let label = Some(profile.name.clone());
+                    this.close_connections_tab(false, window, cx);
                     this.open_sftp_for_config(config, label, window, cx);
                 }
-                ConnectionManagerEvent::Close => this.close_overlay(window, cx),
+                ConnectionManagerEvent::Close => this.close_connections_tab(true, window, cx),
             },
         );
-        self.overlay = Some(ActiveOverlay::ConnectionManager {
-            view: modal,
-            _sub: sub,
-        });
+        let tab = Tab {
+            id: Uuid::new_v4(),
+            root: None,
+            settings: None,
+            sftp: None,
+            connections: Some(ConnectionsTabEntry {
+                view: modal,
+                _sub: sub,
+                return_to_tab,
+            }),
+            active_pane: Uuid::nil(),
+            custom_title: None,
+            color_tag: None,
+            zoomed_pane: None,
+            broadcast_input: false,
+            has_bell: false,
+            has_activity: false,
+            finished_command: None,
+            progress: ProgressState::None,
+        };
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.focus_active_terminal(window, cx);
+        self.sync_window_title(window, cx);
         cx.notify();
     }
 
@@ -416,6 +516,7 @@ impl Workspace {
                 _sub: sub,
             }),
             sftp: None,
+            connections: None,
             active_pane: Uuid::nil(),
             custom_title: None,
             color_tag: None,
@@ -730,6 +831,7 @@ impl Workspace {
             root: None,
             settings: None,
             sftp: Some(SftpTabEntry { view, _sub: sub }),
+            connections: None,
             active_pane: Uuid::nil(),
             custom_title: None,
             color_tag: None,

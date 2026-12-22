@@ -1392,9 +1392,6 @@ impl Workspace {
 
     pub(super) fn render_overlay(&self) -> Option<AnyElement> {
         match &self.overlay {
-            Some(ActiveOverlay::ConnectionManager { view, .. }) => {
-                Some(view.clone().into_any_element())
-            }
             Some(ActiveOverlay::QuickConnect { view, .. }) => Some(view.clone().into_any_element()),
             Some(ActiveOverlay::CommandPalette { view, .. }) => {
                 Some(view.clone().into_any_element())

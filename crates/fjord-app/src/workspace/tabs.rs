@@ -22,6 +22,12 @@ impl Workspace {
             .and_then(|tab| tab.sftp.as_ref())
         {
             sftp.view.read(cx).focus_handle(cx).focus(window, cx);
+        } else if let Some(connections) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.connections.as_ref())
+        {
+            connections.view.read(cx).focus_handle(cx).focus(window, cx);
         } else if let Some(view) = self.active_pane_view() {
             view.update(cx, |view, cx| view.focus(window, cx));
         }
@@ -464,6 +470,7 @@ impl Workspace {
             )),
             settings: None,
             sftp: None,
+            connections: None,
             active_pane: pane_id,
             custom_title,
             color_tag,
@@ -1003,6 +1010,11 @@ impl Workspace {
 
         let removed_tab = self.tabs.remove(index);
         let removed_id = removed_tab.id;
+        let return_to_tab = if index == self.active_tab {
+            removed_tab.connections.as_ref().and_then(|c| c.return_to_tab)
+        } else {
+            None
+        };
         if self
             .renaming_tab
             .as_ref()
@@ -1032,7 +1044,11 @@ impl Workspace {
             return;
         }
 
-        if self.active_tab >= self.tabs.len() {
+        if let Some(ret_id) = return_to_tab
+            && let Some(ret_idx) = self.tabs.iter().position(|t| t.id == ret_id)
+        {
+            self.active_tab = ret_idx;
+        } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         } else if index < self.active_tab {
             self.active_tab -= 1;
@@ -1072,6 +1088,8 @@ impl Workspace {
         if let Some(tab) = self.tabs.get(self.active_tab) {
             if tab.is_settings() {
                 window.set_window_title("Settings — Fjord");
+            } else if tab.is_connections() {
+                window.set_window_title("Connection Manager — Fjord");
             } else if let Some(custom) = &tab.custom_title {
                 window.set_window_title(&format!("{custom} — Fjord"));
             } else if let Some(sftp) = &tab.sftp {
@@ -1226,6 +1244,7 @@ impl Workspace {
                     root: Some(root),
                     settings: None,
                     sftp: None,
+                    connections: None,
                     active_pane,
                     custom_title: saved_tab.custom_title,
                     color_tag: saved_tab.color_tag,
@@ -1635,7 +1654,7 @@ impl Workspace {
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
-        if tab.is_settings() {
+        if tab.is_settings() || tab.is_connections() {
             return;
         }
         let initial = tab
@@ -2004,6 +2023,7 @@ impl Workspace {
             root: Some(new_root),
             settings: None,
             sftp: None,
+            connections: None,
             active_pane: pane_id,
             custom_title: None,
             color_tag: None,

@@ -8,9 +8,9 @@ use fjord_ssh::agent::{AgentKeyInfo, list_agent_keys_blocking};
 use fjord_ssh::ssh::{sanitize_terminal_text, validate_ssh_host, validate_ssh_username};
 use fjord_vault::{HostGroup, HostProfile};
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, KeyDownEvent,
-    MouseButton, Pixels, Point, SharedString, Subscription, Task, Window, deferred, div,
-    prelude::*, px, rgb, rgba,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
+    KeyDownEvent, MouseButton, Pixels, Point, SharedString, Subscription, Task, Window, deferred,
+    div, prelude::*, px, rgb, rgba,
 };
 use uuid::Uuid;
 

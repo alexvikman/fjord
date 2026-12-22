@@ -1991,112 +1991,99 @@ impl TerminalView {
                 let attempt = *attempt;
                 let max_attempts = *max_attempts;
                 let seconds_left = *seconds_left;
-                let ring_color: gpui::Hsla = rgb(0xf0a040).into();
+                let amber: gpui::Hsla = rgb(0xf0a040).into();
+                let host_label = self
+                    .ssh_config
+                    .as_ref()
+                    .map(|c| sanitize_terminal_text(&c.display_target()))
+                    .unwrap_or_else(|| self.title.to_string());
                 Some(
                     div()
-                        .id(("ssh-reconnect-toast", id_seed))
+                        .id(("ssh-reconnect-bar", id_seed))
                         .occlude()
                         .absolute()
-                        .bottom(px(16.0))
-                        .left(px(16.0))
-                        .w(px(348.0))
-                        .p(px(14.0))
-                        .rounded(px(10.0))
+                        .bottom(px(12.0))
+                        .left(px(12.0))
+                        .right(px(12.0))
+                        .rounded(px(8.0))
                         .bg(theme.modal_bg())
                         .border_1()
                         .border_color(theme.modal_border())
                         .shadow_lg()
-                        .flex()
-                        .items_start()
-                        .gap(px(12.0))
+                        .overflow_hidden()
                         .cursor_default()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(div().h(px(2.0)).w_full().bg(amber.opacity(0.75)))
                         .child(
                             div()
-                                .flex_none()
-                                .mt(px(2.0))
-                                .w(px(34.0))
-                                .h(px(34.0))
-                                .rounded_full()
-                                .border_2()
-                                .border_color(ring_color)
-                                .bg(ring_color.opacity(0.12))
+                                .px(px(12.0))
+                                .py(px(9.0))
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.text_primary)
-                                .child(seconds_left.to_string()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
+                                .justify_between()
+                                .gap(px(10.0))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .items_center()
-                                        .justify_between()
-                                        .gap(px(8.0))
+                                        .gap(px(10.0))
                                         .child(
                                             div()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.text_primary)
-                                                .child("Session disconnected."),
+                                                .flex_none()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(amber.opacity(0.16))
+                                                .border_1()
+                                                .border_color(amber.opacity(0.45))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(amber),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(amber)
+                                                        .child("OFFLINE"),
+                                                ),
                                         )
                                         .child(
                                             div()
-                                                .id(("ssh-reconnect-dismiss", id_seed))
-                                                .w(px(20.0))
-                                                .h(px(20.0))
-                                                .rounded(px(4.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .text_size(px(13.0))
-                                                .text_color(theme.text_muted)
-                                                .hover(|h| {
-                                                    h.bg(theme.button_hover_bg)
-                                                        .text_color(theme.text_primary)
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.cancel_auto_reconnect(cx);
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )
-                                                .child("×"),
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.text_primary)
+                                                .child(format!(
+                                                    "{host_label} — retrying in {seconds_left}s ({attempt}/{max_attempts})"
+                                                )),
                                         ),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
-                                        .text_color(theme.text_secondary)
-                                        .child(format!(
-                                            "Initiating reconnection… (attempt {attempt}/{max_attempts})"
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .mt(px(8.0))
+                                        .flex_none()
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(px(6.0))
                                         .child(
                                             div()
                                                 .id(("ssh-reconnect-now", id_seed))
-                                                .px(px(12.0))
-                                                .py(px(5.0))
-                                                .rounded(px(6.0))
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
                                                 .bg(theme.accent)
-                                                .text_size(px(12.0))
+                                                .text_size(px(11.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.accent_fg)
                                                 .cursor_pointer()
@@ -2108,21 +2095,49 @@ impl TerminalView {
                                                         cx.stop_propagation();
                                                     }),
                                                 )
-                                                .child("Reconnect ↵"),
+                                                .child("Retry now"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("ssh-reconnect-pause", id_seed))
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.modal_card_bg())
+                                                .border_1()
+                                                .border_color(theme.modal_border())
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(|h| {
+                                                    h.bg(theme.button_hover_bg)
+                                                        .text_color(theme.text_primary)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.cancel_auto_reconnect(cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Pause"),
                                         )
                                         .child(
                                             div()
                                                 .id(("ssh-reconnect-close", id_seed))
-                                                .px(px(11.0))
-                                                .py(px(5.0))
-                                                .rounded(px(6.0))
-                                                .bg(theme.button_hover_bg)
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.modal_card_bg())
                                                 .border_1()
-                                                .border_color(theme.tab_border)
-                                                .text_size(px(12.0))
-                                                .text_color(theme.text_primary)
+                                                .border_color(theme.modal_border())
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_secondary)
                                                 .cursor_pointer()
-                                                .hover(|h| h.opacity(0.88))
+                                                .hover(|h| {
+                                                    h.bg(theme.button_hover_bg)
+                                                        .text_color(theme.text_primary)
+                                                })
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|_, _, _, cx| {
@@ -2130,7 +2145,7 @@ impl TerminalView {
                                                         cx.stop_propagation();
                                                     }),
                                                 )
-                                                .child("Close terminal"),
+                                                .child("Close"),
                                         ),
                                 ),
                         )
@@ -2150,92 +2165,102 @@ impl TerminalView {
                     .unwrap_or_else(|| self.title.to_string());
                 Some(
                     div()
-                        .id(("ssh-reconnecting-toast", id_seed))
+                        .id(("ssh-reconnecting-bar", id_seed))
                         .occlude()
                         .absolute()
-                        .bottom(px(16.0))
-                        .left(px(16.0))
-                        .w(px(348.0))
-                        .p(px(14.0))
-                        .rounded(px(10.0))
+                        .bottom(px(12.0))
+                        .left(px(12.0))
+                        .right(px(12.0))
+                        .rounded(px(8.0))
                         .bg(theme.modal_bg())
                         .border_1()
                         .border_color(theme.modal_border())
                         .shadow_lg()
-                        .flex()
-                        .items_start()
-                        .gap(px(12.0))
+                        .overflow_hidden()
                         .cursor_default()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(div().h(px(2.0)).w_full().bg(theme.accent.opacity(0.85)))
                         .child(
                             div()
-                                .flex_none()
-                                .mt(px(2.0))
-                                .w(px(34.0))
-                                .h(px(34.0))
-                                .rounded_full()
-                                .border_2()
-                                .border_color(theme.accent)
-                                .bg(theme.accent.opacity(0.14))
+                                .px(px(12.0))
+                                .py(px(9.0))
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .text_size(px(15.0))
-                                .text_color(theme.accent)
-                                .child("↻"),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
+                                .justify_between()
+                                .gap(px(10.0))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .items_center()
-                                        .justify_between()
-                                        .gap(px(8.0))
+                                        .gap(px(10.0))
                                         .child(
                                             div()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.text_primary)
-                                                .child(format!("Reconnecting ({attempt}/{max_attempts})…")),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("ssh-reconnecting-cancel", id_seed))
+                                                .flex_none()
                                                 .px(px(7.0))
                                                 .py(px(2.0))
                                                 .rounded(px(4.0))
-                                                .bg(theme.button_hover_bg)
-                                                .text_size(px(11.0))
-                                                .text_color(theme.text_secondary)
-                                                .cursor_pointer()
-                                                .hover(|h| h.text_color(theme.text_primary))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|_, _, _, cx| {
-                                                        cx.emit(TerminalViewEvent::RequestClose);
-                                                        cx.stop_propagation();
-                                                    }),
+                                                .bg(theme.accent.opacity(0.16))
+                                                .border_1()
+                                                .border_color(theme.accent.opacity(0.45))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(theme.accent),
                                                 )
-                                                .child("Close"),
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.accent)
+                                                        .child("CONNECTING"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.text_primary)
+                                                .child(format!(
+                                                    "Establishing SSH session to {host_label} ({attempt}/{max_attempts})…"
+                                                )),
                                         ),
                                 )
                                 .child(
                                     div()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
+                                        .id(("ssh-reconnecting-cancel", id_seed))
+                                        .flex_none()
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.modal_card_bg())
+                                        .border_1()
+                                        .border_color(theme.modal_border())
                                         .text_size(px(11.5))
                                         .text_color(theme.text_secondary)
-                                        .child(host_label),
+                                        .cursor_pointer()
+                                        .hover(|h| {
+                                            h.bg(theme.button_hover_bg)
+                                                .text_color(theme.text_primary)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|_, _, _, cx| {
+                                                cx.emit(TerminalViewEvent::RequestClose);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Close"),
                                 ),
                         )
                         .into_any_element(),
@@ -2257,20 +2282,27 @@ impl TerminalView {
                         cx,
                     ));
                 }
-                let host_title = self
+                let target_spec = self
                     .ssh_config
                     .as_ref()
-                    .map(|c| sanitize_terminal_text(&c.host))
+                    .map(|c| {
+                        format!(
+                            "{}@{}:{}",
+                            sanitize_terminal_text(&c.username),
+                            sanitize_terminal_text(&c.host),
+                            c.port
+                        )
+                    })
                     .unwrap_or_else(|| self.title.to_string());
-                let host_subtitle = self
-                    .ssh_config
-                    .as_ref()
-                    .map(|c| format!("SSH {}@{}:{}", sanitize_terminal_text(&c.username), sanitize_terminal_text(&c.host), c.port))
-                    .unwrap_or_else(|| "SSH session".to_string());
-                let heading = if attempts_made > 1 {
-                    format!("Reconnection failed after {attempts_made} attempts:")
+                let badge_label = if self.ever_connected {
+                    "CONNECTION LOST"
                 } else {
-                    "Connection failed with connection log:".to_string()
+                    "UNREACHABLE"
+                };
+                let headline = if attempts_made > 1 {
+                    format!("Could not reconnect after {attempts_made} attempts")
+                } else {
+                    "SSH session could not be established".to_string()
                 };
                 let log_lines: Vec<String> = if self.ssh_connection_log.is_empty() {
                     vec![reason_text.clone()]
@@ -2280,6 +2312,7 @@ impl TerminalView {
                 let copy_payload = log_lines.join("\n");
                 let err_red: gpui::Hsla = rgb(0xe06c75).into();
                 let show_view_output = self.ever_connected;
+                let mono_font = self.font_config.family.clone();
 
                 Some(
                     div()
@@ -2297,212 +2330,247 @@ impl TerminalView {
                         .child(
                             div()
                                 .id(("ssh-failed-card", id_seed))
-                                .w(px(456.0))
+                                .w(px(504.0))
                                 .max_w(relative(0.95))
-                                .rounded(px(12.0))
+                                .rounded(px(10.0))
                                 .bg(theme.modal_bg())
                                 .border_1()
                                 .border_color(theme.modal_border())
                                 .shadow_lg()
-                                .p(px(18.0))
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
-                                .gap(px(14.0))
-                                // Header row: host icon + title + Copy logs
+                                // Top crimson hairline accent
+                                .child(div().h(px(2.0)).w_full().bg(err_red.opacity(0.85)))
+                                // Header strip matching Fjord modal/view chrome
                                 .child(
                                     div()
+                                        .px(px(18.0))
+                                        .py(px(12.0))
+                                        .bg(theme.modal_sidebar_bg())
+                                        .border_b_1()
+                                        .border_color(theme.modal_border())
                                         .flex()
                                         .items_center()
                                         .justify_between()
                                         .gap(px(10.0))
                                         .child(
                                             div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(10.0))
+                                                .flex_1()
                                                 .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .flex_none()
-                                                        .w(px(34.0))
-                                                        .h(px(34.0))
-                                                        .rounded(px(8.0))
-                                                        .bg(err_red.opacity(0.18))
-                                                        .border_1()
-                                                        .border_color(err_red.opacity(0.55))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .text_size(px(14.0))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(err_red)
-                                                        .child("⇄"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .child(
-                                                            div()
-                                                                .overflow_hidden()
-                                                                .whitespace_nowrap()
-                                                                .text_ellipsis()
-                                                                .text_size(px(13.0))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(theme.text_primary)
-                                                                .child(host_title),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .overflow_hidden()
-                                                                .whitespace_nowrap()
-                                                                .text_ellipsis()
-                                                                .text_size(px(11.0))
-                                                                .text_color(theme.text_muted)
-                                                                .child(host_subtitle),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("ssh-failed-copy-logs", id_seed))
-                                                .flex_none()
-                                                .px(px(10.0))
-                                                .py(px(5.0))
-                                                .rounded(px(6.0))
-                                                .bg(theme.button_hover_bg)
-                                                .border_1()
-                                                .border_color(theme.tab_border)
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.text_primary)
-                                                .cursor_pointer()
-                                                .hover(|h| h.opacity(0.88))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                copy_payload.clone(),
-                                                            ),
-                                                        );
-                                                        this.show_toast(
-                                                            "Connection logs copied",
-                                                            cx,
-                                                        );
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )
-                                                .child("Copy logs"),
-                                        ),
-                                )
-                                // Disconnected visual link bar
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(0.0))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .w(px(22.0))
-                                                .h(px(22.0))
-                                                .rounded_full()
-                                                .bg(err_red)
                                                 .flex()
                                                 .items_center()
-                                                .justify_center()
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(gpui::white())
-                                                .child("!"),
-                                        )
-                                        .child(div().flex_1().h(px(2.0)).bg(err_red))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .w(px(22.0))
-                                                .h(px(22.0))
-                                                .rounded_full()
-                                                .bg(err_red)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(px(10.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(gpui::white())
-                                                .child(">_"),
-                                        ),
-                                )
-                                // Error headline
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(err_red)
-                                        .child(heading),
-                                )
-                                // Scrollable connection log box
-                                .child(
-                                    div()
-                                        .id(("ssh-failed-log-scroll", id_seed))
-                                        .track_scroll(&self.ssh_log_scroll)
-                                        .overflow_y_scroll()
-                                        .max_h(px(210.0))
-                                        .p(px(12.0))
-                                        .rounded(px(8.0))
-                                        .bg(theme.modal_input_bg())
-                                        .border_1()
-                                        .border_color(theme.chrome_border)
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.0))
-                                        .children(log_lines.into_iter().map(|line| {
-                                            let lower = line.to_ascii_lowercase();
-                                            let is_err = lower.contains("failed")
-                                                || lower.contains("error")
-                                                || lower.contains("timed out")
-                                                || lower.contains("refused")
-                                                || lower.contains("closed")
-                                                || lower.contains("terminated")
-                                                || lower.contains("denied");
-                                            let dot_color: gpui::Hsla = if is_err {
-                                                err_red
-                                            } else {
-                                                theme.text_muted
-                                            };
-                                            div()
-                                                .flex()
-                                                .items_start()
                                                 .gap(px(8.0))
                                                 .child(
                                                     div()
                                                         .flex_none()
-                                                        .mt(px(5.0))
-                                                        .w(px(6.0))
-                                                        .h(px(6.0))
-                                                        .rounded_full()
-                                                        .bg(dot_color),
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(err_red.opacity(0.16))
+                                                        .border_1()
+                                                        .border_color(err_red.opacity(0.45))
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(err_red)
+                                                        .child(badge_label),
                                                 )
                                                 .child(
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .text_size(px(11.5))
-                                                        .text_color(if is_err {
-                                                            theme.text_primary
-                                                        } else {
-                                                            theme.text_secondary
-                                                        })
-                                                        .child(line),
-                                                )
-                                        })),
+                                                        .font_family(mono_font.clone())
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .text_size(px(12.0))
+                                                        .text_color(theme.text_primary)
+                                                        .child(target_spec),
+                                                ),
+                                        )
+                                        .when(attempts_made > 1, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child(format!("{attempts_made} attempts")),
+                                            )
+                                        }),
                                 )
-                                // Action buttons row
+                                // Body: summary + monospace diagnostic transcript
                                 .child(
                                     div()
-                                        .pt(px(2.0))
+                                        .p(px(18.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(12.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.text_primary)
+                                                        .child(headline),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(theme.text_secondary)
+                                                        .child(reason_text),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .rounded(px(8.0))
+                                                .bg(theme.modal_input_bg())
+                                                .border_1()
+                                                .border_color(theme.chrome_border)
+                                                .overflow_hidden()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .px(px(10.0))
+                                                        .py(px(6.0))
+                                                        .bg(theme.modal_sidebar_bg())
+                                                        .border_b_1()
+                                                        .border_color(theme.modal_border())
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme.text_muted)
+                                                                .child("SESSION DIAGNOSTICS"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id((
+                                                                    "ssh-failed-copy-logs",
+                                                                    id_seed,
+                                                                ))
+                                                                .px(px(7.0))
+                                                                .py(px(2.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(theme.modal_card_bg())
+                                                                .border_1()
+                                                                .border_color(theme.modal_border())
+                                                                .text_size(px(10.5))
+                                                                .text_color(theme.text_secondary)
+                                                                .cursor_pointer()
+                                                                .hover(|h| {
+                                                                    h.bg(theme.button_hover_bg)
+                                                                        .text_color(
+                                                                            theme.text_primary,
+                                                                        )
+                                                                })
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.write_to_clipboard(
+                                                                                ClipboardItem::new_string(
+                                                                                    copy_payload.clone(),
+                                                                                ),
+                                                                            );
+                                                                            this.show_toast(
+                                                                                "Diagnostic log copied",
+                                                                                cx,
+                                                                            );
+                                                                            cx.stop_propagation();
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .child("Copy"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(("ssh-failed-log-scroll", id_seed))
+                                                        .track_scroll(&self.ssh_log_scroll)
+                                                        .overflow_y_scroll()
+                                                        .max_h(px(196.0))
+                                                        .p(px(10.0))
+                                                        .font_family(mono_font)
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(4.0))
+                                                        .children(
+                                                            log_lines.into_iter().enumerate().map(
+                                                                |(idx, line)| {
+                                                                    let lower =
+                                                                        line.to_ascii_lowercase();
+                                                                    let is_err = lower
+                                                                        .contains("failed")
+                                                                        || lower.contains("error")
+                                                                        || lower
+                                                                            .contains("timed out")
+                                                                        || lower
+                                                                            .contains("refused")
+                                                                        || lower.contains("closed")
+                                                                        || lower
+                                                                            .contains("terminated")
+                                                                        || lower.contains("denied");
+                                                                    let bar_color: gpui::Hsla =
+                                                                        if is_err {
+                                                                            err_red
+                                                                        } else {
+                                                                            theme.chrome_border
+                                                                        };
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_start()
+                                                                        .gap(px(8.0))
+                                                                        .pl(px(6.0))
+                                                                        .border_l_2()
+                                                                        .border_color(bar_color)
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_none()
+                                                                                .text_size(px(10.5))
+                                                                                .text_color(
+                                                                                    theme.text_muted,
+                                                                                )
+                                                                                .child(format!(
+                                                                                    "{:02}",
+                                                                                    idx + 1
+                                                                                )),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_1()
+                                                                                .min_w_0()
+                                                                                .text_size(px(11.0))
+                                                                                .text_color(
+                                                                                    if is_err {
+                                                                                        err_red
+                                                                                    } else {
+                                                                                        theme.text_secondary
+                                                                                    },
+                                                                                )
+                                                                                .child(line),
+                                                                        )
+                                                                },
+                                                            ),
+                                                        ),
+                                                ),
+                                        ),
+                                )
+                                // Footer strip matching Settings & Connection Editor
+                                .child(
+                                    div()
+                                        .px(px(18.0))
+                                        .py(px(11.0))
+                                        .bg(theme.modal_sidebar_bg())
+                                        .border_t_1()
+                                        .border_color(theme.modal_border())
                                         .flex()
                                         .items_center()
                                         .justify_between()
@@ -2515,16 +2583,19 @@ impl TerminalView {
                                                 .child(
                                                     div()
                                                         .id(("ssh-failed-close", id_seed))
-                                                        .px(px(12.0))
-                                                        .py(px(6.0))
+                                                        .px(px(11.0))
+                                                        .py(px(5.0))
                                                         .rounded(px(6.0))
-                                                        .bg(theme.button_hover_bg)
+                                                        .bg(theme.modal_card_bg())
                                                         .border_1()
-                                                        .border_color(theme.tab_border)
+                                                        .border_color(theme.modal_border())
                                                         .text_size(px(12.0))
-                                                        .text_color(theme.text_primary)
+                                                        .text_color(theme.text_secondary)
                                                         .cursor_pointer()
-                                                        .hover(|h| h.opacity(0.88))
+                                                        .hover(|h| {
+                                                            h.bg(theme.button_hover_bg)
+                                                                .text_color(theme.text_primary)
+                                                        })
                                                         .on_mouse_down(
                                                             MouseButton::Left,
                                                             cx.listener(|_, _, _, cx| {
@@ -2539,16 +2610,19 @@ impl TerminalView {
                                                 .child(
                                                     div()
                                                         .id(("ssh-failed-edit-host", id_seed))
-                                                        .px(px(12.0))
-                                                        .py(px(6.0))
+                                                        .px(px(11.0))
+                                                        .py(px(5.0))
                                                         .rounded(px(6.0))
-                                                        .bg(theme.button_hover_bg)
+                                                        .bg(theme.modal_card_bg())
                                                         .border_1()
-                                                        .border_color(theme.tab_border)
+                                                        .border_color(theme.modal_border())
                                                         .text_size(px(12.0))
-                                                        .text_color(theme.text_primary)
+                                                        .text_color(theme.text_secondary)
                                                         .cursor_pointer()
-                                                        .hover(|h| h.opacity(0.88))
+                                                        .hover(|h| {
+                                                            h.bg(theme.button_hover_bg)
+                                                                .text_color(theme.text_primary)
+                                                        })
                                                         .on_mouse_down(
                                                             MouseButton::Left,
                                                             cx.listener(|_, _, _, cx| {
@@ -2558,14 +2632,20 @@ impl TerminalView {
                                                                 cx.stop_propagation();
                                                             }),
                                                         )
-                                                        .child("Edit host"),
-                                                )
+                                                        .child("Host settings…"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
                                                 .when(show_view_output, |row| {
                                                     row.child(
                                                         div()
                                                             .id(("ssh-failed-view-output", id_seed))
                                                             .px(px(10.0))
-                                                            .py(px(6.0))
+                                                            .py(px(5.0))
                                                             .rounded(px(6.0))
                                                             .text_size(px(12.0))
                                                             .text_color(theme.text_secondary)
@@ -2589,30 +2669,30 @@ impl TerminalView {
                                                                     cx.stop_propagation();
                                                                 }),
                                                             )
-                                                            .child("View output"),
+                                                            .child("Show output"),
                                                     )
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("ssh-failed-retry", id_seed))
-                                                .px(px(14.0))
-                                                .py(px(6.0))
-                                                .rounded(px(6.0))
-                                                .bg(theme.accent)
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.accent_fg)
-                                                .cursor_pointer()
-                                                .hover(|h| h.opacity(0.92))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.trigger_manual_reconnect(cx);
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )
-                                                .child("Start over"),
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id(("ssh-failed-retry", id_seed))
+                                                        .px(px(14.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(theme.accent)
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.accent_fg)
+                                                        .cursor_pointer()
+                                                        .hover(|h| h.opacity(0.92))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                this.trigger_manual_reconnect(cx);
+                                                                cx.stop_propagation();
+                                                            }),
+                                                        )
+                                                        .child("Reconnect"),
+                                                ),
                                         ),
                                 ),
                         )
