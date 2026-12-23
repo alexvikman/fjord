@@ -1951,6 +1951,31 @@ impl Terminal {
         (self.on_event)(TerminalEvent::Wakeup);
     }
 
+    /// Scroll the viewport directly to an absolute `display_offset` (`0` = live bottom,
+    /// `history_size` = oldest scrollback line), used by draggable scrollbars.
+    pub fn scroll_to_display_offset(&self, offset: usize) {
+        let changed = {
+            let mut term = self.term.lock();
+            if term.mode().contains(TermMode::ALT_SCREEN) {
+                return;
+            }
+            let max_offset = term.history_size();
+            let target = offset.min(max_offset);
+            let current = term.grid().display_offset();
+            if target == current {
+                false
+            } else {
+                let delta = target as i32 - current as i32;
+                term.scroll_display(Scroll::Delta(delta));
+                true
+            }
+        };
+        if changed {
+            self.bump_generation();
+            (self.on_event)(TerminalEvent::Wakeup);
+        }
+    }
+
     /// Clear both the visible screen and scrollback history (when in the primary screen buffer),
     /// then send Form Feed (`Ctrl+L`) so the active shell redraws its prompt cleanly at row 0.
     pub fn clear_scrollback_and_screen(&self) {

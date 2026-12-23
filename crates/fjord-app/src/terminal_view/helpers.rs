@@ -243,6 +243,64 @@ pub(super) fn format_dropped_paths(paths: &[std::path::PathBuf], is_windows_loca
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
+pub(super) const SCROLLBAR_HIT_WIDTH: f32 = 14.0;
+pub(super) const SCROLLBAR_PAD_Y: f32 = 4.0;
+pub(super) const SCROLLBAR_MIN_THUMB_H: f32 = 28.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ScrollbarMetrics {
+    pub(super) track_top: f32,
+    pub(super) thumb_top: f32,
+    pub(super) thumb_h: f32,
+    pub(super) max_travel: f32,
+}
+
+/// Compute vertical scrollbar track and thumb geometry in local view coordinates (`0..view_h`).
+/// Returns `None` when there is no scrollback history or the viewport is too short.
+pub(super) fn compute_scrollbar_metrics(
+    view_h: f32,
+    rows: usize,
+    history_size: usize,
+    display_offset: usize,
+) -> Option<ScrollbarMetrics> {
+    if history_size == 0 || rows == 0 {
+        return None;
+    }
+    let track_h = view_h - SCROLLBAR_PAD_Y * 2.0;
+    if track_h < 16.0 {
+        return None;
+    }
+    let total = (rows + history_size) as f32;
+    let thumb_h =
+        ((rows as f32 / total) * track_h).clamp(SCROLLBAR_MIN_THUMB_H.min(track_h), track_h);
+    let max_travel = (track_h - thumb_h).max(0.0);
+    let clamped_offset = display_offset.min(history_size);
+    // `display_offset == 0` is the live bottom (`fraction == 1.0`); `history_size` is the top (`0.0`).
+    let fraction = 1.0 - (clamped_offset as f32 / history_size as f32);
+    let thumb_top = SCROLLBAR_PAD_Y + fraction * max_travel;
+    Some(ScrollbarMetrics {
+        track_top: SCROLLBAR_PAD_Y,
+        thumb_top,
+        thumb_h,
+        max_travel,
+    })
+}
+
+/// Convert a dragged `thumb_top` (local Y coordinate) back into a terminal `display_offset`.
+pub(super) fn scrollbar_offset_for_thumb_top(
+    metrics: ScrollbarMetrics,
+    thumb_top: f32,
+    history_size: usize,
+) -> usize {
+    if history_size == 0 || metrics.max_travel <= 0.0 {
+        return 0;
+    }
+    let frac = ((thumb_top - metrics.track_top) / metrics.max_travel).clamp(0.0, 1.0);
+    ((1.0 - frac) * history_size as f32)
+        .round()
+        .clamp(0.0, history_size as f32) as usize
+}
+
 #[cfg(test)]
 mod pane_header_tests {
     use super::*;
@@ -333,5 +391,27 @@ mod pane_header_tests {
         // At 200% Retina DPI, 17.1 logical px = 34.2 physical px -> snaps upward to 35 physical px (17.5 pt).
         let retina = f32::from(snap_px_ceil(px(17.1), 2.0));
         assert!((retina - 17.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scrollbar_metrics_map_bottom_top_and_drag_positions() {
+        assert!(compute_scrollbar_metrics(400.0, 24, 0, 0).is_none());
+
+        let m_bottom = compute_scrollbar_metrics(408.0, 24, 240, 0).unwrap();
+        assert!((m_bottom.thumb_top + m_bottom.thumb_h - (408.0 - SCROLLBAR_PAD_Y)).abs() < 0.01);
+        assert_eq!(
+            scrollbar_offset_for_thumb_top(m_bottom, m_bottom.thumb_top, 240),
+            0
+        );
+
+        let m_top = compute_scrollbar_metrics(408.0, 24, 240, 240).unwrap();
+        assert!((m_top.thumb_top - SCROLLBAR_PAD_Y).abs() < 0.01);
+        assert_eq!(
+            scrollbar_offset_for_thumb_top(m_top, m_top.thumb_top, 240),
+            240
+        );
+
+        let mid_y = m_top.track_top + m_top.max_travel * 0.5;
+        assert_eq!(scrollbar_offset_for_thumb_top(m_top, mid_y, 240), 120);
     }
 }

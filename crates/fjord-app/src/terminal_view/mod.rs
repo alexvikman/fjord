@@ -254,6 +254,9 @@ pub struct TerminalView {
     scroll_line_remainder_x: f32,
     last_scroll_at: Option<Instant>,
     display_offset: usize,
+    history_size: usize,
+    scrollbar_hovered: bool,
+    scrollbar_dragging: Option<f32>,
     option_as_alt: OptionAsAlt,
     ime_marked_text: Option<String>,
     last_cursor_bounds: Bounds<Pixels>,
@@ -777,6 +780,9 @@ impl TerminalView {
             scroll_line_remainder_x: 0.0,
             last_scroll_at: None,
             display_offset: 0,
+            history_size: 0,
+            scrollbar_hovered: false,
+            scrollbar_dragging: None,
             option_as_alt: OptionAsAlt::Smart,
             ime_marked_text: None,
             last_cursor_bounds: Bounds::new(
@@ -1480,7 +1486,10 @@ impl Render for TerminalView {
             .size_full()
             .overflow_hidden()
             .bg(theme.terminal_bg)
-            .cursor(if context_menu.is_some() {
+            .cursor(if context_menu.is_some()
+                || self.scrollbar_hovered
+                || self.scrollbar_dragging.is_some()
+            {
                 CursorStyle::Arrow
             } else if hovered_url.is_some() {
                 CursorStyle::PointingHand
@@ -1505,6 +1514,12 @@ impl Render for TerminalView {
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered && this.scrollbar_hovered && this.scrollbar_dragging.is_none() {
+                    this.scrollbar_hovered = false;
+                    cx.notify();
+                }
+            }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
@@ -1915,7 +1930,7 @@ impl Render for TerminalView {
                         .id("scrollback-badge")
                         .absolute()
                         .top(px(10.0))
-                        .right(px(14.0))
+                        .right(px(20.0))
                         .px(px(10.0))
                         .py(px(4.0))
                         .rounded(px(6.0))

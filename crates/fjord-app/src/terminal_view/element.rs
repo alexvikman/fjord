@@ -356,6 +356,7 @@ impl Element for TerminalElement {
                 &mut snap_buf,
             );
             view.display_offset = snap_buf.display_offset;
+            view.history_size = snap_buf.history_size;
             FrameLookup::Miss {
                 revision,
                 cursor_blink_visible,
@@ -541,6 +542,8 @@ impl Element for TerminalElement {
             ime_marked_text,
             ime_font,
             ime_font_size,
+            scrollbar_hovered,
+            scrollbar_dragging,
         ) = {
             let view = self.view.read(cx);
             let cursor_color = rgb_to_hsla(view.theme.terminal_palette.cursor);
@@ -552,6 +555,8 @@ impl Element for TerminalElement {
             let ime_marked_text = view.ime_marked_text.clone();
             let ime_font = view.cached_fonts[0].clone();
             let ime_font_size = px(view.font_config.size);
+            let scrollbar_hovered = view.scrollbar_hovered;
+            let scrollbar_dragging = view.scrollbar_dragging.is_some();
             let highlights = if view.search_open && !view.search_matches.is_empty() {
                 let offset = prepaint.snapshot.display_offset as i32;
                 let rows = prepaint.snapshot.rows as i32;
@@ -583,6 +588,8 @@ impl Element for TerminalElement {
                 ime_marked_text,
                 ime_font,
                 ime_font_size,
+                scrollbar_hovered,
+                scrollbar_dragging,
             )
         };
 
@@ -981,6 +988,57 @@ impl Element for TerminalElement {
                     cursor_color,
                 ));
             }
+        }
+
+        // Paint draggable vertical scrollbar along the right edge whenever scrollback exists.
+        if let Some(sb) = compute_scrollbar_metrics(
+            f32::from(bounds.size.height),
+            prepaint.snapshot.rows,
+            prepaint.snapshot.history_size,
+            prepaint.snapshot.display_offset,
+        ) {
+            let bg_rgb = prepaint.snapshot.background;
+            let dark_term =
+                (u16::from(bg_rgb.r) + u16::from(bg_rgb.g) + u16::from(bg_rgb.b)) < 384;
+            let active = scrollbar_hovered || scrollbar_dragging;
+            if active {
+                let track_color: gpui::Hsla = if dark_term {
+                    rgba(0xffffff14).into()
+                } else {
+                    rgba(0x00000010).into()
+                };
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(
+                            bounds.origin.x + bounds.size.width - px(SCROLLBAR_HIT_WIDTH),
+                            bounds.origin.y,
+                        ),
+                        size(px(SCROLLBAR_HIT_WIDTH), bounds.size.height),
+                    ),
+                    track_color,
+                ));
+            }
+            let thumb_w = if active { 8.0 } else { 6.0 };
+            let right_inset = 3.0;
+            let thumb_x =
+                bounds.origin.x + bounds.size.width - px(thumb_w + right_inset);
+            let thumb_y = bounds.origin.y + px(sb.thumb_top);
+            let thumb_color: gpui::Hsla = match (dark_term, scrollbar_dragging, scrollbar_hovered) {
+                (true, true, _) => rgba(0xffffffb8).into(),
+                (true, false, true) => rgba(0xffffff82).into(),
+                (true, false, false) => rgba(0xffffff4a).into(),
+                (false, true, _) => rgba(0x0000009e).into(),
+                (false, false, true) => rgba(0x0000006b).into(),
+                (false, false, false) => rgba(0x00000038).into(),
+            };
+            window.paint_quad(quad(
+                Bounds::new(point(thumb_x, thumb_y), size(px(thumb_w), px(sb.thumb_h))),
+                Corners::all(px(thumb_w * 0.5)),
+                thumb_color,
+                Edges::all(px(0.0)),
+                transparent_black(),
+                BorderStyle::default(),
+            ));
         }
     }
 }

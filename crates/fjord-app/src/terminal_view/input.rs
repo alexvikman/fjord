@@ -157,7 +157,7 @@ impl TerminalView {
             )
             .absolute()
             .top(px(10.0))
-            .right(px(14.0))
+            .right(px(20.0))
             .w(px(360.0))
             .px(px(8.0))
             .py(px(6.0))
@@ -553,6 +553,21 @@ impl TerminalView {
         }
     }
 
+    fn current_scrollbar_metrics(&self) -> Option<ScrollbarMetrics> {
+        let view_h = f32::from(self.view_size.height);
+        let rows = usize::from(self.terminal.size().rows);
+        compute_scrollbar_metrics(view_h, rows, self.history_size, self.display_offset)
+    }
+
+    fn is_in_scrollbar_hit_zone(&self, position: Point<Pixels>) -> bool {
+        let view_w = f32::from(self.view_size.width);
+        if view_w <= SCROLLBAR_HIT_WIDTH {
+            return false;
+        }
+        let local_x = f32::from(position.x) - f32::from(self.view_origin.x);
+        local_x >= view_w - SCROLLBAR_HIT_WIDTH && local_x <= view_w
+    }
+
     pub(super) fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -568,6 +583,30 @@ impl TerminalView {
         cx.emit(TerminalViewEvent::Focused);
 
         if event.button != MouseButton::Left {
+            return;
+        }
+
+        // Intercept clicks on the vertical scrollbar track/thumb before selection or TUI mouse events.
+        if self.is_in_scrollbar_hit_zone(event.position)
+            && let Some(metrics) = self.current_scrollbar_metrics()
+        {
+            let local_y = f32::from(event.position.y) - f32::from(self.view_origin.y);
+            let on_thumb =
+                local_y >= metrics.thumb_top && local_y <= metrics.thumb_top + metrics.thumb_h;
+            let grab_offset = if on_thumb {
+                local_y - metrics.thumb_top
+            } else {
+                let target_top = local_y - metrics.thumb_h * 0.5;
+                let offset =
+                    scrollbar_offset_for_thumb_top(metrics, target_top, self.history_size);
+                self.display_offset = offset;
+                self.terminal.scroll_to_display_offset(offset);
+                metrics.thumb_h * 0.5
+            };
+            self.scrollbar_dragging = Some(grab_offset);
+            self.scrollbar_hovered = true;
+            cx.notify();
+            cx.stop_propagation();
             return;
         }
 
@@ -799,6 +838,45 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(grab_offset) = self.scrollbar_dragging {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.scrollbar_dragging = None;
+                self.scrollbar_hovered =
+                    self.current_scrollbar_metrics().is_some()
+                        && self.is_in_scrollbar_hit_zone(event.position);
+                cx.notify();
+                return;
+            }
+            if let Some(metrics) = self.current_scrollbar_metrics() {
+                let local_y = f32::from(event.position.y) - f32::from(self.view_origin.y);
+                let offset = scrollbar_offset_for_thumb_top(
+                    metrics,
+                    local_y - grab_offset,
+                    self.history_size,
+                );
+                if offset != self.display_offset {
+                    self.display_offset = offset;
+                    self.terminal.scroll_to_display_offset(offset);
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        let over_scrollbar = !self.is_selecting
+            && self.current_scrollbar_metrics().is_some()
+            && self.is_in_scrollbar_hit_zone(event.position);
+        if over_scrollbar != self.scrollbar_hovered {
+            self.scrollbar_hovered = over_scrollbar;
+            cx.notify();
+        }
+        if over_scrollbar {
+            if self.hovered_url.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+
         if self.is_selecting {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.is_selecting = false;
@@ -873,6 +951,13 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.scrollbar_dragging.take().is_some() {
+            self.scrollbar_hovered =
+                self.current_scrollbar_metrics().is_some()
+                    && self.is_in_scrollbar_hit_zone(event.position);
+            cx.notify();
+            return;
+        }
         let was_selecting = self.is_selecting;
         let alt_click = self.alt_click_pending.take();
         self.is_selecting = false;
