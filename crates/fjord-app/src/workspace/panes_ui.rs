@@ -482,6 +482,38 @@ impl Workspace {
                 cx,
             ));
         }
+        if show_header && self.mcp_approved_panes.contains(&pane_id) {
+            right_widgets.push(
+                div()
+                    .id(("pane-mcp-badge", pane_id.as_u128() as usize))
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(theme.accent.opacity(0.18))
+                    .border_1()
+                    .border_color(theme.accent.opacity(0.6))
+                    .text_size(px(9.5))
+                    .text_color(theme.accent)
+                    .cursor_pointer()
+                    .tooltip(action_tooltip(
+                        "MCP Session Access Approved (Click to Revoke)",
+                        None::<&'static str>,
+                        theme.clone(),
+                        self.ui_font_family.clone(),
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.mcp_approved_panes.remove(&pane_id);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("MCP ×")
+                    .into_any_element(),
+            );
+        }
         let header_radius = (corner_radius - 1.0).max(0.0);
 
         div()

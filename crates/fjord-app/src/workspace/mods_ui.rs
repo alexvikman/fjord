@@ -129,6 +129,7 @@ impl Workspace {
             date_ymd,
             theme: ModThemeColors::from_theme(&self.theme),
             tabs,
+            state: Default::default(),
         }
     }
 
@@ -250,6 +251,18 @@ impl Workspace {
                 {
                     let tab_id = self.tabs[idx].id;
                     self.close_tab_by_id(tab_id, window, cx);
+                } else if let Ok(Some((mod_id, next_state))) =
+                    crate::ui_mods::apply_mod_state_action(&self.config.mods_dir(), a)
+                {
+                    if let Some(m) = self
+                        .mod_registry
+                        .mods
+                        .iter_mut()
+                        .find(|m| m.manifest.id == mod_id)
+                    {
+                        m.update_state(next_state);
+                    }
+                    cx.notify();
                 }
             }
         }

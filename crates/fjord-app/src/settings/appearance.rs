@@ -1332,6 +1332,7 @@ impl SettingsModal {
                 .enumerate()
                 .map(|(idx, (manifest, err))| {
                     let id_toggle = manifest.id.clone();
+                    let id_export = manifest.id.clone();
                     let id_delete = manifest.id.clone();
                     let next_enabled = !manifest.enabled;
                     let mount_str = serde_json::to_value(manifest.mount)
@@ -1444,6 +1445,65 @@ impl SettingsModal {
                                         )
                                         .child(
                                             div()
+                                                .id(("settings-mod-export", idx))
+                                                .px(px(7.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.tab_hover_bg)
+                                                .border_1()
+                                                .border_color(theme.tab_border)
+                                                .text_size(px(10.5))
+                                                .text_color(theme.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(|h| {
+                                                    h.bg(theme.button_hover_bg)
+                                                        .text_color(theme.text_primary)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        match crate::ui_mods::export_mod_package(
+                                                            &this.draft.mods_dir(),
+                                                            &id_export,
+                                                            None,
+                                                            None,
+                                                        ) {
+                                                            Ok(pkg) => {
+                                                                let out_dir = this
+                                                                    .draft
+                                                                    .vault_dir
+                                                                    .join("exports");
+                                                                let dest = out_dir.join(format!(
+                                                                    "{id_export}.fjordmod"
+                                                                ));
+                                                                if let Ok(bytes) =
+                                                                    serde_json::to_vec_pretty(&pkg)
+                                                                    && fjord_vault::write_private_file_atomic(
+                                                                        &dest,
+                                                                        &bytes,
+                                                                    )
+                                                                    .is_ok()
+                                                                {
+                                                                    cx.reveal_path(&dest);
+                                                                    this.status_note = Some(format!(
+                                                                        "Exported `{id_export}.fjordmod`"
+                                                                    ));
+                                                                }
+                                                            }
+                                                            Err(err) => {
+                                                                this.status_note = Some(format!(
+                                                                    "Export failed: {err}"
+                                                                ));
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Export"),
+                                        )
+                                        .child(
+                                            div()
                                                 .id(("settings-mod-delete", idx))
                                                 .px(px(7.0))
                                                 .py(px(3.0))
@@ -1537,6 +1597,60 @@ impl SettingsModal {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("import-fjordmod-btn")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.chrome_bg)
+                                            .border_1()
+                                            .border_color(theme.tab_border)
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(|h| {
+                                                h.bg(theme.button_hover_bg)
+                                                    .text_color(theme.text_primary)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    let rx = cx.prompt_for_paths(PathPromptOptions {
+                                                        files: true,
+                                                        directories: false,
+                                                        multiple: false,
+                                                        prompt: Some(
+                                                            "Import .fjordmod Package".into(),
+                                                        ),
+                                                    });
+                                                    let mods_dir = this.draft.mods_dir();
+                                                    cx.spawn_in(window, async move |weak, cx| {
+                                                        if let Ok(Ok(Some(paths))) = rx.await
+                                                            && let Some(path) = paths.into_iter().next()
+                                                        {
+                                                            let res = crate::ui_mods::import_mod_package_file(&mods_dir, &path);
+                                                            let _ = weak.update(cx, |this, cx| {
+                                                                match res {
+                                                                    Ok(m) => {
+                                                                        this.refresh_installed_mods();
+                                                                        this.status_note = Some(format!("Imported mod `{}`", m.name));
+                                                                        cx.emit(SettingsEvent::ModsUpdated);
+                                                                    }
+                                                                    Err(err) => {
+                                                                        this.status_note = Some(format!("Import failed: {err}"));
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                    })
+                                                    .detach();
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Import .fjordmod"),
+                                    )
                                     .child(
                                         div()
                                             .id("open-mods-folder-btn")
@@ -1641,7 +1755,144 @@ impl SettingsModal {
                             .child(format!("Synced mods folder: {mods_dir}")),
                     ),
             )
-            .child(
+            .child({
+                let gallery_rows: Vec<AnyElement> = crate::ui_mods::BUILT_IN_GALLERY_MODS
+                    .iter()
+                    .enumerate()
+                    .map(|(gidx, spec)| {
+                        let installed = self
+                            .installed_mods
+                            .iter()
+                            .any(|(m, _)| m.id == spec.id);
+                        let spec_id = spec.id;
+                        let mount_str = serde_json::to_value(spec.mount)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_string))
+                            .unwrap_or_else(|| "manual".to_string());
+                        div()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(theme.chrome_bg)
+                            .border_1()
+                            .border_color(theme.tab_border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_primary)
+                                                    .child(spec.name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child(format!("{mount_str} · {} fps", spec.fps)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child(spec.description),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("gallery-mod-install", gidx))
+                                    .flex_none()
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(if installed {
+                                        theme.tab_hover_bg
+                                    } else {
+                                        theme.accent.opacity(0.18)
+                                    })
+                                    .border_1()
+                                    .border_color(if installed {
+                                        theme.tab_border
+                                    } else {
+                                        theme.accent
+                                    })
+                                    .text_size(px(10.5))
+                                    .text_color(if installed {
+                                        theme.text_secondary
+                                    } else {
+                                        theme.accent
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|h| h.bg(theme.button_hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            match crate::ui_mods::install_gallery_mod(
+                                                &this.draft.mods_dir(),
+                                                spec_id,
+                                            ) {
+                                                Ok(m) => {
+                                                    this.refresh_installed_mods();
+                                                    this.status_note = Some(format!(
+                                                        "Installed gallery mod `{}`",
+                                                        m.name
+                                                    ));
+                                                    cx.emit(SettingsEvent::ModsUpdated);
+                                                }
+                                                Err(err) => {
+                                                    this.status_note =
+                                                        Some(format!("Install failed: {err}"));
+                                                }
+                                            }
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(if installed { "Reinstall" } else { "Install" }),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Built-In Mod Gallery"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("1-click sandboxed GPUI backgrounds & bars"),
+                            ),
+                    )
+                    .children(gallery_rows)
+            })
+            .child({
+                let session_ctrl_on = self.draft.mcp_session_control_enabled;
                 div()
                     .p(px(12.0))
                     .rounded(px(8.0))
@@ -1649,57 +1900,138 @@ impl SettingsModal {
                     .border_1()
                     .border_color(theme.tab_border)
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
+                    .flex_col()
+                    .gap(px(10.0))
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .min_w_0()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_primary)
-                                    .child("MCP Live Customization Server"),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_primary)
+                                            .child("MCP Live Customization Server"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child("Connect an AI assistant via `fjord mcp` (stdio) or `fjord mcp --http` (token-authenticated loopback HTTP). Vault secrets always stay isolated."),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
-                                    .text_color(theme.text_muted)
-                                    .child("Connect an AI assistant via `fjord mcp` to customize themes, layouts, and sandboxed mods live. Vault secrets and terminal I/O remain strictly isolated."),
+                                    .id("copy-mcp-config-btn")
+                                    .flex_none()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.accent.opacity(0.18))
+                                    .border_1()
+                                    .border_color(theme.accent)
+                                    .text_size(px(11.0))
+                                    .text_color(theme.accent)
+                                    .cursor_pointer()
+                                    .hover(|h| h.bg(theme.accent.opacity(0.28)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            let snippet = crate::ui_mods::mcp_client_config_json();
+                                            cx.write_to_clipboard(
+                                                gpui::ClipboardItem::new_string(snippet),
+                                            );
+                                            this.status_note = Some(
+                                                "Copied MCP client config JSON to clipboard"
+                                                    .to_string(),
+                                            );
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Copy MCP Config"),
                             ),
                     )
                     .child(
                         div()
-                            .id("copy-mcp-config-btn")
-                            .flex_none()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(theme.accent.opacity(0.18))
-                            .border_1()
-                            .border_color(theme.accent)
-                            .text_size(px(11.0))
-                            .text_color(theme.accent)
-                            .cursor_pointer()
-                            .hover(|h| h.bg(theme.accent.opacity(0.28)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    let snippet = crate::ui_mods::mcp_client_config_json();
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(snippet));
-                                    this.status_note = Some(
-                                        "Copied MCP client config JSON to clipboard".to_string(),
-                                    );
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }),
+                            .pt(px(8.0))
+                            .border_t_1()
+                            .border_color(theme.tab_border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_primary)
+                                            .child("Allow Opt-In Terminal & Pane Control via MCP"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_muted)
+                                            .child("Machine-local only (never synced). Lets MCP open/split/focus panes; reading or typing into existing panes still requires clicking Approve per session."),
+                                    ),
                             )
-                            .child("Copy MCP Config"),
-                    ),
-            )
+                            .child(
+                                div()
+                                    .id("toggle-mcp-session-ctrl-btn")
+                                    .flex_none()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(if session_ctrl_on {
+                                        theme.accent.opacity(0.22)
+                                    } else {
+                                        theme.tab_hover_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if session_ctrl_on {
+                                        theme.accent
+                                    } else {
+                                        theme.tab_border
+                                    })
+                                    .text_size(px(10.5))
+                                    .text_color(if session_ctrl_on {
+                                        theme.accent
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.draft.mcp_session_control_enabled =
+                                                !this.draft.mcp_session_control_enabled;
+                                            let _ = this.draft.save_local();
+                                            this.status_note = Some(if this.draft.mcp_session_control_enabled {
+                                                "Enabled opt-in MCP terminal & pane control on this device".to_string()
+                                            } else {
+                                                "Disabled MCP terminal & pane control".to_string()
+                                            });
+                                            cx.emit(SettingsEvent::ModsUpdated);
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(if session_ctrl_on { "Enabled" } else { "Disabled" }),
+                            ),
+                    )
+            })
             .into_any_element()
     }
 

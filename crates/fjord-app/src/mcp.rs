@@ -13,9 +13,10 @@
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fjord_vault::{
     LocalAppConfig, OutputTriggerConfig, PaneHeaderWidget, SyncedGlobalSettings, SyncedOsSettings,
@@ -26,18 +27,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::actions::KEYBINDING_SPECS;
-use crate::ipc::{DispatchedCommand, IpcCommand, send_ipc_command};
+use crate::ipc::{
+    DispatchedCommand, IpcCommand, SplitDirection, ipc_runtime_dir, send_ipc_command,
+    send_ipc_query,
+};
 use crate::theme::{UI_THEMES, load_all_color_schemes_for};
 use crate::ui_mods::{
-    CustomLayoutFile, ModManifest, ModMount, ModRegistry, UiNode, compile_and_dry_run_mod,
-    delete_custom_layout_at_path, delete_mod_files, load_custom_layout_from_path,
-    read_mod_from_dir, save_custom_layout_to_path, save_mod_files, set_mod_enabled_in_dir,
-    validate_mod_id,
+    BUILT_IN_GALLERY_MODS, CustomLayoutFile, ModManifest, ModMount, ModRegistry, ModState, UiNode,
+    compile_and_dry_run_mod, delete_custom_layout_at_path, delete_mod_files, export_mod_package,
+    import_mod_package_bytes, install_gallery_mod, load_custom_layout_from_path,
+    read_mod_from_dir, read_mod_state, save_custom_layout_to_path, save_mod_files,
+    set_mod_enabled_in_dir, validate_mod_id, write_mod_state,
 };
 
 const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_JSONRPC_LINE_BYTES: usize = 1024 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const SCHEMA_RESOURCE_URI: &str = "fjord://schema/customization";
 const MAX_CUSTOMIZATION_SNAPSHOTS: usize = 12;
 const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024;
@@ -47,6 +53,8 @@ static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 struct SnapshotModEntry {
     manifest: ModManifest,
     script: String,
+    #[serde(default)]
+    state: ModState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +71,7 @@ struct CustomizationSnapshot {
 struct McpContext {
     config_path: PathBuf,
     reload_live: Box<dyn Fn() -> Result<bool, String>>,
+    query_live: Box<dyn Fn(IpcCommand) -> Result<Option<Value>, String>>,
 }
 
 impl McpContext {
@@ -75,6 +84,7 @@ impl McpContext {
             reload_live: Box::new(|| {
                 send_ipc_command(&DispatchedCommand::from_cli(IpcCommand::ReloadConfig))
             }),
+            query_live: Box::new(|cmd| send_ipc_query(&DispatchedCommand::from_cli(cmd))),
         }
     }
 
@@ -111,7 +121,12 @@ impl McpContext {
         let mut mods = Vec::new();
         for m in &reg.mods {
             if let Ok((manifest, script)) = read_mod_from_dir(&mods_dir, &m.manifest.id) {
-                mods.push(SnapshotModEntry { manifest, script });
+                let state = read_mod_state(&mods_dir, &m.manifest.id).unwrap_or_default();
+                mods.push(SnapshotModEntry {
+                    manifest,
+                    script,
+                    state,
+                });
             }
         }
         let now_ms = SystemTime::now()
@@ -207,6 +222,230 @@ pub fn run_stdio_server() -> Result<(), String> {
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = stdout.lock();
     serve_stream(&ctx, &mut reader, &mut writer)
+}
+
+/// Run Fjord's token-authenticated loopback HTTP JSON-RPC 2.0 MCP server (`127.0.0.1:<port>`).
+///
+/// Security model:
+/// - Strictly refuses non-loopback bind addresses (`127.0.0.1` / `[::1]` only).
+/// - Generates a 256-bit OS CSPRNG Bearer token written `0o600` to `<runtime_dir>/mcp-http.token`.
+/// - Enforces constant-time Bearer auth, loopback `Host` header validation (blocks DNS rebinding),
+///   and rejects browser `Origin` headers (blocks cross-origin CSRF).
+pub fn run_http_server(bind_addr: &str) -> Result<(), String> {
+    let addr: SocketAddr = bind_addr
+        .parse()
+        .map_err(|_| format!("Invalid loopback address `{bind_addr}` (expected e.g. 127.0.0.1:3847)"))?;
+    if !addr.ip().is_loopback() {
+        return Err(format!(
+            "Refusing to bind HTTP MCP server on non-loopback address `{addr}` (use 127.0.0.1 or ::1)"
+        ));
+    }
+    let listener = TcpListener::bind(addr)
+        .map_err(|e| format!("Failed to bind HTTP MCP listener on {addr}: {e}"))?;
+    let actual_addr = listener
+        .local_addr()
+        .map_err(|e| format!("Failed to read bound address: {e}"))?;
+
+    // 256-bit CSPRNG token using two UUIDv4 values (backed by OS CSPRNG).
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    if let Ok(rt_dir) = ipc_runtime_dir() {
+        let token_path = rt_dir.join("mcp-http.token");
+        if write_private_file_atomic(&token_path, token.as_bytes()).is_ok() {
+            eprintln!("Fjord HTTP MCP server listening on http://{actual_addr}/mcp");
+            eprintln!("Bearer token saved (0600) to: {}", token_path.display());
+        }
+    }
+
+    let ctx = McpContext::production();
+    for incoming in listener.incoming() {
+        let mut stream = match incoming {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = handle_http_connection(&ctx, &token, &mut stream);
+    }
+    Ok(())
+}
+
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_allowed_loopback_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    let without_port = if let Some(rest) = lower.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        lower.split(':').next().unwrap_or("")
+    };
+    matches!(without_port, "localhost" | "127.0.0.1" | "::1")
+}
+
+fn write_http_response<W: Write>(
+    writer: &mut W,
+    status: &str,
+    content_type: &str,
+    body: &str,
+) -> io::Result<()> {
+    write!(
+        writer,
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    writer.flush()
+}
+
+fn handle_http_connection(ctx: &McpContext, token: &str, stream: &mut TcpStream) -> io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    handle_http_io(ctx, token, &mut reader, stream)
+}
+
+fn handle_http_io<R: BufRead, W: Write>(
+    ctx: &McpContext,
+    token: &str,
+    reader: &mut R,
+    writer: &mut W,
+) -> io::Result<()> {
+    let mut request_line = String::new();
+    let mut header_bytes = 0usize;
+    let n = reader.read_line(&mut request_line)?;
+    if n == 0 {
+        return Ok(());
+    }
+    header_bytes += n;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut auth_header: Option<String> = None;
+    let mut content_length: usize = 0;
+
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line)?;
+        header_bytes += read;
+        if read == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if header_bytes > MAX_HTTP_HEADER_BYTES {
+            return write_http_response(
+                writer,
+                "431 Request Header Fields Too Large",
+                "application/json",
+                r#"{"error":"headers too large"}"#,
+            );
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            match key.as_str() {
+                "host" => host_header = Some(val),
+                "origin" => origin_header = Some(val),
+                "authorization" => auth_header = Some(val),
+                "content-length" => {
+                    content_length = val.parse::<usize>().unwrap_or(usize::MAX);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Block DNS rebinding via Host check and cross-origin browser CSRF via Origin check.
+    if let Some(ref host) = host_header
+        && !is_allowed_loopback_host(host)
+    {
+        return write_http_response(
+            writer,
+            "403 Forbidden",
+            "application/json",
+            r#"{"error":"forbidden host header"}"#,
+        );
+    }
+    if origin_header.is_some() {
+        return write_http_response(
+            writer,
+            "403 Forbidden",
+            "application/json",
+            r#"{"error":"browser origins are not permitted"}"#,
+        );
+    }
+
+    if method == "GET" && path == "/health" {
+        return write_http_response(
+            writer,
+            "200 OK",
+            "application/json",
+            r#"{"ok":true,"service":"fjord-mcp"}"#,
+        );
+    }
+
+    let provided_token = auth_header
+        .as_deref()
+        .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")));
+    if !provided_token.is_some_and(|t| ct_eq_str(t, token)) {
+        return write_http_response(
+            writer,
+            "401 Unauthorized",
+            "application/json",
+            r#"{"error":"missing or invalid Bearer token"}"#,
+        );
+    }
+
+    if method != "POST" || !matches!(path, "/mcp" | "/") {
+        return write_http_response(
+            writer,
+            "404 Not Found",
+            "application/json",
+            r#"{"error":"use POST /mcp"}"#,
+        );
+    }
+    if content_length > MAX_JSONRPC_LINE_BYTES {
+        return write_http_response(
+            writer,
+            "413 Payload Too Large",
+            "application/json",
+            r#"{"error":"payload exceeds 1 MiB limit"}"#,
+        );
+    }
+
+    let mut body = vec![0u8; content_length];
+    reader.read_exact(&mut body)?;
+    let body_str = match std::str::from_utf8(&body) {
+        Ok(s) => s.trim(),
+        Err(_) => {
+            return write_http_response(
+                writer,
+                "400 Bad Request",
+                "application/json",
+                r#"{"error":"body must be valid UTF-8"}"#,
+            );
+        }
+    };
+
+    match handle_jsonrpc_message(ctx, body_str) {
+        Some(reply) => {
+            let serialized = serde_json::to_string(&reply).unwrap_or_else(|_| "{}".to_string());
+            write_http_response(writer, "200 OK", "application/json", &serialized)
+        }
+        None => write_http_response(writer, "202 Accepted", "application/json", "{}"),
+    }
 }
 
 fn serve_stream<R: BufRead, W: Write>(
@@ -380,7 +619,8 @@ fn handle_jsonrpc_message(ctx: &McpContext, raw: &str) -> Option<Value> {
 }
 
 fn tool_definitions() -> Value {
-    json!([
+    let mut all = Vec::new();
+    if let Value::Array(v) = json!([
         {
             "name": "get_customization",
             "description": "Read Fjord's current non-sensitive customization state: appearance, typography, declarative UI layout, keybinding overrides, output triggers, and available themes/widgets.",
@@ -519,7 +759,11 @@ fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             }
-        },
+        }
+    ]) {
+        all.extend(v);
+    }
+    if let Value::Array(v) = json!([
         {
             "name": "get_layout_tree",
             "description": "Read the active custom declarative GPUI window layout tree (layout.json), or null if using Fjord's standard layout.",
@@ -614,6 +858,154 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "get_mod_state",
+            "description": "Read a script mod's persistent key/value state (`mods/<id>.state.json`).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string", "description": "Mod slug ID." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "set_mod_state",
+            "description": "Update a script mod's persistent key/value state (`mods/<id>.state.json`, flat primitives only, max 64 keys) and hot-reload live.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "state"],
+                "properties": {
+                    "id": { "type": "string", "description": "Mod slug ID." },
+                    "state": { "type": "object", "description": "Flat JSON map of string/number/boolean/null settings." },
+                    "merge": { "type": "boolean", "description": "If true (default), merge keys into existing state; if false, replace state completely." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "list_gallery_mods",
+            "description": "List Fjord's built-in curated mod gallery (ready-to-install GPU backgrounds, status bars, and HUD widgets) along with installed status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "install_gallery_mod",
+            "description": "Install or reinstall a built-in curated gallery mod by ID (including its default persistent state) and hot-reload live.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string", "description": "Gallery mod ID from list_gallery_mods." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "export_mod_package",
+            "description": "Export an installed script mod and its persistent state as a portable, SHA-256-verified `.fjordmod` JSON package.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string", "description": "Installed mod slug ID." },
+                    "description": { "type": "string" },
+                    "author": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "import_mod_package",
+            "description": "Import a `.fjordmod` JSON package after verifying format, SHA-256 digest, and Rhai sandbox dry-run, then hot-reload live.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["package"],
+                "properties": {
+                    "package": { "type": "object", "description": "Complete `.fjordmod` package JSON object." }
+                },
+                "additionalProperties": false
+            }
+        }
+    ]) {
+        all.extend(v);
+    }
+    if let Value::Array(v) = json!([
+        {
+            "name": "list_workspace_panes",
+            "description": "[Opt-in] List open tabs and terminal panes with pane IDs, titles, local/ssh kind, busy/exited state, and per-session MCP approval status. Requires enabling MCP Terminal & Pane Control in Settings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "create_tab",
+            "description": "[Opt-in] Open a new local terminal tab in Fjord and return its `{tab_id, pane_id}` (auto-approved for this session). Requires MCP Terminal & Pane Control opt-in.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cwd": { "type": "string", "description": "Optional existing local working directory." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "split_pane",
+            "description": "[Opt-in] Split the active pane with a new local shell and return its `{tab_id, pane_id}` (auto-approved for this session). Requires MCP Terminal & Pane Control opt-in.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["direction"],
+                "properties": {
+                    "direction": { "type": "string", "enum": ["right", "down"] },
+                    "cwd": { "type": "string", "description": "Optional existing local working directory." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "focus_pane",
+            "description": "[Opt-in] Focus an existing pane by its UUID. Requires MCP Terminal & Pane Control opt-in.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["pane_id"],
+                "properties": {
+                    "pane_id": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "read_pane_output",
+            "description": "[Opt-in] Read the last N lines of terminal output from an approved pane (triggers an in-app per-session approval banner if the pane is not yet approved). Requires MCP Terminal & Pane Control opt-in.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pane_id": { "type": "string", "description": "Optional target pane UUID (defaults to active pane)." },
+                    "max_lines": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum trailing lines to read (default: 100)." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "send_pane_input",
+            "description": "[Opt-in] Send text input to an approved terminal pane (triggers an in-app per-session approval banner if not yet approved). Requires MCP Terminal & Pane Control opt-in.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["text"],
+                "properties": {
+                    "pane_id": { "type": "string", "description": "Optional target pane UUID (defaults to active pane)." },
+                    "text": { "type": "string", "description": "Text to send (max 4096 bytes, no NUL bytes)." },
+                    "press_enter": { "type": "boolean", "description": "Append Enter (CR) after text (default: false)." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "list_snapshots",
             "description": "List automatic pre-change customization snapshots (most recent first) available for undo_customization.",
             "inputSchema": {
@@ -642,7 +1034,10 @@ fn tool_definitions() -> Value {
                 "additionalProperties": false
             }
         }
-    ])
+    ]) {
+        all.extend(v);
+    }
+    Value::Array(all)
 }
 
 fn dispatch_tool(ctx: &McpContext, name: &str, args: &Value) -> Result<Value, String> {
@@ -663,6 +1058,18 @@ fn dispatch_tool(ctx: &McpContext, name: &str, args: &Value) -> Result<Value, St
         "upsert_mod" => tool_upsert_mod(ctx, args),
         "set_mod_enabled" => tool_set_mod_enabled(ctx, args),
         "delete_mod" => tool_delete_mod(ctx, args),
+        "get_mod_state" => tool_get_mod_state(ctx, args),
+        "set_mod_state" => tool_set_mod_state(ctx, args),
+        "list_gallery_mods" => tool_list_gallery_mods(ctx),
+        "install_gallery_mod" => tool_install_gallery_mod(ctx, args),
+        "export_mod_package" => tool_export_mod_package(ctx, args),
+        "import_mod_package" => tool_import_mod_package(ctx, args),
+        "list_workspace_panes" => tool_list_workspace_panes(ctx),
+        "create_tab" => tool_create_tab(ctx, args),
+        "split_pane" => tool_split_pane(ctx, args),
+        "focus_pane" => tool_focus_pane(ctx, args),
+        "read_pane_output" => tool_read_pane_output(ctx, args),
+        "send_pane_input" => tool_send_pane_input(ctx, args),
         "list_snapshots" => tool_list_snapshots(ctx),
         "undo_customization" => tool_undo_customization(ctx, args),
         "get_runtime_status" => tool_get_runtime_status(ctx),
@@ -1548,6 +1955,9 @@ fn tool_undo_customization(ctx: &McpContext, args: &Value) -> Result<Value, Stri
     }
     for entry in &target.mods {
         save_mod_files(&mods_dir, &entry.manifest, &entry.script)?;
+        if !entry.state.is_empty() {
+            write_mod_state(&mods_dir, &entry.manifest.id, &entry.state)?;
+        }
     }
 
     // Consume the restored snapshot so repeated undo steps back cleanly.
@@ -1564,7 +1974,221 @@ fn tool_undo_customization(ctx: &McpContext, args: &Value) -> Result<Value, Stri
     }))
 }
 
+fn tool_get_mod_state(ctx: &McpContext, args: &Value) -> Result<Value, String> {
+    let id = validate_mod_id(
+        args.get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Missing `id`".to_string())?,
+    )?;
+    let state = read_mod_state(&ctx.mods_dir(), &id)?;
+    Ok(json!({ "id": id, "state": state }))
+}
+
+fn tool_set_mod_state(ctx: &McpContext, args: &Value) -> Result<Value, String> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| "Arguments must be a JSON object".to_string())?;
+    let id = validate_mod_id(
+        obj.get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Missing `id`".to_string())?,
+    )?;
+    let state_val = obj
+        .get("state")
+        .ok_or_else(|| "Missing `state` object".to_string())?;
+    let incoming: ModState = serde_json::from_value(state_val.clone())
+        .map_err(|e| format!("`state` must be a JSON object: {e}"))?;
+    let merge = obj.get("merge").and_then(Value::as_bool).unwrap_or(true);
+    let mods_dir = ctx.mods_dir();
+    let mut final_state = if merge {
+        read_mod_state(&mods_dir, &id)?
+    } else {
+        ModState::new()
+    };
+    for (k, v) in incoming {
+        if v.is_null() {
+            final_state.remove(&k);
+        } else {
+            final_state.insert(k, v);
+        }
+    }
+    ctx.capture_snapshot(&format!("before set_mod_state({id})"));
+    write_mod_state(&mods_dir, &id, &final_state)?;
+    let reloaded = (ctx.reload_live)()?;
+    Ok(json!({
+        "saved": true,
+        "live_reloaded": reloaded,
+        "id": id,
+        "state": final_state,
+    }))
+}
+
+fn tool_list_gallery_mods(ctx: &McpContext) -> Result<Value, String> {
+    let reg = ModRegistry::load_from_paths(&ctx.layout_path(), &ctx.mods_dir());
+    let list: Vec<Value> = BUILT_IN_GALLERY_MODS
+        .iter()
+        .map(|g| {
+            let installed = reg.mods.iter().any(|m| m.manifest.id == g.id);
+            json!({
+                "id": g.id,
+                "name": g.name,
+                "description": g.description,
+                "mount": g.mount,
+                "fps": g.fps,
+                "installed": installed,
+            })
+        })
+        .collect();
+    Ok(json!({ "gallery": list }))
+}
+
+fn tool_install_gallery_mod(ctx: &McpContext, args: &Value) -> Result<Value, String> {
+    let id = args
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Missing gallery mod `id`".to_string())?;
+    ctx.capture_snapshot(&format!("before install_gallery_mod({id})"));
+    let manifest = install_gallery_mod(&ctx.mods_dir(), id)?;
+    let reloaded = (ctx.reload_live)()?;
+    Ok(json!({
+        "installed": true,
+        "live_reloaded": reloaded,
+        "mod": manifest,
+    }))
+}
+
+fn tool_export_mod_package(ctx: &McpContext, args: &Value) -> Result<Value, String> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| "Arguments must be a JSON object".to_string())?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Missing `id`".to_string())?;
+    let desc = obj.get("description").and_then(Value::as_str);
+    let author = obj.get("author").and_then(Value::as_str);
+    let pkg = export_mod_package(&ctx.mods_dir(), id, desc, author)?;
+    Ok(json!({ "package": pkg }))
+}
+
+fn tool_import_mod_package(ctx: &McpContext, args: &Value) -> Result<Value, String> {
+    let pkg_val = args
+        .get("package")
+        .ok_or_else(|| "Missing `package` object".to_string())?;
+    let bytes = serde_json::to_vec(pkg_val)
+        .map_err(|e| format!("Failed to serialize package: {e}"))?;
+    ctx.capture_snapshot("before import_mod_package");
+    let manifest = import_mod_package_bytes(&ctx.mods_dir(), &bytes)?;
+    let reloaded = (ctx.reload_live)()?;
+    Ok(json!({
+        "imported": true,
+        "live_reloaded": reloaded,
+        "mod": manifest,
+    }))
+}
+
+fn require_session_control_opt_in(ctx: &McpContext) -> Result<(), String> {
+    if !ctx.load_config().mcp_session_control_enabled {
+        return Err(
+            "Opt-in MCP terminal & pane control is disabled on this machine. Enable it in Settings → Appearance → MCP Live Customization Server."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn query_live_required(ctx: &McpContext, cmd: IpcCommand) -> Result<Value, String> {
+    require_session_control_opt_in(ctx)?;
+    match (ctx.query_live)(cmd)? {
+        Some(data) => Ok(data),
+        None => Err(
+            "No running Fjord GUI window was detected. Launch Fjord first to use live pane & session tools."
+                .to_string(),
+        ),
+    }
+}
+
+fn tool_list_workspace_panes(ctx: &McpContext) -> Result<Value, String> {
+    query_live_required(ctx, IpcCommand::McpListWorkspace)
+}
+
+fn tool_create_tab(ctx: &McpContext, args: &Value) -> Result<Value, String> {
+    let cwd = args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    query_live_required(ctx, IpcCommand::McpCreateTab { cwd })
+}
+
+fn tool_split_pane(ctx: &McpContext, args: &Value) -> Result<Value, String> {
+    let dir_str = args
+        .get("direction")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Missing `direction` (`right` or `down`)".to_string())?;
+    let direction = match dir_str.trim().to_ascii_lowercase().as_str() {
+        "right" | "vertical" => SplitDirection::Right,
+        "down" | "horizontal" => SplitDirection::Down,
+        other => return Err(format!("Invalid direction `{other}` (use `right` or `down`)")),
+    };
+    let cwd = args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    query_live_required(ctx, IpcCommand::McpSplitPane { direction, cwd })
+}
+
+fn tool_focus_pane(ctx: &McpContext, args: &Value) -> Result<Value, String> {
+    let pane_id = args
+        .get("pane_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Missing `pane_id`".to_string())?
+        .trim()
+        .to_string();
+    query_live_required(ctx, IpcCommand::McpFocusPane { pane_id })
+}
+
+fn tool_read_pane_output(ctx: &McpContext, args: &Value) -> Result<Value, String> {
+    let pane_id = args
+        .get("pane_id")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let max_lines = args
+        .get("max_lines")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 500) as u16);
+    query_live_required(ctx, IpcCommand::McpReadPane { pane_id, max_lines })
+}
+
+fn tool_send_pane_input(ctx: &McpContext, args: &Value) -> Result<Value, String> {
+    let pane_id = args
+        .get("pane_id")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let text = args
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Missing `text`".to_string())?
+        .to_string();
+    let press_enter = args
+        .get("press_enter")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    query_live_required(
+        ctx,
+        IpcCommand::McpSendInput {
+            pane_id,
+            text,
+            press_enter,
+        },
+    )
+}
+
 fn tool_get_runtime_status(ctx: &McpContext) -> Result<Value, String> {
+    let cfg = ctx.load_config();
     let reg = ModRegistry::load_from_paths(&ctx.layout_path(), &ctx.mods_dir());
     let snaps = ctx.load_snapshots();
     let (gui_reachable, ipc_error) = match (ctx.reload_live)() {
@@ -1599,10 +2223,12 @@ fn tool_get_runtime_status(ctx: &McpContext) -> Result<Value, String> {
         "gui_reachable": gui_reachable,
         "ipc_error": ipc_error,
         "synced_storage": true,
+        "mcp_session_control_enabled": cfg.mcp_session_control_enabled,
         "custom_layout_active": reg.custom_layout.is_some(),
         "mods_total": reg.mods.len(),
         "mods_enabled": reg.mods.iter().filter(|m| m.manifest.enabled).count(),
         "mods_with_errors": mods_with_errors,
+        "gallery_mods_available": BUILT_IN_GALLERY_MODS.len(),
         "snapshots_available": snaps.len(),
         "hint": hint,
     }))
@@ -1655,14 +2281,26 @@ fn customization_reference_markdown() -> String {
          `ctx` fields: `time_s`, `width`, `height`, `tab_count`, `active_tab`, `active_title`,\n\
          `active_kind`, `active_uptime_secs`, `active_cwd`, `active_is_busy`, `sidebar_open`,\n\
          `time_hms` (local time), `time_hm`, `date_ymd`, `theme` (`chrome_bg`, `terminal_bg`,\n\
-         `surface`, `accent`, `accent_fg`, `text`, `muted`, `border`, `is_dark`), `tabs`.\n\n\
+         `surface`, `accent`, `accent_fg`, `text`, `muted`, `border`, `is_dark`), `tabs`,\n\
+         `state` (persistent per-mod key/value map from `mods/<id>.state.json`).\n\
+         Interactive state button actions: `mod_toggle_state:<id>:<key>` and `mod_set_state:<id>:<key>=<val>`.\n\n\
+         ## Per-Mod State, Gallery & `.fjordmod` Packages\n\
+         - `get_mod_state` / `set_mod_state`: read/update `mods/<id>.state.json` (max 64 flat keys, 16 KiB).\n\
+         - `list_gallery_mods` / `install_gallery_mod`: 1-click install curated GPU backgrounds & bars.\n\
+         - `export_mod_package` / `import_mod_package`: portable SHA-256-verified `.fjordmod` bundles.\n\n\
+         ## Opt-In Terminal & Pane Control (`list_workspace_panes`, `create_tab`, `split_pane`, `focus_pane`, `read_pane_output`, `send_pane_input`)\n\
+         - Disabled by default; requires enabling machine-local opt-in in Settings → Appearance → MCP Server.\n\
+         - Reading/writing pre-existing panes always triggers an in-app per-session Approve banner (with 1-click revoke in the pane header).\n\n\
+         ## Transports\n\
+         - Local stdio: `fjord-app mcp` (default).\n\
+         - Local loopback HTTP: `fjord-app mcp --http 127.0.0.1:3847` (256-bit Bearer token in `<runtime_dir>/mcp-http.token`, strict Host + Origin checks).\n\n\
          ## Snapshots, Undo & Recovery\n\
          - Every mutating MCP tool automatically saves a pre-change snapshot (up to 12 retained).\n\
          - Use `list_snapshots` and `undo_customization` to revert any change cleanly.\n\
          - Use `get_runtime_status` to verify live GUI connectivity and inspect mod errors.\n\
          - Users can launch `fjord-app --safe-mode` or run \"Toggle Mods Safe Mode\" in Command Palette.\n\n\
          ## Security Boundary\n\
-         Vault secrets, SSH credentials, agent keys, filesystem/network I/O, and terminal I/O\n\
+         Vault secrets, SSH credentials, agent keys, and arbitrary filesystem/network I/O\n\
          are strictly unreachable from this MCP server and from all script mods.\n",
         themes.join(", ")
     )
@@ -1694,6 +2332,12 @@ mod tests {
             reload_live: Box::new(move || {
                 counter.fetch_add(1, Ordering::SeqCst);
                 Ok(true)
+            }),
+            query_live: Box::new(|cmd| {
+                Ok(Some(json!({
+                    "mock_handled": true,
+                    "cmd": format!("{cmd:?}"),
+                })))
             }),
         };
         (ctx, root, reload_count)
@@ -1901,6 +2545,96 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("\"gui_reachable\": true"));
+
+        // 9. Per-mod persistent state, gallery install, and .fjordmod export/import
+        let gallery = handle_jsonrpc_message(
+            &ctx,
+            r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"install_gallery_mod","arguments":{"id":"live-status-bar"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(gallery["result"]["isError"], false);
+
+        let set_st = handle_jsonrpc_message(
+            &ctx,
+            r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"set_mod_state","arguments":{"id":"live-status-bar","state":{"compact":true}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(set_st["result"]["isError"], false);
+        assert!(set_st["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"compact\": true"));
+
+        let exported = handle_jsonrpc_message(
+            &ctx,
+            r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"export_mod_package","arguments":{"id":"live-status-bar"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(exported["result"]["isError"], false);
+        assert!(exported["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"format\": \"fjordmod\""));
+
+        // 10. Opt-in session control must fail closed by default, then succeed once enabled locally
+        let blocked = handle_jsonrpc_message(
+            &ctx,
+            r#"{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"list_workspace_panes","arguments":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(blocked["result"]["isError"], true);
+
+        let mut cfg = ctx.load_config();
+        cfg.mcp_session_control_enabled = true;
+        cfg.save_local_to_path(&ctx.config_path).unwrap();
+        let allowed = handle_jsonrpc_message(
+            &ctx,
+            r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"list_workspace_panes","arguments":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(allowed["result"]["isError"], false);
+
+        // 11. Loopback HTTP MCP transport enforces Bearer token, Host check, and Origin rejection
+        let token = "test-secret-token-256bit";
+        let rpc_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#;
+
+        let bad_auth_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nContent-Length: {}\r\n\r\n{}",
+            rpc_body.len(),
+            rpc_body
+        );
+        let mut resp_buf = Vec::new();
+        handle_http_io(&ctx, token, &mut io::Cursor::new(bad_auth_req), &mut resp_buf).unwrap();
+        assert!(String::from_utf8_lossy(&resp_buf).starts_with("HTTP/1.1 401"));
+
+        let bad_origin_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{}",
+            rpc_body.len(),
+            rpc_body
+        );
+        resp_buf.clear();
+        handle_http_io(&ctx, token, &mut io::Cursor::new(bad_origin_req), &mut resp_buf).unwrap();
+        assert!(String::from_utf8_lossy(&resp_buf).starts_with("HTTP/1.1 403"));
+
+        let bad_host_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: attacker.example:3847\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{}",
+            rpc_body.len(),
+            rpc_body
+        );
+        resp_buf.clear();
+        handle_http_io(&ctx, token, &mut io::Cursor::new(bad_host_req), &mut resp_buf).unwrap();
+        assert!(String::from_utf8_lossy(&resp_buf).starts_with("HTTP/1.1 403"));
+
+        let ok_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{}",
+            rpc_body.len(),
+            rpc_body
+        );
+        resp_buf.clear();
+        handle_http_io(&ctx, token, &mut io::Cursor::new(ok_req), &mut resp_buf).unwrap();
+        let ok_str = String::from_utf8_lossy(&resp_buf);
+        assert!(ok_str.starts_with("HTTP/1.1 200 OK"));
+        assert!(ok_str.contains("\"jsonrpc\":\"2.0\""));
 
         let _ = std::fs::remove_dir_all(&root);
     }

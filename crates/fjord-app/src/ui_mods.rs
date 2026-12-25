@@ -13,6 +13,7 @@
 //! - Button actions are strictly allowlisted to safe Fjord UI commands.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -52,18 +53,25 @@ use fjord_vault::{read_bounded_regular_file, write_private_file_atomic};
 use gpui::{Hsla, Rgba, rgba};
 use rhai::{AST, Dynamic, Engine, Scope};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::theme::Theme;
 
 const MAX_LAYOUT_FILE_BYTES: u64 = 128 * 1024;
 const MAX_MOD_SCRIPT_BYTES: u64 = 64 * 1024;
 const MAX_MOD_MANIFEST_BYTES: u64 = 16 * 1024;
+const MAX_MOD_STATE_BYTES: u64 = 16 * 1024;
+const MAX_MOD_STATE_KEYS: usize = 64;
+const MAX_MOD_PACKAGE_BYTES: u64 = 96 * 1024;
 const MAX_MODS_LOADED: usize = 32;
 const MAX_TREE_DEPTH: usize = 12;
 const MAX_TOTAL_NODES: usize = 128;
 const MAX_CANVAS_OPS: usize = 1_024;
 const MAX_SCRIPT_OPS: u64 = 120_000;
 const MOD_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
+
+/// Bounded per-mod persistent key/value state stored in `<vault_dir>/mods/<id>.state.json`.
+pub type ModState = BTreeMap<String, serde_json::Value>;
 
 /// Styling properties for declarative GPUI layout nodes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -373,6 +381,9 @@ pub struct ModRenderContext {
     pub date_ymd: String,
     pub theme: ModThemeColors,
     pub tabs: Vec<ModTabSummary>,
+    /// Persistent per-mod key/value settings loaded from `mods/<id>.state.json`.
+    #[serde(default)]
+    pub state: ModState,
 }
 
 impl ModRenderContext {
@@ -416,6 +427,7 @@ impl ModRenderContext {
                     uptime_secs: 420,
                 },
             ],
+            state: ModState::new(),
         }
     }
 
@@ -530,7 +542,61 @@ pub fn is_allowed_ui_action(action: &str) -> bool {
     {
         return rest.parse::<usize>().is_ok_and(|n| n < 128);
     }
+    if let Some(rest) = a.strip_prefix("mod_toggle_state:")
+        && let Some((mod_id, key)) = rest.split_once(':')
+    {
+        return validate_mod_id(mod_id).is_ok() && is_valid_state_key(key);
+    }
+    if let Some(rest) = a.strip_prefix("mod_set_state:")
+        && let Some((mod_id, kv)) = rest.split_once(':')
+        && let Some((key, val)) = kv.split_once('=')
+    {
+        return validate_mod_id(mod_id).is_ok()
+            && is_valid_state_key(key)
+            && val.len() <= 256
+            && !val.chars().any(char::is_control);
+    }
     false
+}
+
+pub fn is_valid_state_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 48
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+pub fn validate_mod_state(state: &ModState) -> Result<(), String> {
+    if state.len() > MAX_MOD_STATE_KEYS {
+        return Err(format!("Mod state allows at most {MAX_MOD_STATE_KEYS} keys"));
+    }
+    for (k, v) in state {
+        if !is_valid_state_key(k) {
+            return Err(format!("Invalid mod state key `{k}`"));
+        }
+        match v {
+            serde_json::Value::Bool(_) | serde_json::Value::Null => {}
+            serde_json::Value::Number(n) => {
+                if !n.as_f64().is_some_and(f64::is_finite) {
+                    return Err(format!("Non-finite number for mod state key `{k}`"));
+                }
+            }
+            serde_json::Value::String(s) => {
+                if s.len() > 512 {
+                    return Err(format!(
+                        "String value for mod state key `{k}` exceeds 512 bytes"
+                    ));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "Mod state key `{k}` must be a primitive (bool, number, string, or null)"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validate a color string (`#RRGGBB`, `#RRGGBBAA`, or semantic theme token `$...`).
@@ -878,10 +944,17 @@ pub struct LoadedMod {
     pub manifest: ModManifest,
     pub ast: Option<AST>,
     pub last_error: Option<String>,
+    pub state: ModState,
     runtime: RefCell<ModRuntimeState>,
 }
 
 impl LoadedMod {
+    /// Update persistent state in memory and invalidate the cached rendered `UiNode`.
+    pub fn update_state(&mut self, next: ModState) {
+        self.state = next;
+        self.runtime.borrow_mut().cached_node = None;
+    }
+
     /// Returns the compile error or latest runtime/circuit-breaker error, if any.
     pub fn effective_error(&self) -> Option<String> {
         self.last_error
@@ -915,7 +988,9 @@ impl LoadedMod {
             }
         }
 
-        match eval_compiled_mod(engine, ast, ctx) {
+        let mut mod_ctx = ctx.clone();
+        mod_ctx.state = self.state.clone();
+        match eval_compiled_mod(engine, ast, &mod_ctx) {
             Ok(node) => {
                 rt.last_eval_at = Some(Instant::now());
                 rt.last_state_hash = state_hash;
@@ -986,6 +1061,13 @@ impl ModRegistry {
                 if path.extension().and_then(|e| e.to_str()) != Some("json") {
                     continue;
                 }
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".state.json"))
+                {
+                    continue;
+                }
                 if let Ok(bytes) = read_bounded_regular_file(&path, MAX_MOD_MANIFEST_BYTES)
                     && let Ok(mut manifest) = serde_json::from_slice::<ModManifest>(&bytes)
                     && validate_mod_id(&manifest.id).is_ok()
@@ -997,6 +1079,7 @@ impl ModRegistry {
             manifests.sort_by(|a, b| a.1.id.cmp(&b.1.id));
 
             for (_json_path, manifest) in manifests {
+                let state = read_mod_state(mods_dir, &manifest.id).unwrap_or_default();
                 let script_path = mods_dir.join(format!("{}.rhai", manifest.id));
                 match read_bounded_regular_file(&script_path, MAX_MOD_SCRIPT_BYTES) {
                     Ok(bytes) => {
@@ -1006,12 +1089,14 @@ impl ModRegistry {
                                 manifest,
                                 ast: Some(ast),
                                 last_error: None,
+                                state,
                                 runtime: RefCell::new(ModRuntimeState::default()),
                             }),
                             Err(err) => mods.push(LoadedMod {
                                 manifest,
                                 ast: None,
                                 last_error: Some(format!("Compile error: {err}")),
+                                state,
                                 runtime: RefCell::new(ModRuntimeState::default()),
                             }),
                         }
@@ -1020,6 +1105,7 @@ impl ModRegistry {
                         manifest,
                         ast: None,
                         last_error: Some(format!("Read error: {err}")),
+                        state,
                         runtime: RefCell::new(ModRuntimeState::default()),
                     }),
                 }
@@ -1175,11 +1261,91 @@ pub fn set_mod_enabled_in_dir(
     Ok(manifest)
 }
 
+pub fn read_mod_state(mods_dir: &Path, mod_id: &str) -> Result<ModState, String> {
+    let id = validate_mod_id(mod_id)?;
+    let path = mods_dir.join(format!("{id}.state.json"));
+    match read_bounded_regular_file(&path, MAX_MOD_STATE_BYTES) {
+        Ok(bytes) => {
+            let state: ModState = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("Invalid state file for mod `{id}`: {e}"))?;
+            validate_mod_state(&state)?;
+            Ok(state)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ModState::new()),
+        Err(err) => Err(format!("Could not read state for mod `{id}`: {err}")),
+    }
+}
+
+pub fn write_mod_state(mods_dir: &Path, mod_id: &str, state: &ModState) -> Result<(), String> {
+    let id = validate_mod_id(mod_id)?;
+    validate_mod_state(state)?;
+    ensure_private_mods_dir(mods_dir)?;
+    let path = mods_dir.join(format!("{id}.state.json"));
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|e| format!("Failed to serialize state for mod `{id}`: {e}"))?;
+    if bytes.len() as u64 > MAX_MOD_STATE_BYTES {
+        return Err(format!(
+            "Serialized state for mod `{id}` exceeds {MAX_MOD_STATE_BYTES} bytes"
+        ));
+    }
+    write_private_file_atomic(&path, &bytes)
+        .map_err(|e| format!("Failed to write state for mod `{id}`: {e}"))
+}
+
+pub fn apply_mod_state_action(
+    mods_dir: &Path,
+    action: &str,
+) -> Result<Option<(String, ModState)>, String> {
+    if let Some(rest) = action.strip_prefix("mod_toggle_state:")
+        && let Some((raw_id, key)) = rest.split_once(':')
+    {
+        let id = validate_mod_id(raw_id)?;
+        if !is_valid_state_key(key) {
+            return Err(format!("Invalid state key `{key}`"));
+        }
+        let mut state = read_mod_state(mods_dir, &id)?;
+        let next = !state
+            .get(key)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        state.insert(key.to_string(), serde_json::Value::Bool(next));
+        write_mod_state(mods_dir, &id, &state)?;
+        return Ok(Some((id, state)));
+    }
+    if let Some(rest) = action.strip_prefix("mod_set_state:")
+        && let Some((raw_id, kv)) = rest.split_once(':')
+        && let Some((key, raw_val)) = kv.split_once('=')
+    {
+        let id = validate_mod_id(raw_id)?;
+        if !is_valid_state_key(key) {
+            return Err(format!("Invalid state key `{key}`"));
+        }
+        let mut state = read_mod_state(mods_dir, &id)?;
+        let parsed = if raw_val == "true" {
+            serde_json::Value::Bool(true)
+        } else if raw_val == "false" {
+            serde_json::Value::Bool(false)
+        } else if let Ok(i) = raw_val.parse::<i64>() {
+            serde_json::Value::from(i)
+        } else if let Ok(f) = raw_val.parse::<f64>()
+            && f.is_finite()
+        {
+            serde_json::Value::from(f)
+        } else {
+            serde_json::Value::String(raw_val.to_string())
+        };
+        state.insert(key.to_string(), parsed);
+        write_mod_state(mods_dir, &id, &state)?;
+        return Ok(Some((id, state)));
+    }
+    Ok(None)
+}
+
 pub fn delete_mod_files(mods_dir: &Path, mod_id: &str) -> Result<bool, String> {
     let id = validate_mod_id(mod_id)?;
     let mut removed_any = false;
-    for ext in ["json", "rhai"] {
-        let p = mods_dir.join(format!("{id}.{ext}"));
+    for suffix in [".json", ".rhai", ".state.json"] {
+        let p = mods_dir.join(format!("{id}{suffix}"));
         if let Ok(meta) = fs::symlink_metadata(&p)
             && meta.file_type().is_file()
             && fs::remove_file(&p).is_ok()
@@ -1188,6 +1354,324 @@ pub fn delete_mod_files(mods_dir: &Path, mod_id: &str) -> Result<bool, String> {
         }
     }
     Ok(removed_any)
+}
+
+/// Portable `.fjordmod` package format for sharing sandboxed Fjord UI & canvas mods.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FjordModPackage {
+    pub format: String,
+    pub version: u32,
+    pub manifest: ModManifest,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub author: String,
+    pub script: String,
+    #[serde(default)]
+    pub default_state: ModState,
+    #[serde(default)]
+    pub sha256: String,
+}
+
+pub fn script_sha256_hex(script: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(script.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+pub fn export_mod_package(
+    mods_dir: &Path,
+    mod_id: &str,
+    description: Option<&str>,
+    author: Option<&str>,
+) -> Result<FjordModPackage, String> {
+    let (manifest, script) = read_mod_from_dir(mods_dir, mod_id)?;
+    let default_state = read_mod_state(mods_dir, mod_id).unwrap_or_default();
+    let sha256 = script_sha256_hex(&script);
+    Ok(FjordModPackage {
+        format: "fjordmod".to_string(),
+        version: 1,
+        manifest,
+        description: description.unwrap_or("").trim().to_string(),
+        author: author.unwrap_or("").trim().to_string(),
+        script,
+        default_state,
+        sha256,
+    })
+}
+
+pub fn import_mod_package_bytes(mods_dir: &Path, bytes: &[u8]) -> Result<ModManifest, String> {
+    if bytes.len() as u64 > MAX_MOD_PACKAGE_BYTES {
+        return Err(format!(
+            "Package exceeds {MAX_MOD_PACKAGE_BYTES} byte limit"
+        ));
+    }
+    let mut pkg: FjordModPackage = serde_json::from_slice(bytes)
+        .map_err(|e| format!("Invalid .fjordmod package JSON: {e}"))?;
+    if pkg.format != "fjordmod" || pkg.version != 1 {
+        return Err(
+            "Unsupported .fjordmod package format or version (expected format=\"fjordmod\", version=1)"
+                .to_string(),
+        );
+    }
+    pkg.manifest.id = validate_mod_id(&pkg.manifest.id)?;
+    pkg.manifest.fps = pkg.manifest.fps.min(30);
+    pkg.manifest.name = fjord_ssh::sanitize_terminal_text(pkg.manifest.name.trim());
+    if pkg.manifest.name.is_empty() || pkg.manifest.name.len() > 64 {
+        return Err("Package manifest `name` must be 1..=64 visible characters".to_string());
+    }
+    if !pkg.sha256.trim().is_empty() {
+        let expected = script_sha256_hex(&pkg.script);
+        if !pkg.sha256.trim().eq_ignore_ascii_case(&expected) {
+            return Err(
+                "Package SHA-256 integrity check failed (script does not match digest)".to_string(),
+            );
+        }
+    }
+    validate_mod_state(&pkg.default_state)?;
+    // Always compile and dry-run inside the Rhai sandbox BEFORE writing to disk.
+    let (_ast, _node) = compile_and_dry_run_mod(&pkg.script)?;
+    save_mod_files(mods_dir, &pkg.manifest, &pkg.script)?;
+    if !pkg.default_state.is_empty() {
+        write_mod_state(mods_dir, &pkg.manifest.id, &pkg.default_state)?;
+    }
+    Ok(pkg.manifest)
+}
+
+pub fn import_mod_package_file(mods_dir: &Path, file_path: &Path) -> Result<ModManifest, String> {
+    let bytes = read_bounded_regular_file(file_path, MAX_MOD_PACKAGE_BYTES)
+        .map_err(|e| format!("Could not read .fjordmod file: {e}"))?;
+    import_mod_package_bytes(mods_dir, &bytes)
+}
+
+/// Curated built-in gallery mod entry installable in 1 click from Settings or MCP.
+#[derive(Debug, Clone, Copy)]
+pub struct GalleryModSpec {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub mount: ModMount,
+    pub fps: u8,
+    pub script: &'static str,
+    pub default_state_json: &'static str,
+}
+
+pub const BUILT_IN_GALLERY_MODS: &[GalleryModSpec] = &[
+    GalleryModSpec {
+        id: "matrix-rain",
+        name: "Matrix Digital Rain",
+        description: "Animated falling phosphor digital rain on the GPU background canvas (pair with terminal_bg_opacity < 1.0).",
+        mount: ModMount::Background,
+        fps: 20,
+        default_state_json: r#"{"speed": 1.0, "columns": 34}"#,
+        script: r##"fn render(ctx) {
+    let w = ctx.width;
+    let h = ctx.height;
+    let t = ctx.time_s;
+    let speed_mul = if "speed" in ctx.state { ctx.state["speed"].to_float() } else { 1.0 };
+    let max_cols = if "columns" in ctx.state { ctx.state["columns"].to_int() } else { 34 };
+    if max_cols < 8 { max_cols = 8; }
+    if max_cols > 48 { max_cols = 48; }
+
+    let ops = [
+        #{ op: "rect", x: 0.0, y: 0.0, w: w, h: h, color: "#020804ff" }
+    ];
+    let glyphs = [
+        "0", "1", "ｱ", "ｲ", "ｳ", "ｴ", "ｵ", "ｶ", "ｷ", "ｸ", "ｹ", "ｺ",
+        "ｻ", "ｼ", "ｽ", "ｾ", "ｿ", "ﾀ", "ﾁ", "ﾂ", "ﾃ", "ﾄ", "ﾅ", "ﾆ",
+        "ﾊ", "ﾋ", "ﾌ", "ﾍ", "ﾎ", "ﾏ", "ﾐ", "ﾑ", "ﾒ", "ﾓ", "ﾔ", "ﾕ",
+        "ﾗ", "ﾘ", "ﾙ", "ﾚ", "ﾛ", "ﾜ", "ﾝ", "Z", "7", "9", "X"
+    ];
+    let n_glyphs = glyphs.len();
+    let col_step = max_f(24.0, w / max_cols.to_float());
+    let span = h + 220.0;
+    let tick = floor(t * 7.0).to_int();
+
+    let col = 0;
+    while col < max_cols {
+        let x = col.to_float() * col_step + 8.0;
+        if x > w { break; }
+        let seed = hash_u32(col * 997 + 13);
+        let speed = (75.0 + (seed % 120).to_float()) * speed_mul;
+        let phase = (hash_u32(col * 313 + 7) % 1000).to_float();
+        let raw_y = t * speed + phase;
+        let head_y = raw_y - floor(raw_y / span) * span - 18.0;
+
+        let k = 0;
+        while k < 8 {
+            let gy = head_y - k.to_float() * 17.0;
+            if gy >= -18.0 && gy <= h {
+                let g_idx = hash_u32(col * 131 + k * 29 + tick / (1 + (k % 3))) % n_glyphs;
+                if g_idx < 0 { g_idx = -g_idx; }
+                let ch = glyphs[g_idx];
+                let color = if k == 0 {
+                    "#e4ffedff"
+                } else if k == 1 {
+                    "#5eff8cff"
+                } else {
+                    let a = 220 - k * 26;
+                    if a < 28 { a = 28; }
+                    rgba_hex(0, 255, 65, a)
+                };
+                ops.push(#{ op: "text", x: x, y: gy, text: ch, color: color, size: 14.0 });
+            }
+            k += 1;
+        }
+        col += 1;
+    }
+    #{ type: "canvas", ops: ops }
+}"##,
+    },
+    GalleryModSpec {
+        id: "aurora-waves",
+        name: "Aurora Wave Mesh",
+        description: "Subtle animated Nordic aurora lines and ambient glows adapting automatically to your active accent theme.",
+        mount: ModMount::Background,
+        fps: 15,
+        default_state_json: "{}",
+        script: r##"fn render(ctx) {
+    let w = ctx.width;
+    let h = ctx.height;
+    let t = ctx.time_s;
+    let ops = [
+        #{ op: "rect", x: 0.0, y: 0.0, w: w, h: h, color: ctx.theme.terminal_bg },
+        #{ op: "circle", cx: w * 0.25 + sin(t * 0.35) * 90.0, cy: h * 0.25 + cos(t * 0.25) * 45.0, r: 190.0, color: "#38bdf818" },
+        #{ op: "circle", cx: w * 0.75 + cos(t * 0.28) * 110.0, cy: h * 0.65 + sin(t * 0.31) * 55.0, r: 220.0, color: "#34d39916" }
+    ];
+    let bands = 5;
+    let segs = 22;
+    let step = w / segs.to_float();
+    let b = 0;
+    while b < bands {
+        let base_y = h * (0.28 + b.to_float() * 0.12);
+        let col = if b % 2 == 0 { "#38bdf838" } else { "#34d39930" };
+        let i = 0;
+        while i < segs {
+            let x1 = i.to_float() * step;
+            let x2 = (i + 1).to_float() * step;
+            let y1 = base_y + sin(x1 * 0.006 + t * (0.6 + b.to_float() * 0.12) + b.to_float()) * 28.0;
+            let y2 = base_y + sin(x2 * 0.006 + t * (0.6 + b.to_float() * 0.12) + b.to_float()) * 28.0;
+            ops.push(#{ op: "line", x1: x1, y1: y1, x2: x2, y2: y2, color: col, width: 2.0 });
+            i += 1;
+        }
+        b += 1;
+    }
+    #{ type: "canvas", ops: ops }
+}"##,
+    },
+    GalleryModSpec {
+        id: "live-status-bar",
+        name: "Live Status Bar",
+        description: "Bottom workspace bar with active session badge, tab counter, uptime, quick action buttons, persistent Compact toggle, and local clock.",
+        mount: ModMount::BottomBar,
+        fps: 1,
+        default_state_json: r#"{"compact": false}"#,
+        script: r##"fn render(ctx) {
+    let kind_label = if ctx.active_kind == "ssh" {
+        "SSH"
+    } else if ctx.active_kind == "sftp" {
+        "SFTP"
+    } else if ctx.active_kind == "settings" {
+        "SETTINGS"
+    } else if ctx.active_kind == "connections" {
+        "HOSTS"
+    } else {
+        "LOCAL"
+    };
+    let compact = if "compact" in ctx.state { ctx.state["compact"] == true } else { false };
+    let tabs_label = if ctx.tab_count == 1 { "1 tab" } else { "" + ctx.tab_count + " tabs" };
+    let uptime = format_uptime(ctx.active_uptime_secs);
+
+    let children = [
+        #{ type: "badge", label: kind_label, color: "$accent", mono: true },
+        #{ type: "text", text: ctx.active_title, size: 12.0, weight: "medium", color: "$text" },
+        #{ type: "divider", vertical: true },
+        #{ type: "badge", label: tabs_label, color: "$text", bg: "$surface", mono: true },
+        #{ type: "text", text: uptime, size: 11.0, color: "$muted", mono: true },
+        #{ type: "spacer" }
+    ];
+    if !compact {
+        children.push(#{ type: "button", label: "+ Tab", action: "new_tab", color: "$accent", bg: "$surface" });
+        children.push(#{ type: "button", label: "Split ◫", action: "split_right", color: "$text", bg: "$surface" });
+        children.push(#{ type: "button", label: "Hosts", action: "toggle_sidebar", color: "$text", bg: "$surface" });
+        children.push(#{ type: "button", label: "Palette", action: "open_palette", color: "$text", bg: "$surface" });
+    }
+    children.push(#{ type: "button", label: if compact { "Expand" } else { "Compact" }, action: "mod_toggle_state:live-status-bar:compact", color: "$muted", bg: "$surface" });
+    children.push(#{ type: "divider", vertical: true });
+    children.push(#{ type: "text", text: ctx.time_hms, size: 12.0, weight: "semibold", color: "$accent", mono: true });
+
+    #{
+        type: "row",
+        style: #{ height: 30.0, px: 12.0, gap: 8.0, bg: "$chrome_bg", border_color: "$border", border_width: 1.0, align: "center" },
+        children: children
+    }
+}"##,
+    },
+    GalleryModSpec {
+        id: "pane-session-hud",
+        name: "Pane Header Clock Pill",
+        description: "Compact inline local clock pill mounted inside every terminal pane header.",
+        mount: ModMount::PaneHeaderRight,
+        fps: 1,
+        default_state_json: "{}",
+        script: r##"fn render(ctx) {
+    #{
+        type: "badge",
+        label: ctx.time_hm,
+        color: "$muted",
+        bg: "$surface",
+        mono: true
+    }
+}"##,
+    },
+    GalleryModSpec {
+        id: "minimal-clock-bar",
+        name: "Top Workspace Telemetry Bar",
+        description: "Minimal top strip showing current date, local time, working directory, and a quick New Tab button.",
+        mount: ModMount::TopBar,
+        fps: 1,
+        default_state_json: "{}",
+        script: r##"fn render(ctx) {
+    #{
+        type: "row",
+        style: #{ height: 26.0, px: 12.0, gap: 10.0, bg: "$chrome_bg", border_color: "$border", align: "center" },
+        children: [
+            #{ type: "text", text: ctx.date_ymd + "  " + ctx.time_hms, size: 11.0, color: "$accent", mono: true },
+            #{ type: "divider", vertical: true },
+            #{ type: "text", text: if ctx.active_cwd.len() > 0 { ctx.active_cwd } else { ctx.active_title }, size: 11.0, color: "$muted", mono: true },
+            #{ type: "spacer" },
+            #{ type: "button", label: "+ New Tab", action: "new_tab", color: "$text", bg: "$surface" }
+        ]
+    }
+}"##,
+    },
+];
+
+pub fn install_gallery_mod(mods_dir: &Path, gallery_id: &str) -> Result<ModManifest, String> {
+    let spec = BUILT_IN_GALLERY_MODS
+        .iter()
+        .find(|m| m.id == gallery_id)
+        .ok_or_else(|| format!("Unknown gallery mod `{gallery_id}`"))?;
+    let manifest = ModManifest {
+        id: spec.id.to_string(),
+        name: spec.name.to_string(),
+        enabled: true,
+        mount: spec.mount,
+        fps: spec.fps,
+    };
+    let (_ast, _node) = compile_and_dry_run_mod(spec.script)?;
+    save_mod_files(mods_dir, &manifest, spec.script)?;
+    let default_state: ModState = serde_json::from_str(spec.default_state_json).unwrap_or_default();
+    if !default_state.is_empty() {
+        write_mod_state(mods_dir, &manifest.id, &default_state)?;
+    }
+    Ok(manifest)
 }
 
 #[cfg(test)]
@@ -1310,6 +1794,7 @@ mod tests {
                 },
                 ast: Some(bad_ast),
                 last_error: None,
+                state: ModState::new(),
                 runtime: RefCell::new(ModRuntimeState::default()),
             }],
         };
@@ -1322,5 +1807,43 @@ mod tests {
         assert!(reg.mods[0].is_circuit_open());
         assert!(reg.mods[0].effective_error().is_some());
         assert_eq!(reg.max_active_fps(), 0);
+    }
+
+    #[test]
+    fn all_builtin_gallery_mods_compile_and_fjordmod_package_roundtrips_with_integrity_check() {
+        let dir = std::env::temp_dir().join(format!("fjord-gallery-test-{}", uuid::Uuid::new_v4()));
+        for spec in BUILT_IN_GALLERY_MODS {
+            let manifest = install_gallery_mod(&dir, spec.id)
+                .unwrap_or_else(|e| panic!("gallery mod `{}` failed: {e}", spec.id));
+            assert_eq!(manifest.id, spec.id);
+        }
+
+        // Verify per-mod state toggle & set actions persist cleanly.
+        assert!(is_allowed_ui_action("mod_toggle_state:live-status-bar:compact"));
+        assert!(is_allowed_ui_action("mod_set_state:matrix-rain:speed=1.5"));
+        let (_, toggled) = apply_mod_state_action(&dir, "mod_toggle_state:live-status-bar:compact")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            toggled.get("compact").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+
+        // Export and re-import .fjordmod package into a fresh directory.
+        let pkg = export_mod_package(&dir, "matrix-rain", Some("Test"), Some("Fjord")).unwrap();
+        let pkg_bytes = serde_json::to_vec(&pkg).unwrap();
+        let dir2 = std::env::temp_dir().join(format!("fjord-pkg-import-{}", uuid::Uuid::new_v4()));
+        let imported = import_mod_package_bytes(&dir2, &pkg_bytes).unwrap();
+        assert_eq!(imported.id, "matrix-rain");
+        assert!(dir2.join("matrix-rain.state.json").is_file());
+
+        // Tampered digest must be rejected.
+        let mut tampered = pkg;
+        tampered.script.push_str("\n// tampered");
+        let bad_bytes = serde_json::to_vec(&tampered).unwrap();
+        assert!(import_mod_package_bytes(&dir2, &bad_bytes).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

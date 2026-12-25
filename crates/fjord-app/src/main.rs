@@ -50,7 +50,7 @@ use crate::actions::{
     ReopenClosedTab, ResetTerminal, SplitDown, SplitRight, SplitRightSsh, ToggleBroadcastInput,
     ToggleFullScreen, TogglePaneZoom, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
-use crate::ipc::{CliAction, DispatchedCommand};
+use crate::ipc::{CliAction, DispatchedCommand, IpcEnvelope};
 use crate::workspace::Workspace;
 
 fn target_workspace_window(cx: &App) -> Option<WindowHandle<Workspace>> {
@@ -91,6 +91,13 @@ fn main() {
             }
             return;
         }
+        Ok(CliAction::RunMcpHttp { addr }) => {
+            if let Err(err) = mcp::run_http_server(&addr) {
+                eprintln!("fjord mcp --http: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Ok(CliAction::PrintMcpConfig) => {
             println!("{}", ui_mods::mcp_client_config_json());
             return;
@@ -118,7 +125,7 @@ fn main() {
     updater::cleanup_stale_update_files();
     native_menu::cleanup_stale_temp_dirs();
 
-    let (ipc_tx, ipc_rx) = async_channel::bounded::<DispatchedCommand>(64);
+    let (ipc_tx, ipc_rx) = async_channel::bounded::<IpcEnvelope>(64);
     let ipc_server = match ipc::start_ipc_server(ipc_tx.clone()) {
         Ok(handle) => Some(handle),
         Err(err) => {
@@ -150,7 +157,9 @@ fn main() {
         for raw in urls {
             match ipc::parse_fjord_url(&raw) {
                 Ok(cmd) => {
-                    let _ = url_tx.try_send(DispatchedCommand::from_external_url(cmd));
+                    let _ = url_tx.try_send(IpcEnvelope::fire_and_forget(
+                        DispatchedCommand::from_external_url(cmd),
+                    ));
                 }
                 Err(err) => {
                     tracing::warn!("Ignoring invalid fjord:// URL: {err}");
@@ -195,15 +204,17 @@ fn main() {
         // breaks SSH prompts in any remaining window, and always targets the active window.
         cx.spawn(async move |cx| {
             let _ipc_server = ipc_server;
-            while let Ok(cmd) = ipc_rx.recv().await {
+            while let Ok(env) = ipc_rx.recv().await {
                 cx.update(|cx| {
                     if let Some(handle) = target_workspace_window(cx) {
                         let _ = handle.update(cx, |ws, window, cx| {
-                            ws.handle_ipc_command(cmd, window, cx);
+                            ws.handle_ipc_envelope(env, window, cx);
                         });
+                    } else if let Some(reply) = env.reply {
+                        let _ = reply.send(Err("No active Fjord window available".to_string()));
                     } else {
                         let hint = session_state::latest_live_window_state();
-                        open_fjord_window(cx, Some(cmd), hint.as_ref(), None, false);
+                        open_fjord_window(cx, Some(env.dispatched), hint.as_ref(), None, false);
                     }
                 });
             }

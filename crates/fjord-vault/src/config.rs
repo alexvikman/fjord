@@ -228,6 +228,10 @@ pub struct LocalAppConfig {
     /// Enable local non-blocking performance profiler logging (`perf.jsonl`, per-device only).
     #[serde(default)]
     pub perf_profiler_enabled: bool,
+    /// Opt-in flag enabling programmatic pane/session control over local MCP (machine-local only;
+    /// never synced via plaintext dotfiles; pre-existing panes still require per-session approval).
+    #[serde(default)]
+    pub mcp_session_control_enabled: bool,
     /// Stable per-machine UUID identifying this computer's encrypted backup in `devices/<id>.fjord`.
     #[serde(default = "Uuid::new_v4")]
     pub device_id: Uuid,
@@ -552,6 +556,7 @@ struct LocalMachineFile<'a> {
     update_channel: &'a str,
     auto_check_updates: bool,
     perf_profiler_enabled: bool,
+    mcp_session_control_enabled: bool,
     startup_directory: Option<&'a str>,
     onboarding_completed: bool,
     device_id: Uuid,
@@ -764,6 +769,7 @@ impl Default for LocalAppConfig {
             update_channel: default_update_channel(),
             auto_check_updates: true,
             perf_profiler_enabled: false,
+            mcp_session_control_enabled: false,
             device_id: Uuid::new_v4(),
             device_name: default_device_name(),
             ui_layout: UiLayoutConfig::default(),
@@ -932,6 +938,7 @@ impl LocalAppConfig {
         self.update_channel = other.update_channel.clone();
         self.auto_check_updates = other.auto_check_updates;
         self.perf_profiler_enabled = other.perf_profiler_enabled;
+        self.mcp_session_control_enabled = other.mcp_session_control_enabled;
         self.startup_directory = other.startup_directory.clone();
         self.device_name = other.device_name.clone();
     }
@@ -1486,6 +1493,7 @@ impl LocalAppConfig {
             update_channel: &self.update_channel,
             auto_check_updates: self.auto_check_updates,
             perf_profiler_enabled: self.perf_profiler_enabled,
+            mcp_session_control_enabled: self.mcp_session_control_enabled,
             startup_directory: self.startup_directory.as_deref(),
             onboarding_completed: self.onboarding_completed,
             device_id: self.device_id,
@@ -2315,6 +2323,7 @@ mod tests {
         assert_eq!(loaded.update_channel, "stable");
         assert!(loaded.auto_check_updates);
         assert!(!loaded.perf_profiler_enabled);
+        assert!(!loaded.mcp_session_control_enabled);
         // Arbitrary shell path is rejected:
         assert_eq!(loaded.default_shell, None);
 

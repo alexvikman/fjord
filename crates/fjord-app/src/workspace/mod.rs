@@ -436,10 +436,20 @@ pub struct Workspace {
     last_device_backup_at: Option<Instant>,
     mod_registry: crate::ui_mods::ModRegistry,
     mods_safe_mode: bool,
+    mcp_approved_panes: std::collections::HashSet<Uuid>,
+    pending_mcp_approval: Option<PendingMcpApproval>,
     started_at: Instant,
     _mod_anim_task: Option<Task<()>>,
     _customization_watcher: Option<fjord_vault::VaultWatcher>,
     _customization_watch_task: Option<Task<()>>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingMcpApproval {
+    pub pane_id: Uuid,
+    pub pane_title: String,
+    pub pane_kind: String,
+    pub requested_action: String,
 }
 
 impl Drop for Workspace {
@@ -656,6 +666,8 @@ impl Workspace {
             last_device_backup_at: None,
             mod_registry,
             mods_safe_mode: crate::ui_mods::is_boot_safe_mode(),
+            mcp_approved_panes: std::collections::HashSet::new(),
+            pending_mcp_approval: None,
             started_at: Instant::now(),
             _mod_anim_task: None,
             _customization_watcher: None,
@@ -1203,6 +1215,78 @@ impl Render for Workspace {
                                     }),
                                 )
                                 .child("Dismiss"),
+                        ),
+                )
+            })
+            .when_some(self.pending_mcp_approval.clone(), |root, req| {
+                let approve_id = req.pane_id;
+                let msg = format!(
+                    "MCP agent requested {} on {} pane `{}` — approve access for this session?",
+                    req.requested_action, req.pane_kind, req.pane_title
+                );
+                root.child(
+                    div()
+                        .id("mcp-approval-banner")
+                        .flex_none()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .bg(rgba(0x38bdf824))
+                        .border_b_1()
+                        .border_color(rgba(0x38bdf877))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .font_family(self.ui_font_family.clone())
+                        .text_size(px(11.5))
+                        .text_color(self.theme.text_primary)
+                        .child(msg)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("mcp-approve-session-btn")
+                                        .px(px(9.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(self.theme.accent)
+                                        .text_color(self.theme.accent_fg)
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.mcp_approved_panes.insert(approve_id);
+                                                this.pending_mcp_approval = None;
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Approve Session"),
+                                )
+                                .child(
+                                    div()
+                                        .id("mcp-deny-session-btn")
+                                        .px(px(9.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(self.theme.tab_active_bg)
+                                        .border_1()
+                                        .border_color(self.theme.chrome_border)
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.pending_mcp_approval = None;
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Deny"),
+                                ),
                         ),
                 )
             })
