@@ -195,6 +195,7 @@ impl SftpBrowserView {
 
         div()
             .id("sftp-col-menu-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .on_mouse_down(
@@ -1465,6 +1466,7 @@ impl SftpBrowserView {
 
         div()
             .id("sftp-ctx-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .cursor_default()
@@ -1804,6 +1806,7 @@ impl SftpBrowserView {
 
         div()
             .id("sftp-path-menu-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .cursor_default()

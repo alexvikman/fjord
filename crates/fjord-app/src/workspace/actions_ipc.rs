@@ -141,12 +141,26 @@ impl Workspace {
         }
     }
 
+    /// True while a high-priority modal (first-run setup, MFA challenge, or tab rename) owns
+    /// keyboard focus and must block background tab/pane shortcuts.
+    pub(super) fn has_blocking_modal(&self) -> bool {
+        self.setup_screen.is_some() || self.mfa_modal.is_some() || self.renaming_tab.is_some()
+    }
+
+    /// True while any modal overlay or blocking dialog is open.
+    pub(super) fn has_any_modal(&self) -> bool {
+        self.has_blocking_modal() || self.overlay.is_some()
+    }
+
     pub(super) fn on_open_connection_manager(
         &mut self,
         _: &OpenConnectionManager,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_blocking_modal() {
+            return;
+        }
         if self
             .tabs
             .get(self.active_tab)
@@ -159,13 +173,13 @@ impl Workspace {
     }
 
     pub(super) fn on_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.setup_screen.is_none() {
+        if !self.has_any_modal() {
             self.add_local_tab(window, cx);
         }
     }
 
     pub(super) fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
-        if self.setup_screen.is_some() {
+        if self.has_blocking_modal() {
             return;
         }
         self.sidebar_open = !self.sidebar_open;
@@ -181,6 +195,9 @@ impl Workspace {
     }
 
     pub(super) fn on_quick_connect(&mut self, _: &QuickConnect, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_modal() {
+            return;
+        }
         if matches!(self.overlay, Some(ActiveOverlay::QuickConnect { .. })) {
             self.close_overlay(window, cx);
         } else {
@@ -189,13 +206,13 @@ impl Workspace {
     }
 
     pub(super) fn on_split_right(&mut self, _: &SplitRight, window: &mut Window, cx: &mut Context<Self>) {
-        if self.setup_screen.is_none() && self.overlay.is_none() {
+        if !self.has_any_modal() {
             self.split_active_pane_local(SplitAxis::Vertical, window, cx);
         }
     }
 
     pub(super) fn on_split_down(&mut self, _: &SplitDown, window: &mut Window, cx: &mut Context<Self>) {
-        if self.setup_screen.is_none() && self.overlay.is_none() {
+        if !self.has_any_modal() {
             self.split_active_pane_local(SplitAxis::Horizontal, window, cx);
         }
     }
@@ -206,7 +223,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.setup_screen.is_none() {
+        if !self.has_blocking_modal() {
             self.open_quick_connect(Some(SplitAxis::Vertical), window, cx);
         }
     }
@@ -217,7 +234,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.setup_screen.is_none() && self.overlay.is_none() {
+        if !self.has_any_modal() {
             self.cycle_pane(true, window, cx);
         }
     }
@@ -228,14 +245,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.setup_screen.is_none() && self.overlay.is_none() {
+        if !self.has_any_modal() {
             self.cycle_pane(false, window, cx);
         }
     }
 
     pub(super) fn on_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
-        if self.setup_screen.is_none()
-            && self.overlay.is_none()
+        if !self.has_any_modal()
             && let Some(view) = self.active_pane_view()
         {
             view.update(cx, |v, cx| v.open_search(window, cx));
@@ -243,7 +259,7 @@ impl Workspace {
     }
 
     pub(super) fn on_close_pane(&mut self, _: &ClosePane, window: &mut Window, cx: &mut Context<Self>) {
-        if self.setup_screen.is_none() {
+        if !self.has_any_modal() {
             self.close_active_pane(window, cx);
         }
     }
@@ -254,7 +270,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.toggle_pane_zoom(window, cx);
+        if !self.has_any_modal() {
+            self.toggle_pane_zoom(window, cx);
+        }
     }
 
     pub(super) fn on_equalize_splits(
@@ -263,7 +281,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.equalize_active_splits(window, cx);
+        if !self.has_any_modal() {
+            self.equalize_active_splits(window, cx);
+        }
     }
 
     pub(super) fn on_reopen_closed_tab(
@@ -272,7 +292,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reopen_closed_tab(window, cx);
+        if !self.has_any_modal() {
+            self.reopen_closed_tab(window, cx);
+        }
     }
 
     pub(super) fn on_toggle_broadcast_input(
@@ -281,24 +303,26 @@ impl Workspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.toggle_broadcast_input(cx);
+        if !self.has_any_modal() {
+            self.toggle_broadcast_input(cx);
+        }
     }
 
     pub(super) fn on_rename_tab(&mut self, _: &RenameTab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.setup_screen.is_none() && self.overlay.is_none() {
+        if !self.has_any_modal() {
             self.start_rename_active_tab(window, cx);
         }
     }
 
     pub(super) fn on_move_tab_left(&mut self, _: &MoveTabLeft, window: &mut Window, cx: &mut Context<Self>) {
-        if self.setup_screen.is_none() && self.overlay.is_none() {
+        if !self.has_any_modal() {
             self.move_tab_by(-1, cx);
             self.schedule_persist_window_state(window, cx);
         }
     }
 
     pub(super) fn on_move_tab_right(&mut self, _: &MoveTabRight, window: &mut Window, cx: &mut Context<Self>) {
-        if self.setup_screen.is_none() && self.overlay.is_none() {
+        if !self.has_any_modal() {
             self.move_tab_by(1, cx);
             self.schedule_persist_window_state(window, cx);
         }
@@ -310,7 +334,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.setup_screen.is_none() && self.overlay.is_none() {
+        if !self.has_any_modal() {
             self.export_active_scrollback(window, cx);
         }
     }
@@ -321,7 +345,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.setup_screen.is_none() && self.overlay.is_none() {
+        if !self.has_any_modal() {
             self.toggle_active_session_logging(window, cx);
         }
     }
@@ -332,6 +356,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_blocking_modal() {
+            return;
+        }
         if matches!(self.overlay, Some(ActiveOverlay::CommandPalette { .. })) {
             self.close_overlay(window, cx);
         } else {
@@ -340,6 +367,9 @@ impl Workspace {
     }
 
     pub(super) fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_modal() {
+            return;
+        }
         if self
             .tabs
             .get(self.active_tab)
@@ -352,10 +382,15 @@ impl Workspace {
     }
 
     pub(super) fn on_open_sftp(&mut self, _: &OpenSftp, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_sftp(window, cx);
+        if !self.has_blocking_modal() {
+            self.open_sftp(window, cx);
+        }
     }
 
     pub(super) fn on_open_tools(&mut self, _: &OpenTools, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_modal() {
+            return;
+        }
         if matches!(self.overlay, Some(ActiveOverlay::Tools { .. })) {
             self.close_overlay(window, cx);
         } else {
@@ -369,21 +404,32 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.import_ssh_config(window, cx);
+        if !self.has_blocking_modal() {
+            self.import_ssh_config(window, cx);
+        }
     }
 
     pub(super) fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.setup_screen.is_none() {
-            // If the active tab has multiple split panes, Cmd+W closes the active pane first.
-            if self
-                .tabs
-                .get(self.active_tab)
-                .is_some_and(|t| t.pane_count() > 1)
-            {
-                self.close_active_pane(window, cx);
-            } else {
-                self.close_tab_at(self.active_tab, true, window, cx);
-            }
+        if self.setup_screen.is_some() || self.mfa_modal.is_some() {
+            return;
+        }
+        if self.renaming_tab.is_some() {
+            self.cancel_rename_tab(window, cx);
+            return;
+        }
+        if self.overlay.is_some() {
+            self.close_overlay(window, cx);
+            return;
+        }
+        // If the active tab has multiple split panes, Cmd+W closes the active pane first.
+        if self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|t| t.pane_count() > 1)
+        {
+            self.close_active_pane(window, cx);
+        } else {
+            self.close_tab_at(self.active_tab, true, window, cx);
         }
     }
 
@@ -600,6 +646,7 @@ impl Workspace {
         let mut changed = false;
         if self.split_drag.take().is_some() {
             changed = true;
+            self.schedule_persist_window_state(window, cx);
         }
         if let Some(drag) = self.dock_drag.take() {
             changed = true;
@@ -671,14 +718,14 @@ impl Workspace {
     }
 
     pub(super) fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.len() > 1 {
+        if !self.has_any_modal() && self.tabs.len() > 1 {
             let next = (self.active_tab + 1) % self.tabs.len();
             self.select_tab(next, window, cx);
         }
     }
 
     pub(super) fn on_prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.len() > 1 {
+        if !self.has_any_modal() && self.tabs.len() > 1 {
             let prev = if self.active_tab == 0 {
                 self.tabs.len() - 1
             } else {

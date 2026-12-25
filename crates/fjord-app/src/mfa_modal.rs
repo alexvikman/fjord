@@ -277,7 +277,8 @@ impl Render for MfaModal {
                     .flex_col()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|_, _, _, cx| {
+                        cx.listener(|this, _, window, cx| {
+                            this.focus_handle.focus(window, cx);
                             cx.stop_propagation();
                         }),
                     )

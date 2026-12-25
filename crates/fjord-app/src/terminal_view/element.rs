@@ -213,7 +213,7 @@ impl Element for TerminalElement {
             focused,
         ) = {
             let view = self.view.read(cx);
-            let focused = view.focus_handle.is_focused(window);
+            let focused = window.is_window_active() && view.focus_handle.is_focused(window);
             (
                 view.font_config.size,
                 view.font_config.line_height.clamp(1.0, 1.8),
@@ -540,6 +540,7 @@ impl Element for TerminalElement {
             search_highlights,
             focus_handle,
             ime_marked_text,
+            ime_selected_range,
             ime_font,
             ime_font_size,
             scrollbar_hovered,
@@ -553,6 +554,7 @@ impl Element for TerminalElement {
             let hovered_url = view.hovered_url.clone();
             let focus_handle = view.focus_handle.clone();
             let ime_marked_text = view.ime_marked_text.clone();
+            let ime_selected_range = view.ime_selected_range.clone();
             let ime_font = view.cached_fonts[0].clone();
             let ime_font_size = px(view.font_config.size);
             let scrollbar_hovered = view.scrollbar_hovered;
@@ -586,6 +588,7 @@ impl Element for TerminalElement {
                 highlights,
                 focus_handle,
                 ime_marked_text,
+                ime_selected_range,
                 ime_font,
                 ime_font_size,
                 scrollbar_hovered,
@@ -995,8 +998,25 @@ impl Element for TerminalElement {
                     Bounds::new(point(ime_x, y), size(pill_w, line_h)),
                     bg_color,
                 ));
+                let sel_utf8 = ime_selected_range
+                    .as_ref()
+                    .map(|r| utf16_range_to_utf8(preedit, r.clone()).0);
+                if let Some(ref range) = sel_utf8
+                    && range.start < range.end
+                {
+                    let sx = shaped.x_for_index(range.start);
+                    let ex = shaped.x_for_index(range.end);
+                    let sw = (ex - sx).max(px(2.0));
+                    window.paint_quad(fill(
+                        Bounds::new(point(ime_x + sx, y), size(sw, line_h)),
+                        accent_color.opacity(0.28),
+                    ));
+                }
                 let _ = shaped.paint(point(ime_x, y), line_h, TextAlign::Left, None, window, cx);
-                let caret_x = snap_px(ime_x + pill_w, scale);
+                let caret_offset_x = sel_utf8
+                    .map(|r| shaped.x_for_index(r.end))
+                    .unwrap_or(shaped.width);
+                let caret_x = snap_px(ime_x + caret_offset_x, scale);
                 window.paint_quad(fill(
                     Bounds::new(point(caret_x, y), size(px(2.0), line_h)),
                     cursor_color,

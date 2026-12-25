@@ -109,7 +109,7 @@ impl TerminalView {
             _ => {}
         }
 
-        if mods.control && key == "u" {
+        if mods.control && !mods.alt && !mods.platform && key == "u" {
             self.search_query.clear();
             self.run_search(true);
             cx.notify();
@@ -450,6 +450,7 @@ impl TerminalView {
             return;
         }
         self.ime_marked_text = None;
+        self.ime_selected_range = None;
 
         let modifiers = KeyModifiers {
             shift: event.keystroke.modifiers.shift,
@@ -576,9 +577,10 @@ impl TerminalView {
     ) {
         let was_focused = self.is_focused && self.focus_handle.is_focused(window);
         self.focus_handle.focus(window, cx);
-        self.is_focused = true;
-        self.terminal.set_focused(true);
+        self.is_focused = window.is_window_active();
+        self.terminal.set_focused(self.is_focused);
         self.ime_marked_text = None;
+        self.ime_selected_range = None;
         self.context_menu = None;
         cx.emit(TerminalViewEvent::Focused);
 
@@ -695,9 +697,10 @@ impl TerminalView {
     ) {
         let was_focused = self.is_focused && self.focus_handle.is_focused(window);
         self.focus_handle.focus(window, cx);
-        self.is_focused = true;
-        self.terminal.set_focused(true);
+        self.is_focused = window.is_window_active();
+        self.terminal.set_focused(self.is_focused);
         self.ime_marked_text = None;
+        self.ime_selected_range = None;
         self.context_menu = None;
         cx.emit(TerminalViewEvent::Focused);
 
@@ -731,9 +734,10 @@ impl TerminalView {
     ) {
         let was_focused = self.is_focused && self.focus_handle.is_focused(window);
         self.focus_handle.focus(window, cx);
-        self.is_focused = true;
-        self.terminal.set_focused(true);
+        self.is_focused = window.is_window_active();
+        self.terminal.set_focused(self.is_focused);
         self.ime_marked_text = None;
+        self.ime_selected_range = None;
         cx.emit(TerminalViewEvent::Focused);
 
         // Forward right-click to mouse-aware TUIs unless Shift is held to open the context menu.
@@ -1277,6 +1281,7 @@ impl TerminalView {
         // DirectX textures cleanly via `window.drop_image()` on the next frame without leaking VRAM.
         self.progress = ProgressState::None;
         self.ime_marked_text = None;
+        self.ime_selected_range = None;
         self.mouse_reported_button = None;
         self.last_mouse_cell = None;
         self.cached_frame = None;

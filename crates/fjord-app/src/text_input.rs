@@ -116,7 +116,7 @@ impl TextFieldState {
 
     pub fn clear(&self) {
         let mut core = self.core.borrow_mut();
-        core.value.clear();
+        core.value.zeroize();
         core.cursor = 0;
         core.anchor = 0;
         core.scroll_x = 0.0;
@@ -160,7 +160,7 @@ impl TextFieldState {
 
     pub fn selected_text(&self) -> String {
         let core = self.core.borrow();
-        let (start, end) = ordered_range(core.anchor, core.cursor, core.value.len());
+        let (start, end) = ordered_range(&core.value, core.anchor, core.cursor);
         core.value[start..end].to_string()
     }
 
@@ -254,16 +254,16 @@ impl TextFieldState {
             mods.control && !mods.platform && !mods.alt
         };
 
-        // Clipboard & select-all shortcuts
+        // Clipboard & select-all shortcuts (do not steal Shift-modified shortcuts like Cmd+Shift+C)
         if primary_mod {
-            if key.eq_ignore_ascii_case("a") {
+            if !mods.shift && key.eq_ignore_ascii_case("a") {
                 self.select_all();
                 return KeyEditOutcome {
                     handled: true,
                     text_changed: false,
                 };
             }
-            if key.eq_ignore_ascii_case("c") {
+            if !mods.shift && key.eq_ignore_ascii_case("c") {
                 if !masked && self.has_selection() {
                     let text = self.selected_text();
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -273,7 +273,7 @@ impl TextFieldState {
                     text_changed: false,
                 };
             }
-            if key.eq_ignore_ascii_case("x") {
+            if !mods.shift && key.eq_ignore_ascii_case("x") {
                 let mut changed = false;
                 if !masked && self.has_selection() {
                     let text = self.selected_text();
@@ -487,7 +487,7 @@ impl TextFieldState {
 
     pub fn replace_selection_with(&self, insert: &str) {
         let mut core = self.core.borrow_mut();
-        let (start, end) = ordered_range(core.anchor, core.cursor, core.value.len());
+        let (start, end) = ordered_range(&core.value, core.anchor, core.cursor);
         core.value.replace_range(start..end, insert);
         let new_pos = start + insert.len();
         core.cursor = new_pos;
@@ -496,7 +496,7 @@ impl TextFieldState {
 
     pub fn delete_selection(&self) -> bool {
         let mut core = self.core.borrow_mut();
-        let (start, end) = ordered_range(core.anchor, core.cursor, core.value.len());
+        let (start, end) = ordered_range(&core.value, core.anchor, core.cursor);
         if start == end {
             return false;
         }
@@ -892,9 +892,9 @@ fn clamp_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
-fn ordered_range(a: usize, b: usize, len: usize) -> (usize, usize) {
-    let a = a.min(len);
-    let b = b.min(len);
+fn ordered_range(value: &str, a: usize, b: usize) -> (usize, usize) {
+    let a = clamp_char_boundary(value, a);
+    let b = clamp_char_boundary(value, b);
     if a <= b { (a, b) } else { (b, a) }
 }
 
@@ -1091,5 +1091,9 @@ mod tests {
         masked_field.core.borrow_mut().layout.masked = true;
         masked_field.mouse_down(point(px(0.0), px(0.0)), 2, false);
         assert_eq!(masked_field.selection_range(), 0..masked_field.len());
+
+        // ordered_range always clamps mid-UTF-8 byte offsets safely to char boundaries.
+        let multi = "Åäö🚀";
+        assert_eq!(ordered_range(multi, 1, 7), (0, 6));
     }
 }

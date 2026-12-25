@@ -693,6 +693,7 @@ impl ConnectionManagerModal {
 
         div()
             .id("conn-ctx-menu-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .cursor_default()

@@ -533,9 +533,26 @@ impl Workspace {
                     // Check Auto-Lock immediately on wake/activation (wall-clock elapsed covers
                     // macOS sleep where monotonic `Instant` pauses).
                     this.check_vault_auto_lock(cx);
-                } else if this.show_tab_numbers {
-                    this.show_tab_numbers = false;
-                    cx.notify();
+                } else {
+                    let mut ui_dirty = false;
+                    if this.show_tab_numbers {
+                        this.show_tab_numbers = false;
+                        ui_dirty = true;
+                    }
+                    if this.split_drag.take().is_some()
+                        || this.dock_drag.take().is_some()
+                        || this.tab_context_menu.take().is_some()
+                    {
+                        ui_dirty = true;
+                    }
+                    if this.app_menu_open {
+                        this.app_menu_open = false;
+                        this.app_menu_submenu = None;
+                        ui_dirty = true;
+                    }
+                    if ui_dirty {
+                        cx.notify();
+                    }
                 }
                 if let Some(tab) = this.tabs.get_mut(this.active_tab) {
                     if active
@@ -892,16 +909,48 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
-            .on_action(cx.listener(|this, _: &SelectTab1, w, cx| this.select_tab(0, w, cx)))
-            .on_action(cx.listener(|this, _: &SelectTab2, w, cx| this.select_tab(1, w, cx)))
-            .on_action(cx.listener(|this, _: &SelectTab3, w, cx| this.select_tab(2, w, cx)))
-            .on_action(cx.listener(|this, _: &SelectTab4, w, cx| this.select_tab(3, w, cx)))
-            .on_action(cx.listener(|this, _: &SelectTab5, w, cx| this.select_tab(4, w, cx)))
-            .on_action(cx.listener(|this, _: &SelectTab6, w, cx| this.select_tab(5, w, cx)))
-            .on_action(cx.listener(|this, _: &SelectTab7, w, cx| this.select_tab(6, w, cx)))
-            .on_action(cx.listener(|this, _: &SelectTab8, w, cx| this.select_tab(7, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab1, w, cx| {
+                if !this.has_any_modal() {
+                    this.select_tab(0, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab2, w, cx| {
+                if !this.has_any_modal() {
+                    this.select_tab(1, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab3, w, cx| {
+                if !this.has_any_modal() {
+                    this.select_tab(2, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab4, w, cx| {
+                if !this.has_any_modal() {
+                    this.select_tab(3, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab5, w, cx| {
+                if !this.has_any_modal() {
+                    this.select_tab(4, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab6, w, cx| {
+                if !this.has_any_modal() {
+                    this.select_tab(5, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab7, w, cx| {
+                if !this.has_any_modal() {
+                    this.select_tab(6, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab8, w, cx| {
+                if !this.has_any_modal() {
+                    this.select_tab(7, w, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &SelectTab9, w, cx| {
-                if !this.tabs.is_empty() {
+                if !this.has_any_modal() && !this.tabs.is_empty() {
                     this.select_tab(this.tabs.len() - 1, w, cx);
                 }
             }))

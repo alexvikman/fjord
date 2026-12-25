@@ -434,6 +434,7 @@ impl Workspace {
 
         div()
             .id("app-menu-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .on_mouse_down(

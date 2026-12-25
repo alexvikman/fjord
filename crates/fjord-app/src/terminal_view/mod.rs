@@ -262,6 +262,7 @@ pub struct TerminalView {
     scrollbar_dragging: Option<f32>,
     option_as_alt: OptionAsAlt,
     ime_marked_text: Option<String>,
+    ime_selected_range: Option<Range<usize>>,
     last_cursor_bounds: Bounds<Pixels>,
     search_open: bool,
     search_focus_handle: FocusHandle,
@@ -315,11 +316,9 @@ impl EntityInputHandler for TerminalView {
         _cx: &mut Context<Self>,
     ) -> Option<String> {
         let marked = self.ime_marked_text.as_deref()?;
-        let utf16_units: Vec<u16> = marked.encode_utf16().collect();
-        let start = range_utf16.start.min(utf16_units.len());
-        let end = range_utf16.end.min(utf16_units.len()).max(start);
-        *adjusted_range = Some(start..end);
-        String::from_utf16(&utf16_units[start..end]).ok()
+        let (utf8_range, adj_utf16) = utf16_range_to_utf8(marked, range_utf16);
+        *adjusted_range = Some(adj_utf16);
+        Some(marked[utf8_range].to_string())
     }
 
     fn selected_text_range(
@@ -332,8 +331,17 @@ impl EntityInputHandler for TerminalView {
             .ime_marked_text
             .as_deref()
             .map_or(0, |s| s.encode_utf16().count());
+        let range = self
+            .ime_selected_range
+            .as_ref()
+            .map(|r| {
+                let s = r.start.min(len);
+                let e = r.end.min(len).max(s);
+                s..e
+            })
+            .unwrap_or(len..len);
         Some(UTF16Selection {
-            range: len..len,
+            range,
             reversed: false,
         })
     }
@@ -350,6 +358,7 @@ impl EntityInputHandler for TerminalView {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.ime_selected_range = None;
         if self.ime_marked_text.take().is_some() {
             cx.notify();
         }
@@ -363,6 +372,7 @@ impl EntityInputHandler for TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.ime_marked_text = None;
+        self.ime_selected_range = None;
         if self.exited.is_some()
             || !matches!(self.ssh_reconnect, SshReconnectState::Idle)
             || new_text.is_empty()
@@ -387,15 +397,27 @@ impl EntityInputHandler for TerminalView {
         &mut self,
         _range_utf16: Option<Range<usize>>,
         new_text: &str,
-        _new_selected_range: Option<Range<usize>>,
+        new_selected_range: Option<Range<usize>>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.exited.is_some() || !matches!(self.ssh_reconnect, SshReconnectState::Idle) {
             self.ime_marked_text = None;
+            self.ime_selected_range = None;
             return;
         }
-        self.ime_marked_text = (!new_text.is_empty()).then(|| new_text.to_string());
+        if new_text.is_empty() {
+            self.ime_marked_text = None;
+            self.ime_selected_range = None;
+        } else {
+            let u16_len = new_text.encode_utf16().count();
+            self.ime_selected_range = new_selected_range.map(|r| {
+                let s = r.start.min(u16_len);
+                let e = r.end.min(u16_len).max(s);
+                s..e
+            });
+            self.ime_marked_text = Some(new_text.to_string());
+        }
         cx.notify();
     }
 
@@ -793,6 +815,7 @@ impl TerminalView {
             scrollbar_dragging: None,
             option_as_alt: OptionAsAlt::Smart,
             ime_marked_text: None,
+            ime_selected_range: None,
             last_cursor_bounds: Bounds::new(
                 point(px(pad_x), px(pad_y)),
                 size(px(approx_cell_w), px(approx_line_h)),
@@ -1408,7 +1431,10 @@ impl TerminalView {
                 ui_cleared = true;
             }
         }
-        if (!focused && self.ime_marked_text.take().is_some()) || focus_changed || ui_cleared {
+        if (!focused && (self.ime_marked_text.take().is_some() || self.ime_selected_range.take().is_some()))
+            || focus_changed
+            || ui_cleared
+        {
             cx.notify();
         }
     }
@@ -1476,9 +1502,17 @@ impl TerminalView {
         self.terminal.set_scrollback_lines(lines);
     }
 
+    /// Explicitly release cached GPU textures from the window's sprite atlas before this
+    /// terminal pane/tab is removed so closed inline-image sessions never leak VRAM.
+    pub fn release_gpu_images(&mut self, window: &mut Window) {
+        for (_, img) in self.gpu_images.drain() {
+            let _ = window.drop_image(img);
+        }
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
-        self.terminal.set_focused(true);
+        self.terminal.set_focused(window.is_window_active());
     }
 
     pub fn send_text(&self, text: &str) {
@@ -1575,6 +1609,7 @@ impl Render for TerminalView {
                 this.child(
                     div()
                         .id(("terminal-context-menu-backdrop", menu_id_seed))
+                        .occlude()
                         .absolute()
                         .inset_0()
                         .cursor_default()

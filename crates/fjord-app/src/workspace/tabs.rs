@@ -10,6 +10,10 @@ impl Workspace {
     }
 
     pub(super) fn focus_active_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mfa) = &self.mfa_modal {
+            mfa.view.read(cx).focus_handle(cx).focus(window, cx);
+            return;
+        }
         if let Some(settings) = self
             .tabs
             .get(self.active_tab)
@@ -708,6 +712,11 @@ impl Workspace {
             }
         });
 
+        // Release cached GPU textures for the closing pane before dropping its entity.
+        if let Some(entry) = root.find(pane_id) {
+            entry.view.update(cx, |v, _| v.release_gpu_images(window));
+        }
+
         let (remaining, next_focus) = root.remove_pane(pane_id);
         match remaining {
             None => {
@@ -1009,6 +1018,9 @@ impl Workspace {
         }
 
         let removed_tab = self.tabs.remove(index);
+        removed_tab.for_each_view(&mut |view| {
+            view.update(cx, |v, _| v.release_gpu_images(window));
+        });
         let removed_id = removed_tab.id;
         let return_to_tab = if index == self.active_tab {
             removed_tab.connections.as_ref().and_then(|c| c.return_to_tab)
@@ -1474,25 +1486,28 @@ impl Workspace {
         });
         let sub = self.subscribe_pane(tab_id, new_pane_id, &created, window, cx);
 
-        if let Some(root) = self.tabs[tab_idx].root.as_mut()
-            && root.replace_leaf(
+        if let Some(root) = self.tabs[tab_idx].root.as_mut() {
+            if let Some(old_entry) = root.find(pane_id) {
+                old_entry.view.update(cx, |v, _| v.release_gpu_images(window));
+            }
+            if root.replace_leaf(
                 pane_id,
                 new_pane_id,
                 PaneEntry {
                     view: created.clone(),
                     _subscription: sub,
                 },
-            )
-        {
-            self.active_tab = tab_idx;
-            self.tabs[tab_idx].active_pane = new_pane_id;
-            if self.tabs[tab_idx].zoomed_pane == Some(pane_id) {
-                self.tabs[tab_idx].zoomed_pane = Some(new_pane_id);
+            ) {
+                self.active_tab = tab_idx;
+                self.tabs[tab_idx].active_pane = new_pane_id;
+                if self.tabs[tab_idx].zoomed_pane == Some(pane_id) {
+                    self.tabs[tab_idx].zoomed_pane = Some(new_pane_id);
+                }
+                created.update(cx, |v, cx| v.focus(window, cx));
+                self.sync_window_title(window, cx);
+                self.schedule_persist_window_state(window, cx);
+                cx.notify();
             }
-            created.update(cx, |v, cx| v.focus(window, cx));
-            self.sync_window_title(window, cx);
-            self.schedule_persist_window_state(window, cx);
-            cx.notify();
         }
     }
 

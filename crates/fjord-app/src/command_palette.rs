@@ -343,7 +343,11 @@ impl CommandPalette {
 
     fn execute_selected(&mut self, cx: &mut Context<Self>) {
         let indices = self.filtered_indices();
-        if let Some(&entry_idx) = indices.get(self.selected_idx) {
+        if indices.is_empty() {
+            return;
+        }
+        let selected = self.selected_idx.min(indices.len() - 1);
+        if let Some(&entry_idx) = indices.get(selected) {
             let cmd = self.entries[entry_idx].command.clone();
             cx.emit(PaletteEvent::Execute(cmd));
         }

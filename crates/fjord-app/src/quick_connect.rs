@@ -144,12 +144,20 @@ impl QuickConnectModal {
                 return;
             }
             "tab" => {
-                self.active_field = match self.active_field {
-                    ActiveField::Target => ActiveField::Password,
-                    ActiveField::Password if self.can_save && self.save_connection => {
-                        ActiveField::SaveName
+                let has_save_name = self.can_save && self.save_connection;
+                self.active_field = if mods.shift {
+                    match self.active_field {
+                        ActiveField::Target if has_save_name => ActiveField::SaveName,
+                        ActiveField::Target => ActiveField::Password,
+                        ActiveField::Password => ActiveField::Target,
+                        ActiveField::SaveName => ActiveField::Password,
                     }
-                    ActiveField::Password | ActiveField::SaveName => ActiveField::Target,
+                } else {
+                    match self.active_field {
+                        ActiveField::Target => ActiveField::Password,
+                        ActiveField::Password if has_save_name => ActiveField::SaveName,
+                        ActiveField::Password | ActiveField::SaveName => ActiveField::Target,
+                    }
                 };
                 cx.notify();
                 cx.stop_propagation();
@@ -158,8 +166,8 @@ impl QuickConnectModal {
             _ => {}
         }
 
-        // Ctrl+U clears the active field.
-        if mods.control && key == "u" {
+        // Ctrl+U clears the active field (ignoring AltGr combinations).
+        if mods.control && !mods.alt && !mods.platform && key == "u" {
             self.active_field_state().0.zeroize();
             self.error = None;
             cx.notify();
@@ -595,7 +603,8 @@ impl Render for QuickConnectModal {
                                             })
                                             .on_mouse_down(
                                                 MouseButton::Left,
-                                                cx.listener(|_, _, _, cx| {
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.password.zeroize();
                                                     cx.emit(QuickConnectEvent::Cancel);
                                                     cx.stop_propagation();
                                                 }),

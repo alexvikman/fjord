@@ -301,6 +301,40 @@ pub(super) fn scrollbar_offset_for_thumb_top(
         .clamp(0.0, history_size as f32) as usize
 }
 
+/// Convert a UTF-16 code-unit offset inside `text` to the nearest valid UTF-8 byte boundary
+/// (never splitting a multi-byte UTF-8 character or a UTF-16 surrogate pair).
+pub(super) fn utf16_offset_to_utf8(text: &str, utf16_offset: usize) -> usize {
+    let mut u16_pos = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if u16_pos >= utf16_offset {
+            return byte_idx;
+        }
+        let next_u16 = u16_pos + ch.len_utf16();
+        if utf16_offset < next_u16 {
+            // Offset landed inside a surrogate pair; clamp to the start of this scalar value.
+            return byte_idx;
+        }
+        u16_pos = next_u16;
+    }
+    text.len()
+}
+
+/// Convert a UTF-16 code-unit range inside `text` to a valid `(utf8_range, adjusted_utf16_range)`
+/// clamped to UTF-8 scalar boundaries.
+pub(super) fn utf16_range_to_utf8(
+    text: &str,
+    range_utf16: Range<usize>,
+) -> (Range<usize>, Range<usize>) {
+    let total_u16 = text.encode_utf16().count();
+    let req_start = range_utf16.start.min(total_u16);
+    let req_end = range_utf16.end.min(total_u16).max(req_start);
+    let start_b = utf16_offset_to_utf8(text, req_start);
+    let end_b = utf16_offset_to_utf8(text, req_end).max(start_b);
+    let adj_start = text[..start_b].encode_utf16().count();
+    let adj_end = text[..end_b].encode_utf16().count();
+    (start_b..end_b, adj_start..adj_end)
+}
+
 #[cfg(test)]
 mod pane_header_tests {
     use super::*;
@@ -413,5 +447,28 @@ mod pane_header_tests {
 
         let mid_y = m_top.track_top + m_top.max_travel * 0.5;
         assert_eq!(scrollbar_offset_for_thumb_top(m_top, mid_y, 240), 120);
+    }
+
+    #[test]
+    fn utf16_range_to_utf8_handles_multibyte_and_surrogate_pairs_safely() {
+        // 'a' (1 u16, 1B), 'ö' (1 u16, 2B), '🚀' (2 u16, 4B), '日' (1 u16, 3B)
+        let s = "aö🚀日";
+        assert_eq!(utf16_offset_to_utf8(s, 0), 0);
+        assert_eq!(utf16_offset_to_utf8(s, 1), 1);
+        assert_eq!(utf16_offset_to_utf8(s, 2), 3);
+        // UTF-16 offset 3 lands mid-surrogate of '🚀' -> clamps cleanly to '🚀' start (byte 3).
+        assert_eq!(utf16_offset_to_utf8(s, 3), 3);
+        assert_eq!(utf16_offset_to_utf8(s, 4), 7);
+        assert_eq!(utf16_offset_to_utf8(s, 5), s.len());
+        assert_eq!(utf16_offset_to_utf8(s, 99), s.len());
+
+        let (utf8_r, adj_u16) = utf16_range_to_utf8(s, 1..4);
+        assert_eq!(&s[utf8_r], "ö🚀");
+        assert_eq!(adj_u16, 1..4);
+
+        // Surrogate-splitting range clamps cleanly without panicking.
+        let (utf8_mid, adj_mid) = utf16_range_to_utf8(s, 3..5);
+        assert_eq!(&s[utf8_mid], "🚀日");
+        assert_eq!(adj_mid, 2..5);
     }
 }

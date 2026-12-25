@@ -999,6 +999,7 @@ impl Workspace {
         Some(
             div()
                 .id("tab-context-menu-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .cursor_default()
@@ -1204,6 +1205,9 @@ impl Workspace {
         Some(
             div()
                 .id("rename-tab-backdrop")
+                .occlude()
+                .track_focus(&self.rename_focus_handle)
+                .on_key_down(cx.listener(Self::on_rename_key_down))
                 .absolute()
                 .inset_0()
                 .bg(theme.overlay_backdrop)
@@ -1218,9 +1222,17 @@ impl Workspace {
                         cx.stop_propagation();
                     }),
                 )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, window, cx| {
+                        this.cancel_rename_tab(window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
                 .child(
                     div()
                         .id("rename-tab-modal")
+                        .occlude()
                         .w(px(380.0))
                         .rounded(px(10.0))
                         .bg(theme.modal_bg())
@@ -1232,7 +1244,10 @@ impl Workspace {
                         .overflow_hidden()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                            cx.listener(|this, _, window, cx| {
+                                this.rename_focus_handle.focus(window, cx);
+                                cx.stop_propagation();
+                            }),
                         )
                         .child(
                             div()
@@ -1291,8 +1306,6 @@ impl Workspace {
                                 )
                                 .child(
                                     div()
-                                        .track_focus(&self.rename_focus_handle)
-                                        .on_key_down(cx.listener(Self::on_rename_key_down))
                                         .w_full()
                                         .child(render_text_field(
                                             "rename-tab-input",
