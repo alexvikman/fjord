@@ -1019,6 +1019,53 @@ pub(super) fn is_sftp_connection_error(err: &str) -> bool {
         || err.contains("channel closed")
 }
 
+/// Strictly parse an octal POSIX permission mode (`0`..=`07777`) entered by the user.
+/// Rejects signs, whitespace inside the number, non-octal characters, and empty strings so
+/// malformed input like `-644` or `.755` can never silently turn into `0000`.
+pub(super) fn parse_octal_mode(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 4
+        || !trimmed.bytes().all(|b| matches!(b, b'0'..=b'7'))
+    {
+        return None;
+    }
+    u32::from_str_radix(trimmed, 8)
+        .ok()
+        .filter(|&m| m <= 0o7777)
+}
+
+/// Return `true` if renaming `old_path` to `new_path` would silently overwrite a distinct
+/// existing filesystem entry. Allows case-only renames of the same file on case-insensitive
+/// filesystems (e.g. macOS APFS / Windows NTFS).
+pub(super) fn local_rename_would_clobber(old_path: &Path, new_path: &Path) -> bool {
+    let Ok(new_meta) = std::fs::symlink_metadata(new_path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(old_meta) = std::fs::symlink_metadata(old_path)
+            && old_meta.dev() == new_meta.dev()
+            && old_meta.ino() == new_meta.ino()
+        {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = new_meta;
+        if let (Some(old_name), Some(new_name)) = (
+            old_path.file_name().and_then(|s| s.to_str()),
+            new_path.file_name().and_then(|s| s.to_str()),
+        ) && old_name.eq_ignore_ascii_case(new_name)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1277,4 +1324,41 @@ mod tests {
         assert!(is_sftp_connection_error("Failed to start SFTP subsystem: channel closed"));
     }
 
+    #[test]
+    fn parse_octal_mode_rejects_malformed_inputs_and_accepts_valid_modes() {
+        assert_eq!(parse_octal_mode("0644"), Some(0o644));
+        assert_eq!(parse_octal_mode("755"), Some(0o755));
+        assert_eq!(parse_octal_mode("4755"), Some(0o4755));
+        assert_eq!(parse_octal_mode("0000"), Some(0));
+        assert_eq!(parse_octal_mode(" 0600 "), Some(0o600));
+
+        // Previously `.trim_start_matches('0').max("0")` silently coerced inputs like "-644" or
+        // ".755" into "0" (chmod 0000)! Ensure all malformed inputs are strictly rejected.
+        assert_eq!(parse_octal_mode(""), None);
+        assert_eq!(parse_octal_mode("   "), None);
+        assert_eq!(parse_octal_mode("-644"), None);
+        assert_eq!(parse_octal_mode("+755"), None);
+        assert_eq!(parse_octal_mode(".755"), None);
+        assert_eq!(parse_octal_mode("!invalid"), None);
+        assert_eq!(parse_octal_mode("0888"), None);
+        assert_eq!(parse_octal_mode("12345"), None);
+        assert_eq!(parse_octal_mode("7 55"), None);
+    }
+
+    #[test]
+    fn local_rename_would_clobber_detects_distinct_existing_targets() {
+        let dir = std::env::temp_dir().join(format!("fjord-rename-check-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("draft.txt");
+        let b = dir.join("config.yaml");
+        let fresh = dir.join("renamed.txt");
+        std::fs::write(&a, b"draft").unwrap();
+        std::fs::write(&b, b"important").unwrap();
+
+        assert!(local_rename_would_clobber(&a, &b));
+        assert!(!local_rename_would_clobber(&a, &fresh));
+        assert!(!local_rename_would_clobber(&a, &a));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

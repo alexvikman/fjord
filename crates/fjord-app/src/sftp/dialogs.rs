@@ -196,6 +196,16 @@ impl SftpBrowserView {
                     PaneSide::Local => {
                         let old_path = self.local_path.join(&old_name);
                         let new_path = self.local_path.join(&new_name);
+                        if local_rename_would_clobber(&old_path, &new_path) {
+                            let msg = format!(
+                                "Rename failed: \"{}\" already exists",
+                                sanitize_terminal_text(&new_name)
+                            );
+                            self.local_error = Some(msg.clone());
+                            self.push_log(LogLevel::Error, msg);
+                            cx.notify();
+                            return;
+                        }
                         match std::fs::rename(&old_path, &new_path) {
                             Ok(()) => {
                                 self.push_log(
@@ -265,13 +275,13 @@ impl SftpBrowserView {
                 mode,
                 input,
             } => {
-                let raw = input.text().trim().to_string();
-                let parsed_mode = if raw.is_empty() {
+                let raw = input.text();
+                let parsed_mode = if raw.trim().is_empty() {
                     mode
                 } else {
-                    match u32::from_str_radix(raw.trim_start_matches('0').max("0"), 8) {
-                        Ok(m) if m <= 0o7777 => m,
-                        _ => {
+                    match parse_octal_mode(&raw) {
+                        Some(m) => m,
+                        None => {
                             self.dialog_error =
                                 Some("Enter a valid octal mode (e.g. 0644 or 0755)".to_string());
                             cx.notify();
@@ -371,29 +381,17 @@ impl SftpBrowserView {
                         cx.notify();
 
                         let session = self.browse_session.clone();
+                        let targets: Vec<(String, bool, bool)> = items
+                            .into_iter()
+                            .map(|(name, is_dir, is_symlink)| {
+                                (join_remote_path(&base, &name), is_dir, is_symlink)
+                            })
+                            .collect();
                         let task = cx.spawn(async move |weak, cx| {
                             let res = cx
                                 .background_executor()
                                 .spawn(async move {
-                                    let mut total_deleted = 0usize;
-                                    let mut latest_listing = None;
-                                    for (name, is_dir, is_symlink) in items {
-                                        let target = join_remote_path(&base, &name);
-                                        let (n, listing) = session
-                                            .delete_recursive_and_list_blocking(
-                                                target,
-                                                is_dir,
-                                                is_symlink,
-                                                list_dir.clone(),
-                                            )?;
-                                        total_deleted += n;
-                                        latest_listing = Some(listing);
-                                    }
-                                    let listing = match latest_listing {
-                                        Some(l) => l,
-                                        None => session.list_directory_blocking(list_dir)?,
-                                    };
-                                    Ok::<_, String>((total_deleted, listing))
+                                    session.delete_entries_and_list_blocking(targets, list_dir)
                                 })
                                 .await;
                             cx.update(|cx| {
@@ -401,17 +399,27 @@ impl SftpBrowserView {
                                     entity.update(cx, |this, cx| {
                                         this.remote_loading = false;
                                         match res {
-                                            Ok((deleted, listing)) => {
+                                            Ok((deleted, errors, listing)) => {
                                                 this.remote_path = listing.path;
                                                 this.remote_entries = listing.entries;
                                                 this.remote_view_dirty = true;
-                                                this.push_log(
-                                                    LogLevel::Success,
-                                                    format!(
-                                                        "DELETE ({deleted} remote item{})",
-                                                        if deleted == 1 { "" } else { "s" }
-                                                    ),
-                                                );
+                                                if deleted > 0 {
+                                                    this.push_log(
+                                                        LogLevel::Success,
+                                                        format!(
+                                                            "DELETE ({deleted} remote item{})",
+                                                            if deleted == 1 { "" } else { "s" }
+                                                        ),
+                                                    );
+                                                }
+                                                if !errors.is_empty() {
+                                                    let summary = errors.join("; ");
+                                                    this.remote_error = Some(summary.clone());
+                                                    this.push_log(
+                                                        LogLevel::Error,
+                                                        format!("DELETE failed: {summary}"),
+                                                    );
+                                                }
                                             }
                                             Err(err) => {
                                                 this.remote_error = Some(err.clone());

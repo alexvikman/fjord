@@ -597,9 +597,8 @@ pub struct SftpBrowserView {
     watched_edits: Vec<WatchedRemoteEdit>,
     _edit_watch_task: Option<Task<()>>,
     _remote_task: Option<Task<()>>,
-    _tree_task: Option<Task<()>>,
-    _local_walk_task: Option<Task<()>>,
-    _preview_task: Option<Task<()>>,
+    bg_tasks: HashMap<u64, Task<()>>,
+    next_bg_task_id: u64,
     _menu_task: Option<Task<()>>,
 }
 
@@ -784,9 +783,8 @@ impl SftpBrowserView {
             watched_edits: Vec::new(),
             _edit_watch_task: None,
             _remote_task: None,
-            _tree_task: None,
-            _local_walk_task: None,
-            _preview_task: None,
+            bg_tasks: HashMap::new(),
+            next_bg_task_id: 1,
             _menu_task: None,
         };
 
@@ -797,6 +795,12 @@ impl SftpBrowserView {
         view.refresh_local();
         view.navigate_remote(".".to_string(), cx);
         view
+    }
+
+    pub(super) fn alloc_bg_task_id(&mut self) -> u64 {
+        let id = self.next_bg_task_id;
+        self.next_bg_task_id = self.next_bg_task_id.wrapping_add(1);
+        id
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -1786,14 +1790,10 @@ impl SftpBrowserView {
         if let Some(field) = self.active_text_field_state().cloned()
             && field.handle_key_down(event, false, cx).handled
         {
-            if let Some(ModalDialog::Chmod { mode, input, .. }) = &mut self.dialog {
-                let raw = input.text().trim().to_string();
-                if let Ok(parsed) =
-                    u32::from_str_radix(raw.trim_start_matches('0').max("0"), 8)
-                    && parsed <= 0o7777
-                {
-                    *mode = parsed;
-                }
+            if let Some(ModalDialog::Chmod { mode, input, .. }) = &mut self.dialog
+                && let Some(parsed) = parse_octal_mode(&input.text())
+            {
+                *mode = parsed;
             }
             self.dialog_error = None;
             cx.notify();

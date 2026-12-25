@@ -450,6 +450,48 @@ pub fn remote_preview_temp_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Create a deterministic, isolated subdirectory inside `remote_preview_temp_dir()` scoped to a
+/// specific `(host_key, remote_path)` pair so opening two remote files with the same basename
+/// (e.g. `/site-a/.env` and `/site-b/.env`) never overwrites one with the other or triggers
+/// cross-file auto-upload corruption.
+pub fn remote_preview_temp_dir_for(scope_key: &str, remote_path: &str) -> Result<PathBuf, String> {
+    let base = remote_preview_temp_dir()?;
+    let bucket = remote_preview_scope_hash(scope_key, remote_path);
+    let sub = base.join(bucket);
+    if let Ok(meta) = std::fs::symlink_metadata(&sub)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+    {
+        return Err("Refusing symlinked or non-directory temp preview subdirectory".to_string());
+    }
+    std::fs::create_dir_all(&sub)
+        .map_err(|e| format!("Could not create temp preview subdirectory: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(sub)
+}
+
+fn remote_preview_scope_hash(scope_key: &str, remote_path: &str) -> String {
+    // Two independent 64-bit FNV-1a passes with distinct seeds -> 128-bit hex bucket name.
+    fn fnv1a(seed: u64, parts: &[&[u8]]) -> u64 {
+        let mut h = seed;
+        for part in parts {
+            for &b in *part {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+    let lo = fnv1a(0xcbf2_9ce4_8422_2325, &[scope_key.as_bytes(), remote_path.as_bytes()]);
+    let hi = fnv1a(0x8422_2325_cbf2_9ce4, &[remote_path.as_bytes(), scope_key.as_bytes()]);
+    format!("{hi:016x}{lo:016x}")
+}
+
 /// Remove stale `fjord-sftp-preview-<pid>` and `fjord-openwith-probe-<pid>` temporary directories
 /// left behind by exited Fjord processes so sensitive remote file previews do not accumulate.
 pub fn cleanup_stale_temp_dirs() {
@@ -653,5 +695,30 @@ mod tests {
         assert!(own_preview.exists());
         assert!(unrelated.exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_preview_temp_dir_for_isolates_same_basename_across_paths_and_hosts() {
+        let dir_a = remote_preview_temp_dir_for("user@host-a:22", "/var/www/site-a/.env")
+            .expect("site-a dir");
+        let dir_b = remote_preview_temp_dir_for("user@host-a:22", "/var/www/site-b/.env")
+            .expect("site-b dir");
+        let dir_other_host =
+            remote_preview_temp_dir_for("user@host-b:22", "/var/www/site-a/.env")
+                .expect("host-b dir");
+        let dir_a_again = remote_preview_temp_dir_for("user@host-a:22", "/var/www/site-a/.env")
+            .expect("site-a dir again");
+
+        assert_eq!(dir_a, dir_a_again);
+        assert_ne!(dir_a, dir_b);
+        assert_ne!(dir_a, dir_other_host);
+        assert_ne!(dir_b, dir_other_host);
+        assert!(dir_a.is_dir());
+        assert!(dir_b.is_dir());
+        assert!(dir_other_host.is_dir());
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&dir_other_host);
     }
 }

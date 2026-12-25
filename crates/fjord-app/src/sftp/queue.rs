@@ -81,6 +81,7 @@ impl SftpBrowserView {
 
             let dir_session = self.browse_session.clone_for_worker();
             let remote_base_bg = remote_base.clone();
+            let task_id = self.alloc_bg_task_id();
             let task = cx.spawn(async move |weak, cx| {
                 let (collected_files, created_dirs, dir_err) = cx
                     .background_executor()
@@ -118,6 +119,7 @@ impl SftpBrowserView {
                 cx.update(|cx| {
                     if let Some(entity) = weak.upgrade() {
                         entity.update(cx, |this, cx| {
+                            this.bg_tasks.remove(&task_id);
                             if let Some(err) = dir_err {
                                 this.push_log(
                                     LogLevel::Warn,
@@ -173,7 +175,7 @@ impl SftpBrowserView {
                     }
                 });
             });
-            self._local_walk_task = Some(task);
+            self.bg_tasks.insert(task_id, task);
         }
     }
 
@@ -245,6 +247,7 @@ impl SftpBrowserView {
             );
             cx.notify();
 
+            let task_id = self.alloc_bg_task_id();
             let task = cx.spawn(async move |weak, cx| {
                 let walked = cx
                     .background_executor()
@@ -297,6 +300,7 @@ impl SftpBrowserView {
                 cx.update(|cx| {
                     if let Some(entity) = weak.upgrade() {
                         entity.update(cx, |this, cx| {
+                            this.bg_tasks.remove(&task_id);
                             match walked {
                                 Ok((files, created_dirs)) => {
                                     let count = files.len();
@@ -346,7 +350,7 @@ impl SftpBrowserView {
                     }
                 });
             });
-            self._tree_task = Some(task);
+            self.bg_tasks.insert(task_id, task);
         }
     }
 
@@ -426,11 +430,48 @@ impl SftpBrowserView {
             cx.background_executor()
                 .spawn(async move {
                     // Pre-flight conflict check when no conflict policy has been chosen yet.
+                    if cancel.load(Ordering::Acquire) {
+                        let _ = tx
+                            .send(WorkerEvent::Failed {
+                                worker_slot,
+                                id,
+                                error: "Transfer cancelled".to_string(),
+                                cancelled: true,
+                            })
+                            .await;
+                        return;
+                    }
                     let resolved_policy = match policy {
                         Some(p) => p,
                         None => match direction {
                             TransferDirection::Download => {
                                 if let Ok(meta) = std::fs::symlink_metadata(&local_path) {
+                                    if meta.file_type().is_dir() {
+                                        let _ = tx
+                                            .send(WorkerEvent::Failed {
+                                                worker_slot,
+                                                id,
+                                                error: format!(
+                                                    "Cannot overwrite local directory with file: {}",
+                                                    local_path.display()
+                                                ),
+                                                cancelled: false,
+                                            })
+                                            .await;
+                                        return;
+                                    }
+                                    if meta.file_type().is_symlink() {
+                                        let _ = tx
+                                            .send(WorkerEvent::Failed {
+                                                worker_slot,
+                                                id,
+                                                error: "Refusing to overwrite symlink at destination"
+                                                    .to_string(),
+                                                cancelled: false,
+                                            })
+                                            .await;
+                                        return;
+                                    }
                                     let dest_size = Some(meta.len());
                                     let dest_mtime = meta
                                         .modified()
@@ -460,7 +501,31 @@ impl SftpBrowserView {
                             }
                             TransferDirection::Upload => {
                                 match session.stat_blocking(remote_path.clone()) {
-                                    Ok(Some(stat)) if !stat.is_dir => {
+                                    _ if cancel.load(Ordering::Acquire) => {
+                                        let _ = tx
+                                            .send(WorkerEvent::Failed {
+                                                worker_slot,
+                                                id,
+                                                error: "Transfer cancelled".to_string(),
+                                                cancelled: true,
+                                            })
+                                            .await;
+                                        return;
+                                    }
+                                    Ok(Some(stat)) if stat.is_dir => {
+                                        let _ = tx
+                                            .send(WorkerEvent::Failed {
+                                                worker_slot,
+                                                id,
+                                                error: format!(
+                                                    "Cannot overwrite remote directory with file: {remote_path}"
+                                                ),
+                                                cancelled: false,
+                                            })
+                                            .await;
+                                        return;
+                                    }
+                                    Ok(Some(stat)) => {
                                         let can_resume =
                                             source_size.is_some_and(|s| stat.size < s);
                                         let _ = tx
@@ -480,7 +545,7 @@ impl SftpBrowserView {
                                             .await;
                                         return;
                                     }
-                                    Ok(_) => TransferConflictPolicy::Overwrite,
+                                    Ok(None) => TransferConflictPolicy::Overwrite,
                                     Err(err) => {
                                         let _ = tx
                                             .send(WorkerEvent::Failed {
@@ -587,6 +652,23 @@ impl SftpBrowserView {
                 WorkerEvent::Conflict { worker_slot, info } => {
                     if let Some(slot) = self.worker_busy.get_mut(worker_slot) {
                         *slot = false;
+                    }
+                    let already_cancelled = self
+                        .queue_index
+                        .get(&info.item_id)
+                        .and_then(|&idx| self.queue.get(idx))
+                        .is_some_and(|item| {
+                            item.status == TransferStatus::Cancelled
+                                || item.cancel_flag.load(Ordering::Acquire)
+                        });
+                    if already_cancelled {
+                        if let Some(&idx) = self.queue_index.get(&info.item_id) {
+                            self.set_item_status(idx, TransferStatus::Cancelled);
+                            self.queue[idx].detail = Some("Cancelled".to_string());
+                        }
+                        need_pump = true;
+                        state_changed = true;
+                        continue;
                     }
                     if let Some(&idx) = self.queue_index.get(&info.item_id) {
                         self.set_item_status(idx, TransferStatus::AwaitingConflict);

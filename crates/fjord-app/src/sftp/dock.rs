@@ -529,7 +529,16 @@ impl SftpBrowserView {
                                                                         TransferStatus::Queued,
                                                                     );
                                                                     this.queue[idx].transferred = 0;
+                                                                    this.queue[idx].speed_bps = 0.0;
                                                                     this.queue[idx].detail = None;
+                                                                    this.queue[idx]
+                                                                        .conflict_override = None;
+                                                                    this.queue[idx]
+                                                                        .cancel_flag
+                                                                        .store(
+                                                                            false,
+                                                                            Ordering::Release,
+                                                                        );
                                                                     this.next_queued_cursor =
                                                                         this.next_queued_cursor
                                                                             .min(idx);
@@ -962,7 +971,13 @@ impl SftpBrowserView {
                                                                 TransferStatus::Queued,
                                                             );
                                                             this.queue[idx].transferred = 0;
+                                                            this.queue[idx].speed_bps = 0.0;
                                                             this.queue[idx].detail = None;
+                                                            this.queue[idx].conflict_override =
+                                                                None;
+                                                            this.queue[idx]
+                                                                .cancel_flag
+                                                                .store(false, Ordering::Release);
                                                             this.next_queued_cursor =
                                                                 this.next_queued_cursor.min(idx);
                                                         }

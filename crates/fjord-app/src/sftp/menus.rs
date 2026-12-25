@@ -24,6 +24,7 @@ impl SftpBrowserView {
             None => (None, None),
         };
         let session = self.browse_session.clone_for_worker();
+        let target_scope = self.ssh_target_key();
         let display = sanitize_terminal_text(&entry_name);
         let verb = if quick_look {
             "Quick Look"
@@ -35,11 +36,13 @@ impl SftpBrowserView {
         self.push_log(LogLevel::Info, format!("{verb} remote file \"{display}\"…"));
         cx.notify();
 
+        let task_id = self.alloc_bg_task_id();
         let task = cx.spawn(async move |weak, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let temp_dir = native_menu::remote_preview_temp_dir()?;
+                    let temp_dir =
+                        native_menu::remote_preview_temp_dir_for(&target_scope, &remote_path)?;
                     let cancel = Arc::new(AtomicBool::new(false));
                     let outcome = session.download_file_streaming(
                         remote_path,
@@ -57,6 +60,7 @@ impl SftpBrowserView {
             cx.update(|cx| {
                 if let Some(entity) = weak.upgrade() {
                     entity.update(cx, |this, cx| {
+                        this.bg_tasks.remove(&task_id);
                         match res {
                             Ok(local_tmp) => {
                                 if !quick_look {
@@ -92,7 +96,7 @@ impl SftpBrowserView {
                 }
             });
         });
-        self._preview_task = Some(task);
+        self.bg_tasks.insert(task_id, task);
     }
 
     pub(super) fn open_column_menu(

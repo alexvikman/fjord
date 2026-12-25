@@ -670,7 +670,7 @@ impl SftpSession {
         runtime().block_on(async move {
             let mut slot = this.inner.client.lock().await;
             let client = this.ensure_client(&mut slot).await?;
-            if let Err(err) = client.rename(&old_path, &new_path).await {
+            if let Err(err) = client.rename_no_overwrite(&old_path, &new_path).await {
                 if is_transport_error(&err) {
                     this.drop_broken_client(&mut slot).await;
                 }
@@ -694,6 +694,52 @@ impl SftpSession {
     ) -> Result<SftpListing, String> {
         let (_, listing) = self.delete_recursive_and_list_blocking(target, is_dir, false, list_dir)?;
         Ok(listing)
+    }
+
+    /// Delete one or more remote files, symlinks, or directories recursively and perform a single
+    /// directory refresh at the end so partial failures still update the listing accurately.
+    pub fn delete_entries_and_list_blocking(
+        &self,
+        items: Vec<(String, bool, bool)>,
+        list_dir: String,
+    ) -> Result<(usize, Vec<String>, SftpListing), String> {
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let client = this.ensure_client(&mut slot).await?;
+            let mut total_deleted = 0usize;
+            let mut errors = Vec::new();
+            for (target, is_dir, is_symlink) in items {
+                let res = if is_dir && !is_symlink {
+                    let mut count = 0usize;
+                    delete_dir_recursive_with_client(client, &target, 0, &mut count)
+                        .await
+                        .map(|()| count)
+                } else {
+                    client.remove(&target).await.map(|()| 1usize)
+                };
+                match res {
+                    Ok(n) => total_deleted += n,
+                    Err(err) => {
+                        if is_transport_error(&err) {
+                            this.drop_broken_client(&mut slot).await;
+                            return Err(err);
+                        }
+                        errors.push(format!("{target}: {err}"));
+                    }
+                }
+            }
+            let listing = match list_directory_with_client(client, &list_dir).await {
+                Ok(l) => l,
+                Err(err) => {
+                    if is_transport_error(&err) {
+                        this.drop_broken_client(&mut slot).await;
+                    }
+                    return Err(err);
+                }
+            };
+            Ok((total_deleted, errors, listing))
+        })
     }
 
     /// Delete a remote file, symlink, or (possibly non-empty) directory recursively and refresh `list_dir`.
@@ -845,8 +891,13 @@ impl SftpSession {
                     return Err(err);
                 }
                 match client.stat_optional(normalized).await {
-                    Ok(Some(_)) => {
+                    Ok(Some(st)) if st.is_dir => {
                         client.remember_remote_dir(normalized);
+                    }
+                    Ok(Some(_)) => {
+                        return Err(format!(
+                            "Remote path exists and is not a directory: {normalized}"
+                        ));
                     }
                     Ok(None) => {
                         if let Err(err) = client.mkdir(normalized).await {
@@ -856,7 +907,12 @@ impl SftpSession {
                             }
                             // Ignore AlreadyExists races across concurrent workers.
                             match client.stat_optional(normalized).await {
-                                Ok(Some(_)) => {}
+                                Ok(Some(st)) if st.is_dir => {}
+                                Ok(Some(_)) => {
+                                    return Err(format!(
+                                        "Remote path exists and is not a directory: {normalized}"
+                                    ));
+                                }
                                 Ok(None) => return Err(err),
                                 Err(stat_err) => {
                                     if is_transport_error(&stat_err) {
@@ -953,6 +1009,8 @@ impl SftpSession {
                         if transport_err {
                             this.drop_broken_client(&mut slot).await;
                         } else if cancelled
+                            // Always drop the cancelled client (its pipeline may have unread replies)
+                            // and invalidate the shared SSH handle if the channel already closed.
                             && let Some(old) = slot.take()
                             && old.is_closed()
                         {
@@ -1039,6 +1097,10 @@ impl SftpSession {
                         if transport_err {
                             this.drop_broken_client(&mut slot).await;
                         } else if cancelled
+                            && staging.stream_desynced
+                            // Drop only when the cancel drain timed out or failed and left
+                            // unread responses on the wire; synchronized cancels stay reusable
+                            // so the `.fjord.part` cleanup below can remove the staging file.
                             && let Some(old) = slot.take()
                             && old.is_closed()
                         {
@@ -1056,18 +1118,31 @@ impl SftpSession {
                                 if let Some(part) = staging.remote_part_path.take()
                                     && let Some(c) = slot.as_mut().filter(|c| !c.is_closed())
                                 {
-                                    let _ = c.remove(&part).await;
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(500),
+                                        c.remove(&part),
+                                    )
+                                    .await;
                                 }
                                 return Err("Transfer cancelled".to_string());
                             }
                             continue;
                         }
-                        // Best-effort remote staging cleanup on permanent failure using only an
-                        // already-live, synchronized SFTP channel (never reconnect on abort).
+                        // Best-effort remote staging cleanup on cancel or permanent failure using
+                        // only an already-live, synchronized SFTP channel (bounded timeout so
+                        // cancellation never hangs on a stalled link).
                         if let Some(part) = staging.remote_part_path.take()
                             && let Some(c) = slot.as_mut().filter(|c| !c.is_closed())
                         {
-                            let _ = c.remove(&part).await;
+                            let cleanup = tokio::time::timeout(
+                                Duration::from_millis(500),
+                                c.remove(&part),
+                            )
+                            .await;
+                            if cleanup.is_err() {
+                                // Timed out waiting for cleanup reply -> channel is now out of sync.
+                                let _ = slot.take();
+                            }
                         }
                         return Err(err);
                     }
@@ -1118,6 +1193,22 @@ struct UploadStaging {
     remote_part_path: Option<String>,
     initial_start_offset: u64,
     active_elapsed: Duration,
+    stream_desynced: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeDecision {
+    AlreadyComplete,
+    ResumeFrom(u64),
+    DestinationLarger,
+}
+
+fn evaluate_resume_offset(existing_dest_size: u64, source_size: Option<u64>) -> ResumeDecision {
+    match source_size {
+        Some(total) if existing_dest_size == total => ResumeDecision::AlreadyComplete,
+        Some(total) if existing_dest_size > total => ResumeDecision::DestinationLarger,
+        _ => ResumeDecision::ResumeFrom(existing_dest_size),
+    }
 }
 
 fn is_transport_error(err: &str) -> bool {
@@ -1226,7 +1317,7 @@ pub fn rename_and_list_blocking(
 ) -> Result<SftpListing, String> {
     runtime().block_on(async move {
         let mut client = open_sftp(&config).await?;
-        client.rename(&old_path, &new_path).await?;
+        client.rename_no_overwrite(&old_path, &new_path).await?;
         list_directory_with_client(&mut client, &list_dir).await
     })
 }
@@ -1433,7 +1524,8 @@ async fn list_directory_with_client(
             match client.stat_optional(&full).await {
                 Ok(Some(target)) => {
                     entry.is_dir = target.is_dir;
-                    if !target.is_dir && entry.size == 0 {
+                    if !target.is_dir {
+                        // `READDIR` reports the symlink path length as `size`, not the target file's size.
                         entry.size = target.size;
                     }
                 }
@@ -1590,9 +1682,14 @@ async fn ensure_remote_parent_dirs(
         return Ok(());
     }
     match client.stat_optional(&parent).await {
-        Ok(Some(_)) => {
+        Ok(Some(st)) if st.is_dir => {
             client.remember_remote_dir(&parent);
             return Ok(());
+        }
+        Ok(Some(_)) => {
+            return Err(format!(
+                "Remote parent path exists and is not a directory: {parent}"
+            ));
         }
         Ok(None) => {}
         Err(err) if is_transport_error(&err) => return Err(err),
@@ -1612,16 +1709,27 @@ async fn ensure_remote_parent_dirs(
             continue;
         }
         match client.stat_optional(&acc).await {
-            Ok(Some(_)) => {
+            Ok(Some(st)) if st.is_dir => {
                 client.remember_remote_dir(&acc);
+            }
+            Ok(Some(_)) => {
+                return Err(format!(
+                    "Remote path exists and is not a directory: {acc}"
+                ));
             }
             Ok(None) => match client.mkdir(&acc).await {
                 Ok(()) => client.remember_remote_dir(&acc),
                 Err(err) if is_transport_error(&err) => return Err(err),
                 Err(_) => {
                     // May have raced with another parallel transfer worker creating the same dir.
-                    if let Ok(Some(_)) = client.stat_optional(&acc).await {
-                        client.remember_remote_dir(&acc);
+                    if let Ok(Some(st)) = client.stat_optional(&acc).await {
+                        if st.is_dir {
+                            client.remember_remote_dir(&acc);
+                        } else {
+                            return Err(format!(
+                                "Remote path exists and is not a directory: {acc}"
+                            ));
+                        }
                     }
                 }
             },
@@ -1669,7 +1777,7 @@ where
             TransferConflictPolicy::OverwriteIfNewer
                 | TransferConflictPolicy::OverwriteIfDifferentSizeOrNewer
         ) && known_mtime.is_none());
-    let (total_size, remote_mtime) = if !needs_stat {
+    let (mut total_size, remote_mtime) = if !needs_stat {
         (known_size, known_mtime)
     } else {
         let st = client.stat_optional(remote_path).await?;
@@ -1687,7 +1795,7 @@ where
             if !lmeta.file_type().is_file() {
                 return Err("Refusing to resume into symlink or non-regular file".to_string());
             }
-            let existing_len = lmeta.len();
+            let mut existing_len = lmeta.len();
             let mut opts = tokio::fs::OpenOptions::new();
             opts.write(true);
             #[cfg(unix)]
@@ -1698,6 +1806,15 @@ where
                 .open(&existing_write)
                 .await
                 .map_err(|e| format!("Could not reopen {} for resume: {e}", existing_write.display()))?;
+            // If the remote file shrank mid-transfer, truncate the staging file and restart from 0
+            // instead of leaving stale trailing bytes.
+            if total_size.is_some_and(|t| existing_len > t) {
+                f.set_len(0)
+                    .await
+                    .map_err(|e| format!("Could not truncate {} for retry: {e}", existing_write.display()))?;
+                existing_len = 0;
+                staging.initial_start_offset = 0;
+            }
             f.seek(std::io::SeekFrom::Start(existing_len))
                 .await
                 .map_err(|e| format!("Could not seek {} for resume: {e}", existing_write.display()))?;
@@ -1709,6 +1826,20 @@ where
         } else {
             let local_meta = tokio::fs::symlink_metadata(&direct_dest).await.ok();
             let (f, wp, fp, off, staged) = if let Some(lmeta) = local_meta {
+                if !matches!(
+                    policy,
+                    TransferConflictPolicy::Skip | TransferConflictPolicy::Rename
+                ) {
+                    if lmeta.file_type().is_dir() {
+                        return Err(format!(
+                            "Cannot overwrite local directory with file: {}",
+                            direct_dest.display()
+                        ));
+                    }
+                    if lmeta.file_type().is_symlink() {
+                        return Err("Refusing to overwrite symlink at destination".to_string());
+                    }
+                }
                 let local_mtime = lmeta
                     .modified()
                     .ok()
@@ -1744,24 +1875,32 @@ where
                             return Err("Refusing to resume into symlink or non-regular file".to_string());
                         }
                         let existing_len = lmeta.len();
-                        if let Some(total) = total_size
-                            && existing_len >= total
-                        {
-                            on_progress(TransferProgress {
-                                transferred: total,
-                                total: Some(total),
-                                session_transferred: 0,
-                                elapsed_ms: 0,
-                            });
-                            return Ok(TransferOutcome {
-                                bytes_transferred: 0,
-                                dest_path: direct_dest.display().to_string(),
-                                skipped: false,
-                                resumed_from: existing_len,
-                                retries: attempt,
-                                skip_reason: None,
-                                elapsed_ms: 0,
-                            });
+                        match evaluate_resume_offset(existing_len, total_size) {
+                            ResumeDecision::AlreadyComplete => {
+                                let total = total_size.unwrap_or(existing_len);
+                                on_progress(TransferProgress {
+                                    transferred: total,
+                                    total: Some(total),
+                                    session_transferred: 0,
+                                    elapsed_ms: 0,
+                                });
+                                return Ok(TransferOutcome {
+                                    bytes_transferred: 0,
+                                    dest_path: direct_dest.display().to_string(),
+                                    skipped: false,
+                                    resumed_from: existing_len,
+                                    retries: attempt,
+                                    skip_reason: None,
+                                    elapsed_ms: 0,
+                                });
+                            }
+                            ResumeDecision::DestinationLarger => {
+                                return Err(
+                                    "Cannot resume: local file is larger than remote file (choose Overwrite instead)"
+                                        .to_string(),
+                                );
+                            }
+                            ResumeDecision::ResumeFrom(_) => {}
                         }
                         let mut opts = tokio::fs::OpenOptions::new();
                         opts.write(true);
@@ -1821,11 +1960,10 @@ where
     let mut last_report = Instant::now();
 
     let copy_res: Result<(), String> = async {
-        // Zero-byte file: skip all `SSH_FXP_READ` round-trips.
-        if total_size == Some(0) {
-            return writer.flush().await.map_err(|e| format!("Flush failed: {e}"));
-        }
-
+        // Always read until the server explicitly reports `SSH_FX_EOF` (never skip reading on
+        // `total_size == Some(0)` or stop early on a short read, because remote files may grow
+        // after `READDIR`, be virtual files, or come from servers omitting `ATTR_SIZE` or capping
+        // individual read responses below `CHUNK_SIZE`).
         let mut next_request_offset = start_offset;
         let mut in_flight: VecDeque<(u32, u64)> = VecDeque::with_capacity(SFTP_PIPELINE_DEPTH);
 
@@ -1837,7 +1975,7 @@ where
             while in_flight.len() < SFTP_PIPELINE_DEPTH {
                 if let Some(total) = total_size
                     && next_request_offset >= total
-                    && !in_flight.is_empty()
+                    && (!in_flight.is_empty() || queued_any)
                 {
                     break;
                 }
@@ -1883,6 +2021,11 @@ where
                             .await
                             .map_err(|e| format!("Local write failed: {e}"))?;
                         written_offset = new_total;
+                        if total_size.is_some_and(|t| written_offset > t) {
+                            // Remote file grew beyond the stale listing size; switch to open-ended
+                            // progress until `SSH_FX_EOF` confirms the real final length.
+                            total_size = None;
+                        }
 
                         if last_report.elapsed() >= Duration::from_millis(60) {
                             last_report = Instant::now();
@@ -1898,14 +2041,12 @@ where
                             });
                         }
 
-                        // If we received a short chunk and have reached the expected file size,
-                        // we are done without spending an extra EOF `SSH_FXP_READ` round-trip.
+                        // A short read does not guarantee EOF (servers may cap read sizes or the
+                        // file may have grown). Drain speculative higher-offset requests and
+                        // continue sequentially from `written_offset` until `SSH_FX_EOF`.
                         if bytes.len() < CHUNK_SIZE {
                             while let Some((drain_id, _)) = in_flight.pop_front() {
                                 client.recv_read_response(drain_id).await?;
-                            }
-                            if total_size.is_some_and(|t| written_offset >= t) {
-                                break;
                             }
                             next_request_offset = written_offset;
                         }
@@ -1969,7 +2110,7 @@ where
     let session_bytes = written_offset.saturating_sub(staging.initial_start_offset);
     on_progress(TransferProgress {
         transferred: written_offset,
-        total: total_size.or(Some(written_offset)),
+        total: Some(written_offset),
         session_transferred: session_bytes,
         elapsed_ms,
     });
@@ -2002,6 +2143,7 @@ where
     if cancel.load(Ordering::Acquire) {
         return Err("Transfer cancelled".to_string());
     }
+    staging.stream_desynced = false;
     let mut file = open_regular_file_nofollow(local_path).await?;
     let meta = file
         .metadata()
@@ -2036,6 +2178,16 @@ where
         if policy != TransferConflictPolicy::Overwrite
             && let Some(existing) = client.stat_optional(&target_remote).await?
         {
+            if existing.is_dir
+                && !matches!(
+                    policy,
+                    TransferConflictPolicy::Skip | TransferConflictPolicy::Rename
+                )
+            {
+                return Err(format!(
+                    "Cannot overwrite remote directory with file: {target_remote}"
+                ));
+            }
             if should_skip_by_policy(
                 policy,
                 Some(local_size),
@@ -2088,28 +2240,37 @@ where
                 }
                 TransferConflictPolicy::Resume => {
                     allow_atomic_part = false;
-                    if !existing.is_dir && existing.size < local_size {
-                        start_offset = existing.size;
-                        open_flags = SSH_FXF_WRITE | SSH_FXF_CREAT;
-                        file.seek(std::io::SeekFrom::Start(start_offset))
-                            .await
-                            .map_err(|e| format!("Local seek failed: {e}"))?;
-                    } else if !existing.is_dir && existing.size >= local_size {
-                        on_progress(TransferProgress {
-                            transferred: local_size,
-                            total: Some(local_size),
-                            session_transferred: 0,
-                            elapsed_ms: 0,
-                        });
-                        return Ok(TransferOutcome {
-                            bytes_transferred: 0,
-                            dest_path: target_remote,
-                            skipped: false,
-                            resumed_from: existing.size,
-                            retries: attempt,
-                            skip_reason: None,
-                            elapsed_ms: 0,
-                        });
+                    match evaluate_resume_offset(existing.size, Some(local_size)) {
+                        ResumeDecision::ResumeFrom(off) => {
+                            start_offset = off;
+                            open_flags = SSH_FXF_WRITE | SSH_FXF_CREAT;
+                            file.seek(std::io::SeekFrom::Start(start_offset))
+                                .await
+                                .map_err(|e| format!("Local seek failed: {e}"))?;
+                        }
+                        ResumeDecision::AlreadyComplete => {
+                            on_progress(TransferProgress {
+                                transferred: local_size,
+                                total: Some(local_size),
+                                session_transferred: 0,
+                                elapsed_ms: 0,
+                            });
+                            return Ok(TransferOutcome {
+                                bytes_transferred: 0,
+                                dest_path: target_remote,
+                                skipped: false,
+                                resumed_from: existing.size,
+                                retries: attempt,
+                                skip_reason: None,
+                                elapsed_ms: 0,
+                            });
+                        }
+                        ResumeDecision::DestinationLarger => {
+                            return Err(
+                                "Cannot resume: remote file is larger than local file (choose Overwrite instead)"
+                                    .to_string(),
+                            );
+                        }
                     }
                 }
                 TransferConflictPolicy::Overwrite
@@ -2229,11 +2390,13 @@ where
     let mut last_report = Instant::now();
     let mut close_sent = false;
     let mut first_app_err: Option<String> = None;
+    let mut was_cancelled = false;
 
     let transfer_res: Result<(), String> = async {
         loop {
             if cancel.load(Ordering::Acquire) {
-                return Err("Transfer cancelled".to_string());
+                was_cancelled = true;
+                break;
             }
             let n = reader
                 .read(&mut buf[..CHUNK_SIZE])
@@ -2277,6 +2440,29 @@ where
             }
         }
 
+        if was_cancelled {
+            // Bounded quick drain of in-flight write acks + handle close so the SFTP stream stays
+            // synchronized and the caller can remove the remote `.fjord.part` file cleanly.
+            let drain = tokio::time::timeout(Duration::from_millis(500), async {
+                let close_id = client.send_close_request(&handle).await?;
+                close_sent = true;
+                client.flush_stream().await?;
+                while let Some((expected_id, _)) = in_flight.pop_front() {
+                    client
+                        .recv_status_ignoring_app_err(expected_id, "write")
+                        .await?;
+                }
+                client
+                    .recv_status_ignoring_app_err(close_id, "close")
+                    .await
+            })
+            .await;
+            if !matches!(drain, Ok(Ok(()))) {
+                staging.stream_desynced = true;
+            }
+            return Err("Transfer cancelled".to_string());
+        }
+
         // Pipeline `SSH_FXP_CLOSE` (and best-effort `SSH_FXP_SETSTAT` mtime) together with
         // the trailing `WRITE` batch in ONE flush.
         let close_id = client.send_close_request(&handle).await?;
@@ -2298,6 +2484,29 @@ where
         // even if one write fails with an application-level error (e.g. disk full).
         while let Some((expected_id, end_off)) = in_flight.pop_front() {
             if cancel.load(Ordering::Acquire) {
+                let drain = tokio::time::timeout(Duration::from_millis(500), async {
+                    client
+                        .recv_status_ignoring_app_err(expected_id, "write")
+                        .await?;
+                    while let Some((rem_id, _)) = in_flight.pop_front() {
+                        client
+                            .recv_status_ignoring_app_err(rem_id, "write")
+                            .await?;
+                    }
+                    client
+                        .recv_status_ignoring_app_err(close_id, "close")
+                        .await?;
+                    if let Some(id) = mtime_id {
+                        client
+                            .recv_status_ignoring_app_err(id, "setstat")
+                            .await?;
+                    }
+                    Ok::<(), String>(())
+                })
+                .await;
+                if !matches!(drain, Ok(Ok(()))) {
+                    staging.stream_desynced = true;
+                }
                 return Err("Transfer cancelled".to_string());
             }
             match client.expect_ok_status(expected_id, "write").await {
@@ -2488,9 +2697,10 @@ async fn download_file_with_client(
                             .map_err(|e| format!("SFTP transport error: local write failed: {e}"))?;
                         written_offset = new_total;
 
-                        // If a server returned a short chunk mid-file, drain remaining in-flight
-                        // replies and resume cleanly from `written_offset` so no gap can occur.
-                        if bytes.len() < CHUNK_SIZE && !in_flight.is_empty() {
+                        // If a server returned a short chunk mid-file, drain any remaining
+                        // in-flight replies and resume cleanly from `written_offset` so no gap
+                        // can occur.
+                        if bytes.len() < CHUNK_SIZE {
                             while let Some((drain_id, _)) = in_flight.pop_front() {
                                 client.recv_read_response(drain_id).await?;
                             }
@@ -2641,7 +2851,7 @@ pub async fn rename_entry(
     new_path: &str,
 ) -> Result<(), String> {
     let mut client = open_sftp(&config).await?;
-    client.rename(old_path, new_path).await
+    client.rename_no_overwrite(old_path, new_path).await
 }
 
 pub async fn delete_entry(
@@ -3108,8 +3318,27 @@ impl SftpClient {
         self.expect_ok_status(id, "mkdir").await
     }
 
-    async fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), String> {
-        let res = self.rename_file_same_dir(old_path, new_path).await;
+    async fn rename_no_overwrite(
+        &mut self,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<(), String> {
+        if self.lstat_optional(new_path).await?.is_some() {
+            let name = new_path.rsplit('/').next().unwrap_or(new_path);
+            return Err(format!(
+                "Cannot rename: \"{name}\" already exists at destination"
+            ));
+        }
+        let id = self.take_id();
+        let mut pkt = Vec::new();
+        // Use standard SFTP v3 `SSH_FXP_RENAME` (never `posix-rename@openssh.com`) so user-initiated
+        // renames refuse to overwrite an existing destination even under concurrent changes.
+        pkt.push(SSH_FXP_RENAME);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_str(&mut pkt, old_path);
+        put_str(&mut pkt, new_path);
+        self.write_packet(&pkt).await?;
+        let res = self.expect_ok_status(id, "rename").await;
         if res.is_ok() {
             self.known_remote_dirs.clear();
         }
@@ -3136,28 +3365,41 @@ impl SftpClient {
     }
 
     /// Commit a staged `.fjord.part` file onto `target_path`.
-    /// Uses `posix-rename@openssh.com` when advertised; if a server rejects the extended
-    /// overwrite rename (status 4/8) or lacks `posix-rename`, falls back to SFTP v3 remove+rename.
+    /// Uses `posix-rename@openssh.com` when advertised; falls back to SFTP v3 remove+rename only
+    /// when the server lacks `posix-rename` (or returns `OP_UNSUPPORTED (8)`) and standard
+    /// `SSH_FXP_RENAME` reports `SSH_FX_FAILURE (4)`. Never deletes `target_path` when
+    /// `posix-rename` itself failed with status `(4)` (e.g. target is a directory or quota error).
     async fn commit_staged_overwrite(
         &mut self,
         part_path: &str,
         target_path: &str,
     ) -> Result<(), String> {
+        let used_posix = self.supports_posix_rename;
         match self.rename_file_same_dir(part_path, target_path).await {
             Ok(()) => Ok(()),
-            Err(err)
-                if !is_transport_error(&err)
-                    && (!self.supports_posix_rename
-                        || err.contains("(8)")
-                        || err.contains("(4)")) =>
-            {
-                if err.contains("(8)") {
-                    self.supports_posix_rename = false;
-                    if self.rename_file_same_dir(part_path, target_path).await.is_ok() {
-                        return Ok(());
+            Err(err) if !is_transport_error(&err) && used_posix && err.contains("(8)") => {
+                self.supports_posix_rename = false;
+                match self.rename_file_same_dir(part_path, target_path).await {
+                    Ok(()) => Ok(()),
+                    Err(v3_err)
+                        if !is_transport_error(&v3_err) && v3_err.contains("(4)") =>
+                    {
+                        if let Err(rm_err) = self.remove(target_path).await
+                            && is_transport_error(&rm_err)
+                        {
+                            return Err(rm_err);
+                        }
+                        self.rename_file_same_dir(part_path, target_path).await
                     }
+                    Err(v3_err) => Err(v3_err),
                 }
-                let _ = self.remove(target_path).await;
+            }
+            Err(err) if !is_transport_error(&err) && !used_posix && err.contains("(4)") => {
+                if let Err(rm_err) = self.remove(target_path).await
+                    && is_transport_error(&rm_err)
+                {
+                    return Err(rm_err);
+                }
                 self.rename_file_same_dir(part_path, target_path).await
             }
             Err(err) => Err(err),
@@ -3518,5 +3760,33 @@ mod tests {
         assert!(!is_transport_error("SFTP write error (4): Failure"));
         assert!(!is_transport_error("Transfer cancelled"));
         assert!(!is_transport_error("Refusing unsafe remote filename"));
+    }
+
+    #[test]
+    fn resume_offset_refuses_destination_larger_than_source() {
+        assert_eq!(
+            evaluate_resume_offset(0, Some(1024)),
+            ResumeDecision::ResumeFrom(0)
+        );
+        assert_eq!(
+            evaluate_resume_offset(512, Some(1024)),
+            ResumeDecision::ResumeFrom(512)
+        );
+        assert_eq!(
+            evaluate_resume_offset(1024, Some(1024)),
+            ResumeDecision::AlreadyComplete
+        );
+        assert_eq!(
+            evaluate_resume_offset(0, Some(0)),
+            ResumeDecision::AlreadyComplete
+        );
+        assert_eq!(
+            evaluate_resume_offset(2048, Some(1024)),
+            ResumeDecision::DestinationLarger
+        );
+        assert_eq!(
+            evaluate_resume_offset(512, None),
+            ResumeDecision::ResumeFrom(512)
+        );
     }
 }
