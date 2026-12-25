@@ -1311,6 +1311,371 @@ impl SettingsModal {
         let theme = &self.theme;
         let mods_dir = self.draft.mods_dir().to_string_lossy().into_owned();
         let has_custom_layout = self.has_custom_layout;
+        let snapshot_count = self.snapshot_count;
+        let layout = &self.draft.ui_layout;
+        let active_tab_pos = layout.tab_bar_position.clone();
+        let tab_height_px = layout.tab_height_px.round() as i32;
+        let tab_rail_width_px = layout.tab_rail_width_px.round() as i32;
+        let is_vertical_tabs = matches!(active_tab_pos.as_str(), "left" | "right");
+        let opacity_pct = (layout.terminal_bg_opacity * 100.0).round() as i32;
+
+        let tab_pos_buttons: Vec<AnyElement> = [
+            ("top", "Top"),
+            ("bottom", "Bottom"),
+            ("left", "Left"),
+            ("right", "Right"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (val, label))| {
+            let active = active_tab_pos == val;
+            let val_owned = val.to_string();
+            div()
+                .id(("layout-tab-pos", idx))
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(if active {
+                    theme.accent.opacity(0.20)
+                } else {
+                    theme.tab_hover_bg
+                })
+                .border_1()
+                .border_color(if active {
+                    theme.accent
+                } else {
+                    theme.tab_border
+                })
+                .text_size(px(11.0))
+                .text_color(if active {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                })
+                .cursor_pointer()
+                .hover(|h| h.bg(theme.button_hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.draft.ui_layout.tab_bar_position = val_owned.clone();
+                        let _ = this.draft.save();
+                        cx.emit(SettingsEvent::ModsUpdated);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(label)
+                .into_any_element()
+        })
+        .collect();
+
+        let workspace_layout_card = div()
+            .p(px(12.0))
+            .rounded(px(8.0))
+            .bg(theme.chrome_bg)
+            .border_1()
+            .border_color(theme.tab_border)
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme.text_primary)
+                            .child("Workspace Layout"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .child("Applies live across open windows"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary)
+                            .child("Tab Bar Position"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(tab_pos_buttons),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary)
+                            .child("Tab Height"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("layout-tab-height-dec")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.tab_hover_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.draft.ui_layout.tab_height_px =
+                                                (this.draft.ui_layout.tab_height_px - 2.0)
+                                                    .clamp(22.0, 56.0);
+                                            let _ = this.draft.save();
+                                            cx.emit(SettingsEvent::ModsUpdated);
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("−"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(52.0))
+                                    .text_center()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_primary)
+                                    .child(format!("{tab_height_px} px")),
+                            )
+                            .child(
+                                div()
+                                    .id("layout-tab-height-inc")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.tab_hover_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.draft.ui_layout.tab_height_px =
+                                                (this.draft.ui_layout.tab_height_px + 2.0)
+                                                    .clamp(22.0, 56.0);
+                                            let _ = this.draft.save();
+                                            cx.emit(SettingsEvent::ModsUpdated);
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("+"),
+                            ),
+                    ),
+            )
+            .when(is_vertical_tabs, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_secondary)
+                                .child("Tab Rail Width"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("layout-tab-rail-dec")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.tab_hover_bg)
+                                        .border_1()
+                                        .border_color(theme.tab_border)
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_primary)
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.draft.ui_layout.tab_rail_width_px =
+                                                    (this.draft.ui_layout.tab_rail_width_px - 12.0)
+                                                        .clamp(140.0, 360.0);
+                                                let _ = this.draft.save();
+                                                cx.emit(SettingsEvent::ModsUpdated);
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("−"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(52.0))
+                                        .text_center()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_primary)
+                                        .child(format!("{tab_rail_width_px} px")),
+                                )
+                                .child(
+                                    div()
+                                        .id("layout-tab-rail-inc")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.tab_hover_bg)
+                                        .border_1()
+                                        .border_color(theme.tab_border)
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_primary)
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.draft.ui_layout.tab_rail_width_px =
+                                                    (this.draft.ui_layout.tab_rail_width_px + 12.0)
+                                                        .clamp(140.0, 360.0);
+                                                let _ = this.draft.save();
+                                                cx.emit(SettingsEvent::ModsUpdated);
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("+"),
+                                ),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .child("Terminal Background Opacity"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Lower below 100% to reveal animated background mods"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("layout-opacity-dec")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.tab_hover_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.draft.ui_layout.terminal_bg_opacity =
+                                                ((this.draft.ui_layout.terminal_bg_opacity - 0.05)
+                                                    * 100.0)
+                                                    .round()
+                                                    / 100.0;
+                                            this.draft.ui_layout.terminal_bg_opacity =
+                                                this.draft.ui_layout.terminal_bg_opacity
+                                                    .clamp(0.25, 1.0);
+                                            let _ = this.draft.save();
+                                            cx.emit(SettingsEvent::ModsUpdated);
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("−"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(52.0))
+                                    .text_center()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_primary)
+                                    .child(format!("{opacity_pct}%")),
+                            )
+                            .child(
+                                div()
+                                    .id("layout-opacity-inc")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.tab_hover_bg)
+                                    .border_1()
+                                    .border_color(theme.tab_border)
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.draft.ui_layout.terminal_bg_opacity =
+                                                ((this.draft.ui_layout.terminal_bg_opacity + 0.05)
+                                                    * 100.0)
+                                                    .round()
+                                                    / 100.0;
+                                            this.draft.ui_layout.terminal_bg_opacity =
+                                                this.draft.ui_layout.terminal_bg_opacity
+                                                    .clamp(0.25, 1.0);
+                                            let _ = this.draft.save();
+                                            cx.emit(SettingsEvent::ModsUpdated);
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("+"),
+                            ),
+                    ),
+            );
 
         let mod_rows: Vec<AnyElement> = if self.installed_mods.is_empty() {
             vec![
@@ -1558,6 +1923,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap(px(14.0))
+            .child(workspace_layout_card)
             .child(
                 div()
                     .flex()
@@ -1709,6 +2075,52 @@ impl SettingsModal {
                                             )
                                             .child("Reload"),
                                     )
+                                    .when(snapshot_count > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .id("undo-customization-btn")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.accent.opacity(0.14))
+                                                .border_1()
+                                                .border_color(theme.accent.opacity(0.6))
+                                                .text_size(px(10.5))
+                                                .text_color(theme.accent)
+                                                .cursor_pointer()
+                                                .hover(|h| h.bg(theme.accent.opacity(0.24)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        match crate::mcp::undo_latest_snapshot_for_config(
+                                                            &fjord_vault::config::config_file_path(),
+                                                        ) {
+                                                            Ok(reason) => {
+                                                                let fresh = LocalAppConfig::load();
+                                                                this.draft.ui_theme = fresh.ui_theme;
+                                                                this.draft.color_scheme =
+                                                                    fresh.color_scheme;
+                                                                this.draft.ui_layout =
+                                                                    fresh.ui_layout;
+                                                                this.refresh_installed_mods();
+                                                                this.status_note = Some(format!(
+                                                                    "Undid customization ({reason})"
+                                                                ));
+                                                                cx.emit(SettingsEvent::ModsUpdated);
+                                                            }
+                                                            Err(err) => {
+                                                                this.status_note = Some(format!(
+                                                                    "Undo failed: {err}"
+                                                                ));
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child(format!("Undo ({snapshot_count})")),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id("reset-ui-layout-btn")

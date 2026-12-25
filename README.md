@@ -35,8 +35,10 @@ Download the latest **Stable** or **Nightly** installer from [GitHub Releases](h
   - **Working Directory Inheritance & Prompt Navigation**: New local tabs and splits inherit the active pane's directory (`OSC 7` / `OSC 9;9`), and `OSC 133` marks let you jump between prompts (`Cmd+Shift+Up/Down` / `Ctrl+Shift+Up/Down`).
   - **Background Activity & Notifications**: Inactive-tab badges for new output, bells, completed commands, and `OSC 9;4` progress bars, plus native desktop notifications when Fjord is in the background.
   - **Flicker-Free Rendering & Full Protocol Support**: Synchronized output (`DEC 2026`), `DEC 2031` light/dark theme sync, `DEC 2048` in-band resize, live `OSC 10/11/12` palette queries, `CSI u` keyboard & SGR mouse reporting, curly undercurls, `Cmd`/`Ctrl+Click` hyperlinks (`OSC 8`), scrollback search & export, and GPU inline graphics (`APC G`).
-- **Themes & Customization**:
-  - Live-preview **Settings** tab (`Cmd+,` / `Ctrl+,`) with **per-surface themes** — pick independent UI themes for **Main Window**, **SFTP File Browser**, and **Settings / Connection Manager** (e.g. dark terminal with light SFTP and Settings), plus editable per-OS keyboard shortcuts, typography controls (`font family`, `size`, `line height`, `weight`, `ligatures`), 8 built-in UI themes (**Slate** default, `Minimal`, `Obsidian`, `Standard`, `Compact`, `Paper`, `Relaxed`, `Noctis`), 13 built-in terminal color schemes (**Slate Dark** default), and custom JSON color schemes in `<config_dir>/Fjord/themes/`.
+- **Themes, Live Customization & Sandboxed Mods**:
+  - Live-preview **Settings** tab (`Cmd+,` / `Ctrl+,`) with **per-surface themes** — pick independent UI themes for **Main Window**, **SFTP File Browser**, and **Settings / Connection Manager** (e.g. dark terminal with light SFTP and Settings), plus editable per-OS keyboard shortcuts, typography controls (`font family`, `size`, `line height`, `weight`, `ligatures`), 9 built-in UI themes (**Slate** default, `Minimal`, `Obsidian`, `Standard`, `Compact`, `Daylight`, `Paper`, `Relaxed`, `Noctis`), 13 built-in terminal color schemes (**Slate Dark** default), and synced custom JSON color schemes in `<vault_dir>/themes/`.
+  - **Declarative Layout & Live GPU Mods**: Customize tab bar placement (`top`, `bottom`, `left`, `right`), tab height, vertical tab rail width, translucent terminal background opacity, optional custom layout trees (`<vault_dir>/layout.json`), and sandboxed **Rhai** UI/2D GPU canvas mods (`<vault_dir>/mods/*.{json,rhai,state.json}`) with automatic filesystem hot-reload, a **Built-In Mod Gallery**, portable SHA-256-verified `.fjordmod` import/export packages, automatic undo snapshots, and `--safe-mode` recovery.
+  - **Built-In MCP Server (`fjord mcp`)**: Connect an AI assistant locally over `stdio` or token-authenticated loopback HTTP (`fjord mcp --http`) to customize themes, layouts, and sandboxed mods live with automatic undo history. Optional machine-local opt-in terminal & pane control requires per-session in-app approval for pre-existing panes while keeping vault secrets, SSH credentials, and OS keychain strictly isolated.
 
 ## Keyboard Shortcuts
 
@@ -91,6 +93,17 @@ fjord-app sftp prod
 
 # Bring Fjord to the foreground
 fjord-app focus
+
+# Hot-reload synced settings, custom themes, layout.json, and live mods
+fjord-app reload
+
+# Start Fjord with live script mods & custom layout.json paused (safe recovery mode)
+fjord-app --safe-mode
+
+# Run Fjord's built-in MCP server (stdio or token-authenticated loopback HTTP)
+fjord-app mcp
+fjord-app mcp --http 127.0.0.1:3847
+fjord-app mcp-config
 
 # Dispatch fjord:// URLs directly
 fjord-app open "fjord://ssh/prod?split=right"

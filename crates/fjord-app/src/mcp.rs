@@ -214,6 +214,42 @@ fn prune_old_snapshots(dir: &Path) {
     }
 }
 
+/// Return how many automatic customization undo snapshots are stored in `<vault_dir>/.customization-history/`.
+pub fn snapshot_count_for_vault(vault_dir: &Path) -> usize {
+    let dir = vault_dir.join(".customization-history");
+    let Ok(meta) = fs::symlink_metadata(&dir) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return 0;
+    }
+    fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Restore the most recent automatic customization snapshot (settings, `layout.json`, and all
+/// script mods + state) for the local Fjord installation and return its description.
+pub fn undo_latest_snapshot_for_config(config_path: &Path) -> Result<String, String> {
+    let ctx = McpContext {
+        config_path: config_path.to_path_buf(),
+        reload_live: Box::new(|| Ok(false)),
+        query_live: Box::new(|_| Ok(None)),
+    };
+    let val = tool_undo_customization(&ctx, &json!({}))?;
+    let reason = val
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("previous customization")
+        .to_string();
+    Ok(reason)
+}
+
 /// Run Fjord's stdio JSON-RPC 2.0 MCP server until stdin closes.
 pub fn run_stdio_server() -> Result<(), String> {
     let ctx = McpContext::production();

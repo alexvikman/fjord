@@ -116,6 +116,7 @@ pub struct SettingsModal {
     schemes: Vec<ColorScheme>,
     installed_mods: Vec<(crate::ui_mods::ModManifest, Option<String>)>,
     has_custom_layout: bool,
+    snapshot_count: usize,
     mono_fonts: Vec<String>,
     all_fonts: Vec<String>,
     available_shells: Vec<(String, String)>,
@@ -206,6 +207,7 @@ impl SettingsModal {
         let agent_status = detect_agent_status();
         let initial_mod_reg = crate::ui_mods::ModRegistry::load_for_vault(&config.vault_dir);
         let has_custom_layout = initial_mod_reg.custom_layout.is_some();
+        let snapshot_count = crate::mcp::snapshot_count_for_vault(&config.vault_dir);
         let installed_mods = initial_mod_reg
             .mods
             .into_iter()
@@ -231,6 +233,7 @@ impl SettingsModal {
             schemes,
             installed_mods,
             has_custom_layout,
+            snapshot_count,
             mono_fonts,
             all_fonts,
             available_shells,
@@ -274,6 +277,7 @@ impl SettingsModal {
     fn refresh_installed_mods(&mut self) {
         let reg = crate::ui_mods::ModRegistry::load_for_vault(&self.draft.vault_dir);
         self.has_custom_layout = reg.custom_layout.is_some();
+        self.snapshot_count = crate::mcp::snapshot_count_for_vault(&self.draft.vault_dir);
         self.installed_mods = reg
             .mods
             .into_iter()
