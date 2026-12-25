@@ -55,6 +55,10 @@ criteria = "safe-to-deploy"
 version = "0.11.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.ahash]]
+version = "0.8.17"
+criteria = "safe-to-deploy"
+
 [[exemptions.aho-corasick]]
 version = "1.1.5"
 criteria = "safe-to-deploy"
@@ -263,6 +267,10 @@ criteria = "safe-to-deploy"
 version = "0.14.5"
 criteria = "safe-to-deploy"
 
+[[exemptions.castaway]]
+version = "0.2.4"
+criteria = "safe-to-deploy"
+
 [[exemptions.cbc]]
 version = "0.2.1"
 criteria = "safe-to-deploy"
@@ -299,6 +307,10 @@ criteria = "safe-to-deploy"
 version = "0.5.4"
 criteria = "safe-to-deploy"
 
+[[exemptions.compact_str]]
+version = "0.10.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.concurrent-queue]]
 version = "2.5.0"
 criteria = "safe-to-deploy"
@@ -309,6 +321,14 @@ criteria = "safe-to-deploy"
 
 [[exemptions.const-oid]]
 version = "0.10.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.const-random]]
+version = "0.1.20"
+criteria = "safe-to-deploy"
+
+[[exemptions.const-random-macro]]
+version = "0.1.18"
 criteria = "safe-to-deploy"
 
 [[exemptions.constant_time_eq]]
@@ -1547,6 +1567,14 @@ criteria = "safe-to-deploy"
 version = "0.8.53"
 criteria = "safe-to-deploy"
 
+[[exemptions.rhai]]
+version = "1.27.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.rhai_codegen]]
+version = "3.3.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.ring]]
 version = "0.17.14"
 criteria = "safe-to-deploy"
@@ -1767,6 +1795,10 @@ criteria = "safe-to-deploy"
 version = "1.16.7"
 criteria = "safe-to-deploy"
 
+[[exemptions.smartstring]]
+version = "1.0.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.smol]]
 version = "2.0.2"
 criteria = "safe-to-deploy"
@@ -1777,6 +1809,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.socket2]]
 version = "0.6.7"
+criteria = "safe-to-deploy"
+
+[[exemptions.spin]]
+version = "0.5.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.spin]]
@@ -1879,6 +1915,10 @@ criteria = "safe-to-deploy"
 version = "1.4.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.thin-vec]]
+version = "0.2.21"
+criteria = "safe-to-deploy"
+
 [[exemptions.thiserror]]
 version = "2.0.21"
 criteria = "safe-to-deploy"
@@ -1901,6 +1941,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.time-core]]
 version = "0.1.9"
+criteria = "safe-to-deploy"
+
+[[exemptions.tiny-keccak]]
+version = "2.0.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.tiny-skia]]

@@ -1092,7 +1092,7 @@ mod platform {
         if n == 0 {
             return Err("IPC peer closed connection during handshake".to_string());
         }
-        let mut parts = line.trim().split_whitespace();
+        let mut parts = line.split_whitespace();
         if parts.next() != Some("AUTH") {
             return Err("IPC peer failed mutual authentication banner".to_string());
         }
@@ -1161,10 +1161,10 @@ mod platform {
                     && writeln!(probe, "PROBE {nonce}").is_ok()
                     && probe.flush().is_ok()
                 {
-                    let mut reader = BufReader::new(&probe);
+                    let reader = BufReader::new(&probe);
                     let mut line = String::new();
                     if reader.take(512).read_line(&mut line).is_ok() {
-                        let mut parts = line.trim().split_whitespace();
+                        let mut parts = line.split_whitespace();
                         if parts.next() == Some("AUTH")
                             && let (Some(sn), Some(mac)) = (parts.next(), parts.next())
                             && sn.len() >= 32
