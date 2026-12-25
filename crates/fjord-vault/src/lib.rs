@@ -30,7 +30,7 @@ pub use model::{
     Snippet, VaultSnapshot, current_os_id, format_host_port_forwards, parse_host_port_forwards,
 };
 pub use notify::RecommendedWatcher as VaultWatcher;
-pub use store::VaultStore;
+pub use store::{VaultStore, watch_customization_dir};
 
 /// Errors returned by vault operations.
 #[derive(Debug, Error)]

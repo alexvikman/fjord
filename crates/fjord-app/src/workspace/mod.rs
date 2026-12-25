@@ -435,8 +435,11 @@ pub struct Workspace {
     _save_state_task: Option<Task<()>>,
     last_device_backup_at: Option<Instant>,
     mod_registry: crate::ui_mods::ModRegistry,
+    mods_safe_mode: bool,
     started_at: Instant,
     _mod_anim_task: Option<Task<()>>,
+    _customization_watcher: Option<fjord_vault::VaultWatcher>,
+    _customization_watch_task: Option<Task<()>>,
 }
 
 impl Drop for Workspace {
@@ -652,8 +655,11 @@ impl Workspace {
             _save_state_task: None,
             last_device_backup_at: None,
             mod_registry,
+            mods_safe_mode: crate::ui_mods::is_boot_safe_mode(),
             started_at: Instant::now(),
             _mod_anim_task: None,
+            _customization_watcher: None,
+            _customization_watch_task: None,
         };
 
         let weak_self = cx.entity().downgrade();
@@ -669,6 +675,7 @@ impl Workspace {
         workspace.sync_secure_keyboard_entry(window, cx);
         workspace.ensure_device_backup_registered(cx);
         workspace.sync_mod_animation_loop(window, cx);
+        workspace.arm_customization_watcher(window, cx);
 
         if needs_setup {
             workspace.show_setup_screen(window, cx);
@@ -840,43 +847,6 @@ impl Render for Workspace {
         let pane_avail_h =
             (f32::from(viewport.height) - horiz_tab_h - border_inset - canvas_inset).max(120.0);
 
-        let active_pane_tree = self.tabs.get(self.active_tab).and_then(|tab| {
-            if let Some(settings) = &tab.settings {
-                return Some(settings.view.clone().into_any_element());
-            }
-            if let Some(sftp) = &tab.sftp {
-                return Some(sftp.view.clone().into_any_element());
-            }
-            if let Some(connections) = &tab.connections {
-                return Some(connections.view.clone().into_any_element());
-            }
-            tab.root.as_ref().map(|root| {
-                if let Some(zoomed_id) = tab.zoomed_pane
-                    && let Some(entry) = root.find(zoomed_id)
-                {
-                    return self.render_pane_card(
-                        tab.id,
-                        zoomed_id,
-                        entry,
-                        true,
-                        false,
-                        tab.broadcast_input,
-                        cx,
-                    );
-                }
-                self.render_pane_node(
-                    tab.id,
-                    root,
-                    tab.active_pane,
-                    tab.pane_count() > 1,
-                    tab.broadcast_input,
-                    pane_avail_w,
-                    pane_avail_h,
-                    cx,
-                )
-            })
-        });
-        let overlay = self.render_overlay();
         let mod_ctx = self.build_mod_render_context(window, cx);
         let bg_mods = self.render_mounted_mods(
             crate::ui_mods::ModMount::Background,
@@ -910,28 +880,81 @@ impl Render for Workspace {
             cx,
         );
 
-        let terminal_canvas_el = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_hidden()
-            .when(!is_settings_active, |el| {
-                let canvas_bg = if has_bg_mods {
-                    self.theme
-                        .pane_canvas_bg()
-                        .opacity(self.config.ui_layout.terminal_bg_opacity * 0.65)
-                } else {
-                    self.theme.pane_canvas_bg()
-                };
-                el.bg(canvas_bg).p(px(pane_canvas_pad))
+        let active_pane_tree = self.tabs.get(self.active_tab).and_then(|tab| {
+            if let Some(settings) = &tab.settings {
+                return Some(settings.view.clone().into_any_element());
+            }
+            if let Some(sftp) = &tab.sftp {
+                return Some(sftp.view.clone().into_any_element());
+            }
+            if let Some(connections) = &tab.connections {
+                return Some(connections.view.clone().into_any_element());
+            }
+            tab.root.as_ref().map(|root| {
+                if let Some(zoomed_id) = tab.zoomed_pane
+                    && let Some(entry) = root.find(zoomed_id)
+                {
+                    return self.render_pane_card(
+                        tab.id,
+                        zoomed_id,
+                        entry,
+                        true,
+                        false,
+                        tab.broadcast_input,
+                        Some(&mod_ctx),
+                        cx,
+                    );
+                }
+                self.render_pane_node(
+                    tab.id,
+                    root,
+                    tab.active_pane,
+                    tab.pane_count() > 1,
+                    tab.broadcast_input,
+                    pane_avail_w,
+                    pane_avail_h,
+                    Some(&mod_ctx),
+                    cx,
+                )
             })
-            .when_some(active_pane_tree, |container, tree| container.child(tree))
-            .into_any_element();
-
-        let custom_root_el = self.mod_registry.custom_layout.as_ref().map(|custom| {
-            let mut slot = Some(terminal_canvas_el.into_any_element());
-            self.render_ui_node(&custom.root, &mod_ctx, &mut slot, 1, window, cx)
         });
+        let overlay = self.render_overlay();
+
+        let mut terminal_slot = Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .when(!is_settings_active, |el| {
+                    let canvas_bg = if has_bg_mods {
+                        self.theme
+                            .pane_canvas_bg()
+                            .opacity(self.config.ui_layout.terminal_bg_opacity * 0.65)
+                    } else {
+                        self.theme.pane_canvas_bg()
+                    };
+                    el.bg(canvas_bg).p(px(pane_canvas_pad))
+                })
+                .when_some(active_pane_tree, |container, tree| container.child(tree))
+                .into_any_element(),
+        );
+
+        let use_custom_layout = !self.mods_safe_mode && self.mod_registry.custom_layout.is_some();
+        let custom_root_el = if use_custom_layout {
+            self.mod_registry.custom_layout.as_ref().map(|custom| {
+                self.render_ui_node(
+                    &custom.root,
+                    &mod_ctx,
+                    &mut terminal_slot,
+                    0x9e37_79b9_7f4a_7c15,
+                    Some(window),
+                    cx,
+                )
+            })
+        } else {
+            None
+        };
 
         div()
             .relative()
@@ -1183,6 +1206,46 @@ impl Render for Workspace {
                         ),
                 )
             })
+            .when(self.mods_safe_mode, |root| {
+                root.child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .bg(rgba(0xf59e0b22))
+                        .border_b_1()
+                        .border_color(rgba(0xf59e0b66))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .font_family(self.ui_font_family.clone())
+                        .text_size(px(11.5))
+                        .text_color(self.theme.text_primary)
+                        .child("Safe Mode: live script mods and custom layout.json are paused.")
+                        .child(
+                            div()
+                                .id("exit-mods-safe-mode-btn")
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(self.theme.tab_active_bg)
+                                .border_1()
+                                .border_color(self.theme.chrome_border)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.mods_safe_mode = false;
+                                        this.sync_mod_animation_loop(window, cx);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Resume Mods"),
+                        ),
+                )
+            })
             .child(if let Some(custom_el) = custom_root_el {
                 div()
                     .flex_1()
@@ -1205,72 +1268,16 @@ impl Render for Workspace {
                     })
                     .children(left_panel_mods)
                     .when(self.sidebar_open, |row| row.child(self.sidebar.clone()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .overflow_hidden()
-                            .when(!is_settings_active, |el| {
-                                let canvas_bg = if has_bg_mods {
-                                    self.theme
-                                        .pane_canvas_bg()
-                                        .opacity(self.config.ui_layout.terminal_bg_opacity * 0.65)
-                                } else {
-                                    self.theme.pane_canvas_bg()
-                                };
-                                el.bg(canvas_bg).p(px(pane_canvas_pad))
-                            })
-                            .when_some(
-                                self.tabs.get(self.active_tab).and_then(|tab| {
-                                    if let Some(settings) = &tab.settings {
-                                        return Some(settings.view.clone().into_any_element());
-                                    }
-                                    if let Some(sftp) = &tab.sftp {
-                                        return Some(sftp.view.clone().into_any_element());
-                                    }
-                                    if let Some(connections) = &tab.connections {
-                                        return Some(connections.view.clone().into_any_element());
-                                    }
-                                    tab.root.as_ref().map(|root| {
-                                        if let Some(zoomed_id) = tab.zoomed_pane
-                                            && let Some(entry) = root.find(zoomed_id)
-                                        {
-                                            return self.render_pane_card(
-                                                tab.id,
-                                                zoomed_id,
-                                                entry,
-                                                true,
-                                                false,
-                                                tab.broadcast_input,
-                                                cx,
-                                            );
-                                        }
-                                        self.render_pane_node(
-                                            tab.id,
-                                            root,
-                                            tab.active_pane,
-                                            tab.pane_count() > 1,
-                                            tab.broadcast_input,
-                                            pane_avail_w,
-                                            pane_avail_h,
-                                            cx,
-                                        )
-                                    })
-                                }),
-                                |container, tree| container.child(tree),
-                            ),
-                    )
+                    .when_some(terminal_slot.take(), |row, canvas_el| row.child(canvas_el))
                     .children(right_panel_mods)
                     .when(tab_bar_right, |row| {
                         row.child(self.render_vertical_tab_bar(false, window, cx))
                     })
             })
             .children(bottom_bar_mods)
-            .when(
-                self.mod_registry.custom_layout.is_none() && tab_bar_bottom,
-                |root| root.child(self.render_tab_bar(window, cx)),
-            )
+            .when(!use_custom_layout && tab_bar_bottom, |root| {
+                root.child(self.render_tab_bar(window, cx))
+            })
             .when_some(overlay, |root, ov| root.child(ov))
             .when_some(
                 self.mfa_modal.as_ref().map(|m| m.view.clone()),

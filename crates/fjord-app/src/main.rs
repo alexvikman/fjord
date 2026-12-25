@@ -72,6 +72,10 @@ fn main() {
 
     let initial_command = match ipc::parse_cli_args(std::env::args().skip(1)) {
         Ok(CliAction::LaunchGui) => None,
+        Ok(CliAction::LaunchGuiSafeMode) => {
+            ui_mods::set_boot_safe_mode(true);
+            None
+        }
         Ok(CliAction::ShowHelp) => {
             print!("{}", ipc::cli_help_text());
             return;
@@ -85,6 +89,10 @@ fn main() {
                 eprintln!("fjord mcp: {err}");
                 std::process::exit(1);
             }
+            return;
+        }
+        Ok(CliAction::PrintMcpConfig) => {
+            println!("{}", ui_mods::mcp_client_config_json());
             return;
         }
         Ok(CliAction::Dispatch(cmd)) => match ipc::send_ipc_command(&cmd) {

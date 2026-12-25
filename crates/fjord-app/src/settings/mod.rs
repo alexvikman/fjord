@@ -57,6 +57,7 @@ pub enum SettingsEvent {
     /// User unlocked or initialized a vault directly from Vault & Sync settings.
     VaultDirUpdated(Box<LocalAppConfig>),
     SchemesReloaded(Vec<ColorScheme>),
+    ModsUpdated,
     ImportSshConfig,
     CheckUpdates(UpdateChannel),
     InstallUpdate(UpdateChannel),
@@ -113,6 +114,8 @@ pub struct SettingsModal {
     draft: LocalAppConfig,
     dirty: bool,
     schemes: Vec<ColorScheme>,
+    installed_mods: Vec<(crate::ui_mods::ModManifest, Option<String>)>,
+    has_custom_layout: bool,
     mono_fonts: Vec<String>,
     all_fonts: Vec<String>,
     available_shells: Vec<(String, String)>,
@@ -201,6 +204,16 @@ impl SettingsModal {
             TextFieldState::with_text(config.default_ssh_user.clone().unwrap_or_default());
         let available_shells = fjord_ssh::pty::detect_available_shells();
         let agent_status = detect_agent_status();
+        let initial_mod_reg = crate::ui_mods::ModRegistry::load_for_vault(&config.vault_dir);
+        let has_custom_layout = initial_mod_reg.custom_layout.is_some();
+        let installed_mods = initial_mod_reg
+            .mods
+            .into_iter()
+            .map(|m| {
+                let err = m.effective_error();
+                (m.manifest, err)
+            })
+            .collect();
 
         Self {
             theme,
@@ -216,6 +229,8 @@ impl SettingsModal {
             draft: config,
             dirty: false,
             schemes,
+            installed_mods,
+            has_custom_layout,
             mono_fonts,
             all_fonts,
             available_shells,
@@ -254,6 +269,19 @@ impl SettingsModal {
 
     pub fn is_entering_secret(&self) -> bool {
         self.active_field == ActiveField::VaultPassphrase
+    }
+
+    fn refresh_installed_mods(&mut self) {
+        let reg = crate::ui_mods::ModRegistry::load_for_vault(&self.draft.vault_dir);
+        self.has_custom_layout = reg.custom_layout.is_some();
+        self.installed_mods = reg
+            .mods
+            .into_iter()
+            .map(|m| {
+                let err = m.effective_error();
+                (m.manifest, err)
+            })
+            .collect();
     }
 
     fn mark_dirty(&mut self, cx: &mut Context<Self>) {

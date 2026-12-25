@@ -105,12 +105,16 @@ impl DispatchedCommand {
 pub enum CliAction {
     /// Normal GUI launch with no extra arguments.
     LaunchGui,
+    /// GUI launch with live script mods and custom layout trees paused (safe recovery mode).
+    LaunchGuiSafeMode,
     /// Print help text and exit 0.
     ShowHelp,
     /// Print version string and exit 0.
     ShowVersion,
     /// Run the built-in stdio MCP server for safe live UI/theme/layout customization.
     RunMcpServer,
+    /// Print ready-to-paste MCP client configuration JSON pointing to this binary.
+    PrintMcpConfig,
     /// Dispatch a command to a running Fjord instance, or cold-launch Fjord with this command.
     Dispatch(DispatchedCommand),
 }
@@ -150,6 +154,8 @@ COMMANDS:
     focus                                   Bring the running Fjord window to the front
     reload                                  Hot-reload config, custom themes, and UI layout live
     mcp                                     Run the local stdio MCP server for live customization
+    mcp-config                              Print ready-to-paste MCP client JSON for this binary
+    --safe-mode                             Launch Fjord with script mods and custom layout paused
     open <URL>                              Handle a fjord:// URL
     help, -h, --help                        Show this help message
     -V, --version                           Show version information
@@ -216,6 +222,21 @@ where
                 return Err(format!("Unexpected argument for `mcp`: {}", rest[0]));
             }
             Ok(CliAction::RunMcpServer)
+        }
+        "mcp-config" => {
+            if !rest.is_empty() {
+                return Err(format!("Unexpected argument for `mcp-config`: {}", rest[0]));
+            }
+            Ok(CliAction::PrintMcpConfig)
+        }
+        "--safe-mode" => {
+            if !rest.is_empty() {
+                return Err(format!(
+                    "Unexpected argument for `--safe-mode`: {}",
+                    rest[0]
+                ));
+            }
+            Ok(CliAction::LaunchGuiSafeMode)
         }
         "tab" | "new-tab" => {
             let cwd = parse_optional_cwd_flags(rest)?;
@@ -1317,6 +1338,9 @@ mod tests {
         assert_eq!(parse_cli_args(["-psn_0_9999"]).unwrap(), CliAction::LaunchGui);
         assert_eq!(parse_cli_args(["--help"]).unwrap(), CliAction::ShowHelp);
         assert_eq!(parse_cli_args(["--version"]).unwrap(), CliAction::ShowVersion);
+        assert_eq!(parse_cli_args(["--safe-mode"]).unwrap(), CliAction::LaunchGuiSafeMode);
+        assert_eq!(parse_cli_args(["mcp"]).unwrap(), CliAction::RunMcpServer);
+        assert_eq!(parse_cli_args(["mcp-config"]).unwrap(), CliAction::PrintMcpConfig);
 
         assert_eq!(
             parse_cli_args(["tab", "--cwd", "/tmp"]).unwrap(),

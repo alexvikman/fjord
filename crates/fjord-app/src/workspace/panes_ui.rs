@@ -12,6 +12,7 @@ impl Workspace {
         is_active: bool,
         multi_pane: bool,
         broadcast_active: bool,
+        mod_ctx: Option<&crate::ui_mods::ModRenderContext>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = &self.theme;
@@ -446,7 +447,8 @@ impl Workspace {
             }
         };
 
-        let left_widgets: Vec<AnyElement> = if show_header {
+        let pane_salt = pane_id.as_u128() as u64;
+        let mut left_widgets: Vec<AnyElement> = if show_header {
             layout
                 .pane_header_left
                 .iter()
@@ -455,7 +457,15 @@ impl Workspace {
         } else {
             Vec::new()
         };
-        let right_widgets: Vec<AnyElement> = if show_header {
+        if show_header && let Some(mctx) = mod_ctx {
+            left_widgets.extend(self.render_mounted_mods_inline(
+                crate::ui_mods::ModMount::PaneHeaderLeft,
+                pane_salt,
+                mctx,
+                cx,
+            ));
+        }
+        let mut right_widgets: Vec<AnyElement> = if show_header {
             layout
                 .pane_header_right
                 .iter()
@@ -464,6 +474,14 @@ impl Workspace {
         } else {
             Vec::new()
         };
+        if show_header && let Some(mctx) = mod_ctx {
+            right_widgets.extend(self.render_mounted_mods_inline(
+                crate::ui_mods::ModMount::PaneHeaderRight,
+                pane_salt,
+                mctx,
+                cx,
+            ));
+        }
         let header_radius = (corner_radius - 1.0).max(0.0);
 
         div()
@@ -720,6 +738,7 @@ impl Workspace {
         broadcast_active: bool,
         avail_w: f32,
         avail_h: f32,
+        mod_ctx: Option<&crate::ui_mods::ModRenderContext>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
@@ -730,6 +749,7 @@ impl Workspace {
                 *id == active_pane,
                 multi_pane,
                 broadcast_active,
+                mod_ctx,
                 cx,
             ),
             PaneNode::Split {
@@ -765,6 +785,7 @@ impl Workspace {
                             broadcast_active,
                             first_w,
                             avail_h,
+                            mod_ctx,
                             cx,
                         );
                         let second_el = self.render_pane_node(
@@ -775,6 +796,7 @@ impl Workspace {
                             broadcast_active,
                             second_w,
                             avail_h,
+                            mod_ctx,
                             cx,
                         );
 
@@ -854,6 +876,7 @@ impl Workspace {
                             broadcast_active,
                             avail_w,
                             first_h,
+                            mod_ctx,
                             cx,
                         );
                         let second_el = self.render_pane_node(
@@ -864,6 +887,7 @@ impl Workspace {
                             broadcast_active,
                             avail_w,
                             second_h,
+                            mod_ctx,
                             cx,
                         );
 

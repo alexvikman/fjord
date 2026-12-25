@@ -1178,6 +1178,7 @@ impl SettingsModal {
                                     .child(format!("Custom *.json themes folder: {themes_dir}")),
                             ),
                     )
+                    .child(self.render_live_mods_and_mcp_cards(cx))
                     .into_any_element()
             }
             AppearanceTarget::Sftp => {
@@ -1303,6 +1304,402 @@ impl SettingsModal {
             .pb(px(16.0))
             .child(surface_switcher)
             .child(content)
+            .into_any_element()
+    }
+
+    fn render_live_mods_and_mcp_cards(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let mods_dir = self.draft.mods_dir().to_string_lossy().into_owned();
+        let has_custom_layout = self.has_custom_layout;
+
+        let mod_rows: Vec<AnyElement> = if self.installed_mods.is_empty() {
+            vec![
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.tab_border)
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .child("No live script mods installed yet. Connect Fjord's MCP server or drop *.rhai/*.json mods into the mods folder.")
+                    .into_any_element(),
+            ]
+        } else {
+            self.installed_mods
+                .iter()
+                .enumerate()
+                .map(|(idx, (manifest, err))| {
+                    let id_toggle = manifest.id.clone();
+                    let id_delete = manifest.id.clone();
+                    let next_enabled = !manifest.enabled;
+                    let mount_str = serde_json::to_value(manifest.mount)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_else(|| "manual".to_string());
+                    let meta_text = if manifest.fps > 0 {
+                        format!("{} · {} · {} fps", manifest.id, mount_str, manifest.fps)
+                    } else {
+                        format!("{} · {} · reactive", manifest.id, mount_str)
+                    };
+                    div()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(theme.chrome_bg)
+                        .border_1()
+                        .border_color(theme.tab_border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(if manifest.enabled {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .child(manifest.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(theme.text_muted)
+                                                .child(meta_text),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id(("settings-mod-toggle", idx))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .bg(if manifest.enabled {
+                                                    theme.accent.opacity(0.18)
+                                                } else {
+                                                    theme.tab_hover_bg
+                                                })
+                                                .border_1()
+                                                .border_color(if manifest.enabled {
+                                                    theme.accent
+                                                } else {
+                                                    theme.tab_border
+                                                })
+                                                .text_size(px(10.5))
+                                                .text_color(if manifest.enabled {
+                                                    theme.accent
+                                                } else {
+                                                    theme.text_secondary
+                                                })
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if crate::ui_mods::set_mod_enabled_in_dir(
+                                                            &this.draft.mods_dir(),
+                                                            &id_toggle,
+                                                            next_enabled,
+                                                        )
+                                                        .is_ok()
+                                                        {
+                                                            this.refresh_installed_mods();
+                                                            this.status_note = Some(format!(
+                                                                "{} mod `{}`",
+                                                                if next_enabled {
+                                                                    "Enabled"
+                                                                } else {
+                                                                    "Disabled"
+                                                                },
+                                                                id_toggle
+                                                            ));
+                                                            cx.emit(SettingsEvent::ModsUpdated);
+                                                            cx.notify();
+                                                        }
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child(if manifest.enabled {
+                                                    "Enabled"
+                                                } else {
+                                                    "Paused"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("settings-mod-delete", idx))
+                                                .px(px(7.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.tab_hover_bg)
+                                                .border_1()
+                                                .border_color(theme.tab_border)
+                                                .text_size(px(10.5))
+                                                .text_color(theme.text_muted)
+                                                .cursor_pointer()
+                                                .hover(|h| {
+                                                    h.bg(theme.button_hover_bg)
+                                                        .text_color(rgb(0xf87171))
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if crate::ui_mods::delete_mod_files(
+                                                            &this.draft.mods_dir(),
+                                                            &id_delete,
+                                                        )
+                                                        .unwrap_or(false)
+                                                        {
+                                                            this.refresh_installed_mods();
+                                                            this.status_note = Some(format!(
+                                                                "Deleted mod `{id_delete}`"
+                                                            ));
+                                                            cx.emit(SettingsEvent::ModsUpdated);
+                                                            cx.notify();
+                                                        }
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Delete"),
+                                        ),
+                                ),
+                        )
+                        .when_some(err.clone(), |row, msg| {
+                            row.child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(0xf87171))
+                                    .child(format!("Error: {msg}")),
+                            )
+                        })
+                        .into_any_element()
+                })
+                .collect()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(theme.text_primary)
+                                            .child("Live UI Mods & Layout"),
+                                    )
+                                    .when(has_custom_layout, |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(theme.accent.opacity(0.18))
+                                                .text_size(px(10.0))
+                                                .text_color(theme.accent)
+                                                .child("layout.json active"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("open-mods-folder-btn")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.chrome_bg)
+                                            .border_1()
+                                            .border_color(theme.tab_border)
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(|h| {
+                                                h.bg(theme.button_hover_bg)
+                                                    .text_color(theme.text_primary)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    let dir = this.draft.mods_dir();
+                                                    let _ = std::fs::create_dir_all(&dir);
+                                                    cx.reveal_path(&dir);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Open Folder"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("reload-mods-btn")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.chrome_bg)
+                                            .border_1()
+                                            .border_color(theme.tab_border)
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(|h| {
+                                                h.bg(theme.button_hover_bg)
+                                                    .text_color(theme.text_primary)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.refresh_installed_mods();
+                                                    this.status_note = Some(format!(
+                                                        "Reloaded {} live mods",
+                                                        this.installed_mods.len()
+                                                    ));
+                                                    cx.emit(SettingsEvent::ModsUpdated);
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Reload"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("reset-ui-layout-btn")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.chrome_bg)
+                                            .border_1()
+                                            .border_color(theme.tab_border)
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(|h| {
+                                                h.bg(theme.button_hover_bg)
+                                                    .text_color(theme.text_primary)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.draft.ui_layout =
+                                                        fjord_vault::UiLayoutConfig::default();
+                                                    let _ = this.draft.save();
+                                                    let _ = crate::ui_mods::delete_custom_layout_at_path(
+                                                        &this.draft.layout_file_path(),
+                                                    );
+                                                    this.refresh_installed_mods();
+                                                    this.status_note = Some(
+                                                        "Restored default UI layout".to_string(),
+                                                    );
+                                                    cx.emit(SettingsEvent::ModsUpdated);
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Reset Layout"),
+                                    ),
+                            ),
+                    )
+                    .children(mod_rows)
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .child(format!("Synced mods folder: {mods_dir}")),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.tab_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("MCP Live Customization Server"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Connect an AI assistant via `fjord mcp` to customize themes, layouts, and sandboxed mods live. Vault secrets and terminal I/O remain strictly isolated."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("copy-mcp-config-btn")
+                            .flex_none()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(theme.accent.opacity(0.18))
+                            .border_1()
+                            .border_color(theme.accent)
+                            .text_size(px(11.0))
+                            .text_color(theme.accent)
+                            .cursor_pointer()
+                            .hover(|h| h.bg(theme.accent.opacity(0.28)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    let snippet = crate::ui_mods::mcp_client_config_json();
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(snippet));
+                                    this.status_note = Some(
+                                        "Copied MCP client config JSON to clipboard".to_string(),
+                                    );
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("Copy MCP Config"),
+                    ),
+            )
             .into_any_element()
     }
 

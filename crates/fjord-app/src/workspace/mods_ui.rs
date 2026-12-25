@@ -1,29 +1,43 @@
 //! Native GPUI renderer for declarative `UiNode` layout trees, live script mods, and 2D GPU canvases.
 
 use gpui::{
-    AnyElement, Bounds, Context, Font, FontWeight, MouseButton, SharedString, TextAlign, TextRun,
-    Window, canvas, div, fill, point, prelude::*, px, size,
+    AnyElement, Bounds, Context, Font, FontWeight, MouseButton, PathBuilder, SharedString,
+    TextAlign, TextRun, Window, canvas, div, fill, point, prelude::*, px, size,
 };
 
 use super::*;
 use crate::ui_mods::{
-    CanvasOp, ModMount, ModRenderContext, ModTabSummary, UiNode, UiStyle, interpolate_ui_text,
-    resolve_ui_color,
+    CanvasOp, ModMount, ModRenderContext, ModTabSummary, ModThemeColors, UiNode, UiStyle,
+    interpolate_ui_text, resolve_ui_color,
 };
+
+fn fnv1a_step(hash: u64, bytes: &[u8]) -> u64 {
+    let mut h = hash;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+fn fnv1a_seed(tag: &str, extra: u64) -> u64 {
+    let h = fnv1a_step(0xcbf2_9ce4_8422_2325, tag.as_bytes());
+    fnv1a_step(h, &extra.to_le_bytes())
+}
+
+fn child_seed(parent: u64, index: usize) -> u64 {
+    fnv1a_step(parent, &(index as u64).to_le_bytes())
+}
 
 impl Workspace {
     /// Build the safe, zero-secret UI metadata context passed to script mods & text templates.
     pub(super) fn build_mod_render_context(&self, window: &Window, cx: &App) -> ModRenderContext {
         let vp = window.viewport_size();
         let time_s = self.started_at.elapsed().as_secs_f64();
-        let secs_now = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let h = (secs_now / 3600) % 24;
-        let m = (secs_now / 60) % 60;
-        let s = secs_now % 60;
-        let time_hms = format!("{h:02}:{m:02}:{s:02}");
+        let now = jiff::Zoned::now();
+        let time_hms = format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second());
+        let time_hm = format!("{:02}:{:02}", now.hour(), now.minute());
+        let date_ymd = format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day());
 
         let mut tabs = Vec::with_capacity(self.tabs.len());
         let mut active_title = "Terminal".to_string();
@@ -111,18 +125,65 @@ impl Workspace {
             active_is_busy,
             sidebar_open: self.sidebar_open,
             time_hms,
+            time_hm,
+            date_ymd,
+            theme: ModThemeColors::from_theme(&self.theme),
             tabs,
         }
     }
 
+    /// Start or re-arm the live filesystem watcher on `<vault_dir>` for customization dotfiles
+    /// (`settings.json`, `os/*.json`, `layout.json`, `themes/*.json`, `mods/*.{json,rhai}`) so
+    /// manual editor edits or cloud-sync updates hot-reload Fjord automatically (~220ms debounce).
+    pub(super) fn arm_customization_watcher(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._customization_watcher = None;
+        self._customization_watch_task = None;
+
+        let (tx, rx) = async_channel::bounded::<()>(4);
+        let Ok(watcher) = fjord_vault::watch_customization_dir(&self.config.vault_dir, move || {
+            let _ = tx.try_send(());
+        }) else {
+            return;
+        };
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            while rx.recv().await.is_ok() {
+                // Debounce bursts (e.g. saving both .rhai and .json or cloud-sync churn).
+                cx.background_executor()
+                    .timer(Duration::from_millis(220))
+                    .await;
+                while rx.try_recv().is_ok() {}
+                let keep = this
+                    .update_in(cx, |this, window, cx| {
+                        this.reload_config_and_themes_all_windows(window, cx);
+                    })
+                    .is_ok();
+                if !keep {
+                    break;
+                }
+            }
+        });
+
+        self._customization_watcher = Some(watcher);
+        self._customization_watch_task = Some(task);
+    }
+
     /// Start or stop the live animation ticker depending on whether any enabled script mod
-    /// requests `fps > 0`. Zero CPU usage when no animated mod is enabled.
+    /// requests `fps > 0` (and safe mode is off). Zero CPU usage when no animated mod is enabled.
     pub(super) fn sync_mod_animation_loop(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let fps = self.mod_registry.max_active_fps();
+        let fps = if self.mods_safe_mode {
+            0
+        } else {
+            self.mod_registry.max_active_fps()
+        };
         if fps == 0 {
             self._mod_anim_task = None;
             return;
@@ -202,17 +263,53 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        self.render_mounted_mods_with_salt(mount, 0, mod_ctx, Some(window), cx)
+    }
+
+    /// Render inline pane-header script mods (`pane_header_left` / `pane_header_right`) with a
+    /// pane-specific salt so buttons in split panes never collide in GPUI element IDs.
+    pub(super) fn render_mounted_mods_inline(
+        &self,
+        mount: ModMount,
+        salt: u64,
+        mod_ctx: &ModRenderContext,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        self.render_mounted_mods_with_salt(mount, salt, mod_ctx, None, cx)
+    }
+
+    fn render_mounted_mods_with_salt(
+        &self,
+        mount: ModMount,
+        salt: u64,
+        mod_ctx: &ModRenderContext,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        if self.mods_safe_mode || !self.mod_registry.has_active_mount(mount) {
+            return Vec::new();
+        }
+        let mount_tag = match mount {
+            ModMount::Background => "bg",
+            ModMount::TopBar => "top",
+            ModMount::BottomBar => "bot",
+            ModMount::LeftPanel => "left",
+            ModMount::RightPanel => "right",
+            ModMount::PaneHeaderLeft => "phl",
+            ModMount::PaneHeaderRight => "phr",
+            ModMount::Manual => "man",
+        };
         let mut none_slot: Option<AnyElement> = None;
         self.mod_registry
             .eval_mount(mount, mod_ctx)
             .into_iter()
-            .enumerate()
-            .map(|(idx, (_id, node))| {
+            .map(|(id, node)| {
+                let base_seed = fnv1a_step(fnv1a_seed(mount_tag, salt), id.as_bytes());
                 self.render_ui_node(
                     &node,
                     mod_ctx,
                     &mut none_slot,
-                    idx * 256,
+                    base_seed,
                     window,
                     cx,
                 )
@@ -226,8 +323,8 @@ impl Workspace {
         node: &UiNode,
         mod_ctx: &ModRenderContext,
         terminal_slot: &mut Option<AnyElement>,
-        seed: usize,
-        window: &Window,
+        seed: u64,
+        window: Option<&Window>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = &self.theme;
@@ -237,7 +334,14 @@ impl Workspace {
                     .iter()
                     .enumerate()
                     .map(|(i, c)| {
-                        self.render_ui_node(c, mod_ctx, terminal_slot, seed + i + 1, window, cx)
+                        self.render_ui_node(
+                            c,
+                            mod_ctx,
+                            terminal_slot,
+                            child_seed(seed, i),
+                            window,
+                            cx,
+                        )
                     })
                     .collect();
                 let mut el = div().flex().flex_row().min_w_0();
@@ -249,7 +353,14 @@ impl Workspace {
                     .iter()
                     .enumerate()
                     .map(|(i, c)| {
-                        self.render_ui_node(c, mod_ctx, terminal_slot, seed + i + 1, window, cx)
+                        self.render_ui_node(
+                            c,
+                            mod_ctx,
+                            terminal_slot,
+                            child_seed(seed, i),
+                            window,
+                            cx,
+                        )
                     })
                     .collect();
                 let mut el = div().flex().flex_col().min_h_0();
@@ -341,7 +452,7 @@ impl Workspace {
                     .unwrap_or(theme.tab_hover_bg);
                 let hover_bg = theme.button_hover_bg;
                 let mut el = div()
-                    .id(("ui-mod-btn", seed))
+                    .id(("ui-mod-btn", seed as usize))
                     .flex_none()
                     .px(px(8.0))
                     .py(px(3.0))
@@ -383,6 +494,9 @@ impl Workspace {
                 width,
                 show_sidebar_button,
             } => {
+                let Some(win) = window else {
+                    return div().into_any_element();
+                };
                 let vertical = orientation
                     .as_deref()
                     .is_some_and(|o| o.eq_ignore_ascii_case("vertical"));
@@ -392,11 +506,11 @@ impl Workspace {
                         *width,
                         *tab_height,
                         *show_sidebar_button,
-                        window,
+                        win,
                         cx,
                     )
                 } else {
-                    self.render_tab_bar(window, cx).into_any_element()
+                    self.render_tab_bar(win, cx).into_any_element()
                 }
             }
             UiNode::TerminalCanvas => terminal_slot
@@ -410,13 +524,16 @@ impl Workspace {
                 }
             }
             UiNode::ModSlot { mod_id } => {
-                if let Some(sub_node) = self.mod_registry.eval_by_id(mod_id, mod_ctx) {
+                if !self.mods_safe_mode
+                    && let Some(sub_node) = self.mod_registry.eval_by_id(mod_id, mod_ctx)
+                {
                     let mut none_slot = None;
+                    let slot_seed = fnv1a_step(seed, mod_id.as_bytes());
                     self.render_ui_node(
                         &sub_node,
                         mod_ctx,
                         &mut none_slot,
-                        seed + 10_000,
+                        slot_seed,
                         window,
                         cx,
                     )
@@ -466,6 +583,43 @@ impl Workspace {
                                     fill(rect_bounds, hsla)
                                         .corner_radii(px(radius.clamp(0.0, 64.0))),
                                 );
+                            }
+                        }
+                        CanvasOp::Circle {
+                            cx: ccx,
+                            cy: ccy,
+                            r,
+                            color,
+                        } => {
+                            if let Some(hsla) = resolve_ui_color(color, &theme) {
+                                let radius = r.clamp(0.0, 2048.0);
+                                let rect_bounds = Bounds::new(
+                                    point(
+                                        origin.x + px(*ccx - radius),
+                                        origin.y + px(*ccy - radius),
+                                    ),
+                                    size(px(radius * 2.0), px(radius * 2.0)),
+                                );
+                                window.paint_quad(
+                                    fill(rect_bounds, hsla).corner_radii(px(radius)),
+                                );
+                            }
+                        }
+                        CanvasOp::Line {
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                            color,
+                            width,
+                        } => {
+                            if let Some(hsla) = resolve_ui_color(color, &theme) {
+                                let mut pb = PathBuilder::stroke(px(width.clamp(0.5, 32.0)));
+                                pb.move_to(point(origin.x + px(*x1), origin.y + px(*y1)));
+                                pb.line_to(point(origin.x + px(*x2), origin.y + px(*y2)));
+                                if let Ok(path) = pb.build() {
+                                    window.paint_path(path, hsla);
+                                }
                             }
                         }
                         CanvasOp::Text {
@@ -558,7 +712,10 @@ fn apply_ui_style<E: Styled>(mut el: E, style: &UiStyle, theme: &Theme) -> E {
     if let Some(ref bc) = style.border_color
         && let Some(c) = resolve_ui_color(bc, theme)
     {
-        el = el.border_1().border_color(c);
+        let bw = style.border_width.unwrap_or(1.0).clamp(0.0, 8.0);
+        if bw > 0.0 {
+            el = el.border(px(bw)).border_color(c);
+        }
     }
     if let Some(r) = style.radius {
         el = el.rounded(px(r.clamp(0.0, 64.0)));
@@ -582,6 +739,9 @@ fn apply_ui_style<E: Styled>(mut el: E, style: &UiStyle, theme: &Theme) -> E {
     }
     if let Some(op) = style.opacity {
         el = el.opacity(op.clamp(0.0, 1.0));
+    }
+    if style.scroll_y {
+        el = el.overflow_hidden();
     }
     el
 }

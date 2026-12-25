@@ -11,13 +11,18 @@
 //! - Validates all schemas, bounds, regexes, keystroke modifiers, color hex codes, and widget
 //!   allowlists before persisting and signaling running Fjord windows via authenticated local IPC.
 
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use fjord_vault::{
-    LocalAppConfig, OutputTriggerConfig, PaneHeaderWidget, UiLayoutConfig,
-    migrate_local_customization_to_vault, write_private_file_atomic,
+    LocalAppConfig, OutputTriggerConfig, PaneHeaderWidget, SyncedGlobalSettings, SyncedOsSettings,
+    UiLayoutConfig, migrate_local_customization_to_vault, read_bounded_regular_file,
+    write_private_file_atomic,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::actions::KEYBINDING_SPECS;
@@ -26,12 +31,34 @@ use crate::theme::{UI_THEMES, load_all_color_schemes_for};
 use crate::ui_mods::{
     CustomLayoutFile, ModManifest, ModMount, ModRegistry, UiNode, compile_and_dry_run_mod,
     delete_custom_layout_at_path, delete_mod_files, load_custom_layout_from_path,
-    save_custom_layout_to_path, save_mod_files, validate_mod_id,
+    read_mod_from_dir, save_custom_layout_to_path, save_mod_files, set_mod_enabled_in_dir,
+    validate_mod_id,
 };
 
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
+const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_JSONRPC_LINE_BYTES: usize = 1024 * 1024;
 const SCHEMA_RESOURCE_URI: &str = "fjord://schema/customization";
+const MAX_CUSTOMIZATION_SNAPSHOTS: usize = 12;
+const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024;
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SnapshotModEntry {
+    manifest: ModManifest,
+    script: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CustomizationSnapshot {
+    id: String,
+    created_at_ms: u64,
+    reason: String,
+    global_settings: SyncedGlobalSettings,
+    os_settings: SyncedOsSettings,
+    layout: Option<CustomLayoutFile>,
+    mods: Vec<SnapshotModEntry>,
+}
 
 struct McpContext {
     config_path: PathBuf,
@@ -67,6 +94,82 @@ impl McpContext {
         self.load_config().mods_dir()
     }
 
+    fn snapshots_dir(&self) -> PathBuf {
+        self.load_config()
+            .vault_dir
+            .join(".customization-history")
+    }
+
+    /// Capture an automatic pre-mutation snapshot so the user or MCP client can undo cleanly.
+    fn capture_snapshot(&self, reason: &str) {
+        let cfg = self.load_config();
+        let layout = load_custom_layout_from_path(&cfg.layout_file_path())
+            .ok()
+            .flatten();
+        let mods_dir = cfg.mods_dir();
+        let reg = ModRegistry::load_from_paths(&cfg.layout_file_path(), &mods_dir);
+        let mut mods = Vec::new();
+        for m in &reg.mods {
+            if let Ok((manifest, script)) = read_mod_from_dir(&mods_dir, &m.manifest.id) {
+                mods.push(SnapshotModEntry { manifest, script });
+            }
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("snap-{now_ms:013}-{seq:04}");
+        let snap = CustomizationSnapshot {
+            id: id.clone(),
+            created_at_ms: now_ms,
+            reason: reason.to_string(),
+            global_settings: cfg.to_global_settings(),
+            os_settings: cfg.to_os_settings(),
+            layout,
+            mods,
+        };
+        let dir = self.snapshots_dir();
+        if let Ok(meta) = fs::symlink_metadata(&dir)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+        {
+            return;
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&snap) {
+            let dest = dir.join(format!("{id}.json"));
+            let _ = write_private_file_atomic(&dest, &bytes);
+            prune_old_snapshots(&dir);
+        }
+    }
+
+    fn load_snapshots(&self) -> Vec<CustomizationSnapshot> {
+        let dir = self.snapshots_dir();
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            return Vec::new();
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Vec::new();
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut snaps = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(bytes) = read_bounded_regular_file(&path, MAX_SNAPSHOT_BYTES)
+                && let Ok(snap) = serde_json::from_slice::<CustomizationSnapshot>(&bytes)
+            {
+                snaps.push(snap);
+            }
+        }
+        // Most recent first.
+        snaps.sort_by(|a, b| b.id.cmp(&a.id));
+        snaps
+    }
+
     fn save_and_reload(&self, config: &mut LocalAppConfig) -> Result<bool, String> {
         config.sanitize();
         config
@@ -75,6 +178,24 @@ impl McpContext {
         let _ = config.save_global_settings();
         let _ = config.save_os_settings();
         (self.reload_live)()
+    }
+}
+
+fn prune_old_snapshots(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    files.sort();
+    if files.len() > MAX_CUSTOMIZATION_SNAPSHOTS {
+        let excess = files.len() - MAX_CUSTOMIZATION_SNAPSHOTS;
+        for old in files.into_iter().take(excess) {
+            let _ = fs::remove_file(old);
+        }
     }
 }
 
@@ -189,21 +310,27 @@ fn handle_jsonrpc_message(ctx: &McpContext, raw: &str) -> Option<Value> {
     let id = id?;
 
     let response = match method {
-        "initialize" => jsonrpc_ok(
-            id,
-            json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": { "listChanged": false },
-                    "resources": { "subscribe": false, "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": "fjord",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-                "instructions": "Use these tools to safely customize Fjord's visual appearance, themes, declarative UI layout slots, keybindings, and output triggers with instant live reload. Vault secrets, SSH credentials, and terminal I/O are strictly isolated and unavailable."
-            }),
-        ),
+        "initialize" => {
+            let requested = params.get("protocolVersion").and_then(Value::as_str);
+            let negotiated = requested
+                .filter(|v| SUPPORTED_MCP_PROTOCOL_VERSIONS.contains(v))
+                .unwrap_or(DEFAULT_MCP_PROTOCOL_VERSION);
+            jsonrpc_ok(
+                id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "fjord",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "instructions": "Use these tools to safely customize Fjord's visual appearance, themes, declarative GPUI layout trees, sandboxed Rhai UI/canvas mods, keybindings, and output triggers with instant live reload and automatic undo snapshots. Read `fjord://schema/customization` for the complete schema. Vault secrets, SSH credentials, and terminal I/O are strictly isolated and unavailable."
+                }),
+            )
+        }
         "ping" => jsonrpc_ok(id, json!({})),
         "tools/list" => jsonrpc_ok(id, json!({ "tools": tool_definitions() })),
         "tools/call" => {
@@ -450,6 +577,31 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "get_mod",
+            "description": "Read a single installed script mod's full manifest, `.rhai` script source, and compile status so it can be inspected or incrementally edited.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string", "description": "Mod slug ID." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "set_mod_enabled",
+            "description": "Enable or disable an installed script mod by ID without modifying its script, and hot-reload live.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "enabled"],
+                "properties": {
+                    "id": { "type": "string", "description": "Mod slug ID." },
+                    "enabled": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "delete_mod",
             "description": "Delete a sandboxed script mod by ID and hot-reload live.",
             "inputSchema": {
@@ -458,6 +610,35 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "id": { "type": "string" }
                 },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "list_snapshots",
+            "description": "List automatic pre-change customization snapshots (most recent first) available for undo_customization.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "undo_customization",
+            "description": "Restore a previous customization snapshot (appearance, UI layout, custom layout.json, and all script mods) and hot-reload live. Defaults to the most recent snapshot if snapshot_id is omitted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "snapshot_id": { "type": "string", "description": "Optional snapshot ID from list_snapshots (defaults to latest)." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_runtime_status",
+            "description": "Check Fjord's version, whether a compatible live Fjord GUI window is reachable for hot-reload, active mod counts, any compile errors, and available undo snapshots.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
                 "additionalProperties": false
             }
         }
@@ -478,8 +659,13 @@ fn dispatch_tool(ctx: &McpContext, name: &str, args: &Value) -> Result<Value, St
         "set_layout_tree" => tool_set_layout_tree(ctx, args),
         "reset_layout_tree" => tool_reset_layout_tree(ctx),
         "list_mods" => tool_list_mods(ctx),
+        "get_mod" => tool_get_mod(ctx, args),
         "upsert_mod" => tool_upsert_mod(ctx, args),
+        "set_mod_enabled" => tool_set_mod_enabled(ctx, args),
         "delete_mod" => tool_delete_mod(ctx, args),
+        "list_snapshots" => tool_list_snapshots(ctx),
+        "undo_customization" => tool_undo_customization(ctx, args),
+        "get_runtime_status" => tool_get_runtime_status(ctx),
         other => Err(format!("Unknown tool `{other}`")),
     }
 }
@@ -690,6 +876,7 @@ fn tool_update_appearance(ctx: &McpContext, args: &Value) -> Result<Value, Strin
             .ok_or_else(|| "`highlight_colored_ssh_panes` must be boolean".to_string())?;
     }
 
+    ctx.capture_snapshot("before update_appearance");
     let reloaded = ctx.save_and_reload(&mut cfg)?;
     Ok(json!({
         "saved": true,
@@ -826,6 +1013,7 @@ fn tool_update_ui_layout(ctx: &McpContext, args: &Value) -> Result<Value, String
             .ok_or_else(|| "`compact_mode` must be boolean".to_string())?;
     }
 
+    ctx.capture_snapshot("before update_ui_layout");
     let reloaded = ctx.save_and_reload(&mut cfg)?;
     Ok(json!({
         "saved": true,
@@ -835,6 +1023,7 @@ fn tool_update_ui_layout(ctx: &McpContext, args: &Value) -> Result<Value, String
 }
 
 fn tool_reset_ui_layout(ctx: &McpContext) -> Result<Value, String> {
+    ctx.capture_snapshot("before reset_ui_layout");
     let mut cfg = ctx.load_config();
     cfg.ui_layout = UiLayoutConfig::default();
     let reloaded = ctx.save_and_reload(&mut cfg)?;
@@ -950,6 +1139,7 @@ fn tool_create_custom_theme(ctx: &McpContext, args: &Value) -> Result<Value, Str
 
     let scheme_id = format!("custom:{slug}");
     let reloaded = if activate {
+        ctx.capture_snapshot(&format!("before create_custom_theme({slug})"));
         let mut cfg = ctx.load_config();
         cfg.color_scheme = scheme_id.clone();
         ctx.save_and_reload(&mut cfg)?
@@ -1025,6 +1215,7 @@ fn tool_set_keybinding(ctx: &McpContext, args: &Value) -> Result<Value, String> 
         }
     }
 
+    ctx.capture_snapshot(&format!("before set_keybinding({action_id})"));
     let reloaded = ctx.save_and_reload(&mut cfg)?;
     Ok(json!({
         "saved": true,
@@ -1098,6 +1289,7 @@ fn tool_manage_output_triggers(ctx: &McpContext, args: &Value) -> Result<Value, 
                 color,
                 enabled,
             });
+            ctx.capture_snapshot("before manage_output_triggers(add)");
             let reloaded = ctx.save_and_reload(&mut cfg)?;
             Ok(json!({
                 "saved": true,
@@ -1115,6 +1307,9 @@ fn tool_manage_output_triggers(ctx: &McpContext, args: &Value) -> Result<Value, 
             cfg.output_triggers
                 .retain(|t| !t.name.eq_ignore_ascii_case(name));
             let removed = cfg.output_triggers.len() < before;
+            if removed {
+                ctx.capture_snapshot("before manage_output_triggers(remove)");
+            }
             let reloaded = ctx.save_and_reload(&mut cfg)?;
             Ok(json!({
                 "removed": removed,
@@ -1141,6 +1336,8 @@ fn tool_set_layout_tree(ctx: &McpContext, args: &Value) -> Result<Value, String>
     let root: UiNode = serde_json::from_value(root_val.clone())
         .map_err(|e| format!("Invalid `root` UiNode schema: {e}"))?;
     let file = CustomLayoutFile { version: 1, root };
+    file.root.validate(true)?;
+    ctx.capture_snapshot("before set_layout_tree");
     save_custom_layout_to_path(&ctx.layout_path(), &file)?;
     let reloaded = (ctx.reload_live)()?;
     Ok(json!({
@@ -1151,6 +1348,7 @@ fn tool_set_layout_tree(ctx: &McpContext, args: &Value) -> Result<Value, String>
 }
 
 fn tool_reset_layout_tree(ctx: &McpContext) -> Result<Value, String> {
+    ctx.capture_snapshot("before reset_layout_tree");
     let removed = delete_custom_layout_at_path(&ctx.layout_path())?;
     let reloaded = (ctx.reload_live)()?;
     Ok(json!({
@@ -1172,13 +1370,28 @@ fn tool_list_mods(ctx: &McpContext) -> Result<Value, String> {
                 "mount": m.manifest.mount,
                 "fps": m.manifest.fps,
                 "compiled": m.ast.is_some(),
-                "error": m.last_error,
+                "error": m.effective_error(),
             })
         })
         .collect();
     Ok(json!({
         "mods": list,
         "available_mounts": ModMount::ALL,
+    }))
+}
+
+fn tool_get_mod(ctx: &McpContext, args: &Value) -> Result<Value, String> {
+    let id = args
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Missing `id`".to_string())?;
+    let (manifest, script) = read_mod_from_dir(&ctx.mods_dir(), id)?;
+    let compile_status = compile_and_dry_run_mod(&script);
+    Ok(json!({
+        "manifest": manifest,
+        "script": script,
+        "compiled": compile_status.is_ok(),
+        "error": compile_status.err(),
     }))
 }
 
@@ -1228,6 +1441,7 @@ fn tool_upsert_mod(ctx: &McpContext, args: &Value) -> Result<Value, String> {
         mount,
         fps,
     };
+    ctx.capture_snapshot(&format!("before upsert_mod({id})"));
     save_mod_files(&ctx.mods_dir(), &manifest, script)?;
     let reloaded = (ctx.reload_live)()?;
     Ok(json!({
@@ -1237,16 +1451,160 @@ fn tool_upsert_mod(ctx: &McpContext, args: &Value) -> Result<Value, String> {
     }))
 }
 
+fn tool_set_mod_enabled(ctx: &McpContext, args: &Value) -> Result<Value, String> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| "Arguments must be a JSON object".to_string())?;
+    let id = validate_mod_id(
+        obj.get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Missing `id`".to_string())?,
+    )?;
+    let enabled = obj
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "Missing boolean `enabled`".to_string())?;
+    ctx.capture_snapshot(&format!("before set_mod_enabled({id}={enabled})"));
+    let manifest = set_mod_enabled_in_dir(&ctx.mods_dir(), &id, enabled)?;
+    let reloaded = (ctx.reload_live)()?;
+    Ok(json!({
+        "saved": true,
+        "live_reloaded": reloaded,
+        "mod": manifest,
+    }))
+}
+
 fn tool_delete_mod(ctx: &McpContext, args: &Value) -> Result<Value, String> {
-    let id = args
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Missing `id`".to_string())?;
-    let removed = delete_mod_files(&ctx.mods_dir(), id)?;
+    let id = validate_mod_id(
+        args.get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Missing `id`".to_string())?,
+    )?;
+    ctx.capture_snapshot(&format!("before delete_mod({id})"));
+    let removed = delete_mod_files(&ctx.mods_dir(), &id)?;
     let reloaded = (ctx.reload_live)()?;
     Ok(json!({
         "removed": removed,
         "live_reloaded": reloaded,
+    }))
+}
+
+fn tool_list_snapshots(ctx: &McpContext) -> Result<Value, String> {
+    let snaps = ctx.load_snapshots();
+    let list: Vec<Value> = snaps
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "created_at_ms": s.created_at_ms,
+                "reason": s.reason,
+                "has_custom_layout": s.layout.is_some(),
+                "mod_count": s.mods.len(),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "snapshots": list,
+        "max_retained": MAX_CUSTOMIZATION_SNAPSHOTS,
+    }))
+}
+
+fn tool_undo_customization(ctx: &McpContext, args: &Value) -> Result<Value, String> {
+    let requested_id = args
+        .get("snapshot_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let snaps = ctx.load_snapshots();
+    let target = if let Some(req) = requested_id {
+        snaps
+            .into_iter()
+            .find(|s| s.id == req)
+            .ok_or_else(|| format!("Snapshot `{req}` not found"))?
+    } else {
+        snaps
+            .into_iter()
+            .next()
+            .ok_or_else(|| "No customization snapshots available to undo".to_string())?
+    };
+
+    let mut cfg = ctx.load_config();
+    cfg.apply_global_settings(target.global_settings.clone());
+    cfg.apply_os_settings(target.os_settings.clone());
+
+    let layout_path = ctx.layout_path();
+    if let Some(ref layout) = target.layout {
+        save_custom_layout_to_path(&layout_path, layout)?;
+    } else {
+        let _ = delete_custom_layout_at_path(&layout_path);
+    }
+
+    let mods_dir = ctx.mods_dir();
+    let existing = ModRegistry::load_from_paths(&layout_path, &mods_dir);
+    for cur in &existing.mods {
+        if !target.mods.iter().any(|m| m.manifest.id == cur.manifest.id) {
+            let _ = delete_mod_files(&mods_dir, &cur.manifest.id);
+        }
+    }
+    for entry in &target.mods {
+        save_mod_files(&mods_dir, &entry.manifest, &entry.script)?;
+    }
+
+    // Consume the restored snapshot so repeated undo steps back cleanly.
+    let snap_file = ctx.snapshots_dir().join(format!("{}.json", target.id));
+    let _ = fs::remove_file(&snap_file);
+
+    let reloaded = ctx.save_and_reload(&mut cfg)?;
+    Ok(json!({
+        "restored_snapshot_id": target.id,
+        "reason": target.reason,
+        "live_reloaded": reloaded,
+        "mod_count": target.mods.len(),
+        "has_custom_layout": target.layout.is_some(),
+    }))
+}
+
+fn tool_get_runtime_status(ctx: &McpContext) -> Result<Value, String> {
+    let reg = ModRegistry::load_from_paths(&ctx.layout_path(), &ctx.mods_dir());
+    let snaps = ctx.load_snapshots();
+    let (gui_reachable, ipc_error) = match (ctx.reload_live)() {
+        Ok(true) => (true, None),
+        Ok(false) => (false, None),
+        Err(err) => (false, Some(err)),
+    };
+    let mods_with_errors: Vec<Value> = reg
+        .mods
+        .iter()
+        .filter_map(|m| {
+            m.effective_error().map(|err| {
+                json!({
+                    "id": m.manifest.id,
+                    "error": err,
+                })
+            })
+        })
+        .collect();
+    let hint = if let Some(ref err) = ipc_error {
+        format!(
+            "Live GUI IPC returned an error ({err}). Ensure no older Fjord instance owns the socket and restart Fjord."
+        )
+    } else if !gui_reachable {
+        "No running Fjord GUI window was detected. Changes are saved to disk and will load when Fjord starts.".to_string()
+    } else {
+        "Connected to live Fjord GUI; changes hot-reload immediately.".to_string()
+    };
+    Ok(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol_versions": SUPPORTED_MCP_PROTOCOL_VERSIONS,
+        "gui_reachable": gui_reachable,
+        "ipc_error": ipc_error,
+        "synced_storage": true,
+        "custom_layout_active": reg.custom_layout.is_some(),
+        "mods_total": reg.mods.len(),
+        "mods_enabled": reg.mods.iter().filter(|m| m.manifest.enabled).count(),
+        "mods_with_errors": mods_with_errors,
+        "snapshots_available": snaps.len(),
+        "hint": hint,
     }))
 }
 
@@ -1256,8 +1614,10 @@ fn customization_reference_markdown() -> String {
     let mounts = ModMount::ALL.join(", ");
     format!(
         "# Fjord Live Customization & Mod Engine Reference\n\n\
-         Fjord renders its desktop chrome, declarative layout trees (`layout.json`), and\n\
-         sandboxed Rhai UI/canvas mods natively via GPUI with instant live hot-reload.\n\n\
+         Fjord renders its desktop chrome, declarative layout trees (`<vault_dir>/layout.json`),\n\
+         custom color schemes (`<vault_dir>/themes/*.json`), and sandboxed Rhai UI/canvas mods\n\
+         (`<vault_dir>/mods/*.{{json,rhai}}`) natively via GPUI with instant live hot-reload\n\
+         and automatic filesystem watching.\n\n\
          ## Built-in UI Chrome Themes\n\
          `{}`\n\n\
          ## Declarative Pane-Header Widgets\n\
@@ -1272,17 +1632,35 @@ fn customization_reference_markdown() -> String {
          ## Declarative Layout Tree (`set_layout_tree`)\n\
          Node `type` values: `row`, `col`, `text`, `badge`, `button`, `spacer`, `divider`,\n\
          `tab_strip`, `terminal_canvas`, `hosts_sidebar`, `mod_slot`, `canvas`.\n\
+         Style fields (`style`): `width`, `height`, `min_w`, `max_w`, `flex_1`, `gap`, `p`, `px`, `py`,\n\
+         `bg`, `border_color`, `border_width`, `radius`, `align` (`start|center|end`),\n\
+         `justify` (`start|center|end|between`), `opacity`, `scroll_y`.\n\
          Color values: `#RRGGBB`, `#RRGGBBAA`, or tokens `$chrome_bg`, `$terminal_bg`, `$surface`,\n\
          `$accent`, `$accent_fg`, `$text`, `$muted`, `$border`, `transparent`.\n\
-         Text templates: `{{{{tab.count}}}}`, `{{{{tab.title}}}}`, `{{{{session.uptime}}}}`, `{{{{session.cwd}}}}`, `{{{{time.hms}}}}`.\n\n\
-         ## Sandboxed Live Script Mods (`upsert_mod`)\n\
+         Text templates: `{{{{tab.count}}}}`, `{{{{tab.active_index}}}}`, `{{{{tab.title}}}}`,\n\
+         `{{{{session.uptime}}}}`, `{{{{session.cwd}}}}`, `{{{{time.hms}}}}`, `{{{{time.hm}}}}`, `{{{{date.ymd}}}}`.\n\n\
+         ## Sandboxed Live Script Mods (`list_mods`, `get_mod`, `upsert_mod`, `set_mod_enabled`, `delete_mod`)\n\
          Mounts: `{mounts}`.\n\
          Every mod defines `fn render(ctx)` returning a `UiNode` map (including `type: \"canvas\"`\n\
-         with `ops: [ #{{ op: \"rect\"|\"text\", x, y, ... }} ]`).\n\
+         with `ops` supporting `rect`, `circle`, `line`, and `text`).\n\
+         Canvas draw ops:\n\
+         - `rect`: `{{ op: \"rect\", x, y, w, h, color, radius? }}`\n\
+         - `circle`: `{{ op: \"circle\", cx, cy, r, color }}`\n\
+         - `line`: `{{ op: \"line\", x1, y1, x2, y2, color, width? }}`\n\
+         - `text`: `{{ op: \"text\", x, y, text, color, size? }}`\n\
+         Sandbox limits: max 120,000 script ops, max 1,024 canvas ops, max 128 UI nodes, max depth 12,\n\
+         max 8,192 recursive map entries, auto circuit-breaker after 3 consecutive runtime failures.\n\
          Built-in helpers: `sin(x)`, `cos(x)`, `floor(x)`, `abs_f(x)`, `min_f(a,b)`, `max_f(a,b)`,\n\
          `hash_u32(seed)`, `rgba_hex(r,g,b,a)`, `format_uptime(secs)`.\n\
          `ctx` fields: `time_s`, `width`, `height`, `tab_count`, `active_tab`, `active_title`,\n\
-         `active_kind`, `active_uptime_secs`, `active_cwd`, `active_is_busy`, `sidebar_open`, `time_hms`, `tabs`.\n\n\
+         `active_kind`, `active_uptime_secs`, `active_cwd`, `active_is_busy`, `sidebar_open`,\n\
+         `time_hms` (local time), `time_hm`, `date_ymd`, `theme` (`chrome_bg`, `terminal_bg`,\n\
+         `surface`, `accent`, `accent_fg`, `text`, `muted`, `border`, `is_dark`), `tabs`.\n\n\
+         ## Snapshots, Undo & Recovery\n\
+         - Every mutating MCP tool automatically saves a pre-change snapshot (up to 12 retained).\n\
+         - Use `list_snapshots` and `undo_customization` to revert any change cleanly.\n\
+         - Use `get_runtime_status` to verify live GUI connectivity and inspect mod errors.\n\
+         - Users can launch `fjord-app --safe-mode` or run \"Toggle Mods Safe Mode\" in Command Palette.\n\n\
          ## Security Boundary\n\
          Vault secrets, SSH credentials, agent keys, filesystem/network I/O, and terminal I/O\n\
          are strictly unreachable from this MCP server and from all script mods.\n",
@@ -1473,6 +1851,56 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("status-pill"));
+
+        // 8. get_mod returns script source, set_mod_enabled toggles it, undo_customization reverts
+        let got = handle_jsonrpc_message(
+            &ctx,
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_mod","arguments":{"id":"status-pill"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(got["result"]["isError"], false);
+        assert!(got["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("fn render(ctx)"));
+
+        let toggled = handle_jsonrpc_message(
+            &ctx,
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"set_mod_enabled","arguments":{"id":"status-pill","enabled":false}}}"#,
+        )
+        .unwrap();
+        assert_eq!(toggled["result"]["isError"], false);
+        assert!(toggled["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"enabled\": false"));
+
+        let undone = handle_jsonrpc_message(
+            &ctx,
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"undo_customization","arguments":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(undone["result"]["isError"], false);
+        let after_undo = handle_jsonrpc_message(
+            &ctx,
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"get_mod","arguments":{"id":"status-pill"}}}"#,
+        )
+        .unwrap();
+        assert!(after_undo["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"enabled\": true"));
+
+        let status = handle_jsonrpc_message(
+            &ctx,
+            r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"get_runtime_status","arguments":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(status["result"]["isError"], false);
+        assert!(status["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"gui_reachable\": true"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

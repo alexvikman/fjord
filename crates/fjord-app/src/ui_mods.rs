@@ -12,12 +12,44 @@
 //!   SSH credentials, or terminal scrollback text.
 //! - Button actions are strictly allowlisted to safe Fjord UI commands.
 
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+static BOOT_SAFE_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_boot_safe_mode(enabled: bool) {
+    BOOT_SAFE_MODE.store(enabled, Ordering::Relaxed);
+}
+
+pub fn is_boot_safe_mode() -> bool {
+    BOOT_SAFE_MODE.load(Ordering::Relaxed)
+}
+
+/// Generate a ready-to-paste MCP client configuration snippet pointing to the current Fjord binary.
+pub fn mcp_client_config_json() -> String {
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "fjord-app".to_string());
+    serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
+            "fjord": {
+                "command": exe,
+                "args": ["mcp"]
+            }
+        }
+    }))
+    .unwrap_or_default()
+}
 
 use fjord_vault::{read_bounded_regular_file, write_private_file_atomic};
-use gpui::{Hsla, rgba};
+use gpui::{Hsla, Rgba, rgba};
 use rhai::{AST, Dynamic, Engine, Scope};
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +62,8 @@ const MAX_MODS_LOADED: usize = 32;
 const MAX_TREE_DEPTH: usize = 12;
 const MAX_TOTAL_NODES: usize = 128;
 const MAX_CANVAS_OPS: usize = 1_024;
-const MAX_SCRIPT_OPS: u64 = 80_000;
+const MAX_SCRIPT_OPS: u64 = 120_000;
+const MOD_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
 
 /// Styling properties for declarative GPUI layout nodes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -61,6 +94,10 @@ fn default_canvas_font_size() -> f32 {
     13.0
 }
 
+fn default_canvas_line_width() -> f32 {
+    1.5
+}
+
 /// 2D GPU drawing primitive painted directly onto a GPUI `canvas()` element.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -73,6 +110,21 @@ pub enum CanvasOp {
         color: String,
         #[serde(default)]
         radius: f32,
+    },
+    Circle {
+        cx: f32,
+        cy: f32,
+        r: f32,
+        color: String,
+    },
+    Line {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        color: String,
+        #[serde(default = "default_canvas_line_width")]
+        width: f32,
     },
     Text {
         x: f32,
@@ -250,6 +302,58 @@ pub struct ModTabSummary {
     pub uptime_secs: u64,
 }
 
+/// Active theme hex colors exposed to sandboxed script mods via `ctx.theme`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModThemeColors {
+    pub chrome_bg: String,
+    pub terminal_bg: String,
+    pub surface: String,
+    pub accent: String,
+    pub accent_fg: String,
+    pub text: String,
+    pub muted: String,
+    pub border: String,
+    pub is_dark: bool,
+}
+
+impl ModThemeColors {
+    pub fn from_theme(theme: &Theme) -> Self {
+        Self {
+            chrome_bg: hsla_to_hex(theme.chrome_bg),
+            terminal_bg: hsla_to_hex(theme.terminal_bg),
+            surface: hsla_to_hex(theme.tab_active_bg),
+            accent: hsla_to_hex(theme.accent),
+            accent_fg: hsla_to_hex(theme.accent_fg),
+            text: hsla_to_hex(theme.text_primary),
+            muted: hsla_to_hex(theme.text_muted),
+            border: hsla_to_hex(theme.chrome_border),
+            is_dark: theme.is_ui_dark(),
+        }
+    }
+
+    pub fn sample() -> Self {
+        Self {
+            chrome_bg: "#11161f".to_string(),
+            terminal_bg: "#0b0f14".to_string(),
+            surface: "#1a2230".to_string(),
+            accent: "#38bdf8".to_string(),
+            accent_fg: "#04111a".to_string(),
+            text: "#e6edf3".to_string(),
+            muted: "#8b949e".to_string(),
+            border: "#263244".to_string(),
+            is_dark: true,
+        }
+    }
+}
+
+pub fn hsla_to_hex(color: Hsla) -> String {
+    let rgb: Rgba = color.into();
+    let r = (rgb.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (rgb.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (rgb.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
 /// Safe, zero-secret UI render context exposed to sandboxed script mods (`fn render(ctx)`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModRenderContext {
@@ -265,6 +369,9 @@ pub struct ModRenderContext {
     pub active_is_busy: bool,
     pub sidebar_open: bool,
     pub time_hms: String,
+    pub time_hm: String,
+    pub date_ymd: String,
+    pub theme: ModThemeColors,
     pub tabs: Vec<ModTabSummary>,
 }
 
@@ -284,6 +391,9 @@ impl ModRenderContext {
             active_is_busy: false,
             sidebar_open: false,
             time_hms: "12:34:56".to_string(),
+            time_hm: "12:34".to_string(),
+            date_ymd: "2026-01-01".to_string(),
+            theme: ModThemeColors::sample(),
             tabs: vec![
                 ModTabSummary {
                     index: 0,
@@ -307,6 +417,35 @@ impl ModRenderContext {
                 },
             ],
         }
+    }
+
+    /// Hash of all non-subsecond workspace state so `0 FPS` / `1 FPS` mods only re-evaluate
+    /// when state changes or their own cadence expires.
+    pub fn state_fingerprint(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        (self.width.round() as i32).hash(&mut h);
+        (self.height.round() as i32).hash(&mut h);
+        self.tab_count.hash(&mut h);
+        self.active_tab.hash(&mut h);
+        self.active_title.hash(&mut h);
+        self.active_kind.hash(&mut h);
+        self.active_uptime_secs.hash(&mut h);
+        self.active_cwd.hash(&mut h);
+        self.active_is_busy.hash(&mut h);
+        self.sidebar_open.hash(&mut h);
+        self.time_hms.hash(&mut h);
+        self.date_ymd.hash(&mut h);
+        self.theme.accent.hash(&mut h);
+        self.theme.chrome_bg.hash(&mut h);
+        for t in &self.tabs {
+            t.index.hash(&mut h);
+            t.title.hash(&mut h);
+            t.is_active.hash(&mut h);
+            t.is_busy.hash(&mut h);
+            t.is_exited.hash(&mut h);
+            t.pane_count.hash(&mut h);
+        }
+        h.finish()
     }
 
     pub fn format_uptime(&self) -> String {
@@ -337,7 +476,9 @@ pub fn interpolate_ui_text(template: &str, ctx: &ModRenderContext) -> String {
         .replace("{{session.kind}}", &ctx.active_kind)
         .replace("{{session.uptime}}", &ctx.format_uptime())
         .replace("{{session.cwd}}", &ctx.active_cwd)
-        .replace("{{time.hms}}", &ctx.time_hms);
+        .replace("{{time.hms}}", &ctx.time_hms)
+        .replace("{{time.hm}}", &ctx.time_hm)
+        .replace("{{date.ymd}}", &ctx.date_ymd);
     fjord_ssh::sanitize_terminal_text(&replaced)
 }
 
@@ -616,6 +757,22 @@ impl UiNode {
                                 return Err(format!("Invalid canvas rect color `{color}`"));
                             }
                         }
+                        CanvasOp::Circle { color, r, .. } => {
+                            if !r.is_finite() || *r < 0.0 {
+                                return Err("Canvas circle radius must be non-negative".to_string());
+                            }
+                            if !is_valid_ui_color_spec(color) {
+                                return Err(format!("Invalid canvas circle color `{color}`"));
+                            }
+                        }
+                        CanvasOp::Line { color, width, .. } => {
+                            if !width.is_finite() || *width <= 0.0 {
+                                return Err("Canvas line width must be positive".to_string());
+                            }
+                            if !is_valid_ui_color_spec(color) {
+                                return Err(format!("Invalid canvas line color `{color}`"));
+                            }
+                        }
                         CanvasOp::Text { text, color, .. } => {
                             if text.len() > 256 {
                                 return Err("Canvas text op exceeds 256 bytes".to_string());
@@ -638,12 +795,14 @@ pub fn build_sandboxed_engine() -> Engine {
     // Never allow dynamic `eval` inside mods.
     engine.disable_symbol("eval");
     // Enforce strict CPU & memory bounds so a buggy script can never stall the 120 Hz UI thread.
+    // Note: Rhai counts nested map entries recursively toward `max_map_size`, so 8_192 aligns
+    // cleanly with `MAX_CANVAS_OPS = 1_024` (~6 fields per draw op).
     engine.set_max_operations(MAX_SCRIPT_OPS);
     engine.set_max_expr_depths(32, 32);
     engine.set_max_call_levels(16);
     engine.set_max_string_size(32_768);
     engine.set_max_array_size(4_096);
-    engine.set_max_map_size(512);
+    engine.set_max_map_size(8_192);
 
     // Pure math & deterministic PRNG helpers for smooth procedural visuals (e.g. animated canvases).
     engine.register_fn("sin", |x: f64| x.sin());
@@ -702,11 +861,84 @@ fn eval_compiled_mod(engine: &Engine, ast: &AST, ctx: &ModRenderContext) -> Resu
     Ok(node)
 }
 
+/// Per-mod cached evaluation result & circuit-breaker state so `0 FPS`/`1 FPS` mods do not
+/// re-execute 20x/sec alongside animated backgrounds, and repeatedly failing mods auto-pause.
+#[derive(Default)]
+struct ModRuntimeState {
+    last_eval_at: Option<Instant>,
+    last_state_hash: u64,
+    cached_node: Option<UiNode>,
+    consecutive_failures: u32,
+    circuit_open: bool,
+    runtime_error: Option<String>,
+}
+
 /// A compiled live script mod ready for low-latency evaluation on the GPUI render thread.
 pub struct LoadedMod {
     pub manifest: ModManifest,
     pub ast: Option<AST>,
     pub last_error: Option<String>,
+    runtime: RefCell<ModRuntimeState>,
+}
+
+impl LoadedMod {
+    /// Returns the compile error or latest runtime/circuit-breaker error, if any.
+    pub fn effective_error(&self) -> Option<String> {
+        self.last_error
+            .clone()
+            .or_else(|| self.runtime.borrow().runtime_error.clone())
+    }
+
+    /// True if this mod auto-paused after repeated consecutive runtime errors.
+    pub fn is_circuit_open(&self) -> bool {
+        self.runtime.borrow().circuit_open
+    }
+
+    fn eval_cached(&self, engine: &Engine, ctx: &ModRenderContext, state_hash: u64) -> Option<UiNode> {
+        let ast = self.ast.as_ref()?;
+        let mut rt = self.runtime.borrow_mut();
+        if rt.circuit_open {
+            return None;
+        }
+        let fps = self.manifest.fps.min(30);
+        if let Some(ref cached) = rt.cached_node
+            && rt.last_state_hash == state_hash
+        {
+            if fps == 0 {
+                return Some(cached.clone());
+            }
+            if let Some(last) = rt.last_eval_at {
+                let min_interval = Duration::from_millis((1000 / u64::from(fps)).max(16));
+                if last.elapsed() < min_interval {
+                    return Some(cached.clone());
+                }
+            }
+        }
+
+        match eval_compiled_mod(engine, ast, ctx) {
+            Ok(node) => {
+                rt.last_eval_at = Some(Instant::now());
+                rt.last_state_hash = state_hash;
+                rt.cached_node = Some(node.clone());
+                rt.consecutive_failures = 0;
+                rt.runtime_error = None;
+                Some(node)
+            }
+            Err(err) => {
+                rt.consecutive_failures = rt.consecutive_failures.saturating_add(1);
+                rt.runtime_error = Some(err.clone());
+                if rt.consecutive_failures >= MOD_CIRCUIT_BREAKER_THRESHOLD {
+                    rt.circuit_open = true;
+                    tracing::warn!(
+                        mod_id = %self.manifest.id,
+                        failures = rt.consecutive_failures,
+                        "mod circuit breaker tripped after repeated runtime errors: {err}"
+                    );
+                }
+                None
+            }
+        }
+    }
 }
 
 /// In-memory registry of loaded custom layout & compiled live script mods.
@@ -774,11 +1006,13 @@ impl ModRegistry {
                                 manifest,
                                 ast: Some(ast),
                                 last_error: None,
+                                runtime: RefCell::new(ModRuntimeState::default()),
                             }),
                             Err(err) => mods.push(LoadedMod {
                                 manifest,
                                 ast: None,
                                 last_error: Some(format!("Compile error: {err}")),
+                                runtime: RefCell::new(ModRuntimeState::default()),
                             }),
                         }
                     }
@@ -786,6 +1020,7 @@ impl ModRegistry {
                         manifest,
                         ast: None,
                         last_error: Some(format!("Read error: {err}")),
+                        runtime: RefCell::new(ModRuntimeState::default()),
                     }),
                 }
             }
@@ -802,22 +1037,31 @@ impl ModRegistry {
     pub fn max_active_fps(&self) -> u8 {
         self.mods
             .iter()
-            .filter(|m| m.manifest.enabled && m.ast.is_some())
+            .filter(|m| m.manifest.enabled && m.ast.is_some() && !m.is_circuit_open())
             .map(|m| m.manifest.fps.min(30))
             .max()
             .unwrap_or(0)
     }
 
-    /// Evaluate all enabled mods registered for `mount`.
+    /// True if at least one enabled, compiled, non-tripped mod is mounted on `mount`.
+    pub fn has_active_mount(&self, mount: ModMount) -> bool {
+        self.mods.iter().any(|m| {
+            m.manifest.enabled
+                && m.manifest.mount == mount
+                && m.ast.is_some()
+                && !m.is_circuit_open()
+        })
+    }
+
+    /// Evaluate all enabled mods registered for `mount` (honoring per-mod cadence cache & circuit breaker).
     pub fn eval_mount(&self, mount: ModMount, ctx: &ModRenderContext) -> Vec<(String, UiNode)> {
+        let state_hash = ctx.state_fingerprint();
         let mut out = Vec::new();
         for m in &self.mods {
             if !m.manifest.enabled || m.manifest.mount != mount {
                 continue;
             }
-            if let Some(ref ast) = m.ast
-                && let Ok(node) = eval_compiled_mod(&self.engine, ast, ctx)
-            {
+            if let Some(node) = m.eval_cached(&self.engine, ctx, state_hash) {
                 out.push((m.manifest.id.clone(), node));
             }
         }
@@ -830,8 +1074,7 @@ impl ModRegistry {
             .mods
             .iter()
             .find(|m| m.manifest.enabled && m.manifest.id == mod_id)?;
-        let ast = m.ast.as_ref()?;
-        eval_compiled_mod(&self.engine, ast, ctx).ok()
+        m.eval_cached(&self.engine, ctx, ctx.state_fingerprint())
     }
 }
 
@@ -899,6 +1142,37 @@ pub fn save_mod_files(
     write_private_file_atomic(&json_path, &json_bytes)
         .map_err(|e| format!("Failed to write mod manifest: {e}"))?;
     Ok(())
+}
+
+pub fn read_mod_from_dir(mods_dir: &Path, mod_id: &str) -> Result<(ModManifest, String), String> {
+    let id = validate_mod_id(mod_id)?;
+    let json_path = mods_dir.join(format!("{id}.json"));
+    let script_path = mods_dir.join(format!("{id}.rhai"));
+    let json_bytes = read_bounded_regular_file(&json_path, MAX_MOD_MANIFEST_BYTES)
+        .map_err(|e| format!("Mod `{id}` manifest not found or unreadable: {e}"))?;
+    let mut manifest: ModManifest = serde_json::from_slice(&json_bytes)
+        .map_err(|e| format!("Invalid manifest for mod `{id}`: {e}"))?;
+    manifest.fps = manifest.fps.min(30);
+    let script_bytes = read_bounded_regular_file(&script_path, MAX_MOD_SCRIPT_BYTES)
+        .map_err(|e| format!("Mod `{id}` script not found or unreadable: {e}"))?;
+    let script = String::from_utf8(script_bytes)
+        .map_err(|e| format!("Mod `{id}` script is not valid UTF-8: {e}"))?;
+    Ok((manifest, script))
+}
+
+pub fn set_mod_enabled_in_dir(
+    mods_dir: &Path,
+    mod_id: &str,
+    enabled: bool,
+) -> Result<ModManifest, String> {
+    let (mut manifest, _script) = read_mod_from_dir(mods_dir, mod_id)?;
+    manifest.enabled = enabled;
+    let json_path = mods_dir.join(format!("{}.json", manifest.id));
+    let json_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| format!("Failed to serialize mod manifest: {e}"))?;
+    write_private_file_atomic(&json_path, &json_bytes)
+        .map_err(|e| format!("Failed to write mod manifest: {e}"))?;
+    Ok(manifest)
 }
 
 pub fn delete_mod_files(mods_dir: &Path, mod_id: &str) -> Result<bool, String> {
@@ -992,5 +1266,61 @@ mod tests {
             }
         "#;
         assert!(compile_and_dry_run_mod(eval_attempt).is_err());
+    }
+
+    #[test]
+    fn canvas_supports_dense_draw_lists_lines_circles_and_circuit_breaker() {
+        // 300 draw ops (rect + lines + circles + text) must fit comfortably inside sandbox limits.
+        let dense = r##"
+            fn render(ctx) {
+                let ops = [
+                    #{ op: "rect", x: 0.0, y: 0.0, w: ctx.width, h: ctx.height, color: ctx.theme.terminal_bg },
+                    #{ op: "line", x1: 0.0, y1: 10.0, x2: ctx.width, y2: 10.0, color: ctx.theme.accent, width: 1.5 },
+                    #{ op: "circle", cx: 40.0, cy: 40.0, r: 12.0, color: "#00ff41aa" }
+                ];
+                let i = 0;
+                while i < 300 {
+                    ops.push(#{ op: "text", x: (i % 30).to_float() * 24.0, y: (i / 30).to_float() * 18.0, text: "0", color: "#00ff41" });
+                    i += 1;
+                }
+                #{ type: "canvas", ops: ops }
+            }
+        "##;
+        let (_ast, node) = compile_and_dry_run_mod(dense).unwrap();
+        match node {
+            UiNode::Canvas { ops, .. } => assert_eq!(ops.len(), 303),
+            other => panic!("expected Canvas node, got {other:?}"),
+        }
+
+        // Circuit breaker trips after 3 consecutive runtime failures.
+        let engine = Arc::new(build_sandboxed_engine());
+        let bad_ast = engine
+            .compile(r#"fn render(ctx) { let x = 1 / 0; #{ type: "spacer" } }"#)
+            .unwrap();
+        let reg = ModRegistry {
+            engine,
+            custom_layout: None,
+            mods: vec![LoadedMod {
+                manifest: ModManifest {
+                    id: "bad-mod".to_string(),
+                    name: "Bad".to_string(),
+                    enabled: true,
+                    mount: ModMount::BottomBar,
+                    fps: 10,
+                },
+                ast: Some(bad_ast),
+                last_error: None,
+                runtime: RefCell::new(ModRuntimeState::default()),
+            }],
+        };
+        let ctx = ModRenderContext::sample();
+        assert!(reg.eval_mount(ModMount::BottomBar, &ctx).is_empty());
+        assert!(!reg.mods[0].is_circuit_open());
+        assert!(reg.eval_mount(ModMount::BottomBar, &ctx).is_empty());
+        assert!(!reg.mods[0].is_circuit_open());
+        assert!(reg.eval_mount(ModMount::BottomBar, &ctx).is_empty());
+        assert!(reg.mods[0].is_circuit_open());
+        assert!(reg.mods[0].effective_error().is_some());
+        assert_eq!(reg.max_active_fps(), 0);
     }
 }
