@@ -13,7 +13,7 @@ use crate::theme::Theme;
 #[derive(Debug, Clone)]
 pub enum QuickConnectEvent {
     Connect {
-        config: SshConfig,
+        config: Box<SshConfig>,
         save_as: Option<String>,
     },
     OpenConnectionManager,
@@ -117,7 +117,10 @@ impl QuickConnectModal {
                     None
                 };
                 self.error = None;
-                cx.emit(QuickConnectEvent::Connect { config, save_as });
+                cx.emit(QuickConnectEvent::Connect {
+                    config: Box::new(config),
+                    save_as,
+                });
             }
             Err(msg) => {
                 self.error = Some(msg);

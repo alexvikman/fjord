@@ -1164,4 +1164,63 @@ mod tests {
         assert!(!store.is_unlocked());
         assert!(store.snapshot().hosts.is_empty());
     }
+
+    #[test]
+    fn roundtrips_host_proxy_and_env_vars_and_scrubs_tombstone() {
+        let dir = tempdir().unwrap();
+        let mut store = VaultStore::open(dir.path());
+        store
+            .initialize_with_params("vault-master-passphrase", KdfParams::fast_for_tests(), false)
+            .unwrap();
+
+        let mut host = HostProfile::new(
+            "Corp Bastion",
+            "10.50.0.10",
+            2222,
+            Some("ops".to_string()),
+            None,
+        );
+        host.proxy = Some("http://alice:proxy-secret@proxy.corp.internal:3128".to_string());
+        host.env_vars = vec![
+            ("EDITOR".to_string(), "nvim".to_string()),
+            ("APP_ENV".to_string(), "staging".to_string()),
+        ];
+        let debug_str = format!("{host:?}");
+        assert!(!debug_str.contains("proxy-secret"));
+        assert!(debug_str.contains("has_proxy: true"));
+
+        let id = host.id;
+        store.save_host(host).unwrap();
+
+        store.reload().unwrap();
+        let loaded = store
+            .snapshot()
+            .hosts
+            .iter()
+            .find(|h| h.id == id)
+            .expect("host reloaded");
+        assert_eq!(
+            loaded.proxy.as_deref(),
+            Some("http://alice:proxy-secret@proxy.corp.internal:3128")
+        );
+        assert_eq!(
+            loaded.env_vars,
+            vec![
+                ("EDITOR".to_string(), "nvim".to_string()),
+                ("APP_ENV".to_string(), "staging".to_string()),
+            ]
+        );
+
+        // Delete host and verify tombstone scrubbed proxy and env_vars cleanly.
+        store.delete_host(id).unwrap();
+        let path = dir.path().join(DIR_HOSTS).join(format!("{id}.fjord"));
+        let key = store.key.as_ref().unwrap();
+        let tomb: HostProfile =
+            load_single(&path, &object_aad(DIR_HOSTS, id), key)
+                .unwrap()
+                .unwrap();
+        assert!(tomb.deleted);
+        assert!(tomb.proxy.is_none());
+        assert!(tomb.env_vars.is_empty());
+    }
 }

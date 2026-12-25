@@ -1,5 +1,6 @@
 //! Keyboard-first Command Palette (`Cmd+K` / `Ctrl+K`) for hosts, snippets, and actions.
 
+use fjord_ssh::SshSignal;
 use fjord_vault::{Snippet, VaultSnapshot};
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, SharedString,
@@ -34,6 +35,7 @@ pub enum PaletteCommand {
     OpenLogsFolder,
     ExportPerfReport,
     OpenSftp,
+    SendSshSignal(SshSignal),
     OpenSnippetsAndForwards,
     ImportSshConfig,
     ToggleSidebar,
@@ -244,6 +246,22 @@ impl CommandPalette {
                 "Browse and download files from the active SSH server",
                 PaletteCommand::OpenSftp,
             ));
+            for (sig, desc) in [
+                (SshSignal::Int, "Interrupt remote foreground process (RFC 4254)"),
+                (SshSignal::Term, "Request graceful termination of remote process (RFC 4254)"),
+                (SshSignal::Kill, "Force-kill remote process immediately (RFC 4254)"),
+                (SshSignal::Hup, "Send hangup / reload signal to remote process (RFC 4254)"),
+                (SshSignal::Quit, "Send quit signal to remote process (RFC 4254)"),
+                (SshSignal::Usr1, "Send user-defined signal 1 to remote process (RFC 4254)"),
+                (SshSignal::Usr2, "Send user-defined signal 2 to remote process (RFC 4254)"),
+            ] {
+                entries.push(PaletteEntry::new(
+                    "SSH",
+                    format!("Send {}", sig.as_name()),
+                    desc,
+                    PaletteCommand::SendSshSignal(sig),
+                ));
+            }
         }
         entries.push(PaletteEntry::new(
             "VAULT",

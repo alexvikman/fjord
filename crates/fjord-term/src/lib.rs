@@ -626,7 +626,8 @@ impl OscLengthGuard {
 }
 
 fn is_intercepted_decrqm_reply(text: &str) -> bool {
-    text.starts_with("\x1b[?69;")
+    text.starts_with("\x1b[?5;")
+        || text.starts_with("\x1b[?69;")
         || text.starts_with("\x1b[?80;")
         || text.starts_with("\x1b[?8452;")
         || text.starts_with("\x1b[?2026;")
@@ -775,6 +776,7 @@ struct IoPipelineState {
     color_scheme_reporting: Arc<AtomicBool>,
     is_dark_theme: Arc<AtomicBool>,
     in_band_resize_reporting: Arc<AtomicBool>,
+    reverse_video: Arc<AtomicBool>,
     modify_other_keys: Arc<AtomicU8>,
     line_attrs: Arc<Mutex<HashMap<i32, LineWidthAttr>>>,
     graphics: Arc<Mutex<graphics::GraphicsStore>>,
@@ -813,6 +815,7 @@ pub struct Terminal {
     color_scheme_reporting: Arc<AtomicBool>,
     is_dark_theme: Arc<AtomicBool>,
     in_band_resize_reporting: Arc<AtomicBool>,
+    reverse_video: Arc<AtomicBool>,
     modify_other_keys: Arc<AtomicU8>,
     line_attrs: Arc<Mutex<HashMap<i32, LineWidthAttr>>>,
     graphics: Arc<Mutex<graphics::GraphicsStore>>,
@@ -881,6 +884,7 @@ impl Terminal {
 
         self.exited.store(false, Ordering::SeqCst);
         self.command_running.store(false, Ordering::Release);
+        self.reverse_video.store(false, Ordering::Release);
         self.modify_other_keys.store(0, Ordering::Release);
         self.io_state.pending_chunk_replies.lock().clear();
 
@@ -983,6 +987,7 @@ impl Terminal {
         let color_scheme_reporting = Arc::new(AtomicBool::new(false));
         let is_dark_theme = Arc::new(AtomicBool::new(true));
         let in_band_resize_reporting = Arc::new(AtomicBool::new(false));
+        let reverse_video = Arc::new(AtomicBool::new(false));
         let modify_other_keys = Arc::new(AtomicU8::new(0));
         let line_attrs = Arc::new(Mutex::new(HashMap::new()));
         let graphics = Arc::new(Mutex::new(graphics::GraphicsStore::new()));
@@ -1035,6 +1040,7 @@ impl Terminal {
             color_scheme_reporting: Arc::clone(&color_scheme_reporting),
             is_dark_theme: Arc::clone(&is_dark_theme),
             in_band_resize_reporting: Arc::clone(&in_band_resize_reporting),
+            reverse_video: Arc::clone(&reverse_video),
             modify_other_keys: Arc::clone(&modify_other_keys),
             line_attrs: Arc::clone(&line_attrs),
             graphics: Arc::clone(&graphics),
@@ -1074,6 +1080,7 @@ impl Terminal {
             color_scheme_reporting,
             is_dark_theme,
             in_band_resize_reporting,
+            reverse_video,
             modify_other_keys,
             line_attrs,
             graphics,
@@ -1128,6 +1135,7 @@ impl IoPipelineState {
             Arc::clone(&self.color_scheme_reporting),
             Arc::clone(&self.is_dark_theme),
             Arc::clone(&self.in_band_resize_reporting),
+            Arc::clone(&self.reverse_video),
             Arc::clone(&self.modify_other_keys),
             Arc::clone(&self.size),
             self.allow_local_cwd,
@@ -2133,6 +2141,7 @@ impl Terminal {
         self.command_running.store(false, Ordering::Release);
         self.in_band_resize_reporting.store(false, Ordering::Release);
         self.color_scheme_reporting.store(false, Ordering::Release);
+        self.reverse_video.store(false, Ordering::Release);
         self.modify_other_keys.store(0, Ordering::Release);
         self.line_attrs.lock().clear();
         (self.on_event)(TerminalEvent::Progress(ProgressState::None));
@@ -2694,11 +2703,20 @@ impl Terminal {
             self.deferred_wakeup_pending.store(false, Ordering::Release);
         }
         let min_contrast = *self.minimum_contrast.lock();
+        let reverse_video = self.reverse_video.load(Ordering::Acquire);
         let term = self.term.lock();
         let in_alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
         let line_attrs_guard = self.line_attrs.lock();
         let line_attrs_opt = (!line_attrs_guard.is_empty()).then_some(&*line_attrs_guard);
-        build_render_snapshot_into(&term, palette, min_contrast, true, line_attrs_opt, out);
+        build_render_snapshot_into(
+            &term,
+            palette,
+            min_contrast,
+            true,
+            reverse_video,
+            line_attrs_opt,
+            out,
+        );
         drop(line_attrs_guard);
         {
             let trig = self.triggers.lock();
@@ -2727,6 +2745,7 @@ impl Terminal {
             self.deferred_wakeup_pending.store(false, Ordering::Release);
         }
         let min_contrast = *self.minimum_contrast.lock();
+        let reverse_video = self.reverse_video.load(Ordering::Acquire);
         let term = self.term.lock();
         let in_alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
         let line_attrs_guard = self.line_attrs.lock();
@@ -2736,6 +2755,7 @@ impl Terminal {
             palette,
             min_contrast,
             cursor_visible,
+            reverse_video,
             line_attrs_opt,
             out,
         );
@@ -2760,6 +2780,11 @@ impl Terminal {
             logger.finish();
         }
         self.current_transport().close();
+    }
+
+    /// Send an explicit POSIX signal over an active SSH session channel (RFC 4254 §6.9).
+    pub fn send_signal(&self, signal: fjord_ssh::SshSignal) -> Result<(), SessionError> {
+        self.current_transport().send_signal(signal)
     }
 }
 
@@ -2789,7 +2814,7 @@ pub(crate) fn build_render_snapshot_with_attrs<T: EventListener>(
     line_attrs: Option<&HashMap<i32, LineWidthAttr>>,
 ) -> RenderSnapshot {
     let mut out = RenderSnapshot::default();
-    build_render_snapshot_into(term, palette, 1.0, true, line_attrs, &mut out);
+    build_render_snapshot_into(term, palette, 1.0, true, false, line_attrs, &mut out);
     out
 }
 
@@ -3012,6 +3037,7 @@ fn build_render_snapshot_into<T: EventListener>(
     palette: &TerminalPalette,
     minimum_contrast: f32,
     cursor_blink_visible: bool,
+    reverse_video: bool,
     line_attrs: Option<&HashMap<i32, LineWidthAttr>>,
     out: &mut RenderSnapshot,
 ) {
@@ -3056,7 +3082,11 @@ fn build_render_snapshot_into<T: EventListener>(
         .filter(|c| c.focused && c.visible && c.shape == CursorShape::Block)
         .map(|c| (c.row, c.col));
     let has_selection = selection.is_some();
-    let effective_bg = palette.resolve(AnsiColor::Named(NamedColor::Background), colors, false);
+    let effective_bg = if reverse_video {
+        palette.resolve(AnsiColor::Named(NamedColor::Foreground), colors, false)
+    } else {
+        palette.resolve(AnsiColor::Named(NamedColor::Background), colors, false)
+    };
     let cursor_color_override =
         colors[NamedColor::Cursor].map(|rgb| RgbColor::new(rgb.r, rgb.g, rgb.b));
 
@@ -3122,6 +3152,7 @@ fn build_render_snapshot_into<T: EventListener>(
         if cell.c == ' '
             && flags.is_empty()
             && cell.bg == AnsiColor::Named(NamedColor::Background)
+            && (!reverse_video || cell.fg == AnsiColor::Named(NamedColor::Foreground))
             && !has_selection
         {
             if let Some(prev) = active_bg.take() {
@@ -3144,7 +3175,7 @@ fn build_render_snapshot_into<T: EventListener>(
         let bold = flags.contains(Flags::BOLD);
         let italic = flags.contains(Flags::ITALIC);
         let dim = flags.contains(Flags::DIM);
-        let inverse = flags.contains(Flags::INVERSE);
+        let inverse = flags.contains(Flags::INVERSE) ^ reverse_video;
         let hidden = flags.contains(Flags::HIDDEN);
         let underline_kind = if flags.contains(Flags::UNDERCURL) {
             Some(UnderlineKind::Curly)
@@ -4422,7 +4453,7 @@ mod tests {
         for i in 0..scroll_frames {
             let delta = if i % 2 == 0 { 50 } else { -25 };
             term.scroll_display(Scroll::Delta(delta));
-            build_render_snapshot_into(&term, &palette, 1.0, true, None, &mut reusable_snap);
+            build_render_snapshot_into(&term, &palette, 1.0, true, false, None, &mut reusable_snap);
             assert_eq!(reusable_snap.rows, 40);
         }
         let scroll_elapsed = t_scroll.elapsed();
@@ -5050,5 +5081,36 @@ mod tests {
             after_mark < before_mark,
             "inline image scroll must shift prompt marks ({before_mark} -> {after_mark})"
         );
+    }
+
+    #[test]
+    fn decscnm_reverse_video_inverts_snapshot_background_and_cells() {
+        let dims = TermDimensions {
+            columns: 20,
+            screen_lines: 4,
+        };
+        let mut term = Term::new(
+            TermConfig::default(),
+            &dims,
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        // Write normal 'A' and SGR-inverted 'B'.
+        parser.advance(&mut term, b"A\x1b[7mB\x1b[0m");
+
+        let palette = TerminalPalette::default();
+        let mut normal = RenderSnapshot::default();
+        build_render_snapshot_into(&term, &palette, 1.0, true, false, None, &mut normal);
+        assert_eq!(normal.background, palette.background);
+        assert_eq!(normal.row_cells(0)[0].fg, palette.foreground);
+        assert_eq!(normal.row_cells(0)[1].fg, palette.background);
+
+        let mut reversed = RenderSnapshot::default();
+        build_render_snapshot_into(&term, &palette, 1.0, true, true, None, &mut reversed);
+        // Under DECSCNM, default canvas background flips to foreground, normal 'A' draws with
+        // background color, and SGR-inverted 'B' double-inverts back to foreground.
+        assert_eq!(reversed.background, palette.foreground);
+        assert_eq!(reversed.row_cells(0)[0].fg, palette.background);
+        assert_eq!(reversed.row_cells(0)[1].fg, palette.foreground);
     }
 }

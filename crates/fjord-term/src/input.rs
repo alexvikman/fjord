@@ -288,6 +288,32 @@ pub fn should_defer_to_os_text_input(
             | "f10"
             | "f11"
             | "f12"
+            | "f13"
+            | "f14"
+            | "f15"
+            | "f16"
+            | "f17"
+            | "f18"
+            | "f19"
+            | "f20"
+            | "numpad0"
+            | "numpad1"
+            | "numpad2"
+            | "numpad3"
+            | "numpad4"
+            | "numpad5"
+            | "numpad6"
+            | "numpad7"
+            | "numpad8"
+            | "numpad9"
+            | "numpadenter"
+            | "numpadadd"
+            | "numpadsubtract"
+            | "numpadmultiply"
+            | "numpaddivide"
+            | "numpaddecimal"
+            | "numpadequal"
+            | "numpadcomma"
     ) {
         return false;
     }
@@ -522,6 +548,27 @@ pub fn encode_key_event(
         "f10" => return Some(encode_tilde_key(21, mod_param, ev_suffix)),
         "f11" => return Some(encode_tilde_key(23, mod_param, ev_suffix)),
         "f12" => return Some(encode_tilde_key(24, mod_param, ev_suffix)),
+        "f13" => return Some(encode_tilde_key(25, mod_param, ev_suffix)),
+        "f14" => return Some(encode_tilde_key(26, mod_param, ev_suffix)),
+        "f15" => return Some(encode_tilde_key(28, mod_param, ev_suffix)),
+        "f16" => return Some(encode_tilde_key(29, mod_param, ev_suffix)),
+        "f17" => return Some(encode_tilde_key(31, mod_param, ev_suffix)),
+        "f18" => return Some(encode_tilde_key(32, mod_param, ev_suffix)),
+        "f19" => return Some(encode_tilde_key(33, mod_param, ev_suffix)),
+        "f20" => return Some(encode_tilde_key(34, mod_param, ev_suffix)),
+        numpad_key if numpad_key.starts_with("numpad") => {
+            if let Some(bytes) = encode_numpad_key(
+                numpad_key,
+                mode,
+                modifiers,
+                mod_param,
+                ev_suffix,
+                csi_u_active,
+                report_all,
+            ) {
+                return Some(bytes);
+            }
+        }
         _ => {}
     }
 
@@ -709,6 +756,62 @@ fn single_printable_codepoint(s: Option<&str>) -> Option<u32> {
 
 fn encode_modify_other_keys(codepoint: u32, mod_param: u8) -> Vec<u8> {
     format!("\x1b[27;{mod_param};{codepoint}~").into_bytes()
+}
+
+/// Encode numpad keys in VT100 Application Keypad mode (`DECKPAM`, `ESC =`), numeric mode
+/// (`DECKPNM`, `ESC >`), or extended `CSI u` functional keypad codepoints (`57399..=57414`).
+fn encode_numpad_key(
+    key: &str,
+    mode: TermMode,
+    modifiers: KeyModifiers,
+    mod_param: u8,
+    ev_suffix: KeyEventKind,
+    csi_u_active: bool,
+    report_all: bool,
+) -> Option<Vec<u8>> {
+    let (normal_byte, ss3_final, csi_u_cp): (u8, u8, u32) = match key {
+        "numpad0" => (b'0', b'p', 57399),
+        "numpad1" => (b'1', b'q', 57400),
+        "numpad2" => (b'2', b'r', 57401),
+        "numpad3" => (b'3', b's', 57402),
+        "numpad4" => (b'4', b't', 57403),
+        "numpad5" => (b'5', b'u', 57404),
+        "numpad6" => (b'6', b'v', 57405),
+        "numpad7" => (b'7', b'w', 57406),
+        "numpad8" => (b'8', b'x', 57407),
+        "numpad9" => (b'9', b'y', 57408),
+        "numpaddecimal" => (b'.', b'n', 57409),
+        "numpaddivide" => (b'/', b'o', 57410),
+        "numpadmultiply" => (b'*', b'j', 57411),
+        "numpadsubtract" => (b'-', b'm', 57412),
+        "numpadadd" => (b'+', b'k', 57413),
+        "numpadenter" => (b'\r', b'M', 57414),
+        "numpadequal" => (b'=', b'X', 57415),
+        "numpadcomma" => (b',', b'l', 57416),
+        _ => return None,
+    };
+
+    if csi_u_active && (report_all || modifiers.has_term_modifier() || ev_suffix != KeyEventKind::Press)
+    {
+        let assoc_buf = [normal_byte];
+        let assoc = if normal_byte != b'\r' && !modifiers.control && !modifiers.alt {
+            std::str::from_utf8(&assoc_buf).ok()
+        } else {
+            None
+        };
+        return Some(encode_csi_u_ext(
+            csi_u_cp, None, mod_param, ev_suffix, assoc, mode,
+        ));
+    }
+
+    if mode.contains(TermMode::APP_KEYPAD) && !modifiers.has_term_modifier() {
+        return Some(vec![0x1b, b'O', ss3_final]);
+    }
+
+    if modifiers.alt {
+        return Some(vec![0x1b, normal_byte]);
+    }
+    Some(vec![normal_byte])
 }
 
 fn encode_csi_u_ext(
@@ -1273,5 +1376,68 @@ mod tests {
             encode_key_event("delete", None, none, full_mode, release_opts),
             Some(b"\x1b[3;1:3~".to_vec())
         );
+    }
+
+    #[test]
+    fn encodes_vt220_f13_through_f20_and_vt100_application_keypad() {
+        let none = KeyModifiers::default();
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        // VT220 F13-F20 standard tilde codes + modifier encoding.
+        assert_eq!(encode_key("f13", None, none, TermMode::NONE), Some(b"\x1b[25~".to_vec()));
+        assert_eq!(encode_key("f14", None, none, TermMode::NONE), Some(b"\x1b[26~".to_vec()));
+        assert_eq!(encode_key("f15", None, none, TermMode::NONE), Some(b"\x1b[28~".to_vec()));
+        assert_eq!(encode_key("f16", None, none, TermMode::NONE), Some(b"\x1b[29~".to_vec()));
+        assert_eq!(encode_key("f17", None, none, TermMode::NONE), Some(b"\x1b[31~".to_vec()));
+        assert_eq!(encode_key("f18", None, none, TermMode::NONE), Some(b"\x1b[32~".to_vec()));
+        assert_eq!(encode_key("f19", None, none, TermMode::NONE), Some(b"\x1b[33~".to_vec()));
+        assert_eq!(encode_key("f20", None, none, TermMode::NONE), Some(b"\x1b[34~".to_vec()));
+        assert_eq!(
+            encode_key("f13", None, shift, TermMode::NONE),
+            Some(b"\x1b[25;2~".to_vec())
+        );
+        assert!(!should_defer_to_os_text_input(
+            "f15",
+            None,
+            none,
+            TermMode::NONE,
+            OptionAsAlt::Smart
+        ));
+
+        // VT100 Application Keypad (DECKPAM) vs numeric mode (DECKPNM).
+        assert_eq!(
+            encode_key("numpad0", Some("0"), none, TermMode::APP_KEYPAD),
+            Some(b"\x1bOp".to_vec())
+        );
+        assert_eq!(
+            encode_key("numpad9", Some("9"), none, TermMode::APP_KEYPAD),
+            Some(b"\x1bOy".to_vec())
+        );
+        assert_eq!(
+            encode_key("numpadenter", None, none, TermMode::APP_KEYPAD),
+            Some(b"\x1bOM".to_vec())
+        );
+        assert_eq!(
+            encode_key("numpadadd", Some("+"), none, TermMode::APP_KEYPAD),
+            Some(b"\x1bOk".to_vec())
+        );
+        assert_eq!(
+            encode_key("numpad0", Some("0"), none, TermMode::NONE),
+            Some(b"0".to_vec())
+        );
+        assert_eq!(
+            encode_key("numpadenter", None, none, TermMode::NONE),
+            Some(b"\r".to_vec())
+        );
+        assert!(!should_defer_to_os_text_input(
+            "numpad5",
+            Some("5"),
+            none,
+            TermMode::APP_KEYPAD,
+            OptionAsAlt::Smart
+        ));
     }
 }

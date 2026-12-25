@@ -235,7 +235,7 @@ impl Workspace {
             window,
             |this, _, event: &QuickConnectEvent, window, cx| match event {
                 QuickConnectEvent::Connect { config, save_as } => {
-                    let config = config.clone();
+                    let config = config.as_ref().clone();
                     if let Some(name) = save_as {
                         let profile = HostProfile::new(
                             name.clone(),
@@ -966,13 +966,15 @@ impl Workspace {
                 if existing_keys.contains(&key) {
                     continue;
                 }
-                let profile = HostProfile::new(
+                let mut profile = HostProfile::new(
                     entry.alias,
                     entry.hostname,
                     entry.port,
                     entry.username,
                     Some(group_id),
                 );
+                profile.forward_agent = entry.forward_agent;
+                profile.env_vars = entry.env_vars;
                 if sb.save_host(profile, cx).is_ok() {
                     imported += 1;
                 }
@@ -1046,6 +1048,14 @@ impl Workspace {
                 self.export_perf_report(window, cx);
             }
             PaletteCommand::OpenSftp => self.open_sftp(window, cx),
+            PaletteCommand::SendSshSignal(sig) => {
+                if let Some(view) = self.active_pane_view() {
+                    view.update(cx, |v, cx| {
+                        v.send_ssh_signal(sig, cx);
+                        v.focus(window, cx);
+                    });
+                }
+            }
             PaletteCommand::OpenSnippetsAndForwards => self.open_tools(window, cx),
             PaletteCommand::ImportSshConfig => self.import_ssh_config(window, cx),
             PaletteCommand::ToggleSidebar => {
@@ -1141,6 +1151,18 @@ impl Workspace {
             Some(pwd) => SshAuth::AgentOrPassword(zeroize::Zeroizing::new(pwd.to_string())),
             None => SshAuth::Agent,
         };
+        let proxy = profile
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .and_then(|raw| match fjord_ssh::SshProxyConfig::parse(raw) {
+                Ok(parsed) => Some(parsed),
+                Err(err) => {
+                    warn!("ignoring invalid saved proxy URL for host: {err}");
+                    None
+                }
+            });
         SshConfig {
             host: profile.hostname.clone(),
             port: profile.port,
@@ -1157,6 +1179,8 @@ impl Workspace {
             forward_agent: profile.forward_agent,
             preferred_key_fingerprint: profile.ssh_key_fingerprint.clone(),
             jump_host,
+            proxy,
+            env_vars: profile.env_vars.clone(),
         }
     }
 
@@ -1233,6 +1257,8 @@ impl Workspace {
             forward_agent: entry.forward_agent,
             preferred_key_fingerprint: None,
             jump_host,
+            proxy: None,
+            env_vars: entry.env_vars.clone(),
         };
         cfg.validate()?;
         Ok(cfg)

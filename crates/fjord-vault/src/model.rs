@@ -55,6 +55,13 @@ pub struct HostProfile {
     /// Cached display name for the pinned SSH key (e.g. `id_ed25519` from 1Password SSH Agent).
     #[serde(default)]
     pub ssh_key_label: Option<String>,
+    /// Optional outbound HTTP CONNECT or SOCKS5 proxy URL (`http://...` or `socks5://...`),
+    /// stored encrypted inside `hosts/<id>.fjord`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Optional RFC 4254 §6.4 SSH environment variables (`SetEnv`) sent when opening the shell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_vars: Vec<(String, String)>,
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
@@ -85,6 +92,8 @@ impl HostProfile {
             forward_agent: false,
             ssh_key_fingerprint: None,
             ssh_key_label: None,
+            proxy: None,
+            env_vars: Vec::new(),
             notes: String::new(),
             updated_at: now_millis(),
             deleted: false,
@@ -119,6 +128,11 @@ impl fmt::Debug for HostProfile {
                 "has_password",
                 &self.password.as_deref().is_some_and(|p| !p.is_empty()),
             )
+            .field(
+                "has_proxy",
+                &self.proxy.as_deref().is_some_and(|p| !p.is_empty()),
+            )
+            .field("env_var_count", &self.env_vars.len())
             .field("forward_agent", &self.forward_agent)
             .field("deleted", &self.deleted)
             .finish()
@@ -150,6 +164,15 @@ impl Zeroize for HostProfile {
         self.jump_host_id = None;
         self.forward_agent = false;
         self.notes.zeroize();
+        if let Some(ref mut proxy) = self.proxy {
+            proxy.zeroize();
+        }
+        self.proxy = None;
+        for (k, v) in &mut self.env_vars {
+            k.zeroize();
+            v.zeroize();
+        }
+        self.env_vars.clear();
         if let Some(fp) = &mut self.ssh_key_fingerprint {
             fp.zeroize();
         }

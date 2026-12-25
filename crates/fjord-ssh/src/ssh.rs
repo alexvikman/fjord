@@ -28,7 +28,8 @@ use crate::known_hosts::{
     CertCheckOutcome, KnownHostCheck, check_known_host_key, has_cert_authority_for_host,
     known_algorithms_for_host, learn_known_hosts_safe, verify_server_certificate,
 };
-use crate::{SessionError, SessionExit, SessionExitKind, SessionSize, SessionTransport};
+use crate::proxy::{SshProxyConfig, SshProxyKind, connect_via_proxy};
+use crate::{SessionError, SessionExit, SessionExitKind, SessionSize, SessionTransport, SshSignal};
 
 static SSH_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
@@ -75,6 +76,12 @@ const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 const MAX_POOLED_HOSTS: usize = 32;
 const MAX_CACHED_KEY_HINTS: usize = 256;
 const MAX_JUMP_HOPS: usize = 4;
+const MAX_SSH_ENV_VARS: usize = 32;
+const MAX_SSH_ENV_NAME_BYTES: usize = 128;
+const MAX_SSH_ENV_VALUE_BYTES: usize = 1024;
+
+type ProxyPoolIdentity = (SshProxyKind, String, u16, Option<String>);
+type JumpHopPoolKey = (String, String, u16, HostKeyPolicy, Option<ProxyPoolIdentity>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PoolKey {
@@ -83,7 +90,8 @@ pub(crate) struct PoolKey {
     username: String,
     host_key_policy: HostKeyPolicy,
     preferred_key_fingerprint: Option<String>,
-    jump_chain: Vec<(String, String, u16, HostKeyPolicy)>,
+    proxy: Option<ProxyPoolIdentity>,
+    jump_chain: Vec<JumpHopPoolKey>,
 }
 
 struct PooledEntry {
@@ -404,13 +412,21 @@ fn pool_key_for(config: &SshConfig) -> Option<PoolKey> {
         SshAuth::Password(_) => true,
         SshAuth::AgentOrPassword(p) => !p.is_empty(),
     };
-    if uses_password_auth(&config.auth) {
+    if uses_password_auth(&config.auth)
+        || config
+            .proxy
+            .as_ref()
+            .is_some_and(|p| p.password.is_some())
+    {
         return None;
     }
     let mut jump = config.jump_host.as_deref();
     let mut hops = 0usize;
     while let Some(j) = jump {
-        if uses_password_auth(&j.auth) || j.forward_agent {
+        if uses_password_auth(&j.auth)
+            || j.forward_agent
+            || j.proxy.as_ref().is_some_and(|p| p.password.is_some())
+        {
             return None;
         }
         hops += 1;
@@ -425,6 +441,7 @@ fn pool_key_for(config: &SshConfig) -> Option<PoolKey> {
         username: config.username.clone(),
         host_key_policy: config.host_key_policy,
         preferred_key_fingerprint: config.preferred_key_fingerprint.clone(),
+        proxy: config.proxy.as_ref().map(SshProxyConfig::pool_identity),
         jump_chain: config.jump_chain_key(),
     })
 }
@@ -597,6 +614,10 @@ pub struct SshConfig {
     pub preferred_key_fingerprint: Option<String>,
     /// Optional bastion / jump host (`ProxyJump`) to tunnel this SSH connection through.
     pub jump_host: Option<Box<SshConfig>>,
+    /// Optional outbound HTTP CONNECT or SOCKS5 proxy for the TCP transport.
+    pub proxy: Option<SshProxyConfig>,
+    /// Optional RFC 4254 §6.4 environment variables (`SetEnv`) sent on session channel open.
+    pub env_vars: Vec<(String, String)>,
 }
 
 /// Strip control characters (including ANSI/OSC escapes) and Unicode Bidi overrides
@@ -661,8 +682,78 @@ pub fn validate_ssh_username(username: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate a single RFC 4254 §6.4 SSH environment variable name and value.
+pub fn validate_ssh_env_var(name: &str, value: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > MAX_SSH_ENV_NAME_BYTES {
+        return Err(format!(
+            "Environment variable name must be 1..={MAX_SSH_ENV_NAME_BYTES} characters"
+        ));
+    }
+    let mut chars = name.chars();
+    let first = chars.next().unwrap_or('\0');
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(format!(
+            "Invalid environment variable name `{}` (use ASCII letters, digits, and '_')",
+            sanitize_terminal_text(name)
+        ));
+    }
+    if value.len() > MAX_SSH_ENV_VALUE_BYTES {
+        return Err(format!(
+            "Environment variable `{name}` exceeds {MAX_SSH_ENV_VALUE_BYTES}-byte limit"
+        ));
+    }
+    if value.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(format!(
+            "Environment variable `{name}` contains invalid control characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Parse user-entered `KEY=VALUE` environment variable entries separated by commas, semicolons,
+/// or newlines. Duplicate keys keep the last value.
+pub fn parse_ssh_env_vars(raw: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for token in raw.split([',', ';', '\n', '\r']) {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            return Err(format!(
+                "Invalid environment entry `{}` (expected KEY=VALUE)",
+                sanitize_terminal_text(trimmed)
+            ));
+        };
+        let key = k.trim();
+        let val = v.trim();
+        validate_ssh_env_var(key, val)?;
+        if let Some(existing) = out.iter_mut().find(|(ek, _)| ek == key) {
+            existing.1 = val.to_string();
+        } else {
+            if out.len() >= MAX_SSH_ENV_VARS {
+                return Err(format!(
+                    "Too many environment variables (max {MAX_SSH_ENV_VARS})"
+                ));
+            }
+            out.push((key.to_string(), val.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+/// Format `(key, value)` pairs into a compact `KEY=VALUE, KEY2=VALUE2` string for UI editing.
+pub fn format_ssh_env_vars(vars: &[(String, String)]) -> String {
+    vars.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl SshConfig {
-    /// Validate host, port, username, and any configured jump-host chain before connecting.
+    /// Validate host, port, username, proxy, environment variables, and jump-host chain.
     pub fn validate(&self) -> Result<(), String> {
         let mut cursor = Some(self);
         let mut hops = 0usize;
@@ -677,13 +768,24 @@ impl SshConfig {
             if cfg.port == 0 {
                 return Err("Port must be between 1 and 65535".to_string());
             }
+            if let Some(ref proxy) = cfg.proxy {
+                proxy.validate()?;
+            }
+            if cfg.env_vars.len() > MAX_SSH_ENV_VARS {
+                return Err(format!(
+                    "Too many SSH environment variables (max {MAX_SSH_ENV_VARS})"
+                ));
+            }
+            for (k, v) in &cfg.env_vars {
+                validate_ssh_env_var(k, v)?;
+            }
             cursor = cfg.jump_host.as_deref();
             hops += 1;
         }
         Ok(())
     }
 
-    fn jump_chain_key(&self) -> Vec<(String, String, u16, HostKeyPolicy)> {
+    fn jump_chain_key(&self) -> Vec<JumpHopPoolKey> {
         let mut parts = Vec::new();
         let mut cursor = self.jump_host.as_deref();
         let mut hops = 0usize;
@@ -693,6 +795,7 @@ impl SshConfig {
                 jump.host.to_ascii_lowercase(),
                 jump.port,
                 jump.host_key_policy,
+                jump.proxy.as_ref().map(SshProxyConfig::pool_identity),
             ));
             hops += 1;
             if hops >= MAX_JUMP_HOPS {
@@ -720,6 +823,8 @@ impl SshConfig {
                 .jump_host
                 .as_deref()
                 .map(|j| Box::new(j.without_password())),
+            proxy: self.proxy.as_ref().map(SshProxyConfig::without_password),
+            env_vars: self.env_vars.clone(),
         }
     }
 
@@ -755,6 +860,8 @@ impl SshConfig {
             forward_agent: false,
             preferred_key_fingerprint: None,
             jump_host: None,
+            proxy: None,
+            env_vars: Vec::new(),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -814,6 +921,7 @@ fn default_username() -> String {
 enum SshCommand {
     Write(Vec<u8>),
     Resize(SessionSize),
+    Signal(SshSignal),
     Close,
 }
 
@@ -907,6 +1015,15 @@ impl SessionTransport for SshSession {
 
     fn label(&self) -> String {
         self.label.clone()
+    }
+
+    fn send_signal(&self, signal: SshSignal) -> Result<(), SessionError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(SessionError::Closed);
+        }
+        self.cmd_tx
+            .send(SshCommand::Signal(signal))
+            .map_err(|_| SessionError::Closed)
     }
 }
 
@@ -1563,7 +1680,7 @@ fn interleave_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 }
 
 /// Connect TCP using RFC 8305 Happy Eyeballs (150ms staggered family racing) with `TCP_NODELAY`.
-async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> Result<TcpStream, String> {
+pub(crate) async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> Result<TcpStream, String> {
     let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
@@ -1717,15 +1834,37 @@ where
                     remote_forward: hop_remote_forward,
                     _jump_session: None,
                 };
-                let tcp = match tokio::time::timeout(
-                    SSH_CONNECT_TIMEOUT,
-                    connect_tcp_happy_eyeballs(&hop.host, hop.port),
-                )
-                .await
-                {
-                    Ok(Ok(stream)) => stream,
-                    Ok(Err(err)) => return Err(format!("Connection failed: {err}")),
-                    Err(_) => return Err("Connection timed out after 15 seconds.".to_string()),
+                let tcp = if let Some(ref proxy) = hop.proxy {
+                    let proxy_label = sanitize_terminal_text(&proxy.display_redacted());
+                    emit_line(
+                        on_output,
+                        &format!(
+                            "\x1b[2mConnecting via proxy {proxy_label}...\x1b[0m\r\n"
+                        ),
+                    );
+                    match tokio::time::timeout(
+                        SSH_CONNECT_TIMEOUT,
+                        connect_via_proxy(proxy, &hop.host, hop.port),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(err)) => return Err(format!("Connection failed: {err}")),
+                        Err(_) => {
+                            return Err("Proxy connection timed out after 15 seconds.".to_string());
+                        }
+                    }
+                } else {
+                    match tokio::time::timeout(
+                        SSH_CONNECT_TIMEOUT,
+                        connect_tcp_happy_eyeballs(&hop.host, hop.port),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(err)) => return Err(format!("Connection failed: {err}")),
+                        Err(_) => return Err("Connection timed out after 15 seconds.".to_string()),
+                    }
                 };
                 match tokio::time::timeout(SSH_HANDSHAKE_TIMEOUT, async {
                     client::connect_stream(client_cfg, tcp, handler)
@@ -2118,6 +2257,7 @@ where
                             pending_writes.push(bytes);
                         }
                     }
+                    Some(SshCommand::Signal(_)) => {}
                     Some(SshCommand::Close) | None => {
                         cancelled_while_connecting = true;
                         break None;
@@ -2177,6 +2317,7 @@ where
                     pending_writes.push(bytes);
                 }
             }
+            SshCommand::Signal(_) => {}
             SshCommand::Close => {
                 let _ = channel.close().await;
                 acquired.release().await;
@@ -2243,6 +2384,15 @@ where
             channel.set_env(false, "LANG", locale),
         )
         .await;
+    }
+    for (env_key, env_val) in &config.env_vars {
+        if validate_ssh_env_var(env_key, env_val).is_ok() {
+            let _ = tokio::time::timeout(
+                SSH_AUTH_RPC_TIMEOUT,
+                channel.set_env(false, env_key, env_val),
+            )
+            .await;
+        }
     }
     if config.forward_agent {
         let _ = tokio::time::timeout(SSH_AUTH_RPC_TIMEOUT, channel.agent_forward(false)).await;
@@ -2362,11 +2512,13 @@ where
                         Some(SshCommand::Write(mut bytes)) => {
                             // Coalesce any immediately queued writes (e.g. burst paste) into one SSH packet.
                             let mut deferred_resize: Option<SessionSize> = None;
+                            let mut deferred_signals: Vec<SshSignal> = Vec::new();
                             let mut should_close = false;
                             while bytes.len() < 32 * 1024 {
                                 match cmd_rx.try_recv() {
                                     Ok(SshCommand::Write(more)) => bytes.extend_from_slice(&more),
                                     Ok(SshCommand::Resize(sz)) => deferred_resize = Some(sz),
+                                    Ok(SshCommand::Signal(sig)) => deferred_signals.push(sig),
                                     Ok(SshCommand::Close) => {
                                         should_close = true;
                                         break;
@@ -2403,6 +2555,22 @@ where
                                 write_timed_out = true;
                                 break;
                             }
+                            for sig in deferred_signals {
+                                if !matches!(
+                                    tokio::time::timeout(
+                                        SSH_DATA_WRITE_TIMEOUT,
+                                        channel.signal(to_russh_signal(sig)),
+                                    )
+                                    .await,
+                                    Ok(Ok(()))
+                                ) {
+                                    write_timed_out = true;
+                                    break;
+                                }
+                            }
+                            if write_timed_out {
+                                break;
+                            }
                             if should_close {
                                 let _ = tokio::time::timeout(
                                     SSH_CHANNEL_CLOSE_TIMEOUT,
@@ -2427,6 +2595,19 @@ where
                                         sz.pixel_width as u32,
                                         sz.pixel_height as u32,
                                     ),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
+                                write_timed_out = true;
+                                break;
+                            }
+                        }
+                        Some(SshCommand::Signal(sig)) => {
+                            if !matches!(
+                                tokio::time::timeout(
+                                    SSH_DATA_WRITE_TIMEOUT,
+                                    channel.signal(to_russh_signal(sig)),
                                 )
                                 .await,
                                 Ok(Ok(()))
@@ -2508,6 +2689,18 @@ fn classify_ssh_session_exit(
     push_log(&mut log_lines, reason.clone());
 
     SessionExit::disconnected(exit_signal, reason, log_lines)
+}
+
+fn to_russh_signal(sig: SshSignal) -> Sig {
+    match sig {
+        SshSignal::Int => Sig::INT,
+        SshSignal::Term => Sig::TERM,
+        SshSignal::Kill => Sig::KILL,
+        SshSignal::Hup => Sig::HUP,
+        SshSignal::Quit => Sig::QUIT,
+        SshSignal::Usr1 => Sig::USR1,
+        SshSignal::Usr2 => Sig::Custom("USR2".to_string()),
+    }
 }
 
 fn format_ssh_signal(sig: &Sig) -> String {
@@ -3580,5 +3773,34 @@ mod tests {
             agent_task.await.unwrap();
             relay_task.await.unwrap().unwrap();
         });
+    }
+
+    #[test]
+    fn validates_env_vars_and_separates_proxied_pool_keys() {
+        let parsed = parse_ssh_env_vars("EDITOR=nvim, LC_ALL=en_US.UTF-8; EDITOR=vim").unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ("EDITOR".to_string(), "vim".to_string()),
+                ("LC_ALL".to_string(), "en_US.UTF-8".to_string()),
+            ]
+        );
+        assert_eq!(format_ssh_env_vars(&parsed), "EDITOR=vim, LC_ALL=en_US.UTF-8");
+        assert!(parse_ssh_env_vars("BAD-NAME=1").is_err());
+        assert!(parse_ssh_env_vars("NO_EQUALS").is_err());
+        assert!(validate_ssh_env_var("OK_1", "bad\nval").is_err());
+
+        let direct = SshConfig::parse_target("alice@prod.example.com").unwrap();
+        let mut via_socks = direct.clone();
+        via_socks.proxy = Some(SshProxyConfig::parse("socks5://127.0.0.1:1080").unwrap());
+        let mut via_auth_proxy = direct.clone();
+        via_auth_proxy.proxy =
+            Some(SshProxyConfig::parse("http://ops:secret@proxy.internal:8080").unwrap());
+
+        assert!(pool_key_for(&direct).is_some());
+        assert!(pool_key_for(&via_socks).is_some());
+        assert_ne!(pool_key_for(&direct), pool_key_for(&via_socks));
+        // Password-authenticated proxies are never pooled.
+        assert!(pool_key_for(&via_auth_proxy).is_none());
     }
 }

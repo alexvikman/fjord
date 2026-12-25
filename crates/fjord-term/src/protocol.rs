@@ -248,6 +248,7 @@ pub(crate) struct ProtocolInterceptor {
     color_scheme_reporting: Arc<AtomicBool>,
     is_dark_theme: Arc<AtomicBool>,
     in_band_resize_reporting: Arc<AtomicBool>,
+    reverse_video: Arc<AtomicBool>,
     modify_other_keys: Arc<AtomicU8>,
     size: Arc<Mutex<SessionSize>>,
     notif_tokens: u8,
@@ -269,6 +270,7 @@ impl ProtocolInterceptor {
             color_scheme_reporting,
             is_dark_theme,
             in_band_resize_reporting,
+            Arc::new(AtomicBool::new(false)),
             modify_other_keys,
             size,
             true,
@@ -279,6 +281,7 @@ impl ProtocolInterceptor {
         color_scheme_reporting: Arc<AtomicBool>,
         is_dark_theme: Arc<AtomicBool>,
         in_band_resize_reporting: Arc<AtomicBool>,
+        reverse_video: Arc<AtomicBool>,
         modify_other_keys: Arc<AtomicU8>,
         size: Arc<Mutex<SessionSize>>,
         allow_local_cwd: bool,
@@ -306,6 +309,7 @@ impl ProtocolInterceptor {
             color_scheme_reporting,
             is_dark_theme,
             in_band_resize_reporting,
+            reverse_video,
             modify_other_keys,
             size,
             notif_tokens: 4,
@@ -496,6 +500,7 @@ impl ProtocolInterceptor {
                         self.clear_redraw_coalesce();
                         self.color_scheme_reporting.store(false, Ordering::Release);
                         self.in_band_resize_reporting.store(false, Ordering::Release);
+                        self.reverse_video.store(false, Ordering::Release);
                         self.modify_other_keys.store(0, Ordering::Release);
                         self.pending_osc99 = None;
                         outcome.had_ris_reset = true;
@@ -784,6 +789,13 @@ impl ProtocolInterceptor {
             let mut emitted_2048_in_csi = false;
             for param in params.split(|&b| b == b';') {
                 match (param, enable) {
+                    // DECSCNM (DEC mode 5): reverse video screen mode.
+                    (b"5", true) => {
+                        self.reverse_video.store(true, Ordering::Release);
+                    }
+                    (b"5", false) => {
+                        self.reverse_video.store(false, Ordering::Release);
+                    }
                     // DECTCEM (DEC mode 25): cursor visibility.
                     // Transitioning visible -> hidden starts a brief implicit sync window so
                     // split ConPTY / PSReadLine / progress-bar redraws don't flicker the cursor.
@@ -897,6 +909,7 @@ impl ProtocolInterceptor {
                 self.declrmm = false;
                 self.cursor_hidden = false;
                 self.dectcem_hidden_at = None;
+                self.reverse_video.store(false, Ordering::Release);
                 self.modify_other_keys.store(0, Ordering::Release);
                 self.clear_redraw_coalesce();
                 outcome.sync_ended = true;
@@ -939,6 +952,17 @@ impl ProtocolInterceptor {
                 if self.declrmm && !params.starts_with(b"?") && !params.starts_with(b">") =>
             {
                 outcome.has_inline_ext = true;
+            }
+            // DECRQM query for DECSCNM (`CSI ? 5 $ p`)
+            (b"?5$", b'p') => {
+                let ps = if self.reverse_video.load(Ordering::Acquire) {
+                    b'1'
+                } else {
+                    b'2'
+                };
+                outcome
+                    .replies
+                    .push(vec![0x1b, b'[', b'?', b'5', b';', ps, b'$', b'y']);
             }
             // DECRQM query for DECLRMM (`CSI ? 69 $ p`)
             (b"?69$", b'p') => {
@@ -1001,6 +1025,28 @@ impl ProtocolInterceptor {
                 outcome.replies.push(
                     format!("\x1bP>|Fjord {}\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes(),
                 );
+            }
+            // Read-only XTWINOPS size queries (`CSI 14 t`, `CSI 16 t`, `CSI 18 t`).
+            // Mutating window-manipulation and title-readback operations remain blocked.
+            (b"14", b't') => {
+                let sz = *self.size.lock();
+                outcome
+                    .replies
+                    .push(format!("\x1b[4;{};{}t", sz.pixel_height, sz.pixel_width).into_bytes());
+            }
+            (b"16", b't') => {
+                let sz = *self.size.lock();
+                let cell_h = sz.pixel_height / sz.rows.max(1);
+                let cell_w = sz.pixel_width / sz.cols.max(1);
+                outcome
+                    .replies
+                    .push(format!("\x1b[6;{cell_h};{cell_w}t").into_bytes());
+            }
+            (b"18", b't') => {
+                let sz = *self.size.lock();
+                outcome
+                    .replies
+                    .push(format!("\x1b[8;{};{}t", sz.rows, sz.cols).into_bytes());
             }
             // DECRQM query for DEC mode 2048 (`CSI ? 2048 $ p`)
             (b"?2048$", b'p') => {
@@ -1988,5 +2034,51 @@ mod tests {
             interceptor.scan(b"\x1b[?4m").replies,
             vec![b"\x1b[>4;0m".to_vec()]
         );
+    }
+
+    #[test]
+    fn handles_decscnm_reverse_video_and_readonly_xtwinops_size_queries() {
+        let rev = Arc::new(AtomicBool::new(false));
+        let size = Arc::new(Mutex::new(SessionSize::with_pixels(80, 24, 640, 384)));
+        let mut interceptor = ProtocolInterceptor::with_local_cwd(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&rev),
+            Arc::new(AtomicU8::new(0)),
+            size,
+            true,
+        );
+
+        // DECSCNM (?5 h/l) toggles reverse video and answers DECRQM (?5$p).
+        assert_eq!(
+            interceptor.scan(b"\x1b[?5$p").replies,
+            vec![b"\x1b[?5;2$y".to_vec()]
+        );
+        let _ = interceptor.scan(b"\x1b[?5h");
+        assert!(rev.load(Ordering::Acquire));
+        assert_eq!(
+            interceptor.scan(b"\x1b[?5$p").replies,
+            vec![b"\x1b[?5;1$y".to_vec()]
+        );
+        // DECSTR (`CSI ! p`) resets DECSCNM back to normal video.
+        let _ = interceptor.scan(b"\x1b[!p");
+        assert!(!rev.load(Ordering::Acquire));
+        assert_eq!(
+            interceptor.scan(b"\x1b[?5$p").replies,
+            vec![b"\x1b[?5;2$y".to_vec()]
+        );
+
+        // Read-only XTWINOPS size queries (`14t`, `16t`, `18t`).
+        assert_eq!(
+            interceptor.scan(b"\x1b[14t\x1b[16t\x1b[18t").replies,
+            vec![
+                b"\x1b[4;384;640t".to_vec(),
+                b"\x1b[6;16;8t".to_vec(),
+                b"\x1b[8;24;80t".to_vec(),
+            ]
+        );
+        // Mutating resize and title-readback XTWINOPS must never reply.
+        assert!(interceptor.scan(b"\x1b[8;50;120t\x1b[21t").replies.is_empty());
     }
 }

@@ -1433,6 +1433,13 @@ impl TerminalView {
         Ok(())
     }
 
+    pub fn send_ssh_signal(&mut self, signal: fjord_ssh::SshSignal, cx: &mut Context<Self>) {
+        match self.terminal.send_signal(signal) {
+            Ok(()) => self.show_toast(format!("Sent {} to remote SSH session", signal.as_name()), cx),
+            Err(err) => self.show_toast(format!("Could not send {}: {err}", signal.as_name()), cx),
+        }
+    }
+
     pub fn stop_session_log(&mut self, cx: &mut Context<Self>) -> Option<std::path::PathBuf> {
         let stopped = self.terminal.stop_session_log();
         if stopped.is_some() {

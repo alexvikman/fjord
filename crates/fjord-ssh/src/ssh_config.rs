@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::ssh::{validate_ssh_host, validate_ssh_username};
+use crate::ssh::{validate_ssh_env_var, validate_ssh_host, validate_ssh_username};
 
 const MAX_SSH_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_IMPORTED_HOSTS: usize = 2_000;
@@ -19,6 +19,7 @@ pub struct ImportedSshHost {
     pub username: Option<String>,
     pub proxy_jump: Option<String>,
     pub forward_agent: bool,
+    pub env_vars: Vec<(String, String)>,
 }
 
 /// Default location of the user's OpenSSH config (`~/.ssh/config`).
@@ -112,6 +113,7 @@ struct BlockState {
     /// Preserves explicit `ProxyJump none` so a later wildcard block cannot re-enable a jump host.
     proxy_jump: Option<String>,
     forward_agent: Option<bool>,
+    env_vars: Vec<(String, String)>,
 }
 
 fn is_concrete_host_alias(alias: &str) -> bool {
@@ -279,6 +281,17 @@ pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
                     }
                 }
             }
+            "setenv" => {
+                if let Some(block) = current.as_mut() {
+                    for (k, v) in parse_openssh_setenv_tokens(value) {
+                        if block.env_vars.len() < 32
+                            && !block.env_vars.iter().any(|(ek, _)| ek == &k)
+                        {
+                            block.env_vars.push((k, v));
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -308,6 +321,7 @@ pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
         let mut port: Option<u16> = None;
         let mut proxy_jump: Option<String> = None;
         let mut forward_agent: Option<bool> = None;
+        let mut env_vars: Vec<(String, String)> = Vec::new();
 
         for block in &blocks {
             if !host_matches_block_patterns(&alias, &block.patterns) {
@@ -328,6 +342,11 @@ pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
             }
             if forward_agent.is_none() && explicit && let Some(fa) = block.forward_agent {
                 forward_agent = Some(fa);
+            }
+            for (k, v) in &block.env_vars {
+                if env_vars.len() < 32 && !env_vars.iter().any(|(ek, _)| ek == k) {
+                    env_vars.push((k.clone(), v.clone()));
+                }
             }
         }
 
@@ -350,6 +369,7 @@ pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
             username: resolved_username,
             proxy_jump: resolved_proxy_jump,
             forward_agent: forward_agent.unwrap_or(false),
+            env_vars,
         });
     }
 
@@ -361,6 +381,37 @@ fn strip_comment(line: &str) -> &str {
         Some(idx) => &line[..idx],
         None => line,
     }
+}
+
+/// Parse OpenSSH `SetEnv` tokens (whitespace-separated `KEY=VALUE` or `KEY="val with spaces"`).
+fn parse_openssh_setenv_tokens(value: &str) -> Vec<(String, String)> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for ch in value.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_ascii_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+
+    let mut out = Vec::new();
+    for tok in tokens {
+        if let Some((k, v)) = tok.split_once('=')
+            && validate_ssh_env_var(k, v).is_ok()
+        {
+            out.push((k.to_string(), v.to_string()));
+        }
+    }
+    out
 }
 
 fn split_keyword_value(line: &str) -> Option<(&str, &str)> {
@@ -508,5 +559,27 @@ Host *
         assert_eq!(legacy.port, 2299);
         assert_eq!(legacy.proxy_jump, None);
         assert!(!legacy.forward_agent);
+    }
+
+    #[test]
+    fn parses_openssh_setenv_with_quotes_and_first_match_wins() {
+        let cfg = r#"
+Host app
+    HostName 10.1.2.3
+    SetEnv EDITOR=nvim GREETING="hello world"
+
+Host *
+    SetEnv EDITOR=nano LANG=en_US.UTF-8
+"#;
+        let hosts = parse_ssh_config_str(cfg);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(
+            hosts[0].env_vars,
+            vec![
+                ("EDITOR".to_string(), "nvim".to_string()),
+                ("GREETING".to_string(), "hello world".to_string()),
+                ("LANG".to_string(), "en_US.UTF-8".to_string()),
+            ]
+        );
     }
 }

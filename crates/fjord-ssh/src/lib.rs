@@ -8,11 +8,13 @@
 pub mod agent;
 pub mod forward;
 pub mod known_hosts;
+pub mod proxy;
 pub mod pty;
 pub mod sftp;
 pub mod ssh;
 pub mod ssh_config;
 
+pub use proxy::{SshProxyConfig, SshProxyKind};
 pub use ssh::sanitize_terminal_text;
 
 use std::fmt;
@@ -171,6 +173,32 @@ impl fmt::Display for SessionExit {
     }
 }
 
+/// POSIX signal sent to a remote SSH session via RFC 4254 §6.9 (`signal` channel request).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshSignal {
+    Int,
+    Term,
+    Kill,
+    Hup,
+    Quit,
+    Usr1,
+    Usr2,
+}
+
+impl SshSignal {
+    pub const fn as_name(self) -> &'static str {
+        match self {
+            Self::Int => "SIGINT",
+            Self::Term => "SIGTERM",
+            Self::Kill => "SIGKILL",
+            Self::Hup => "SIGHUP",
+            Self::Quit => "SIGQUIT",
+            Self::Usr1 => "SIGUSR1",
+            Self::Usr2 => "SIGUSR2",
+        }
+    }
+}
+
 /// Errors produced by session transports.
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -192,6 +220,9 @@ pub enum SessionError {
 
     #[error("session is closed")]
     Closed,
+
+    #[error("{0}")]
+    Unsupported(String),
 }
 
 /// Control handle for writing input to, resizing, and closing an active session.
@@ -207,6 +238,13 @@ pub trait SessionTransport: Send + Sync {
 
     /// Display label describing this transport (e.g. shell name or host).
     fn label(&self) -> String;
+
+    /// Send an explicit POSIX signal over the remote SSH channel (RFC 4254 §6.9).
+    fn send_signal(&self, _signal: SshSignal) -> Result<(), SessionError> {
+        Err(SessionError::Unsupported(
+            "Explicit SSH signals are only supported on active SSH sessions".to_string(),
+        ))
+    }
 
     /// Best-effort OS-level current working directory of the foreground/shell process,
     /// used as a fallback when the shell has not emitted `OSC 7` or `OSC 9;9`.

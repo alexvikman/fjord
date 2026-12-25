@@ -4,8 +4,12 @@ mod editor;
 mod views;
 use std::collections::HashMap;
 
+use fjord_ssh::SshProxyConfig;
 use fjord_ssh::agent::{AgentKeyInfo, list_agent_keys_blocking};
-use fjord_ssh::ssh::{sanitize_terminal_text, validate_ssh_host, validate_ssh_username};
+use fjord_ssh::ssh::{
+    format_ssh_env_vars, parse_ssh_env_vars, sanitize_terminal_text, validate_ssh_host,
+    validate_ssh_username,
+};
 use fjord_vault::{HostGroup, HostProfile};
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
@@ -84,6 +88,8 @@ enum ActiveField {
     EditUsername,
     EditPassword,
     EditTags,
+    EditProxy,
+    EditEnv,
     EditNotes,
 }
 
@@ -130,6 +136,8 @@ pub struct ConnectionManagerModal {
     edit_forward_agent: bool,
     edit_tags: Vec<String>,
     edit_tag_input: TextFieldState,
+    edit_proxy: TextFieldState,
+    edit_env: TextFieldState,
     edit_notes: TextFieldState,
 
     agent_keys: Vec<AgentKeyInfo>,
@@ -153,6 +161,8 @@ impl Drop for ConnectionManagerModal {
     fn drop(&mut self) {
         self.passphrase_buf.zeroize();
         self.edit_password.zeroize();
+        self.edit_proxy.zeroize();
+        self.edit_env.zeroize();
     }
 }
 
@@ -179,6 +189,8 @@ impl ConnectionManagerModal {
                 // Scrub any open host-editor credentials and return immediately to the lock screen
                 // when Auto-Lock or manual lock triggers while Connection Manager is open.
                 this.edit_password.zeroize();
+                this.edit_proxy.zeroize();
+                this.edit_env.zeroize();
                 this.edit_name.clear();
                 this.edit_hostname.clear();
                 this.edit_port.set_text("22");
@@ -242,6 +254,8 @@ impl ConnectionManagerModal {
             edit_forward_agent: false,
             edit_tags: Vec::new(),
             edit_tag_input: TextFieldState::new(),
+            edit_proxy: TextFieldState::new(),
+            edit_env: TextFieldState::new(),
             edit_notes: TextFieldState::new(),
             agent_keys: Vec::new(),
             agent_keys_loading: false,
@@ -260,7 +274,11 @@ impl ConnectionManagerModal {
     }
 
     pub fn is_entering_secret(&self, cx: &App) -> bool {
-        !self.sidebar.read(cx).is_unlocked() || self.active_field == ActiveField::EditPassword
+        !self.sidebar.read(cx).is_unlocked()
+            || matches!(
+                self.active_field,
+                ActiveField::EditPassword | ActiveField::EditProxy
+            )
     }
 
     fn refresh_agent_keys(&mut self, cx: &mut Context<Self>) {
@@ -347,6 +365,8 @@ impl ConnectionManagerModal {
         self.edit_forward_agent = false;
         self.edit_tags.clear();
         self.edit_tag_input.clear();
+        self.edit_proxy.zeroize();
+        self.edit_env.zeroize();
         self.edit_notes.clear();
         self.error = None;
         self.status = None;
@@ -379,6 +399,14 @@ impl ConnectionManagerModal {
         self.edit_forward_agent = host.forward_agent;
         self.edit_tags = host.tags.clone();
         self.edit_tag_input.clear();
+        self.edit_proxy.zeroize();
+        if let Some(proxy) = host.proxy.as_deref().filter(|p| !p.trim().is_empty()) {
+            self.edit_proxy.set_text(proxy.to_string());
+        }
+        self.edit_env.zeroize();
+        if !host.env_vars.is_empty() {
+            self.edit_env.set_text(format_ssh_env_vars(&host.env_vars));
+        }
         self.edit_notes.set_text(host.notes.clone());
         self.error = None;
         self.status = None;
@@ -457,6 +485,32 @@ impl ConnectionManagerModal {
             .filter(|t| !t.is_empty())
             .take(12)
             .collect();
+        let proxy_raw = zeroize::Zeroizing::new(self.edit_proxy.text());
+        let proxy_trimmed = proxy_raw.trim();
+        let proxy = if proxy_trimmed.is_empty() {
+            None
+        } else {
+            if let Err(err) = SshProxyConfig::parse(proxy_trimmed) {
+                self.error = Some(err);
+                self.active_field = ActiveField::EditProxy;
+                cx.notify();
+                return;
+            }
+            Some(proxy_trimmed.to_string())
+        };
+        drop(proxy_raw);
+
+        let env_raw = self.edit_env.text();
+        let env_vars = match parse_ssh_env_vars(&env_raw) {
+            Ok(vars) => vars,
+            Err(err) => {
+                self.error = Some(err);
+                self.active_field = ActiveField::EditEnv;
+                cx.notify();
+                return;
+            }
+        };
+
         let notes = sanitize_terminal_text(self.edit_notes.text().trim());
 
         let editing_id = match self.view {
@@ -487,6 +541,8 @@ impl ConnectionManagerModal {
             forward_agent: self.edit_forward_agent,
             ssh_key_fingerprint: self.edit_ssh_key_fp.clone(),
             ssh_key_label: self.edit_ssh_key_label.clone(),
+            proxy,
+            env_vars,
             notes,
             updated_at: 0,
             deleted: false,
@@ -498,6 +554,8 @@ impl ConnectionManagerModal {
         match res {
             Ok(()) => {
                 self.edit_password.zeroize();
+                self.edit_proxy.zeroize();
+                self.edit_env.zeroize();
                 self.error = None;
                 self.view = ManagerView::List;
                 self.active_field = ActiveField::None;
@@ -623,18 +681,22 @@ impl ConnectionManagerModal {
             ActiveField::EditUsername => Some((&self.edit_username, false)),
             ActiveField::EditPassword => Some((&self.edit_password, true)),
             ActiveField::EditTags => Some((&self.edit_tag_input, false)),
+            ActiveField::EditProxy => Some((&self.edit_proxy, false)),
+            ActiveField::EditEnv => Some((&self.edit_env, false)),
             ActiveField::EditNotes => Some((&self.edit_notes, false)),
         }
     }
 
     fn cycle_editor_field(&mut self, forward: bool) {
-        const ORDER: [ActiveField; 7] = [
+        const ORDER: [ActiveField; 9] = [
             ActiveField::EditName,
             ActiveField::EditHostname,
             ActiveField::EditPort,
             ActiveField::EditUsername,
             ActiveField::EditPassword,
             ActiveField::EditTags,
+            ActiveField::EditProxy,
+            ActiveField::EditEnv,
             ActiveField::EditNotes,
         ];
         let idx = ORDER
@@ -670,6 +732,8 @@ impl ConnectionManagerModal {
                     cx.notify();
                 } else if matches!(self.view, ManagerView::Editor { .. }) {
                     self.edit_password.zeroize();
+                    self.edit_proxy.zeroize();
+                    self.edit_env.zeroize();
                     self.view = ManagerView::List;
                     self.active_field = ActiveField::None;
                     self.error = None;

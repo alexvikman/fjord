@@ -22,7 +22,7 @@ use crate::theme::Theme;
 /// Events emitted by the sidebar up to `Workspace`.
 #[derive(Debug, Clone)]
 pub enum SidebarEvent {
-    ConnectHost(HostProfile),
+    ConnectHost(Box<HostProfile>),
     RunSnippet(Snippet),
     /// Emitted when vault objects (hosts, groups, snippets, forwards, devices) changed
     /// via local CRUD or the background sync-folder watcher.
@@ -828,7 +828,7 @@ impl VaultSidebar {
                     let hosts = self.visible_hosts();
                     if let Some(host) = hosts.get(self.selected_host_idx).cloned() {
                         self.active_input = ActiveInput::None;
-                        cx.emit(SidebarEvent::ConnectHost(host));
+                        cx.emit(SidebarEvent::ConnectHost(Box::new(host)));
                         cx.notify();
                     }
                     cx.stop_propagation();
@@ -1135,7 +1135,7 @@ impl VaultSidebar {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |_, _, _, cx| {
-                    cx.emit(SidebarEvent::ConnectHost(host_clone.clone()));
+                    cx.emit(SidebarEvent::ConnectHost(Box::new(host_clone.clone())));
                     cx.stop_propagation();
                 }),
             )

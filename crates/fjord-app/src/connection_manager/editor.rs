@@ -111,6 +111,8 @@ impl ConnectionManagerModal {
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             this.edit_password.zeroize();
+                                            this.edit_proxy.zeroize();
+                                            this.edit_env.zeroize();
                                             this.view = ManagerView::List;
                                             this.active_field = ActiveField::None;
                                             this.open_dropdown = None;
@@ -1190,6 +1192,22 @@ impl ConnectionManagerModal {
                             )),
                     )
                     .child(self.render_input_field(
+                        "conn-edit-proxy",
+                        "Proxy (HTTP CONNECT / SOCKS5)",
+                        &self.edit_proxy,
+                        "Optional: http://proxy:8080 or socks5://127.0.0.1:1080",
+                        ActiveField::EditProxy,
+                        cx,
+                    ))
+                    .child(self.render_input_field(
+                        "conn-edit-env",
+                        "Environment (SetEnv)",
+                        &self.edit_env,
+                        "Optional: EDITOR=vim, LC_ALL=en_US.UTF-8",
+                        ActiveField::EditEnv,
+                        cx,
+                    ))
+                    .child(self.render_input_field(
                         "conn-edit-notes",
                         "Notes",
                         &self.edit_notes,
@@ -1304,6 +1322,8 @@ impl ConnectionManagerModal {
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             this.edit_password.zeroize();
+                                            this.edit_proxy.zeroize();
+                                            this.edit_env.zeroize();
                                             this.view = ManagerView::List;
                                             this.active_field = ActiveField::None;
                                             this.error = None;
