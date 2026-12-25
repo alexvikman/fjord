@@ -561,7 +561,34 @@ impl InlineExtState {
         for (idx, &b) in bytes.iter().enumerate() {
             if let Some(event) = self.feed_byte(b) {
                 let end_inclusive = idx + 1;
-                {
+                if matches!(event, InlineExtEvent::Decslrm(_, _)) && ctx.grapheme.declrmm() {
+                    // When `DECLRMM` (`?69`) is active, `CSI Pl ; Pr s` sets left/right margins
+                    // rather than saving cursor (`SCOSC`). Feed everything up to the final `'s'`
+                    // normally, then suppress `save_cursor_position` on the final byte so `ESC 7`
+                    // saved cursor state is preserved across `DECSLRM`.
+                    if segment_start < idx {
+                        let mut handler = FjordTermHandler::with_context(
+                            term,
+                            ctx.grapheme,
+                            ctx.dynamic_colors,
+                            ctx.modify_other_keys,
+                            ctx.resize_gen,
+                        );
+                        parser.advance(&mut handler, &bytes[segment_start..idx]);
+                    }
+                    ctx.grapheme.set_suppress_next_save_cursor(true);
+                    {
+                        let mut handler = FjordTermHandler::with_context(
+                            term,
+                            ctx.grapheme,
+                            ctx.dynamic_colors,
+                            ctx.modify_other_keys,
+                            ctx.resize_gen,
+                        );
+                        parser.advance(&mut handler, &bytes[idx..end_inclusive]);
+                    }
+                    ctx.grapheme.set_suppress_next_save_cursor(false);
+                } else {
                     let mut handler = FjordTermHandler::with_context(
                         term,
                         ctx.grapheme,
@@ -801,7 +828,8 @@ fn apply_rect_op<T: EventListener>(
             term.selection = None;
         }
         RectOpKind::SelectiveErase => {
-            // DECSERA (`CSI Pt ; Pl ; Pb ; Pr $ {`): erase unprotected characters while preserving SGR.
+            // DECSERA (`CSI Pt ; Pl ; Pb ; Pr $ {`): erase unprotected characters (including
+            // any attached zero-width combining codepoints) while preserving SGR attributes.
             let Some((top, left, bottom, right)) =
                 resolve_rect(term, grapheme, resize_gen, get(0), get(1), get(2), get(3))
             else {
@@ -816,11 +844,21 @@ fn apply_rect_op<T: EventListener>(
                     if grapheme.is_cell_protected(r as i32, c) {
                         continue;
                     }
-                    let cell = &mut row[Column(c)];
-                    cell.c = ' ';
-                    cell.flags.remove(
+                    let prev = &row[Column(c)];
+                    let mut flags = prev.flags;
+                    flags.remove(
                         Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
                     );
+                    let mut erased = Cell {
+                        c: ' ',
+                        fg: prev.fg,
+                        bg: prev.bg,
+                        flags,
+                        ..Cell::default()
+                    };
+                    erased.set_underline_color(prev.underline_color());
+                    erased.set_hyperlink(prev.hyperlink());
+                    row[Column(c)] = erased;
                 }
             }
             term.selection = None;
@@ -857,7 +895,8 @@ fn apply_rect_op<T: EventListener>(
                 return;
             }
 
-            // Snapshot source rectangle (including DECSCA protection bits) so overlapping copies are exact.
+            // Snapshot source rectangle (including DECSCA protection bits) so overlapping copies
+            // are exact, and sanitize half-wide cells cut by the left/right edges of the slice.
             let mut snapshot = Vec::with_capacity(height * width);
             {
                 let grid = term.grid();
@@ -868,6 +907,14 @@ fn apply_rect_op<T: EventListener>(
                         let src_c = src_left + dc;
                         let mut cell = row[Column(src_c)].clone();
                         cell.flags.remove(Flags::WRAPLINE);
+                        if (dc == 0 && cell.flags.contains(Flags::WIDE_CHAR_SPACER))
+                            || (dc + 1 == width && cell.flags.contains(Flags::WIDE_CHAR))
+                        {
+                            cell = Cell {
+                                bg: cell.bg,
+                                ..Cell::default()
+                            };
+                        }
                         let prot = grapheme.is_cell_protected(src_r as i32, src_c);
                         snapshot.push((cell, prot));
                     }
@@ -941,9 +988,35 @@ fn selective_erase_range<T: EventListener>(
     end_col_excl: usize,
     bg: AnsiColor,
 ) {
-    let row = &mut term.grid_mut()[Line(row_idx as i32)];
+    if start_col >= end_col_excl {
+        return;
+    }
+    let cols = term.columns();
+    let r_i32 = row_idx as i32;
+    let row = &mut term.grid_mut()[Line(r_i32)];
+    // Clean split wide-character neighbors if the erased boundary cuts a wide glyph in half.
+    if start_col > 0
+        && !grapheme.is_cell_protected(r_i32, start_col)
+        && !grapheme.is_cell_protected(r_i32, start_col - 1)
+        && row[Column(start_col)].flags.contains(Flags::WIDE_CHAR_SPACER)
+    {
+        row[Column(start_col - 1)] = Cell {
+            bg,
+            ..Cell::default()
+        };
+    }
+    if end_col_excl < cols
+        && !grapheme.is_cell_protected(r_i32, end_col_excl - 1)
+        && !grapheme.is_cell_protected(r_i32, end_col_excl)
+        && row[Column(end_col_excl - 1)].flags.contains(Flags::WIDE_CHAR)
+    {
+        row[Column(end_col_excl)] = Cell {
+            bg,
+            ..Cell::default()
+        };
+    }
     for c in start_col..end_col_excl {
-        if grapheme.is_cell_protected(row_idx as i32, c) {
+        if grapheme.is_cell_protected(r_i32, c) {
             continue;
         }
         row[Column(c)] = Cell {
@@ -1091,9 +1164,20 @@ fn apply_insert_delete_cols<T: EventListener>(
         if insert {
             let row = &mut term.grid_mut()[Line(r_i32)];
             for c in ((cur_col + shift)..=right_idx).rev() {
-                row[Column(c)] = row[Column(c - shift)].clone();
+                let mut moved = row[Column(c - shift)].clone();
+                moved.flags.remove(Flags::WRAPLINE);
+                row[Column(c)] = moved;
                 let prot = grapheme.is_cell_protected(r_i32, c - shift);
                 grapheme.mark_cell_protection(r_i32, c, prot);
+            }
+            // If a wide character was pushed onto the right margin edge without its spacer,
+            // replace the truncated half-wide cell with a blank.
+            if row[Column(right_idx)].flags.contains(Flags::WIDE_CHAR) {
+                row[Column(right_idx)] = Cell {
+                    bg,
+                    ..Cell::default()
+                };
+                grapheme.mark_cell_protection(r_i32, right_idx, false);
             }
             for c in cur_col..(cur_col + shift) {
                 row[Column(c)] = Cell {
@@ -1105,9 +1189,20 @@ fn apply_insert_delete_cols<T: EventListener>(
         } else {
             let row = &mut term.grid_mut()[Line(r_i32)];
             for c in cur_col..=(right_idx - shift) {
-                row[Column(c)] = row[Column(c + shift)].clone();
+                let mut moved = row[Column(c + shift)].clone();
+                moved.flags.remove(Flags::WRAPLINE);
+                row[Column(c)] = moved;
                 let prot = grapheme.is_cell_protected(r_i32, c + shift);
                 grapheme.mark_cell_protection(r_i32, c, prot);
+            }
+            // If `cur_col + shift` cut through the right half of a wide character, clear the
+            // orphaned `WIDE_CHAR_SPACER` that landed at `cur_col`.
+            if row[Column(cur_col)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                row[Column(cur_col)] = Cell {
+                    bg,
+                    ..Cell::default()
+                };
+                grapheme.mark_cell_protection(r_i32, cur_col, false);
             }
             for c in (right_idx + 1 - shift)..=right_idx {
                 row[Column(c)] = Cell {
@@ -1902,4 +1997,117 @@ mod tests {
         );
     }
 
+    #[test]
+    fn keyboard_mode_stack_overflow_never_panics() {
+        let mut h = ConformanceHarness::new(20, 4);
+        // Pushing > 4096 keyboard modes without pushing titles previously triggered an OOB panic
+        // in `alacritty_terminal`'s overflow path (`title_stack.remove(0)`).
+        let mut flood = Vec::with_capacity(5000 * 6);
+        for i in 0..5000u16 {
+            let flags = if i % 2 == 0 { 1 } else { 3 };
+            flood.extend_from_slice(format!("\x1b[>{flags}u").as_bytes());
+        }
+        h.feed(&flood);
+        let r = h.feed(b"\x1b[?u");
+        assert_eq!(r, vec![b"\x1b[?3u".to_vec()]);
+        // Popping returns to the prior pushed entry (1) and eventually to 0.
+        h.feed(b"\x1b[<1u");
+        assert_eq!(h.feed(b"\x1b[?u"), vec![b"\x1b[?1u".to_vec()]);
+        h.feed(b"\x1b[<9999u");
+        assert_eq!(h.feed(b"\x1b[?u"), vec![b"\x1b[?0u".to_vec()]);
+    }
+
+    #[test]
+    fn ed1_on_row_1_erases_row_0() {
+        let mut h = ConformanceHarness::new(10, 4);
+        h.feed(b"ROWZERO\r\nROWONE");
+        assert_eq!(h.row_text(0), "ROWZERO");
+        assert_eq!(h.row_text(1), "ROWONE");
+
+        // Cursor at row 1 (1-based: 2), col 3 (1-based: 3): `CSI 1 J` (ED 1) must erase ALL of
+        // row 0 as well as row 1 cols 0..=2.
+        h.feed(b"\x1b[2;3H\x1b[1J");
+        assert_eq!(h.row_text(0), "");
+        assert_eq!(h.row_text(1), "   ONE");
+    }
+
+    #[test]
+    fn decslrm_preserves_saved_cursor_and_respects_cha_and_cr() {
+        let mut h = ConformanceHarness::new(12, 4);
+        // Save cursor at (row 2, col 5) via ESC 7.
+        h.feed(b"\x1b[3;6H\x1b7");
+        // Enable DECLRMM and set margins 3..=8 (`CSI 3 ; 8 s`). Must NOT clobber saved cursor!
+        h.feed(b"\x1b[?69h\x1b[3;8s");
+        // Restore cursor via ESC 8 -> must return to (2, 5).
+        h.feed(b"\x1b8");
+        assert_eq!(h.term.grid().cursor.point, Point::new(Line(2), Column(5)));
+
+        // Carriage return (`\r`) inside margins stops at left margin (col 2, 0-based).
+        h.feed(b"\r");
+        assert_eq!(h.term.grid().cursor.point.column, Column(2));
+
+        // With DECOM (`?6 h`) + DECLRMM, CHA (`CSI 2 G`) is relative to left margin (col 2 + 1 = 3).
+        h.feed(b"\x1b[?6h\x1b[2G");
+        assert_eq!(h.term.grid().cursor.point.column, Column(3));
+    }
+
+    #[test]
+    fn alt_screen_switch_isolates_protected_cells_and_line_attrs() {
+        let mut h = ConformanceHarness::new(10, 4);
+        // Primary screen: mark protected text and double-width line attribute on row 0.
+        h.feed(b"\x1b#6\x1b[1\"qPROT\x1b[0\"q");
+        assert_eq!(
+            h.grapheme.line_attrs().get(&0).copied(),
+            Some(LineWidthAttr::DoubleWidth)
+        );
+        assert!(h.grapheme.is_cell_protected(0, 0));
+
+        // Enter alt screen (`?1049 h`): neither primary protected cells nor line attrs leak in.
+        h.feed(b"\x1b[?1049h");
+        assert!(h.grapheme.line_attrs().is_empty());
+        assert!(!h.grapheme.is_cell_protected(0, 0));
+
+        // Write unprotected text on alt screen at (0, 0); DECSEL must erase it cleanly.
+        h.feed(b"ALT\x1b[?2K");
+        assert_eq!(h.row_text(0), "");
+
+        // Exit alt screen (`?1049 l`): primary screen's protected cells & line attrs are restored.
+        h.feed(b"\x1b[?1049l");
+        assert_eq!(
+            h.grapheme.line_attrs().get(&0).copied(),
+            Some(LineWidthAttr::DoubleWidth)
+        );
+        assert!(h.grapheme.is_cell_protected(0, 0));
+
+        // Non-selective `EL 0` (`CSI 0 K`) from col 2 clears protection on cols 2.. while keeping 0..2.
+        h.feed(b"\x1b[1;3H\x1b[0K");
+        assert!(h.grapheme.is_cell_protected(0, 0));
+        assert!(!h.grapheme.is_cell_protected(0, 2));
+    }
+
+    #[test]
+    fn decsera_clears_zerowidth_and_decic_decdc_sanitize_wide_edges() {
+        let mut h = ConformanceHarness::new(8, 3);
+        // Write a combining cluster `e\u{0301}` on row 0 col 0 (unprotected), then erase via DECSERA.
+        h.feed("e\u{0301}X".as_bytes());
+        assert!(h.term.grid()[Line(0)][Column(0)].zerowidth().is_some());
+        h.feed(b"\x1b[1;1;1;1${");
+        assert_eq!(h.term.grid()[Line(0)][Column(0)].c, ' ');
+        assert!(
+            h.term.grid()[Line(0)][Column(0)]
+                .zerowidth()
+                .is_none_or(|z| z.is_empty()),
+            "DECSERA must clear combining marks on erased cells"
+        );
+
+        // DECDC cutting through the middle of a wide char must not leave a dangling spacer at col 0.
+        h.feed("\x1b[2;1H日本語".as_bytes());
+        h.feed(b"\x1b[2;1H\x1b[1'~");
+        assert!(
+            !h.term.grid()[Line(1)][Column(0)]
+                .flags
+                .contains(Flags::WIDE_CHAR_SPACER),
+            "DECDC must not leave an orphaned WIDE_CHAR_SPACER"
+        );
+    }
 }

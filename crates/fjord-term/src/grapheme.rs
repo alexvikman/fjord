@@ -23,8 +23,8 @@ use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{
     Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
-    KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, PrivateMode, Rgb,
-    ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
+    KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, NamedPrivateMode,
+    PrivateMode, Rgb, ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
 };
 use parking_lot::Mutex;
 use unicode_segmentation::GraphemeCursor;
@@ -35,6 +35,10 @@ use crate::LineWidthAttr;
 /// Upper bound on extra combining/ZWJ codepoints attached to a single terminal cell so
 /// hostile combining-mark floods cannot grow cell memory or text-shaping work unboundedly.
 const MAX_CLUSTER_EXTRA_CHARS: usize = 32;
+
+/// Safe cap on Kitty keyboard mode stack depth, staying well below `alacritty_terminal`'s
+/// internal 4096-entry limit (whose overflow path panics on an empty `title_stack`).
+const MAX_SAFE_KBD_STACK_DEPTH: usize = 1024;
 
 /// DEC private mode number for Left/Right Margin Mode (`DECLRMM`).
 pub(crate) const DEC_MODE_LR_MARGINS: u16 = 69;
@@ -63,7 +67,14 @@ pub(crate) struct GraphemeState {
     lr_margins_resize_gen: u64,
     decsca_protected: bool,
     protected_cells: HashSet<(i32, usize)>,
+    inactive_protected_cells: HashSet<(i32, usize)>,
     line_attrs: HashMap<i32, LineWidthAttr>,
+    inactive_line_attrs: HashMap<i32, LineWidthAttr>,
+    kbd_stack: Vec<KeyboardModes>,
+    inactive_kbd_stack: Vec<KeyboardModes>,
+    suppress_next_save_cursor: bool,
+    primary_scrolled: i32,
+    alt_scrolled: i32,
 }
 
 impl Default for GraphemeState {
@@ -85,7 +96,53 @@ impl GraphemeState {
             lr_margins_resize_gen: 0,
             decsca_protected: false,
             protected_cells: HashSet::new(),
+            inactive_protected_cells: HashSet::new(),
             line_attrs: HashMap::new(),
+            inactive_line_attrs: HashMap::new(),
+            kbd_stack: Vec::new(),
+            inactive_kbd_stack: Vec::new(),
+            suppress_next_save_cursor: false,
+            primary_scrolled: 0,
+            alt_scrolled: 0,
+        }
+    }
+
+    pub(crate) fn set_suppress_next_save_cursor(&mut self, suppress: bool) {
+        self.suppress_next_save_cursor = suppress;
+    }
+
+    /// Take exact top-edge scroll counts `(primary_scrolled, alt_scrolled)` accumulated during
+    /// the current chunk.
+    pub(crate) fn take_scrolled_lines(&mut self) -> (i32, i32) {
+        let out = (self.primary_scrolled, self.alt_scrolled);
+        self.primary_scrolled = 0;
+        self.alt_scrolled = 0;
+        out
+    }
+
+    fn record_scroll(&mut self, count: i32, on_alt_screen: bool) {
+        if count <= 0 {
+            return;
+        }
+        if on_alt_screen {
+            self.alt_scrolled = self.alt_scrolled.saturating_add(count);
+        } else {
+            self.primary_scrolled = self.primary_scrolled.saturating_add(count);
+        }
+    }
+
+    fn on_screen_swap(&mut self, entered_alt: bool) {
+        std::mem::swap(&mut self.protected_cells, &mut self.inactive_protected_cells);
+        std::mem::swap(&mut self.line_attrs, &mut self.inactive_line_attrs);
+        std::mem::swap(&mut self.kbd_stack, &mut self.inactive_kbd_stack);
+        if entered_alt {
+            // Newly entered alternate screen starts erased with no protected cells or line attrs.
+            self.protected_cells.clear();
+            self.line_attrs.clear();
+        } else {
+            // Exiting alternate screen discards its transient protected cells and line attrs.
+            self.inactive_protected_cells.clear();
+            self.inactive_line_attrs.clear();
         }
     }
 
@@ -188,6 +245,25 @@ impl GraphemeState {
         }
     }
 
+    pub(crate) fn clear_protected_in_line_range(&mut self, line: i32, start_col: usize, end_col_excl: usize) {
+        if !self.protected_cells.is_empty() {
+            self.protected_cells
+                .retain(|&(l, c)| !(l == line && c >= start_col && c < end_col_excl));
+        }
+    }
+
+    pub(crate) fn clear_protected_lines_above(&mut self, line_excl: i32) {
+        if !self.protected_cells.is_empty() {
+            self.protected_cells.retain(|&(l, _)| l >= line_excl);
+        }
+    }
+
+    pub(crate) fn clear_protected_lines_below(&mut self, line_excl: i32) {
+        if !self.protected_cells.is_empty() {
+            self.protected_cells.retain(|&(l, _)| l <= line_excl);
+        }
+    }
+
     pub(crate) fn clear_all_protected(&mut self) {
         self.protected_cells.clear();
     }
@@ -202,6 +278,19 @@ impl GraphemeState {
 
     pub(crate) fn clear_line_attrs(&mut self) {
         self.line_attrs.clear();
+    }
+
+    pub(crate) fn clear_line_attrs_scrollback(&mut self) {
+        if !self.line_attrs.is_empty() {
+            self.line_attrs.retain(|&l, _| l >= 0);
+        }
+    }
+
+    pub(crate) fn clear_line_attrs_range(&mut self, start_line: i32, end_line_excl: i32) {
+        if !self.line_attrs.is_empty() {
+            self.line_attrs
+                .retain(|&l, _| l < start_line || l >= end_line_excl);
+        }
     }
 
     pub(crate) fn line_attrs(&self) -> &HashMap<i32, LineWidthAttr> {
@@ -254,7 +343,14 @@ impl GraphemeState {
     pub(crate) fn reset_all(&mut self) {
         self.reset_soft();
         self.protected_cells.clear();
+        self.inactive_protected_cells.clear();
         self.line_attrs.clear();
+        self.inactive_line_attrs.clear();
+        self.kbd_stack.clear();
+        self.inactive_kbd_stack.clear();
+        self.suppress_next_save_cursor = false;
+        self.primary_scrolled = 0;
+        self.alt_scrolled = 0;
     }
 }
 
@@ -263,6 +359,17 @@ impl GraphemeState {
 pub(crate) fn grapheme_cluster_width(cluster: &str) -> u8 {
     if cluster.is_empty() {
         return 0;
+    }
+    // Emoji Fitzpatrick skin-tone modifiers (`U+1F3FB..=U+1F3FF`) always promote their
+    // grapheme cluster to emoji presentation (2 columns), including narrow base characters
+    // like `☝🏽` (`U+261D U+1F3FD`) or `✌🏻` (`U+270C U+1F3FB`), unless explicitly narrowed
+    // by Variation Selector 15 (`U+FE0E`).
+    if cluster
+        .chars()
+        .any(|c| ('\u{1F3FB}'..='\u{1F3FF}').contains(&c))
+        && !cluster.contains('\u{FE0E}')
+    {
+        return 2;
     }
     // `unicode-width` 0.2 implements Unicode 16/17 emoji presentation (VS16), text
     // presentation (VS15), emoji modifier sequences, regional indicator flag pairs,
@@ -304,6 +411,40 @@ impl<'a, T: EventListener> FjordTermHandler<'a, T> {
         }
     }
 
+    fn will_wrap_scroll_on_input(&self, char_w: usize) -> bool {
+        if char_w == 0 || !self.term.mode().contains(TermMode::LINE_WRAP) {
+            return false;
+        }
+        let (top, bottom) = self
+            .grapheme
+            .effective_scroll_region(self.term.screen_lines(), self.resize_gen);
+        if top != 1 {
+            return false;
+        }
+        let cursor = &self.term.grid().cursor;
+        if cursor.point.line.0 as usize != bottom - 1 {
+            return false;
+        }
+        let cols = self.term.columns();
+        cursor.input_needs_wrap || (char_w == 2 && cursor.point.column.0 + 1 >= cols)
+    }
+
+    fn written_cell_after_input(&self, char_w: usize) -> (Line, Column) {
+        let cursor = &self.term.grid().cursor;
+        let written_col = if char_w == 1 {
+            if cursor.input_needs_wrap {
+                cursor.point.column
+            } else {
+                Column(cursor.point.column.0.saturating_sub(1))
+            }
+        } else if cursor.input_needs_wrap {
+            Column(cursor.point.column.0.saturating_sub(1))
+        } else {
+            Column(cursor.point.column.0.saturating_sub(2))
+        };
+        (cursor.point.line, written_col)
+    }
+
     fn start_new_cluster(&mut self, c: char) {
         let char_w = match UnicodeWidthChar::width(c) {
             Some(w) => w,
@@ -317,25 +458,16 @@ impl<'a, T: EventListener> FjordTermHandler<'a, T> {
             return;
         }
 
+        let scrolled = self.will_wrap_scroll_on_input(char_w);
+        let on_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         self.term.input(c);
+        if scrolled {
+            self.grapheme.record_scroll(1, on_alt);
+        }
 
         let cols = self.term.columns();
-        let cursor = self.term.grid().cursor.point;
-        let needs_wrap = self.term.grid().cursor.input_needs_wrap;
+        let (written_line, written_col) = self.written_cell_after_input(char_w);
 
-        let written_col = if char_w == 1 {
-            if needs_wrap {
-                cursor.column
-            } else {
-                Column(cursor.column.0.saturating_sub(1))
-            }
-        } else if needs_wrap {
-            Column(cursor.column.0.saturating_sub(1))
-        } else {
-            Column(cursor.column.0.saturating_sub(2))
-        };
-
-        let written_line = cursor.line;
         if written_col.0 < cols && self.term.grid()[written_line][written_col].c == c {
             let actual_w = if self.term.grid()[written_line][written_col]
                 .flags
@@ -378,10 +510,24 @@ impl<'a, T: EventListener> FjordTermHandler<'a, T> {
                     row.swap(i, i + 1);
                 }
             }
+            let spacer_col = Column(col.0 + 1);
+            // If overwriting the left half of an existing wide char at `col + 1`, clear its
+            // trailing spacer at `col + 2` so no orphaned `WIDE_CHAR_SPACER` remains.
+            if col.0 + 2 < cols
+                && grid[line][spacer_col].flags.contains(Flags::WIDE_CHAR)
+                && grid[line][Column(col.0 + 2)]
+                    .flags
+                    .contains(Flags::WIDE_CHAR_SPACER)
+            {
+                let bg_tpl = grid.cursor.template.bg;
+                grid[line][Column(col.0 + 2)] = Cell {
+                    bg: bg_tpl,
+                    ..Cell::default()
+                };
+            }
             let bg = grid[line][col].bg;
             grid[line][col].flags.insert(Flags::WIDE_CHAR);
 
-            let spacer_col = Column(col.0 + 1);
             grid[line][spacer_col] = Cell {
                 bg,
                 flags: Flags::WIDE_CHAR_SPACER,
@@ -395,10 +541,18 @@ impl<'a, T: EventListener> FjordTermHandler<'a, T> {
                 grid.cursor.point = alacritty_terminal::index::Point::new(line, Column(cols - 1));
                 grid.cursor.input_needs_wrap = true;
             }
+            if self.grapheme.decsca_protected() || !self.grapheme.protected_cells.is_empty() {
+                let prot = self.grapheme.is_cell_protected(line.0, col.0);
+                self.grapheme.mark_cell_protection(line.0, col.0 + 1, prot);
+            }
             anchor.width = 2;
         } else if self.term.mode().contains(TermMode::LINE_WRAP) {
             // Width-1 base landed on the very last column (`cols - 1`): move the widened cluster
             // cleanly onto column 0 of the next line with a `LEADING_WIDE_CHAR_SPACER` + `WRAPLINE`.
+            let was_protected = self.grapheme.is_cell_protected(line.0, col.0);
+            if was_protected {
+                self.grapheme.mark_cell_protection(line.0, col.0, false);
+            }
             let mut moved = self.term.grid()[line][col].clone();
             moved.flags.insert(Flags::WIDE_CHAR);
             let moved_bg = moved.bg;
@@ -413,8 +567,17 @@ impl<'a, T: EventListener> FjordTermHandler<'a, T> {
                 };
             }
 
+            let (top, bottom) = self
+                .grapheme
+                .effective_scroll_region(self.term.screen_lines(), self.resize_gen);
+            let scrolled = top == 1 && (line.0 as usize) == bottom - 1;
+            let on_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+            self.term.grid_mut().cursor.input_needs_wrap = false;
             self.term.linefeed();
             self.term.carriage_return();
+            if scrolled {
+                self.grapheme.record_scroll(1, on_alt);
+            }
 
             let new_line = self.term.grid().cursor.point.line;
             let grid = self.term.grid_mut();
@@ -432,6 +595,10 @@ impl<'a, T: EventListener> FjordTermHandler<'a, T> {
             } else {
                 grid.cursor.point = alacritty_terminal::index::Point::new(new_line, Column(1));
                 grid.cursor.input_needs_wrap = true;
+            }
+            if was_protected {
+                self.grapheme.mark_cell_protection(new_line.0, 0, true);
+                self.grapheme.mark_cell_protection(new_line.0, 1, true);
             }
 
             anchor.line = new_line;
@@ -473,10 +640,29 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
         };
 
         if !self.grapheme.mode_2027 {
+            let char_w = UnicodeWidthChar::width(c).unwrap_or(0);
+            let scrolled = self.will_wrap_scroll_on_input(char_w);
+            let on_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
             self.term.input(c);
-            if let Some(pt) = pre_pt {
-                let prot = self.grapheme.decsca_protected();
-                self.grapheme.mark_cell_protection(pt.line.0, pt.column.0, prot);
+            if scrolled {
+                self.grapheme.record_scroll(1, on_alt);
+            }
+            if pre_pt.is_some() && char_w > 0 {
+                let cols = self.term.columns();
+                let (written_line, written_col) = self.written_cell_after_input(char_w);
+                if written_col.0 < cols {
+                    let prot = self.grapheme.decsca_protected();
+                    self.grapheme
+                        .mark_cell_protection(written_line.0, written_col.0, prot);
+                    if self.term.grid()[written_line][written_col]
+                        .flags
+                        .contains(Flags::WIDE_CHAR)
+                        && written_col.0 + 1 < cols
+                    {
+                        self.grapheme
+                            .mark_cell_protection(written_line.0, written_col.0 + 1, prot);
+                    }
+                }
             }
             return;
         }
@@ -558,7 +744,16 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
             self.grapheme.set_declrmm(true);
             return;
         }
+        let was_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         self.term.set_private_mode(mode);
+        let is_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        if was_alt != is_alt {
+            self.grapheme.on_screen_swap(is_alt);
+        }
+        if matches!(mode, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
+            self.grapheme.clear_all_protected();
+            self.grapheme.clear_line_attrs();
+        }
     }
 
     fn unset_private_mode(&mut self, mode: PrivateMode) {
@@ -571,7 +766,16 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
             self.grapheme.set_declrmm(false);
             return;
         }
+        let was_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         self.term.unset_private_mode(mode);
+        let is_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        if was_alt != is_alt {
+            self.grapheme.on_screen_swap(is_alt);
+        }
+        if matches!(mode, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
+            self.grapheme.clear_all_protected();
+            self.grapheme.clear_line_attrs();
+        }
     }
 
     fn report_private_mode(&mut self, mode: PrivateMode) {
@@ -621,7 +825,15 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
     }
     fn goto_col(&mut self, col: usize) {
         self.grapheme.break_cluster();
-        self.term.goto_col(col);
+        if self.grapheme.declrmm() && self.term.mode().contains(TermMode::ORIGIN) {
+            let (left, right) = self
+                .grapheme
+                .effective_lr_margins(self.term.columns(), self.resize_gen);
+            let target_col = (left - 1 + col).min(right - 1);
+            self.term.goto_col(target_col);
+        } else {
+            self.term.goto_col(col);
+        }
     }
     fn insert_blank(&mut self, count: usize) {
         self.grapheme.break_cluster();
@@ -667,6 +879,17 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
     }
     fn carriage_return(&mut self) {
         self.grapheme.break_cluster();
+        if self.grapheme.declrmm() {
+            let (left, _) = self
+                .grapheme
+                .effective_lr_margins(self.term.columns(), self.resize_gen);
+            let left_idx = left - 1;
+            let cur_col = self.term.grid().cursor.point.column.0;
+            if cur_col >= left_idx || self.term.mode().contains(TermMode::ORIGIN) {
+                self.term.goto_col(left_idx);
+                return;
+            }
+        }
         self.term.carriage_return();
     }
     fn linefeed(&mut self) {
@@ -674,6 +897,14 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
         // Per VT100/ECMA-48, LF/IND clears any pending-wrap state so the next printable
         // character on the destination row does not trigger a spurious second wrap.
         self.term.grid_mut().cursor.input_needs_wrap = false;
+        let (top, bottom) = self
+            .grapheme
+            .effective_scroll_region(self.term.screen_lines(), self.resize_gen);
+        let cur_line = self.term.grid().cursor.point.line.0;
+        let on_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        if top == 1 && cur_line >= 0 && (cur_line as usize) == bottom - 1 {
+            self.grapheme.record_scroll(1, on_alt);
+        }
         self.term.linefeed();
     }
     fn bell(&mut self) {
@@ -686,6 +917,14 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
     fn newline(&mut self) {
         self.grapheme.break_cluster();
         self.term.grid_mut().cursor.input_needs_wrap = false;
+        let (top, bottom) = self
+            .grapheme
+            .effective_scroll_region(self.term.screen_lines(), self.resize_gen);
+        let cur_line = self.term.grid().cursor.point.line.0;
+        let on_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        if top == 1 && cur_line >= 0 && (cur_line as usize) == bottom - 1 {
+            self.grapheme.record_scroll(1, on_alt);
+        }
         self.term.newline();
     }
     fn set_horizontal_tabstop(&mut self) {
@@ -693,6 +932,15 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
     }
     fn scroll_up(&mut self, count: usize) {
         self.grapheme.break_cluster();
+        let (top, bottom) = self
+            .grapheme
+            .effective_scroll_region(self.term.screen_lines(), self.resize_gen);
+        let on_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        if top == 1 && count > 0 {
+            let max_region = (bottom - top + 1) as i32;
+            let eff = (count.min(max_region as usize)) as i32;
+            self.grapheme.record_scroll(eff, on_alt);
+        }
         self.term.scroll_up(count);
     }
     fn scroll_down(&mut self, count: usize) {
@@ -724,6 +972,10 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
         self.term.move_forward_tabs(count);
     }
     fn save_cursor_position(&mut self) {
+        if self.grapheme.suppress_next_save_cursor {
+            self.grapheme.suppress_next_save_cursor = false;
+            return;
+        }
         self.term.save_cursor_position();
     }
     fn restore_cursor_position(&mut self) {
@@ -732,18 +984,90 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
     }
     fn clear_line(&mut self, mode: LineClearMode) {
         self.grapheme.break_cluster();
-        if matches!(mode, LineClearMode::All) {
-            let line = self.term.grid().cursor.point.line.0;
-            self.grapheme.clear_protected_in_line(line);
-            self.grapheme.set_line_attr(line, LineWidthAttr::Single);
+        let pt = self.term.grid().cursor.point;
+        let line = pt.line.0;
+        let col = pt.column.0;
+        let cols = self.term.columns();
+        match mode {
+            LineClearMode::All => {
+                self.grapheme.clear_protected_in_line(line);
+                self.grapheme.set_line_attr(line, LineWidthAttr::Single);
+            }
+            LineClearMode::Right => {
+                self.grapheme.clear_protected_in_line_range(line, col, cols);
+            }
+            LineClearMode::Left => {
+                self.grapheme
+                    .clear_protected_in_line_range(line, 0, col.saturating_add(1).min(cols));
+            }
         }
         self.term.clear_line(mode);
     }
     fn clear_screen(&mut self, mode: ClearMode) {
         self.grapheme.break_cluster();
-        if matches!(mode, ClearMode::All) {
-            self.grapheme.clear_all_protected();
-            self.grapheme.clear_line_attrs();
+        let pt = self.term.grid().cursor.point;
+        let line = pt.line.0;
+        let col = pt.column.0;
+        let cols = self.term.columns();
+        let screen_lines = self.term.screen_lines() as i32;
+        match mode {
+            ClearMode::All => {
+                self.grapheme.clear_all_protected();
+                self.grapheme.clear_line_attrs();
+                if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+                    // `alacritty_terminal`'s `clear_viewport()` scrolls the visible non-empty
+                    // viewport into scrollback; record exact scrolled count so metadata stays aligned
+                    // even when history is already at its ring-buffer cap.
+                    let prev_history = self.term.history_size();
+                    let last_occupied = (0..screen_lines)
+                        .rev()
+                        .find(|&l| {
+                            let row = &self.term.grid()[Line(l)];
+                            (0..cols).any(|c| {
+                                let cell = &row[Column(c)];
+                                cell.c != ' '
+                                    || cell.bg != alacritty_terminal::vte::ansi::Color::Named(alacritty_terminal::vte::ansi::NamedColor::Background)
+                                    || !cell.flags.is_empty()
+                            })
+                        })
+                        .map_or(0, |l| l + 1);
+                    self.term.clear_screen(mode);
+                    let new_history = self.term.history_size();
+                    let delta = if new_history > prev_history {
+                        (new_history - prev_history) as i32
+                    } else {
+                        last_occupied
+                    };
+                    self.grapheme.record_scroll(delta, false);
+                    return;
+                }
+            }
+            ClearMode::Above => {
+                // Work around `alacritty_terminal 0.26`'s off-by-one (`if cursor.line > 1`)
+                // which skips erasing row 0 when the cursor is on row 1.
+                if pt.line == Line(1) {
+                    let bg = self.term.grid().cursor.template.bg;
+                    for cell in &mut self.term.grid_mut()[Line(0)][..] {
+                        *cell = Cell {
+                            bg,
+                            ..Cell::default()
+                        };
+                    }
+                }
+                self.grapheme.clear_protected_lines_above(line);
+                self.grapheme
+                    .clear_protected_in_line_range(line, 0, col.saturating_add(1).min(cols));
+                self.grapheme.clear_line_attrs_range(0, line);
+            }
+            ClearMode::Below => {
+                self.grapheme.clear_protected_in_line_range(line, col, cols);
+                self.grapheme.clear_protected_lines_below(line);
+                self.grapheme
+                    .clear_line_attrs_range(line + 1, screen_lines);
+            }
+            ClearMode::Saved => {
+                self.grapheme.clear_line_attrs_scrollback();
+            }
         }
         self.term.clear_screen(mode);
     }
@@ -846,9 +1170,23 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
         self.term.report_keyboard_mode();
     }
     fn push_keyboard_mode(&mut self, mode: KeyboardModes) {
+        if self.grapheme.kbd_stack.len() >= MAX_SAFE_KBD_STACK_DEPTH {
+            // Evict the oldest entry and rebuild `alacritty_terminal`'s stack so it never hits
+            // `alacritty_terminal 0.26`'s 4096-entry overflow panic (`title_stack.remove(0)`).
+            self.grapheme.kbd_stack.remove(0);
+            self.grapheme.kbd_stack.push(mode);
+            self.term.pop_keyboard_modes(u16::MAX);
+            for &entry in &self.grapheme.kbd_stack {
+                self.term.push_keyboard_mode(entry);
+            }
+            return;
+        }
+        self.grapheme.kbd_stack.push(mode);
         self.term.push_keyboard_mode(mode);
     }
     fn pop_keyboard_modes(&mut self, to_pop: u16) {
+        let new_len = self.grapheme.kbd_stack.len().saturating_sub(to_pop as usize);
+        self.grapheme.kbd_stack.truncate(new_len);
         self.term.pop_keyboard_modes(to_pop);
     }
     fn set_keyboard_mode(&mut self, mode: KeyboardModes, behavior: KeyboardModesApplyBehavior) {
@@ -1041,5 +1379,37 @@ mod tests {
             parser.advance(&mut h, b"\x1bc");
         }
         assert!(!grapheme.mode_2027());
+    }
+
+    #[test]
+    fn skin_tone_modifier_widens_narrow_base_and_clears_overwritten_wide_spacer() {
+        let mut term = make_term(10, 3);
+        let mut parser: Processor = Processor::new();
+        let mut grapheme = GraphemeState::new();
+
+        // Narrow base emoji (`☝` U+261D) + Fitzpatrick skin tone (`🏽` U+1F3FD) -> 2 columns.
+        {
+            let mut h = FjordTermHandler::new(&mut term, &mut grapheme);
+            parser.advance(&mut h, "\x1b[?2027h\u{261D}\u{1F3FD}Z".as_bytes());
+        }
+        assert_eq!(cell_cluster(&term, 0, 0), "\u{261D}\u{1F3FD}");
+        assert!(term.grid()[Line(0)][Column(0)].flags.contains(Flags::WIDE_CHAR));
+        assert!(term.grid()[Line(0)][Column(1)].flags.contains(Flags::WIDE_CHAR_SPACER));
+        assert_eq!(term.grid()[Line(0)][Column(2)].c, 'Z');
+
+        // Overwrite col 0 with a 1-col base that widens into col 1 where a wide char (`日`) starts:
+        // col 2 must NOT remain an orphaned WIDE_CHAR_SPACER.
+        {
+            let mut h = FjordTermHandler::new(&mut term, &mut grapheme);
+            parser.advance(&mut h, "\x1b[2;1Ha日b\x1b[2;1H\u{26A0}\u{FE0F}".as_bytes());
+        }
+        assert!(term.grid()[Line(1)][Column(0)].flags.contains(Flags::WIDE_CHAR));
+        assert!(term.grid()[Line(1)][Column(1)].flags.contains(Flags::WIDE_CHAR_SPACER));
+        assert!(
+            !term.grid()[Line(1)][Column(2)]
+                .flags
+                .contains(Flags::WIDE_CHAR_SPACER),
+            "widening over an existing wide char must clear its orphaned trailing spacer"
+        );
     }
 }

@@ -169,6 +169,8 @@ pub(crate) struct ScanOutcome {
     pub(crate) had_redraw_csi: bool,
     /// True if this chunk cleared the full display (`CSI 2 J` / `CSI 3 J`).
     pub(crate) had_full_clear: bool,
+    /// True if this chunk erased scrollback history (`CSI 3 J`).
+    pub(crate) had_erase_scrollback: bool,
     /// True if this chunk contained a full VT reset (`RIS`, `ESC c`).
     pub(crate) had_ris_reset: bool,
     /// True if this chunk entered/touched an OSC sequence or ended mid-`ESC`, so `OscLengthGuard` must inspect it.
@@ -548,6 +550,9 @@ impl ProtocolInterceptor {
                         self.handle_osc(&mut outcome);
                         self.reset_osc_buf();
                         self.state = ScanState::Ground;
+                    } else if b == 0x1b {
+                        self.reset_osc_buf();
+                        self.state = ScanState::Esc;
                     } else if b == b'[' {
                         self.reset_osc_buf();
                         self.csi_buf.clear();
@@ -589,6 +594,9 @@ impl ProtocolInterceptor {
                         self.handle_dcs(&mut outcome);
                         self.reset_dcs_buf();
                         self.state = ScanState::Ground;
+                    } else if b == 0x1b {
+                        self.reset_dcs_buf();
+                        self.state = ScanState::Esc;
                     } else if b == b'[' {
                         self.reset_dcs_buf();
                         self.csi_buf.clear();
@@ -633,6 +641,9 @@ impl ProtocolInterceptor {
                     if b == b'\\' {
                         outcome.graphics_commands.push(std::mem::take(&mut self.apc_buf));
                         self.state = ScanState::Ground;
+                    } else if b == 0x1b {
+                        self.apc_buf = Vec::new();
+                        self.state = ScanState::Esc;
                     } else if b == b'[' {
                         self.apc_buf = Vec::new();
                         self.csi_buf.clear();
@@ -870,8 +881,8 @@ impl ProtocolInterceptor {
                 outcome.sync_ended = true;
                 outcome.has_inline_ext = true;
             }
-            // modifyOtherKeys (`CSI > 4 ; 0/1/2 m` and query `CSI ? 4 m`)
-            (b">4" | b">4;0", b'm') => {
+            // modifyOtherKeys (`CSI > 4 ; 0/1/2 m`, `CSI > m`, `CSI > 4 n`, and query `CSI ? 4 m`)
+            (b">" | b">4" | b">4;0", b'm') | (b">4", b'n') => {
                 self.modify_other_keys.store(0, Ordering::Release);
             }
             (b">4;1", b'm') => {
@@ -980,8 +991,13 @@ impl ProtocolInterceptor {
             }
             // Full-display erase (`CSI 2 J` / `CSI 3 J`, e.g. `clear` / `cls`) resets any
             // upward-jump anchor so the cleared screen paints promptly.
-            (b"2" | b"3", b'J') => {
+            (b"2", b'J') => {
                 outcome.had_full_clear = true;
+                self.clear_redraw_coalesce();
+            }
+            (b"3", b'J') => {
+                outcome.had_full_clear = true;
+                outcome.had_erase_scrollback = true;
                 self.clear_redraw_coalesce();
             }
             // Vertical/absolute cursor repositioning or screen erase: coalesce split
@@ -1922,5 +1938,29 @@ mod tests {
         assert!(r4.sync_ended);
         assert!(!color_rep.load(Ordering::Acquire));
         assert!(!resize_rep.load(Ordering::Acquire));
+
+        // Interrupted OSC followed immediately by double-ESC + CSI still parses the CSI cleanly.
+        let r5 = interceptor.scan(b"\x1b]0;broken\x1b\x1b[?2026h");
+        assert!(r5.suppress_wakeup);
+        let r6 = interceptor.scan(b"\x1b[?2026l\x1b[3J");
+        assert!(r6.sync_ended);
+        assert!(r6.had_erase_scrollback);
+
+        // `CSI > 4 n` and `CSI > m` reset `modifyOtherKeys` back to 0.
+        let _ = interceptor.scan(b"\x1b[>4;2m");
+        assert_eq!(
+            interceptor.scan(b"\x1b[?4m").replies,
+            vec![b"\x1b[>4;2m".to_vec()]
+        );
+        let _ = interceptor.scan(b"\x1b[>4n");
+        assert_eq!(
+            interceptor.scan(b"\x1b[?4m").replies,
+            vec![b"\x1b[>4;0m".to_vec()]
+        );
+        let _ = interceptor.scan(b"\x1b[>4;1m\x1b[>m");
+        assert_eq!(
+            interceptor.scan(b"\x1b[?4m").replies,
+            vec![b"\x1b[>4;0m".to_vec()]
+        );
     }
 }

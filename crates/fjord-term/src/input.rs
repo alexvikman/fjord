@@ -132,6 +132,27 @@ pub fn encode_mouse_event(
             )
             .into_bytes(),
         )
+    } else if mode.contains(TermMode::UTF8_MOUSE) {
+        // DEC 1005 UTF-8 mouse encoding encodes button + 32 and 1-based coordinates + 32 as
+        // UTF-8 codepoints (supporting coordinates up to 2015, i.e., 2015 + 32 = 2047).
+        if col >= 2015 || row >= 2015 {
+            return None;
+        }
+        if kind == MouseEventKind::Release {
+            cb = (cb & !0b11) | 3;
+        }
+        let mut out = Vec::with_capacity(9);
+        out.extend_from_slice(b"\x1b[M");
+        let mut encode_cp = |val: u32| {
+            if let Some(ch) = char::from_u32(val) {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        };
+        encode_cp(u32::from(cb) + 32);
+        encode_cp((col as u32) + 1 + 32);
+        encode_cp((row as u32) + 1 + 32);
+        Some(out)
     } else {
         // Legacy X10 / normal reporting only encodes 1-based coordinates up to 223 (223 + 32 = 255).
         if col >= 223 || row >= 223 {
@@ -419,6 +440,9 @@ pub fn encode_key_event(
             if modifiers.shift {
                 return Some(b"\x1b[Z".to_vec());
             }
+            if modifiers.alt {
+                return Some(b"\x1b\t".to_vec());
+            }
             return Some(b"\t".to_vec());
         }
         "backspace" => {
@@ -626,7 +650,14 @@ pub fn encode_key_event(
         if key.len() == 1 {
             let b = key.as_bytes()[0];
             let effective = if modifiers.shift {
-                b.to_ascii_uppercase()
+                if let Some(text) = key_char
+                    && text.len() == 1
+                    && text.as_bytes()[0].is_ascii_graphic()
+                {
+                    text.as_bytes()[0]
+                } else {
+                    b.to_ascii_uppercase()
+                }
             } else {
                 b
             };
@@ -924,6 +955,12 @@ mod tests {
             encode_mouse_event(x10_mode, MouseButton::Left, MouseEventKind::Press, 0, 0, none),
             Some(vec![0x1b, b'[', b'M', 32, 33, 33])
         );
+        // UTF-8 (DEC 1005) mouse encoding encodes both button and coordinates >= 96 as UTF-8.
+        let utf8_mode = TermMode::MOUSE_REPORT_CLICK | TermMode::UTF8_MOUSE;
+        assert_eq!(
+            encode_mouse_event(utf8_mode, MouseButton::Left, MouseEventKind::Press, 120, 40, none),
+            Some("\x1b[M \u{99}I".as_bytes().to_vec())
+        );
         // Horizontal SGR wheel scroll (66 = left, 67 = right).
         assert_eq!(
             encode_mouse_event(sgr_mode, MouseButton::WheelLeft, MouseEventKind::Press, 9, 4, none),
@@ -959,6 +996,20 @@ mod tests {
         assert_eq!(
             encode_key_with_options("b", None, alt, TermMode::default(), OptionAsAlt::Smart),
             Some(b"\x1bb".to_vec())
+        );
+        // Alt+Tab sends ESC+Tab, and Alt+Shift+. with shifted `>` sends ESC+>.
+        assert_eq!(
+            encode_key_with_options("tab", None, alt, TermMode::default(), OptionAsAlt::Always),
+            Some(b"\x1b\t".to_vec())
+        );
+        let alt_shift = KeyModifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            encode_key_with_options(".", Some(">"), alt_shift, TermMode::default(), OptionAsAlt::Always),
+            Some(b"\x1b>".to_vec())
         );
     }
 

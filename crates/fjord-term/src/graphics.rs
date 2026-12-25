@@ -10,7 +10,7 @@
 //! - Image dimensions, decoded byte size, zlib decompression output, and total per-terminal
 //!   image cache memory are all strictly capped with LRU eviction.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::Arc;
 
@@ -79,6 +79,8 @@ struct GraphicsParams {
     placement_id: u32,
     src_width: u32,
     src_height: u32,
+    cell_x: u32,
+    cell_y: u32,
     cols: u32,
     rows: u32,
     z_index: i32,
@@ -126,6 +128,8 @@ impl GraphicsParams {
                 "p" => p.placement_id = v.parse().unwrap_or(0),
                 "s" => p.src_width = v.parse().unwrap_or(0),
                 "v" => p.src_height = v.parse().unwrap_or(0),
+                "x" => p.cell_x = v.parse().unwrap_or(0),
+                "y" => p.cell_y = v.parse().unwrap_or(0),
                 "c" => p.cols = v.parse().unwrap_or(0),
                 "r" => p.rows = v.parse().unwrap_or(0),
                 "z" => p.z_index = v.parse().unwrap_or(0),
@@ -164,6 +168,9 @@ pub(crate) struct GraphicsCommandOutcome {
 /// Per-terminal bounded store for decoded images and active placements.
 pub(crate) struct GraphicsStore {
     images: HashMap<u32, Arc<TerminalImage>>,
+    /// Image IDs allocated anonymously (`i=0`, Sixel, or `OSC 1337`), freed automatically
+    /// once their last placement leaves history or is deleted.
+    anonymous_ids: HashSet<u32>,
     lru_order: VecDeque<u32>,
     total_bytes: usize,
     placements: Vec<StoredPlacement>,
@@ -178,9 +185,12 @@ impl Default for GraphicsStore {
 }
 
 impl GraphicsStore {
+    const PER_IMAGE_OVERHEAD_BYTES: usize = 256;
+
     pub(crate) fn new() -> Self {
         Self {
             images: HashMap::new(),
+            anonymous_ids: HashSet::new(),
             lru_order: VecDeque::new(),
             total_bytes: 0,
             placements: Vec::new(),
@@ -189,38 +199,121 @@ impl GraphicsStore {
         }
     }
 
-    fn alloc_id(&mut self, requested: u32) -> u32 {
+    fn alloc_id(&mut self, requested: u32) -> (u32, bool) {
         if requested != 0 {
-            return requested;
+            return (requested, false);
         }
         loop {
             let id = self.next_auto_id;
             self.next_auto_id = self.next_auto_id.wrapping_add(1).max(1);
             if !self.images.contains_key(&id) {
-                return id;
+                return (id, true);
             }
         }
     }
 
-    /// Shift all primary-screen placements up into scrollback when terminal lines scroll.
-    pub(crate) fn on_scroll(&mut self, scrolled_lines: i32, min_history_line: i32) {
+    fn remove_image(&mut self, id: u32) -> bool {
+        self.anonymous_ids.remove(&id);
+        if let Some(removed) = self.images.remove(&id) {
+            self.total_bytes = self.total_bytes.saturating_sub(
+                removed
+                    .bgra
+                    .len()
+                    .saturating_add(Self::PER_IMAGE_OVERHEAD_BYTES),
+            );
+            self.lru_order.retain(|&x| x != id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn prune_orphaned_anonymous_images(&mut self) {
+        if self.anonymous_ids.is_empty() {
+            return;
+        }
+        let orphans: Vec<u32> = self
+            .anonymous_ids
+            .iter()
+            .copied()
+            .filter(|id| !self.placements.iter().any(|pl| pl.image_id == *id))
+            .collect();
+        for id in orphans {
+            self.remove_image(id);
+        }
+    }
+
+    /// Shift placements on the active screen (`primary` or `alt`) up when lines scroll off the top,
+    /// pruning placements that leave history and freeing any orphaned anonymous images.
+    pub(crate) fn on_scroll(&mut self, scrolled_lines: i32, min_history_line: i32, on_alt_screen: bool) {
         if scrolled_lines <= 0 || self.placements.is_empty() {
             return;
         }
+        let mut removed_any = false;
         for pl in &mut self.placements {
-            if !pl.on_alt_screen {
+            if pl.on_alt_screen == on_alt_screen {
                 pl.line -= scrolled_lines;
             }
         }
+        let before = self.placements.len();
+        let cutoff = if on_alt_screen { 0 } else { min_history_line };
         self.placements
-            .retain(|pl| pl.on_alt_screen || pl.line + (pl.rows as i32) > min_history_line);
+            .retain(|pl| pl.on_alt_screen != on_alt_screen || pl.line + (pl.rows as i32) > cutoff);
+        if self.placements.len() != before {
+            removed_any = true;
+        }
+        if removed_any {
+            self.prune_orphaned_anonymous_images();
+        }
     }
 
-    /// Clear transient placements created inside the alternate screen buffer when leaving it.
+    /// Remove primary-screen placements living strictly in erased scrollback history (`ED 3`)
+    /// and free unplaced images so clearing scrollback releases image memory cleanly.
+    pub(crate) fn clear_scrollback_placements(&mut self) -> bool {
+        let before_pl = self.placements.len();
+        let before_img = self.images.len();
+        self.placements
+            .retain(|pl| pl.on_alt_screen || pl.line + (pl.rows as i32) > 0);
+        let unplaced: Vec<u32> = self
+            .images
+            .keys()
+            .copied()
+            .filter(|id| !self.placements.iter().any(|pl| pl.image_id == *id))
+            .collect();
+        for id in unplaced {
+            self.remove_image(id);
+        }
+        before_pl != self.placements.len() || before_img != self.images.len()
+    }
+
+    /// Clear all primary-screen placements (visible + scrollback) and free images that have no
+    /// remaining placements (used by `clear_scrollback_and_screen` / Cmd+K).
+    pub(crate) fn clear_primary_screen_and_scrollback(&mut self) -> bool {
+        let before_pl = self.placements.len();
+        let before_img = self.images.len();
+        self.placements.retain(|pl| pl.on_alt_screen);
+        let unplaced: Vec<u32> = self
+            .images
+            .keys()
+            .copied()
+            .filter(|id| !self.placements.iter().any(|pl| pl.image_id == *id))
+            .collect();
+        for id in unplaced {
+            self.remove_image(id);
+        }
+        before_pl != self.placements.len() || before_img != self.images.len()
+    }
+
+    /// Clear transient placements created inside the alternate screen buffer when leaving it,
+    /// freeing any orphaned anonymous images.
     pub(crate) fn clear_alt_screen_placements(&mut self) -> bool {
         let before = self.placements.len();
         self.placements.retain(|pl| !pl.on_alt_screen);
-        self.placements.len() != before
+        let changed = self.placements.len() != before;
+        if changed {
+            self.prune_orphaned_anonymous_images();
+        }
+        changed
     }
 
     /// Collect all placements currently intersecting the visible viewport on the active screen buffer.
@@ -420,14 +513,14 @@ impl GraphicsStore {
                     }
                 };
 
-                let id = self.alloc_id(params.image_id);
+                let (id, is_anonymous) = self.alloc_id(params.image_id);
                 let img = Arc::new(TerminalImage {
                     id,
                     width,
                     height,
                     bgra: Arc::new(bgra),
                 });
-                self.insert_image(img);
+                self.insert_image(img, is_anonymous);
 
                 let mut advance_rows = 0usize;
                 let mut placed_cols = 0usize;
@@ -509,7 +602,7 @@ impl GraphicsStore {
             }
             // Delete placements / images.
             'd' => {
-                let dirty = self.delete_by_spec(&params, cursor_line, cursor_col);
+                let dirty = self.delete_by_spec(&params, cursor_line, cursor_col, on_alt_screen);
                 GraphicsCommandOutcome {
                     reply: None,
                     cursor_advance_rows: 0,
@@ -617,14 +710,14 @@ impl GraphicsStore {
             };
         };
 
-        let id = self.alloc_id(0);
+        let (id, is_anonymous) = self.alloc_id(0);
         let img = Arc::new(TerminalImage {
             id,
             width,
             height,
             bgra: Arc::new(bgra),
         });
-        self.insert_image(img);
+        self.insert_image(img, is_anonymous);
 
         let (cols, rows) = compute_placement_cells(
             width,
@@ -676,14 +769,14 @@ impl GraphicsStore {
             };
         };
 
-        let id = self.alloc_id(0);
+        let (id, is_anonymous) = self.alloc_id(0);
         let img = Arc::new(TerminalImage {
             id,
             width,
             height,
             bgra: Arc::new(bgra),
         });
-        self.insert_image(img);
+        self.insert_image(img, is_anonymous);
 
         let (cols, rows) =
             compute_placement_cells(width, height, 0, 0, cell_w, cell_h, screen_cols);
@@ -705,19 +798,13 @@ impl GraphicsStore {
         }
     }
 
-    fn insert_image(&mut self, img: Arc<TerminalImage>) {
+    fn insert_image(&mut self, img: Arc<TerminalImage>, is_anonymous: bool) {
         const MAX_IMAGES: usize = 512;
-        const PER_IMAGE_OVERHEAD_BYTES: usize = 256;
 
         let id = img.id;
-        let bytes = img.bgra.len().saturating_add(PER_IMAGE_OVERHEAD_BYTES);
+        let bytes = img.bgra.len().saturating_add(Self::PER_IMAGE_OVERHEAD_BYTES);
 
-        if let Some(old) = self.images.remove(&id) {
-            self.total_bytes = self
-                .total_bytes
-                .saturating_sub(old.bgra.len().saturating_add(PER_IMAGE_OVERHEAD_BYTES));
-            self.lru_order.retain(|&x| x != id);
-        }
+        self.remove_image(id);
 
         let mut evicted_any = false;
         while self.images.len() >= MAX_IMAGES
@@ -726,10 +813,14 @@ impl GraphicsStore {
             let Some(evict_id) = self.lru_order.pop_front() else {
                 break;
             };
+            self.anonymous_ids.remove(&evict_id);
             if let Some(evicted) = self.images.remove(&evict_id) {
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(evicted.bgra.len().saturating_add(PER_IMAGE_OVERHEAD_BYTES));
+                self.total_bytes = self.total_bytes.saturating_sub(
+                    evicted
+                        .bgra
+                        .len()
+                        .saturating_add(Self::PER_IMAGE_OVERHEAD_BYTES),
+                );
                 evicted_any = true;
             }
         }
@@ -740,6 +831,9 @@ impl GraphicsStore {
 
         self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.images.insert(id, img);
+        if is_anonymous {
+            self.anonymous_ids.insert(id);
+        }
         self.lru_order.push_back(id);
     }
 
@@ -750,22 +844,40 @@ impl GraphicsStore {
         }
         if self.placements.len() >= MAX_PLACEMENTS {
             self.placements.remove(0);
+            self.prune_orphaned_anonymous_images();
         }
         self.placements.push(pl);
     }
 
-    fn delete_by_spec(&mut self, params: &GraphicsParams, cursor_line: i32, cursor_col: usize) -> bool {
+    fn delete_by_spec(
+        &mut self,
+        params: &GraphicsParams,
+        cursor_line: i32,
+        cursor_col: usize,
+        on_alt_screen: bool,
+    ) -> bool {
         let before_pl = self.placements.len();
         let before_img = self.images.len();
         let free_data = params.delete_spec.is_ascii_uppercase();
+        let mut candidate_ids: Vec<u32> = Vec::new();
 
         match params.delete_spec.to_ascii_lowercase() {
             'a' => {
-                self.placements.clear();
+                self.placements.retain(|pl| {
+                    if pl.on_alt_screen == on_alt_screen {
+                        candidate_ids.push(pl.image_id);
+                        false
+                    } else {
+                        true
+                    }
+                });
                 if free_data {
-                    self.images.clear();
-                    self.lru_order.clear();
-                    self.total_bytes = 0;
+                    // Also collect unplaced images so `d=A` frees stored images with no placements.
+                    for &id in self.images.keys() {
+                        if !self.placements.iter().any(|pl| pl.image_id == id) {
+                            candidate_ids.push(id);
+                        }
+                    }
                 }
             }
             'i' => {
@@ -777,25 +889,94 @@ impl GraphicsStore {
                 } else {
                     self.placements.retain(|pl| pl.image_id != id);
                 }
-                if free_data && !self.placements.iter().any(|pl| pl.image_id == id) {
-                    if let Some(removed) = self.images.remove(&id) {
-                        self.total_bytes = self
-                            .total_bytes
-                            .saturating_sub(removed.bgra.len().saturating_add(256));
-                    }
-                    self.lru_order.retain(|&x| x != id);
-                }
+                candidate_ids.push(id);
             }
             'c' => {
                 self.placements.retain(|pl| {
+                    if pl.on_alt_screen != on_alt_screen {
+                        return true;
+                    }
                     let in_row =
                         cursor_line >= pl.line && cursor_line < pl.line + pl.rows as i32;
                     let in_col = cursor_col >= pl.col && cursor_col < pl.col + pl.cols;
-                    !(in_row && in_col)
+                    if in_row && in_col {
+                        candidate_ids.push(pl.image_id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            'p' => {
+                let target_col = params.cell_x.saturating_sub(1) as usize;
+                let target_row = params.cell_y.saturating_sub(1) as i32;
+                self.placements.retain(|pl| {
+                    if pl.on_alt_screen != on_alt_screen {
+                        return true;
+                    }
+                    let in_row = target_row >= pl.line && target_row < pl.line + pl.rows as i32;
+                    let in_col = target_col >= pl.col && target_col < pl.col + pl.cols;
+                    if in_row && in_col {
+                        candidate_ids.push(pl.image_id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            'x' => {
+                let target_col = params.cell_x.saturating_sub(1) as usize;
+                self.placements.retain(|pl| {
+                    if pl.on_alt_screen != on_alt_screen {
+                        return true;
+                    }
+                    if target_col >= pl.col && target_col < pl.col + pl.cols {
+                        candidate_ids.push(pl.image_id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            'y' => {
+                let target_row = params.cell_y.saturating_sub(1) as i32;
+                self.placements.retain(|pl| {
+                    if pl.on_alt_screen != on_alt_screen {
+                        return true;
+                    }
+                    if target_row >= pl.line && target_row < pl.line + pl.rows as i32 {
+                        candidate_ids.push(pl.image_id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            'z' => {
+                let target_z = params.z_index;
+                self.placements.retain(|pl| {
+                    if pl.on_alt_screen != on_alt_screen {
+                        return true;
+                    }
+                    if pl.z_index == target_z {
+                        candidate_ids.push(pl.image_id);
+                        false
+                    } else {
+                        true
+                    }
                 });
             }
             _ => {}
         }
+
+        if free_data {
+            for id in candidate_ids {
+                if !self.placements.iter().any(|pl| pl.image_id == id) {
+                    self.remove_image(id);
+                }
+            }
+        }
+        self.prune_orphaned_anonymous_images();
 
         before_pl != self.placements.len() || before_img != self.images.len()
     }
@@ -1102,13 +1283,50 @@ mod tests {
         assert!(visible.is_empty());
 
         // Scroll shifts placement up into scrollback.
-        store.on_scroll(2, -100);
+        store.on_scroll(2, -100, false);
         store.visible_placements(0, 24, false, &mut visible);
         assert_eq!(visible[0].row, 1);
 
         // Delete all + free data (d=A).
         let d_out = store.handle_apc_command(b"a=d,d=A", 0, 0, 8, 16, 80, false);
         assert!(d_out.dirty);
+        assert!(store.live_image_ids().is_empty());
+    }
+
+    #[test]
+    fn frees_orphaned_anonymous_images_and_isolates_alt_screen_deletes() {
+        let mut store = GraphicsStore::new();
+        let px_b64 = BASE64.encode([255u8, 0, 0, 255]);
+
+        // Place a named image on primary screen and an anonymous image on alt screen.
+        let primary_cmd = format!("a=T,i=7,s=1,v=1,f=32,c=2,r=2;{px_b64}");
+        store.handle_apc_command(primary_cmd.as_bytes(), 1, 0, 8, 16, 80, false);
+        let alt_anon_cmd = format!("a=T,s=1,v=1,f=32,c=2,r=2;{px_b64}");
+        store.handle_apc_command(alt_anon_cmd.as_bytes(), 0, 0, 8, 16, 80, true);
+        assert_eq!(store.live_image_ids().len(), 2);
+
+        // Deleting all on alt screen (`d=A`) must NOT wipe primary screen placements/images.
+        store.handle_apc_command(b"a=d,d=A", 0, 0, 8, 16, 80, true);
+        assert_eq!(store.live_image_ids(), vec![7]);
+        let mut visible = Vec::new();
+        store.visible_placements(0, 24, false, &mut visible);
+        assert_eq!(visible.len(), 1);
+
+        // Alt-screen anonymous image scrolls off top without scrollback and is freed automatically.
+        store.handle_apc_command(alt_anon_cmd.as_bytes(), 0, 0, 8, 16, 80, true);
+        assert_eq!(store.live_image_ids().len(), 2);
+        store.on_scroll(2, 0, true);
+        assert_eq!(store.live_image_ids(), vec![7]);
+
+        // Primary-screen anonymous image scrolled off history is freed automatically.
+        store.handle_apc_command(alt_anon_cmd.as_bytes(), 0, 0, 8, 16, 80, false);
+        assert_eq!(store.live_image_ids().len(), 2);
+        store.on_scroll(10, -5, false);
+        assert_eq!(store.live_image_ids().len(), 1);
+
+        // ED 3 (`clear_scrollback_placements`) removes placements in erased history and unplaced images.
+        store.on_scroll(2, -100, false);
+        assert!(store.clear_scrollback_placements());
         assert!(store.live_image_ids().is_empty());
     }
 

@@ -286,6 +286,8 @@ pub struct RenderCursor {
     pub shape: CursorShape,
     pub visible: bool,
     pub focused: bool,
+    /// True when the cursor rests on a double-width (`WIDE_CHAR`) cell.
+    pub wide: bool,
 }
 
 /// Visual style for a terminal cell underline (`CSI 4:1..5 m`).
@@ -344,6 +346,8 @@ pub struct RenderSnapshot {
     /// Optional per-row VT100 double-width/double-height attributes (`ESC # 3/4/5/6`).
     /// Empty when all visible rows are standard single-width (`LineWidthAttr::Single`).
     pub row_line_attrs: Vec<LineWidthAttr>,
+    /// Optional dynamic cursor color override set via `OSC 12`.
+    pub cursor_color: Option<RgbColor>,
     pub cursor: Option<RenderCursor>,
 }
 
@@ -364,6 +368,7 @@ impl Default for RenderSnapshot {
             row_ranges: Vec::new(),
             row_hashes: Vec::new(),
             row_line_attrs: Vec::new(),
+            cursor_color: None,
             cursor: None,
         }
     }
@@ -527,6 +532,22 @@ impl OscLengthGuard {
                         self.osc_bytes = 0;
                     } else if b == 0x1b {
                         self.osc_esc = true;
+                    } else if b == b']' {
+                        // A fresh `ESC ]` terminates the dropped OSC and begins a new one.
+                        self.dropping_osc = false;
+                        self.in_osc = true;
+                        self.osc_bytes = 0;
+                        scratch.push(0x1b);
+                        scratch.push(b);
+                    } else {
+                        // Mirror `vte::Parser`: any `ESC <non-\>` exits OSC and dispatches the
+                        // new escape sequence so malformed unterminated oversized OSCs cannot
+                        // swallow subsequent terminal output indefinitely.
+                        self.dropping_osc = false;
+                        self.in_osc = false;
+                        self.osc_bytes = 0;
+                        scratch.push(0x1b);
+                        scratch.push(b);
                     }
                 } else if b == 0x07 || b == 0x18 || b == 0x1a {
                     self.dropping_osc = false;
@@ -1150,6 +1171,7 @@ impl IoPipelineState {
 
             let (
                 scrolled_lines,
+                alt_scrolled_lines,
                 prev_cursor_line,
                 cursor_line,
                 cursor_col,
@@ -1162,7 +1184,6 @@ impl IoPipelineState {
                 let was_alt = locked.mode().contains(TermMode::ALT_SCREEN);
                 let prev_history = locked.history_size();
                 let prev_cursor_line = locked.grid().cursor.point.line.0;
-                let screen_lines = locked.screen_lines() as i32;
 
                 let current_resize_gen = reader_resize_gen.load(Ordering::Acquire);
                 let mut emit_inline_reply = |reply: Vec<u8>| {
@@ -1193,20 +1214,12 @@ impl IoPipelineState {
                 let new_cursor_col = locked.grid().cursor.point.column.0;
                 let cols = locked.columns();
 
-                let scrolled = if !was_alt && !is_alt {
-                    if new_history > prev_history {
-                        (new_history - prev_history) as i32
-                    } else if new_history > 0 && new_history == prev_history {
-                        let newlines = scan.total_newlines as i32;
-                        (prev_cursor_line + newlines - (screen_lines - 1)).max(0)
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
+                let (tracked_primary, tracked_alt) = grapheme_state.take_scrolled_lines();
+                let history_delta = new_history.saturating_sub(prev_history) as i32;
+                let scrolled = tracked_primary.max(history_delta);
                 (
                     scrolled,
+                    tracked_alt,
                     prev_cursor_line,
                     new_cursor_line,
                     new_cursor_col,
@@ -1232,6 +1245,7 @@ impl IoPipelineState {
                 send_budgeted_reply(reply);
             }
 
+            let mut graphics_dirty = false;
             if scan.had_ris_reset {
                 *reader_graphics.lock() = graphics::GraphicsStore::new();
                 reader_prompts.lock().clear();
@@ -1244,14 +1258,27 @@ impl IoPipelineState {
             }
 
             if was_alt && !is_alt {
-                reader_graphics.lock().clear_alt_screen_placements();
+                graphics_dirty |= reader_graphics.lock().clear_alt_screen_placements();
             }
 
             if scrolled_lines > 0 {
                 grapheme_state.on_scroll(scrolled_lines, min_history_line);
                 reader_graphics
                     .lock()
-                    .on_scroll(scrolled_lines, min_history_line);
+                    .on_scroll(scrolled_lines, min_history_line, false);
+            }
+            if alt_scrolled_lines > 0 && is_alt {
+                reader_graphics
+                    .lock()
+                    .on_scroll(alt_scrolled_lines, 0, true);
+            }
+
+            if scan.had_erase_scrollback && !is_alt {
+                graphics_dirty |= reader_graphics.lock().clear_scrollback_placements();
+                reader_prompts.lock().retain(|&m| m >= 0);
+                reader_cmd_ranges
+                    .lock()
+                    .retain(|r| r.end_line.unwrap_or(r.start_line) >= 0);
             }
 
             if !grapheme_state.line_attrs().is_empty() {
@@ -1262,7 +1289,6 @@ impl IoPipelineState {
                 had_line_attrs = false;
             }
 
-            let mut graphics_dirty = false;
             if !scan.graphics_commands.is_empty()
                 || !scan.inline_image_commands.is_empty()
                 || !scan.sixel_commands.is_empty()
@@ -1299,14 +1325,21 @@ impl IoPipelineState {
                                 reader_resize_gen.load(Ordering::Acquire),
                             );
                             parser.advance(&mut handler, newlines.as_bytes());
+                            let (tp, ta) = grapheme_state.take_scrolled_lines();
                             let new_h = locked.history_size();
-                            let delta = new_h.saturating_sub(prev_h) as i32;
+                            let delta = if is_alt {
+                                ta
+                            } else {
+                                tp.max(new_h.saturating_sub(prev_h) as i32)
+                            };
                             let pt = locked.grid().cursor.point;
                             (delta, pt.line.0, pt.column.0, -(new_h as i32))
                         };
                         if extra_scroll > 0 {
                             grapheme_state.on_scroll(extra_scroll, next_min);
-                            reader_graphics.lock().on_scroll(extra_scroll, next_min);
+                            reader_graphics
+                                .lock()
+                                .on_scroll(extra_scroll, next_min, is_alt);
                         }
                         cur_line = next_line;
                         cur_col = next_col;
@@ -1336,14 +1369,21 @@ impl IoPipelineState {
                                 reader_resize_gen.load(Ordering::Acquire),
                             );
                             parser.advance(&mut handler, newlines.as_bytes());
+                            let (tp, ta) = grapheme_state.take_scrolled_lines();
                             let new_h = locked.history_size();
-                            let delta = new_h.saturating_sub(prev_h) as i32;
+                            let delta = if is_alt {
+                                ta
+                            } else {
+                                tp.max(new_h.saturating_sub(prev_h) as i32)
+                            };
                             let pt = locked.grid().cursor.point;
                             (delta, pt.line.0, pt.column.0, -(new_h as i32))
                         };
                         if extra_scroll > 0 {
                             grapheme_state.on_scroll(extra_scroll, next_min);
-                            reader_graphics.lock().on_scroll(extra_scroll, next_min);
+                            reader_graphics
+                                .lock()
+                                .on_scroll(extra_scroll, next_min, is_alt);
                         }
                         cur_line = next_line;
                         cur_col = next_col;
@@ -1393,14 +1433,21 @@ impl IoPipelineState {
                                     parser.advance(&mut handler, lfs.as_bytes());
                                 }
                                 locked.goto_col(target_col);
+                                let (tp, ta) = grapheme_state.take_scrolled_lines();
                                 let new_h = locked.history_size();
-                                let delta = new_h.saturating_sub(prev_h) as i32;
+                                let delta = if is_alt {
+                                    ta
+                                } else {
+                                    tp.max(new_h.saturating_sub(prev_h) as i32)
+                                };
                                 let pt = locked.grid().cursor.point;
                                 (delta, pt.line.0, pt.column.0, -(new_h as i32))
                             };
                             if extra_scroll > 0 {
                                 grapheme_state.on_scroll(extra_scroll, next_min);
-                                reader_graphics.lock().on_scroll(extra_scroll, next_min);
+                                reader_graphics
+                                    .lock()
+                                    .on_scroll(extra_scroll, next_min, is_alt);
                             }
                             cur_line = next_line;
                             cur_col = next_col;
@@ -1417,14 +1464,21 @@ impl IoPipelineState {
                                     reader_resize_gen.load(Ordering::Acquire),
                                 );
                                 parser.advance(&mut handler, newlines.as_bytes());
+                                let (tp, ta) = grapheme_state.take_scrolled_lines();
                                 let new_h = locked.history_size();
-                                let delta = new_h.saturating_sub(prev_h) as i32;
+                                let delta = if is_alt {
+                                    ta
+                                } else {
+                                    tp.max(new_h.saturating_sub(prev_h) as i32)
+                                };
                                 let pt = locked.grid().cursor.point;
                                 (delta, pt.line.0, pt.column.0, -(new_h as i32))
                             };
                             if extra_scroll > 0 {
                                 grapheme_state.on_scroll(extra_scroll, next_min);
-                                reader_graphics.lock().on_scroll(extra_scroll, next_min);
+                                reader_graphics
+                                    .lock()
+                                    .on_scroll(extra_scroll, next_min, is_alt);
                             }
                             cur_line = next_line;
                             cur_col = next_col;
@@ -1979,18 +2033,27 @@ impl Terminal {
     /// Clear both the visible screen and scrollback history (when in the primary screen buffer),
     /// then send Form Feed (`Ctrl+L`) so the active shell redraws its prompt cleanly at row 0.
     pub fn clear_scrollback_and_screen(&self) {
-        {
+        let cleared_primary = {
             let mut term = self.term.lock();
             if !term.mode().contains(TermMode::ALT_SCREEN) {
                 term.selection = None;
                 term.clear_screen(ansi::ClearMode::All);
                 term.clear_screen(ansi::ClearMode::Saved);
                 term.scroll_display(Scroll::Bottom);
+                true
+            } else {
+                false
             }
+        };
+        if cleared_primary {
+            self.graphics.lock().clear_primary_screen_and_scrollback();
+            self.prompt_marks.lock().clear();
+            self.command_ranges.lock().clear();
+            self.line_attrs.lock().clear();
+            self.bump_generation();
+            (self.on_event)(TerminalEvent::Wakeup);
+            self.write_bytes(&[0x0c]);
         }
-        self.bump_generation();
-        (self.on_event)(TerminalEvent::Wakeup);
-        self.write_bytes(&[0x0c]);
     }
 
     /// Perform a full VT terminal reset (`RIS`), recovering cleanly from stuck mouse reporting,
@@ -2033,7 +2096,10 @@ impl Terminal {
             let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
             for col in 0..cols {
                 let cell = &row[Column(col)];
-                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
                     continue;
                 }
                 row_buf.push(if cell.c == '\0' { ' ' } else { cell.c });
@@ -2308,7 +2374,10 @@ impl Terminal {
             let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
             for col in 0..cols {
                 let cell = &row[Column(col)];
-                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
                     continue;
                 }
                 cur_line.push(if cell.c == '\0' { ' ' } else { cell.c });
@@ -2390,7 +2459,10 @@ impl Terminal {
                     cols
                 };
                 for c in 0..limit {
-                    if !r[Column(c)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    if !r[Column(c)]
+                        .flags
+                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                    {
                         count += 1;
                     }
                 }
@@ -2589,9 +2661,9 @@ impl Terminal {
         cursor_visible: bool,
         out: &mut RenderSnapshot,
     ) {
-        let current_gen = self.generation.load(Ordering::Acquire);
-        if self.generation.load(Ordering::Acquire) == current_gen {
-            self.wakeup_pending.store(false, Ordering::Release);
+        self.wakeup_pending.store(false, Ordering::Release);
+        if self.deferred_until.lock().is_none() {
+            self.deferred_wakeup_pending.store(false, Ordering::Release);
         }
         let min_contrast = *self.minimum_contrast.lock();
         let term = self.term.lock();
@@ -2902,12 +2974,18 @@ fn build_render_snapshot_into<T: EventListener>(
     let cursor_viewport = if show_cursor {
         point_to_viewport(display_offset, cursor_state.point)
             .filter(|pt| pt.line < rows && pt.column.0 < cols)
-            .map(|pt| RenderCursor {
-                row: pt.line,
-                col: pt.column.0,
-                shape: cursor_state.shape,
-                visible: !is_focused || cursor_blink_visible,
-                focused: is_focused,
+            .map(|pt| {
+                let cursor_wide = term.grid()[cursor_state.point]
+                    .flags
+                    .contains(Flags::WIDE_CHAR);
+                RenderCursor {
+                    row: pt.line,
+                    col: pt.column.0,
+                    shape: cursor_state.shape,
+                    visible: !is_focused || cursor_blink_visible,
+                    focused: is_focused,
+                    wide: cursor_wide,
+                }
             })
     } else {
         None
@@ -2917,7 +2995,9 @@ fn build_render_snapshot_into<T: EventListener>(
         .filter(|c| c.focused && c.visible && c.shape == CursorShape::Block)
         .map(|c| (c.row, c.col));
     let has_selection = selection.is_some();
-    let default_bg_override = colors[NamedColor::Background].is_some();
+    let effective_bg = palette.resolve(AnsiColor::Named(NamedColor::Background), colors, false);
+    let cursor_color_override =
+        colors[NamedColor::Cursor].map(|rgb| RgbColor::new(rgb.r, rgb.g, rgb.b));
 
     out.cells.clear();
     out.cell_zerowidth.clear();
@@ -2981,7 +3061,6 @@ fn build_render_snapshot_into<T: EventListener>(
         if cell.c == ' '
             && flags.is_empty()
             && cell.bg == AnsiColor::Named(NamedColor::Background)
-            && !default_bg_override
             && !has_selection
         {
             if let Some(prev) = active_bg.take() {
@@ -3060,7 +3139,7 @@ fn build_render_snapshot_into<T: EventListener>(
         }
 
         // Coalesce contiguous non-default background rectangles on the same row.
-        if bg != palette.background {
+        if bg != effective_bg {
             match active_bg.as_mut() {
                 Some(rect)
                     if rect.row == row
@@ -3210,7 +3289,8 @@ fn build_render_snapshot_into<T: EventListener>(
     out.rows = rows;
     out.display_offset = display_offset;
     out.history_size = history_size;
-    out.background = palette.background;
+    out.background = effective_bg;
+    out.cursor_color = cursor_color_override;
     out.cursor = cursor_viewport;
 }
 
@@ -3250,7 +3330,10 @@ fn collect_visible_trigger_highlights<T: EventListener>(
             let row = &grid[Line(r_idx as i32 - display_offset)];
             for col_idx in 0..cols {
                 let cell = &row[Column(col_idx)];
-                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
                     continue;
                 }
                 let span = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
@@ -3377,13 +3460,26 @@ fn url_at_term_viewport<T>(term: &Term<T>, col: usize, row: usize) -> Option<Url
 
     let grid_row = &grid[Line(line_idx)];
 
-    // 1) First check explicit OSC 8 embedded hyperlinks on the hovered cell (including wrapped links).
-    if let Some(link) = grid_row[Column(col)].hyperlink() {
+    // 1) First check explicit OSC 8 embedded hyperlinks on the hovered cell (including wide
+    // character trailing spacer cells and wrapped links).
+    let osc8_anchor_col = if grid_row[Column(col)].hyperlink().is_some() {
+        Some(col)
+    } else if col > 0
+        && grid_row[Column(col)].flags.contains(Flags::WIDE_CHAR_SPACER)
+        && grid_row[Column(col - 1)].hyperlink().is_some()
+    {
+        Some(col - 1)
+    } else {
+        None
+    };
+    if let Some(anchor_col) = osc8_anchor_col
+        && let Some(link) = grid_row[Column(anchor_col)].hyperlink()
+    {
         let uri = link.uri();
         if is_safe_http_url(uri) {
             const MAX_OSC8_WRAP: i32 = 16;
             let mut s_line = line_idx;
-            let mut s_col = col;
+            let mut s_col = anchor_col;
             loop {
                 if s_col > 0 {
                     if grid[Line(s_line)][Column(s_col - 1)]
@@ -3400,9 +3496,16 @@ fn url_at_term_viewport<T>(term: &Term<T>, col: usize, row: usize) -> Option<Url
                     && grid[Line(s_line - 1)][Column(cols - 1)]
                         .flags
                         .contains(Flags::WRAPLINE)
-                    && grid[Line(s_line - 1)][Column(cols - 1)]
+                    && (grid[Line(s_line - 1)][Column(cols - 1)]
                         .hyperlink()
                         .is_some_and(|l| l.uri() == uri)
+                        || (cols >= 2
+                            && grid[Line(s_line - 1)][Column(cols - 1)]
+                                .flags
+                                .contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                            && grid[Line(s_line - 1)][Column(cols - 2)]
+                                .hyperlink()
+                                .is_some_and(|l| l.uri() == uri)))
                 {
                     s_line -= 1;
                     s_col = cols - 1;
@@ -3412,12 +3515,15 @@ fn url_at_term_viewport<T>(term: &Term<T>, col: usize, row: usize) -> Option<Url
             }
 
             let mut e_line = line_idx;
-            let mut e_col = col + 1;
+            let mut e_col = anchor_col + 1;
             loop {
                 if e_col < cols {
-                    if grid[Line(e_line)][Column(e_col)]
-                        .hyperlink()
-                        .is_some_and(|l| l.uri() == uri)
+                    let cell = &grid[Line(e_line)][Column(e_col)];
+                    if cell.hyperlink().is_some_and(|l| l.uri() == uri)
+                        || (cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                            && grid[Line(e_line)][Column(e_col - 1)]
+                                .flags
+                                .contains(Flags::WIDE_CHAR))
                     {
                         e_col += 1;
                         continue;
@@ -3449,7 +3555,11 @@ fn url_at_term_viewport<T>(term: &Term<T>, col: usize, row: usize) -> Option<Url
                 let r = &grid[Line(l_idx)];
                 for c_idx in seg_start..seg_end {
                     let cell = &r[Column(c_idx)];
-                    if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) && cell.c != '\0' {
+                    if !cell
+                        .flags
+                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                        && cell.c != '\0'
+                    {
                         visible.push(cell.c);
                         if let Some(zw) = cell.zerowidth() {
                             for &z in zw {
@@ -3502,14 +3612,18 @@ fn url_at_term_viewport<T>(term: &Term<T>, col: usize, row: usize) -> Option<Url
 
     let line_count = (end_line - start_line + 1) as usize;
     let mut logical_text = String::with_capacity(cols * line_count);
-    let mut byte_to_pos: Vec<(i32, usize)> = Vec::with_capacity(cols * line_count + 1);
+    let mut byte_to_pos: Vec<(i32, usize, usize)> = Vec::with_capacity(cols * line_count + 1);
     for l_idx in start_line..=end_line {
         let r = &grid[Line(l_idx)];
         for col_idx in 0..cols {
             let cell = &r[Column(col_idx)];
-            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
                 continue;
             }
+            let span = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
             let ch = if cell.c == '\0' { ' ' } else { cell.c };
             logical_text.push(ch);
             if let Some(zw) = cell.zerowidth() {
@@ -3518,7 +3632,7 @@ fn url_at_term_viewport<T>(term: &Term<T>, col: usize, row: usize) -> Option<Url
                 }
             }
             while byte_to_pos.len() < logical_text.len() {
-                byte_to_pos.push((l_idx, col_idx));
+                byte_to_pos.push((l_idx, col_idx, span));
             }
         }
     }
@@ -3533,9 +3647,9 @@ fn url_at_term_viewport<T>(term: &Term<T>, col: usize, row: usize) -> Option<Url
         if end_byte == 0 || end_byte > byte_to_pos.len() {
             continue;
         }
-        let (s_line, s_col) = byte_to_pos[start_byte];
-        let (e_line, e_col_inclusive) = byte_to_pos[end_byte - 1];
-        let e_col = (e_col_inclusive + 1).min(cols);
+        let (s_line, s_col, _) = byte_to_pos[start_byte];
+        let (e_line, e_col_start, e_span) = byte_to_pos[end_byte - 1];
+        let e_col = (e_col_start + e_span).min(cols);
 
         let contains_hover = (line_idx > s_line || (line_idx == s_line && col >= s_col))
             && (line_idx < e_line || (line_idx == e_line && col < e_col));
@@ -3615,7 +3729,7 @@ fn search_term_grid<T>(
 
     let mut matches = Vec::new();
     let mut logical_text = String::with_capacity(cols);
-    let mut byte_to_pos: Vec<(i32, usize)> = Vec::with_capacity(cols + 1);
+    let mut byte_to_pos: Vec<(i32, usize, usize)> = Vec::with_capacity(cols + 1);
 
     let mut line_idx = -history_size;
     while line_idx < screen_lines {
@@ -3646,7 +3760,9 @@ fn search_term_grid<T>(
                 while end > 0 {
                     let cell = &row[Column(end - 1)];
                     if (cell.c == ' ' || cell.c == '\0')
-                        && !cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                        && !cell
+                            .flags
+                            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
                         && cell.zerowidth().is_none_or(<[char]>::is_empty)
                     {
                         end -= 1;
@@ -3660,23 +3776,27 @@ fn search_term_grid<T>(
             };
             for col_idx in 0..col_limit {
                 let cell = &row[Column(col_idx)];
-                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
                     if is_one_to_one {
                         for b in 0..logical_text.len() {
-                            byte_to_pos.push((group_start, b));
+                            byte_to_pos.push((group_start, b, 1));
                         }
                         is_one_to_one = false;
                     }
                     continue;
                 }
+                let span = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
                 let ch = if cell.c == '\0' { ' ' } else { cell.c };
                 let zw = cell.zerowidth().filter(|z| !z.is_empty());
-                if is_one_to_one && ch.is_ascii() && zw.is_none() {
+                if is_one_to_one && span == 1 && ch.is_ascii() && zw.is_none() {
                     logical_text.push(ch);
                 } else {
                     if is_one_to_one {
                         for b in 0..logical_text.len() {
-                            byte_to_pos.push((group_start, b));
+                            byte_to_pos.push((group_start, b, 1));
                         }
                         is_one_to_one = false;
                     }
@@ -3687,7 +3807,7 @@ fn search_term_grid<T>(
                         }
                     }
                     while byte_to_pos.len() < logical_text.len() {
-                        byte_to_pos.push((l_idx, col_idx));
+                        byte_to_pos.push((l_idx, col_idx, span));
                     }
                 }
             }
@@ -3712,9 +3832,9 @@ fn search_term_grid<T>(
                 });
                 return matches.len() >= MAX_SEARCH_MATCHES;
             }
-            let (s_line, s_col) = byte_to_pos[start_byte];
-            let (e_line, e_col_inclusive) = byte_to_pos[end_byte - 1];
-            let e_col = (e_col_inclusive + 1).min(cols);
+            let (s_line, s_col, _) = byte_to_pos[start_byte];
+            let (e_line, e_col_start, e_span) = byte_to_pos[end_byte - 1];
+            let e_col = (e_col_start + e_span).min(cols);
             for l_idx in s_line..=e_line {
                 let seg_start = if l_idx == s_line { s_col } else { 0 };
                 let seg_end = if l_idx == e_line { e_col } else { cols };
@@ -4688,5 +4808,124 @@ mod tests {
             m.visible_text.as_deref(),
             Some("https://github.com/alexvikman/fjord")
         );
+    }
+
+    #[test]
+    fn osc_length_guard_recovers_when_oversized_unterminated_osc_is_interrupted_by_csi() {
+        let mut guard = OscLengthGuard::default();
+        let mut scratch = Vec::new();
+        let mut payload = Vec::with_capacity(MAX_VTE_OSC_BYTES + 256);
+        payload.extend_from_slice(b"\x1b]0;");
+        payload.resize(payload.len() + MAX_VTE_OSC_BYTES + 32, b'a');
+        // Unterminated oversized OSC interrupted by a CSI sequence + normal text.
+        payload.extend_from_slice(b"\x1b[32mrecovered");
+
+        let filtered = guard.filter(&payload, &mut scratch);
+        assert!(!guard.dropping_osc);
+        assert!(!guard.in_osc);
+        assert!(filtered.ends_with(b"\x1b[32mrecovered"));
+    }
+
+    #[test]
+    fn wide_char_search_url_snapshot_and_wrapped_spacer_handling() {
+        let dims = TermDimensions {
+            columns: 9,
+            screen_lines: 5,
+        };
+        let mut term = Term::new(
+            TermConfig::default(),
+            &dims,
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut parser: ansi::Processor = ansi::Processor::new();
+
+        // Row 0 has 8 ASCII cols + 1 col left -> wide char `日` wraps to row 1 with a
+        // LEADING_WIDE_CHAR_SPACER at (0, 8), followed by `本`.
+        parser.advance(&mut term, "12345678日本".as_bytes());
+        assert!(
+            term.grid()[Line(0)][Column(8)]
+                .flags
+                .contains(Flags::LEADING_WIDE_CHAR_SPACER)
+        );
+
+        // Search across the soft-wrap boundary must NOT see a phantom space before `日本`,
+        // and the match end_col must cover BOTH columns of `本` (`0..4`, not `0..3`).
+        let hits = search_term_grid(&term, "78日本", true, false).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0], SearchMatch { line: 0, start_col: 6, end_col: 9 });
+        assert_eq!(hits[1], SearchMatch { line: 1, start_col: 0, end_col: 4 });
+
+        // OSC 8 hyperlink over wide characters matches when hovering either column of the wide glyph.
+        parser.advance(
+            &mut term,
+            "\r\n\x1b]8;;https://example.com\x1b\\日本\x1b]8;;\x1b\\".as_bytes(),
+        );
+        let m_spacer = url_at_term_viewport(&term, 3, 2).expect("hover on wide char spacer");
+        assert_eq!(m_spacer.start_col, 0);
+        assert_eq!(m_spacer.end_col, 4);
+
+        // OSC 11 background, OSC 12 cursor color, and wide cursor flag propagate to RenderSnapshot.
+        parser.advance(
+            &mut term,
+            b"\x1b]11;rgb:11/22/33\x1b\\\x1b]12;rgb:aa/bb/cc\x1b\\\x1b[3;1H",
+        );
+        let snap = build_render_snapshot(&term, &TerminalPalette::slate_dark());
+        assert_eq!(snap.background, RgbColor::new(0x11, 0x22, 0x33));
+        assert_eq!(snap.cursor_color, Some(RgbColor::new(0xaa, 0xbb, 0xcc)));
+        assert!(snap.cursor.expect("visible cursor").wide);
+    }
+
+    #[test]
+    fn ed3_and_clear_scrollback_prune_stale_prompt_marks_and_graphics() {
+        struct NoopTransport;
+        impl SessionTransport for NoopTransport {
+            fn write(&self, _data: &[u8]) -> Result<(), SessionError> {
+                Ok(())
+            }
+            fn resize(&self, _size: SessionSize) -> Result<(), SessionError> {
+                Ok(())
+            }
+            fn close(&self) {}
+            fn label(&self) -> String {
+                "zsh".to_string()
+            }
+        }
+
+        let output_sink: Arc<std::sync::Mutex<Option<OutputCallback>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let sink_slot = Arc::clone(&output_sink);
+        let term = Terminal::spawn_with(
+            SessionSize::new(40, 4),
+            None,
+            |_| {},
+            move |on_output, _on_connected, _on_exit| {
+                *sink_slot.lock().unwrap() = Some(on_output);
+                Ok((Arc::new(NoopTransport), "zsh".to_string()))
+            },
+        )
+        .expect("spawn mock terminal");
+
+        let emit = |bytes: &[u8]| {
+            let mut guard = output_sink.lock().unwrap();
+            (guard.as_mut().unwrap())(bytes);
+        };
+
+        // Place an inline image and prompt mark, then scroll them into scrollback.
+        emit(b"\x1b]133;A\x1b\\$ \x1b_Ga=T,i=9,s=1,v=1,f=32,c=2,r=1;/wAA/w==\x1b\\\r\n");
+        emit(b"l1\r\nl2\r\nl3\r\nl4\r\nl5\r\n");
+        assert!(!term.live_image_ids().is_empty());
+        assert!(term.prompt_marks.lock().iter().any(|&m| m < 0));
+
+        // `CSI 3 J` (ED 3) clears scrollback history, scrollback prompt marks, and erased-history images.
+        emit(b"\x1b[3J");
+        assert!(term.prompt_marks.lock().iter().all(|&m| m >= 0));
+        assert!(term.live_image_ids().is_empty());
+
+        // Place a visible image on screen, then invoke `clear_scrollback_and_screen()` (Cmd+K).
+        emit(b"\x1b_Ga=T,i=10,s=1,v=1,f=32,c=2,r=1;/wAA/w==\x1b\\");
+        assert_eq!(term.live_image_ids(), vec![10]);
+        term.clear_scrollback_and_screen();
+        assert!(term.live_image_ids().is_empty());
+        assert!(term.prompt_marks.lock().is_empty());
     }
 }

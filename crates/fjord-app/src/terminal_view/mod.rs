@@ -28,7 +28,8 @@ use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Edges,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, Font, FontFeatures, FontStyle, FontWeight,
-    GlobalElementId, InputHandler, KeyDownEvent, KeyUpEvent, LayoutId, MouseButton, MouseDownEvent,
+    GlobalElementId, InputHandler, KeyDownEvent, KeyUpEvent, LayoutId, ModifiersChangedEvent,
+    MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, PromptButton, PromptLevel,
     RenderImage, ScrollDelta, ScrollEvent, ScrollHandle, ShapedLine, SharedString,
     StrikethroughStyle, Style, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
@@ -247,6 +248,8 @@ pub struct TerminalView {
     _drag_scroll_task: Option<Task<()>>,
     mouse_reported_button: Option<TermMouseButton>,
     last_mouse_cell: Option<(usize, usize)>,
+    last_mouse_pos: Option<Point<Pixels>>,
+    shift_held: bool,
     hovered_url: Option<UrlMatch>,
     scroll_pixel_remainder: f32,
     scroll_pixel_remainder_x: f32,
@@ -773,6 +776,8 @@ impl TerminalView {
             _drag_scroll_task: None,
             mouse_reported_button: None,
             last_mouse_cell: None,
+            last_mouse_pos: None,
+            shift_held: false,
             hovered_url: None,
             scroll_pixel_remainder: 0.0,
             scroll_pixel_remainder_x: 0.0,
@@ -1493,7 +1498,9 @@ impl Render for TerminalView {
                 CursorStyle::Arrow
             } else if hovered_url.is_some() {
                 CursorStyle::PointingHand
-            } else if self.terminal.mouse_reporting_active() {
+            } else if self.is_selecting {
+                CursorStyle::IBeam
+            } else if self.terminal.mouse_reporting_active() && !self.shift_held {
                 CursorStyle::Arrow
             } else {
                 CursorStyle::IBeam
@@ -1510,14 +1517,25 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::next_prompt))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if !*hovered && this.scrollbar_hovered && this.scrollbar_dragging.is_none() {
-                    this.scrollbar_hovered = false;
-                    cx.notify();
+                if !*hovered {
+                    let mut changed = false;
+                    this.last_mouse_pos = None;
+                    if this.hovered_url.take().is_some() {
+                        changed = true;
+                    }
+                    if this.scrollbar_hovered && this.scrollbar_dragging.is_none() {
+                        this.scrollbar_hovered = false;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))

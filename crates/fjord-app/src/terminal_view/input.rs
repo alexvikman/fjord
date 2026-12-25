@@ -832,12 +832,54 @@ impl TerminalView {
         cx.stop_propagation();
     }
 
+    pub(super) fn on_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if self.shift_held != event.modifiers.shift {
+            self.shift_held = event.modifiers.shift;
+            if self.terminal.mouse_reporting_active() {
+                changed = true;
+            }
+        }
+        let link_mod = (cfg!(target_os = "macos") && event.modifiers.platform)
+            || (!cfg!(target_os = "macos") && event.modifiers.control);
+        let next_hover = if link_mod
+            && !self.is_selecting
+            && !self.scrollbar_hovered
+            && self.scrollbar_dragging.is_none()
+            && let Some(pos) = self.last_mouse_pos
+        {
+            let (col, row, _) = self.pixel_to_cell(pos);
+            self.terminal.url_at_viewport(col, row)
+        } else {
+            None
+        };
+        if next_hover != self.hovered_url {
+            self.hovered_url = next_hover;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     pub(super) fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.last_mouse_pos = Some(event.position);
+        if self.shift_held != event.modifiers.shift {
+            self.shift_held = event.modifiers.shift;
+            if self.terminal.mouse_reporting_active() {
+                cx.notify();
+            }
+        }
         if let Some(grab_offset) = self.scrollbar_dragging {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.scrollbar_dragging = None;

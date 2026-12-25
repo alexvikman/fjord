@@ -678,6 +678,12 @@ impl Element for TerminalElement {
             }
         }
 
+        let cursor_color = prepaint
+            .snapshot
+            .cursor_color
+            .map(rgb_to_hsla)
+            .unwrap_or(cursor_color);
+
         // Paint cursor beneath text when filled block, or on top for beam/underline/hollow.
         let cursor = prepaint.snapshot.cursor;
         if let Some(cursor) = cursor
@@ -690,10 +696,11 @@ impl Element for TerminalElement {
             } else {
                 1.0
             };
+            let cell_span = if cursor.wide { 2.0 } else { 1.0 };
             let x = origin.x + cell_w * (cursor.col as f32 * col_mult);
             let y = origin.y + line_h * cursor.row as f32;
             if x < grid_right {
-                let cw = (cell_w * col_mult).min(grid_right - x);
+                let cw = (cell_w * col_mult * cell_span).min(grid_right - x);
                 window.paint_quad(fill(Bounds::new(point(x, y), size(cw, line_h)), cursor_color));
             }
         }
@@ -909,9 +916,16 @@ impl Element for TerminalElement {
 
         // Paint non-block or unfocused cursor overlay, update IME anchor bounds, and paint IME preedit.
         if let Some(cursor) = cursor {
-            let x = origin.x + cell_w * cursor.col as f32;
+            let col_mult = if prepaint.snapshot.row_line_attr(cursor.row) != LineWidthAttr::Single {
+                2.0
+            } else {
+                1.0
+            };
+            let cell_span = if cursor.wide { 2.0 } else { 1.0 };
+            let x = origin.x + cell_w * (cursor.col as f32 * col_mult);
             let y = origin.y + line_h * cursor.row as f32;
-            let cursor_bounds = Bounds::new(point(x, y), size(cell_w, line_h));
+            let cursor_w = (cell_w * col_mult * cell_span).min((grid_right - x).max(cell_w));
+            let cursor_bounds = Bounds::new(point(x, y), size(cursor_w, line_h));
             self.view.update(cx, |view, _| {
                 view.last_cursor_bounds = cursor_bounds;
             });
@@ -945,7 +959,7 @@ impl Element for TerminalElement {
                 }
                 TermCursorShape::Underline if cursor.visible => {
                     window.paint_quad(fill(
-                        Bounds::new(point(x, y + line_h - px(2.0)), size(cell_w, px(2.0))),
+                        Bounds::new(point(x, y + line_h - px(2.0)), size(cursor_w, px(2.0))),
                         cursor_color,
                     ));
                 }
