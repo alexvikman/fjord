@@ -116,7 +116,7 @@ fn main() {
             "startup.pre_run",
             startup_t0.elapsed().as_micros() as u64,
             50_000,
-            perf::log_path().map(|p| format!("log={}", p.display())),
+            perf::log_path().map(|p| format!("log={}", diagnostics::shorten_path_for_debug(p))),
         );
     }
 
@@ -129,7 +129,7 @@ fn main() {
                     let _ = url_tx.try_send(DispatchedCommand::from_external_url(cmd));
                 }
                 Err(err) => {
-                    tracing::warn!(url = %raw, "Ignoring invalid fjord:// URL: {err}");
+                    tracing::warn!("Ignoring invalid fjord:// URL: {err}");
                 }
             }
         }
@@ -217,8 +217,8 @@ fn main() {
                                 "Trust new SSH host key?",
                                 Some(&detail),
                                 &[
-                                    PromptButton::ok("Trust & Save"),
                                     PromptButton::cancel("Reject"),
+                                    PromptButton::ok("Trust & Save"),
                                 ],
                                 cx,
                             )
@@ -226,7 +226,7 @@ fn main() {
                         .ok()
                 });
                 let accepted = match answer_rx {
-                    Some(rx) => matches!(rx.await, Ok(0)),
+                    Some(rx) => matches!(rx.await, Ok(1)),
                     None => false,
                 };
                 prompt.respond(accepted);
@@ -241,16 +241,23 @@ fn main() {
             }
         })));
         cx.spawn(async move |cx| {
+            // Serialize MFA/password modals one at a time so a concurrent SSH connection can
+            // never clobber an active `MfaModal` mid-keystroke and capture keystrokes meant for
+            // another host.
             while let Ok(prompt) = mfa_rx.recv().await {
-                cx.update(|cx| {
-                    if let Some(handle) = target_workspace_window(cx) {
-                        let _ = handle.update(cx, |ws, window, cx| {
+                let done_rx = cx.update(|cx| {
+                    let handle = target_workspace_window(cx)?;
+                    handle
+                        .update(cx, |ws, window, cx| {
                             cx.activate(true);
                             window.activate_window();
-                            ws.show_mfa_prompt(prompt, window, cx);
-                        });
-                    }
+                            ws.show_mfa_prompt(prompt, window, cx)
+                        })
+                        .ok()
                 });
+                if let Some(rx) = done_rx {
+                    let _ = rx.recv().await;
+                }
             }
         })
         .detach();

@@ -43,6 +43,15 @@ pub fn load_default_ssh_config() -> Result<Vec<ImportedSshHost>, String> {
 
 /// Load and parse a specific OpenSSH config file (refusing symlinks and files > 1 MiB).
 pub fn load_ssh_config_file(path: &Path) -> Result<Vec<ImportedSshHost>, String> {
+    if let Some(parent) = path.parent()
+        && let Ok(pmeta) = fs::symlink_metadata(parent)
+        && (pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir())
+    {
+        return Err(format!(
+            "Refusing symlinked SSH config parent directory: {}",
+            parent.display()
+        ));
+    }
     let lmeta = fs::symlink_metadata(path)
         .map_err(|err| format!("Could not inspect {}: {err}", path.display()))?;
     if !lmeta.file_type().is_file() {
@@ -86,6 +95,15 @@ pub fn load_ssh_config_file(path: &Path) -> Result<Vec<ImportedSshHost>, String>
                 path.display()
             ));
         }
+        if let Ok(uid) = crate::agent::current_user_uid()
+            && fmeta.uid() != uid
+            && fmeta.uid() != 0
+        {
+            return Err(format!(
+                "Refusing SSH config owned by another user: {}",
+                path.display()
+            ));
+        }
     }
 
     let mut bytes = Vec::with_capacity((fmeta.len() as usize).min(64 * 1024));
@@ -118,10 +136,16 @@ struct BlockState {
 
 fn is_concrete_host_alias(alias: &str) -> bool {
     !alias.is_empty()
+        && alias.len() <= 253
+        && !alias.starts_with('-')
+        && !alias.starts_with('!')
         && !alias.contains('*')
         && !alias.contains('?')
-        && !alias.starts_with('!')
-        && validate_ssh_host(alias).is_ok()
+        && !alias.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '/' | '\\' | '@' | '\0' | ',' | '#' | '|' | '[' | ']' | ':')
+        })
 }
 
 /// Match an OpenSSH `Host` pattern list (`*`, `?`, and `!negation`, case-insensitive).
@@ -340,7 +364,10 @@ pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
             if proxy_jump.is_none() && let Some(pj) = &block.proxy_jump {
                 proxy_jump = Some(pj.clone());
             }
-            if forward_agent.is_none() && explicit && let Some(fa) = block.forward_agent {
+            if forward_agent.is_none()
+                && let Some(fa) = block.forward_agent
+                && (!fa || explicit)
+            {
                 forward_agent = Some(fa);
             }
             for (k, v) in &block.env_vars {
@@ -580,6 +607,24 @@ Host *
                 ("GREETING".to_string(), "hello world".to_string()),
                 ("LANG".to_string(), "en_US.UTF-8".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn wildcard_forward_agent_no_takes_precedence_over_later_yes() {
+        let cfg = r#"
+Host *
+    ForwardAgent no
+
+Host bastion
+    HostName 10.10.0.1
+    ForwardAgent yes
+"#;
+        let hosts = parse_ssh_config_str(cfg);
+        assert_eq!(hosts.len(), 1);
+        assert!(
+            !hosts[0].forward_agent,
+            "earlier Host * ForwardAgent no must win per OpenSSH first-match-wins"
         );
     }
 }

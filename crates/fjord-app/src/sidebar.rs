@@ -464,10 +464,10 @@ impl VaultSidebar {
         self._watch_task = None;
         self.store = next_store;
         self.remember_in_keychain = remember_in_keychain;
-        let _ = require_biometric_unlock;
         self.persist_local_config(|cfg| {
             cfg.vault_dir = dir.clone();
             cfg.remember_in_keychain = remember_in_keychain;
+            cfg.require_biometric_unlock = require_biometric_unlock;
             cfg.onboarding_completed = true;
         });
         self.start_watcher(cx);

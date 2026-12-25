@@ -200,16 +200,19 @@ pub(crate) async fn connect_via_proxy(
         .await
         .map_err(|err| format!("Proxy connection to {} failed: {err}", proxy.display_redacted()))?;
 
-    let handshake = match proxy.kind {
-        SshProxyKind::HttpConnect => {
-            http_connect_handshake(&mut stream, proxy, target_host, target_port).await
+    let handshake_res = tokio::time::timeout(PROXY_HANDSHAKE_TIMEOUT, async {
+        match proxy.kind {
+            SshProxyKind::HttpConnect => {
+                http_connect_handshake(&mut stream, proxy, target_host, target_port).await
+            }
+            SshProxyKind::Socks5 => {
+                socks5_client_handshake(&mut stream, proxy, target_host, target_port).await
+            }
         }
-        SshProxyKind::Socks5 => {
-            socks5_client_handshake(&mut stream, proxy, target_host, target_port).await
-        }
-    };
+    })
+    .await;
 
-    match tokio::time::timeout(PROXY_HANDSHAKE_TIMEOUT, async { handshake }).await {
+    match handshake_res {
         Ok(Ok(())) => Ok(stream),
         Ok(Err(err)) => Err(err),
         Err(_) => Err(format!(

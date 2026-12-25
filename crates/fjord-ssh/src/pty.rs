@@ -99,6 +99,17 @@ impl LocalPtySession {
         cmd.env("TERM_PROGRAM", "Fjord");
         cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
 
+        // Clear any inherited Fjord shell-integration variables before setting our own so
+        // an untrusted parent environment cannot redirect `ZDOTDIR` or Bash login sourcing.
+        for internal_var in [
+            "FJORD_ORIG_ZDOTDIR",
+            "FJORD_USER_ZDOTDIR",
+            "FJORD_ZSH_INTEGRATION_DIR",
+            "FJORD_BASH_LOGIN",
+        ] {
+            cmd.env_remove(internal_var);
+        }
+
         #[cfg(unix)]
         for (key, value) in &integration_env {
             cmd.env(key, value);
@@ -112,10 +123,15 @@ impl LocalPtySession {
         }
 
         for (key, value) in &config.env {
+            let upper = key.to_ascii_uppercase();
             if key.is_empty()
                 || key.contains('\0')
                 || key.contains('=')
                 || value.contains('\0')
+                || upper.starts_with("FJORD_")
+                || upper.starts_with("LD_")
+                || upper.starts_with("DYLD_")
+                || upper == "ZDOTDIR"
             {
                 continue;
             }
@@ -678,7 +694,9 @@ if [[ -z "${__FJORD_ZSH_INTEGRATION_LOADED:-}" ]]; then
   __fjord_osc7_cwd() {
     emulate -L zsh
     setopt nomultibyte
-    local p="$PWD" out="" i ch hex
+    local p="$PWD" out="" i ch hex h="${HOST:-localhost}"
+    h="${h//[^A-Za-z0-9._-]/}"
+    [[ -z "$h" ]] && h="localhost"
     local LC_ALL=C
     for (( i = 1; i <= ${#p}; i++ )); do
       ch="${p[i]}"
@@ -687,7 +705,7 @@ if [[ -z "${__FJORD_ZSH_INTEGRATION_LOADED:-}" ]]; then
         *) printf -v hex '%%%02X' "'$ch"; out+="$hex" ;;
       esac
     done
-    builtin printf '\e]7;file://%s%s\e\\' "${HOST:-localhost}" "$out"
+    builtin printf '\e]7;file://%s%s\e\\' "$h" "$out"
   }
 
   __fjord_preexec() {
@@ -726,7 +744,11 @@ if status is-interactive; and not set -q __fjord_fish_integration_loaded
 
     function __fjord_prompt --on-event fish_prompt
         set -l encoded (string escape --style=url -- "$PWD" | string replace -a '%2F' '/')
-        printf '\e]7;file://%s%s\e\\' (hostname) "$encoded"
+        set -l safe_host (string replace -ra '[^A-Za-z0-9._-]' '' -- (hostname))
+        if test -z "$safe_host"
+            set safe_host localhost
+        end
+        printf '\e]7;file://%s%s\e\\' "$safe_host" "$encoded"
         printf '\e]133;A\e\\'
     end
 end
@@ -757,7 +779,9 @@ if [ -z "${__FJORD_BASH_INTEGRATION_LOADED:-}" ]; then
 
   __fjord_osc7_cwd() {
     local LC_ALL=C
-    local p="$PWD" out="" i=0 len ch hex
+    local p="$PWD" out="" i=0 len ch hex h="${HOSTNAME:-localhost}"
+    h="${h//[^A-Za-z0-9._-]/}"
+    [ -z "$h" ] && h="localhost"
     len=${#p}
     while [ "$i" -lt "$len" ]; do
       ch="${p:$i:1}"
@@ -767,7 +791,7 @@ if [ -z "${__FJORD_BASH_INTEGRATION_LOADED:-}" ]; then
       esac
       i=$((i + 1))
     done
-    printf '\033]7;file://%s%s\033\\' "${HOSTNAME:-localhost}" "$out"
+    printf '\033]7;file://%s%s\033\\' "$h" "$out"
   }
 
   __fjord_debug_trap() {
@@ -838,38 +862,137 @@ fn unix_shell_integration_root() -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn write_private_integration_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+fn ensure_private_integration_dir(root: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
-    if let Some(parent) = path.parent() {
-        let mut dir_builder = std::fs::DirBuilder::new();
-        dir_builder.recursive(true).mode(0o700);
-        dir_builder.create(parent)?;
-        if std::fs::symlink_metadata(parent)?.file_type().is_symlink() {
+    let expected_uid = crate::agent::current_user_uid()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+
+    // Reject symlinks on the root ancestor itself if it already exists.
+    if let Ok(rmeta) = std::fs::symlink_metadata(root) {
+        if rmeta.file_type().is_symlink() || !rmeta.file_type().is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "refusing symlinked shell integration directory",
+                "refusing symlinked shell integration root",
             ));
         }
+        if rmeta.uid() != expected_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing shell integration root owned by another user",
+            ));
+        }
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
+    } else {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(root)?;
+        let rmeta = std::fs::symlink_metadata(root)?;
+        if rmeta.file_type().is_symlink() || !rmeta.file_type().is_dir() || rmeta.uid() != expected_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "shell integration root failed ownership check",
+            ));
+        }
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
     }
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+
+    let rel = target
+        .strip_prefix(root)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "target outside integration root"))?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing symlinked shell integration directory",
+                    ));
+                }
+                if meta.uid() != expected_uid {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing shell integration directory owned by another user",
+                    ));
+                }
+                std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new().mode(0o700).create(&cur)?;
+                std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_private_integration_file(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    content: &str,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let expected_uid = crate::agent::current_user_uid()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
+    })?;
+    ensure_private_integration_dir(root, parent)?;
+
+    // Fast path: if file already exists, verify via O_NOFOLLOW + fstat ownership/type/mode and content.
+    if let Ok(lmeta) = std::fs::symlink_metadata(path) {
+        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "refusing symlinked shell integration file",
+                "refusing symlinked or non-regular shell integration file",
             ));
         }
-        if std::fs::read_to_string(path).ok().as_deref() == Some(content) {
-            return Ok(());
+        if lmeta.uid() != expected_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing shell integration file owned by another user",
+            ));
+        }
+        if let Ok(mut existing) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            let fmeta = existing.metadata()?;
+            if fmeta.file_type().is_file() && fmeta.uid() == expected_uid {
+                existing.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                let mut buf = String::new();
+                if existing.read_to_string(&mut buf).is_ok() && buf == content {
+                    return Ok(());
+                }
+            }
         }
     }
-    let mut file = std::fs::OpenOptions::new()
+
+    // Atomic replacement via private temp file (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0o600`).
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("shim");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+    let mut tmp = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    file.write_all(content.as_bytes())?;
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp_path)?;
+    tmp.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    tmp.write_all(content.as_bytes())?;
+    tmp.sync_all()?;
+    drop(tmp);
+    std::fs::rename(&tmp_path, path)?;
     Ok(())
 }
 
@@ -886,9 +1009,9 @@ fn configure_unix_shell_integration(
     match name.as_str() {
         "zsh" => {
             let dir = root.join("zsh");
-            let ok = write_private_integration_file(&dir.join(".zshenv"), ZSH_ENV_SHIM).is_ok()
-                && write_private_integration_file(&dir.join(".zprofile"), ZSH_PROFILE_SHIM).is_ok()
-                && write_private_integration_file(&dir.join(".zshrc"), ZSH_RC_SHIM).is_ok();
+            let ok = write_private_integration_file(&root, &dir.join(".zshenv"), ZSH_ENV_SHIM).is_ok()
+                && write_private_integration_file(&root, &dir.join(".zprofile"), ZSH_PROFILE_SHIM).is_ok()
+                && write_private_integration_file(&root, &dir.join(".zshrc"), ZSH_RC_SHIM).is_ok();
             if ok {
                 if let Ok(orig) = std::env::var("ZDOTDIR") {
                     env_out.push(("FJORD_ORIG_ZDOTDIR".to_string(), orig));
@@ -901,7 +1024,7 @@ fn configure_unix_shell_integration(
         "fish" => {
             let xdg_dir = root.join("fish");
             let script = xdg_dir.join("fish").join("vendor_conf.d").join("fjord.fish");
-            if write_private_integration_file(&script, FISH_INTEGRATION_SCRIPT).is_ok() {
+            if write_private_integration_file(&root, &script, FISH_INTEGRATION_SCRIPT).is_ok() {
                 let existing = std::env::var("XDG_DATA_DIRS")
                     .ok()
                     .filter(|s| !s.trim().is_empty())
@@ -917,7 +1040,7 @@ fn configure_unix_shell_integration(
         }
         "bash" => {
             let rcfile = root.join("bash").join("fjord.bashrc");
-            if write_private_integration_file(&rcfile, BASH_RC_SHIM).is_ok() {
+            if write_private_integration_file(&root, &rcfile, BASH_RC_SHIM).is_ok() {
                 let is_login = args.iter().any(|a| a == "-l" || a == "--login");
                 args.retain(|a| a != "-l" && a != "--login");
                 args.push("--rcfile".to_string());
@@ -951,12 +1074,13 @@ const POWERSHELL_INTEGRATION_SCRIPT: &str = concat!(
     "$e=[char]27;",
     "$loc=$executionContext.SessionState.Path.CurrentLocation;",
     "$p=$loc.ProviderPath;",
-    "$osc=if($loc.Provider.Name -eq 'FileSystem'){\"${e}]9;9;${p}${e}\\\"}else{''};",
+    "$hasCtrl=$p -match '[\\x00-\\x1f\\x7f\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069]';",
+    "$osc=if(($loc.Provider.Name -eq 'FileSystem') -and (-not $hasCtrl)){\"${e}]9;9;${p}${e}\\\"}else{''};",
     "$done=if($global:__fjord_prompt_seen){\"${e}]133;D;${code}${e}\\\"}else{$global:__fjord_prompt_seen=$true;''};",
     "$mark=\"${done}${osc}${e}]133;A${e}\\\";",
     "$end=\"${e}]133;B${e}\\\";",
     "if($global:__fjord_custom){$global:LASTEXITCODE=$origEc;$body=& $global:__fjord_orig;$global:LASTEXITCODE=$origEc;return \"${mark}${body}${end}\"}",
-    "$short=$p;",
+    "$short=$p -replace '[\\x00-\\x1f\\x7f\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069]','';",
     "if($HOME){",
     "$h=$HOME.TrimEnd('\\','/');",
     "if($p.Equals($h,[System.StringComparison]::OrdinalIgnoreCase)){$short='~'}",
@@ -1015,21 +1139,72 @@ fn powershell_default_args() -> Vec<String> {
 }
 
 #[cfg(windows)]
+fn is_local_disk_path(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    )
+}
+
+#[cfg(windows)]
+fn windows_system32_binary(rel: &str) -> Option<String> {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .filter(|p| is_local_disk_path(p))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let candidate = root.join("System32").join(rel);
+    candidate
+        .is_file()
+        .then(|| candidate.to_string_lossy().into_owned())
+}
+
+#[cfg(windows)]
+fn find_pwsh() -> Option<String> {
+    if let Some(pf) = std::env::var_os("ProgramFiles").map(PathBuf::from).filter(|p| is_local_disk_path(p)) {
+        let candidate = pf.join("PowerShell").join("7").join("pwsh.exe");
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    find_in_path("pwsh.exe")
+}
+
+#[cfg(windows)]
+fn find_windows_powershell() -> Option<String> {
+    windows_system32_binary(r"WindowsPowerShell\v1.0\powershell.exe")
+        .or_else(|| find_in_path("powershell.exe"))
+}
+
+#[cfg(windows)]
+fn find_windows_cmd() -> String {
+    windows_system32_binary("cmd.exe").unwrap_or_else(|| {
+        std::env::var("COMSPEC")
+            .ok()
+            .filter(|p| {
+                let path = std::path::Path::new(p);
+                is_local_disk_path(path)
+                    && path.is_file()
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("cmd.exe"))
+            })
+            .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".to_string())
+    })
+}
+
+#[cfg(windows)]
 fn default_shell() -> (String, Vec<String>) {
     // Prefer PowerShell 7 (`pwsh.exe`), falling back to Windows PowerShell, then `cmd.exe`.
     let ps_args = powershell_default_args();
-    if let Some(pwsh) = find_in_path("pwsh.exe") {
+    if let Some(pwsh) = find_pwsh() {
         (pwsh, ps_args)
-    } else if let Some(ps) = find_in_path("powershell.exe") {
+    } else if let Some(ps) = find_windows_powershell() {
         (ps, ps_args)
     } else {
-        (
-            std::env::var("COMSPEC")
-                .ok()
-                .filter(|p| std::path::Path::new(p).is_absolute())
-                .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".to_string()),
-            Vec::new(),
-        )
+        (find_windows_cmd(), Vec::new())
     }
 }
 
@@ -1039,17 +1214,17 @@ fn resolve_configured_shell(spec: &str) -> (String, Vec<String>) {
     let ps_args = powershell_default_args();
     match trimmed.to_ascii_lowercase().as_str() {
         "pwsh" => {
-            if let Some(p) = find_in_path("pwsh.exe") {
+            if let Some(p) = find_pwsh() {
                 return (p, ps_args);
             }
         }
         "powershell" => {
-            if let Some(p) = find_in_path("powershell.exe") {
+            if let Some(p) = find_windows_powershell() {
                 return (p, ps_args);
             }
         }
         "wsl" => {
-            if let Some(p) = find_in_path("wsl.exe") {
+            if let Some(p) = windows_system32_binary("wsl.exe").or_else(|| find_in_path("wsl.exe")) {
                 return (p, Vec::new());
             }
         }
@@ -1059,11 +1234,7 @@ fn resolve_configured_shell(spec: &str) -> (String, Vec<String>) {
             }
         }
         "cmd" => {
-            let cmd = std::env::var("COMSPEC")
-                .ok()
-                .filter(|p| std::path::Path::new(p).is_absolute())
-                .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".to_string());
-            return (cmd, Vec::new());
+            return (find_windows_cmd(), Vec::new());
         }
         _ => {
             warn!(
@@ -1092,13 +1263,13 @@ fn find_git_bash() -> Option<String> {
 #[cfg(windows)]
 pub fn detect_available_shells() -> Vec<(String, String)> {
     let mut out = Vec::new();
-    if find_in_path("pwsh.exe").is_some() {
+    if find_pwsh().is_some() {
         out.push(("pwsh".to_string(), "PowerShell 7".to_string()));
     }
-    if find_in_path("powershell.exe").is_some() {
+    if find_windows_powershell().is_some() {
         out.push(("powershell".to_string(), "Windows PowerShell".to_string()));
     }
-    if find_in_path("wsl.exe").is_some() {
+    if windows_system32_binary("wsl.exe").or_else(|| find_in_path("wsl.exe")).is_some() {
         out.push(("wsl".to_string(), "WSL".to_string()));
     }
     if find_git_bash().is_some() {
@@ -1112,7 +1283,7 @@ pub fn detect_available_shells() -> Vec<(String, String)> {
 fn find_in_path(binary: &str) -> Option<String> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        if !dir.is_absolute() {
+        if !dir.is_absolute() || !is_local_disk_path(&dir) {
             continue;
         }
         let candidate = dir.join(binary);

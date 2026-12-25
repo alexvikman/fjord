@@ -101,6 +101,10 @@ pub(crate) fn decode_sixel_to_bgra(
         default_bg_bgra
     };
     let mut bgra = vec![0u8; pixel_count * 4];
+    // Cap total pixel writes across graphics carriage-return (`$`) overprint repeats so a
+    // malicious `!4096~$` payload cannot amplify into billions of CPU pixel writes.
+    const MAX_SIXEL_PIXEL_OPS: usize = MAX_SIXEL_PIXELS * 4;
+    let mut pixel_ops: usize = 0;
     if bg != [0, 0, 0, 0] {
         for chunk in bgra.as_chunks_mut::<4>().0 {
             *chunk = bg;
@@ -167,6 +171,11 @@ pub(crate) fn decode_sixel_to_bgra(
                     let color = palette[active_color];
                     if bits != 0 && y < h {
                         let draw_count = count.min(w.saturating_sub(x));
+                        let bit_count = bits.count_ones() as usize;
+                        pixel_ops = pixel_ops.saturating_add(draw_count.saturating_mul(bit_count));
+                        if pixel_ops > MAX_SIXEL_PIXEL_OPS {
+                            return Err("EFBIG:sixel draw budget exceeded".to_string());
+                        }
                         for bit in 0..6usize {
                             if (bits & (1 << bit)) != 0 {
                                 let py = y + bit;
@@ -189,6 +198,10 @@ pub(crate) fn decode_sixel_to_bgra(
                 let bits = b - 0x3f;
                 i += 1;
                 if bits != 0 && x < w && y < h {
+                    pixel_ops = pixel_ops.saturating_add(bits.count_ones() as usize);
+                    if pixel_ops > MAX_SIXEL_PIXEL_OPS {
+                        return Err("EFBIG:sixel draw budget exceeded".to_string());
+                    }
                     let color = palette[active_color];
                     for bit in 0..6usize {
                         if (bits & (1 << bit)) != 0 {
@@ -457,5 +470,13 @@ mod tests {
         assert!(decode_sixel_to_bgra(b"q\"1;1;4096;4096~", [0, 0, 0, 255]).is_err());
         // Empty payload rejected.
         assert!(decode_sixel_to_bgra(b"q", [0, 0, 0, 255]).is_err());
+
+        // Overprint CPU amplification bomb (`!4096~$` repeated thousands of times on a 4096x6 canvas)
+        // must trip the cumulative pixel-op budget and fail cleanly.
+        let mut bomb = Vec::from(&b"q#1;2;100;0;0"[..]);
+        for _ in 0..800 {
+            bomb.extend_from_slice(b"!4096~$");
+        }
+        assert!(decode_sixel_to_bgra(&bomb, [0, 0, 0, 255]).is_err());
     }
 }

@@ -110,7 +110,21 @@ pub fn send_desktop_notification(title: String, body: String) {
                 "$appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';",
                 "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast);"
             );
-            let _ = std::process::Command::new("powershell.exe")
+            let ps_exe = std::env::var_os("SystemRoot")
+                .map(|r| {
+                    std::path::PathBuf::from(r)
+                        .join("System32")
+                        .join("WindowsPowerShell")
+                        .join("v1.0")
+                        .join("powershell.exe")
+                })
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| {
+                    std::path::PathBuf::from(
+                        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                    )
+                });
+            let _ = std::process::Command::new(ps_exe)
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
@@ -209,7 +223,11 @@ impl Drop for MacBiometricSession {
             }
         }
         if self.restore_secure_input {
-            apply_secure_keyboard_entry_state(true);
+            let should_be_active = !secure_input_windows()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            apply_secure_keyboard_entry_state(should_be_active);
         }
     }
 }

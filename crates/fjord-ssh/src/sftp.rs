@@ -453,14 +453,35 @@ impl SftpSession {
         }
     }
 
-    /// Immediately zeroize any RAM-cached session password for this SFTP tab and drop its
-    /// cached shared SSH transport handle (called when locking the encrypted vault).
+    /// Immediately zeroize any RAM-cached session password for this SFTP tab, drop any live
+    /// SFTP channel, and disconnect its shared SSH transport handle (called when locking the vault).
     pub fn purge_cached_credentials(&self) {
         self.inner.shared.purge_session_password();
-        let shared = Arc::clone(&self.inner.shared);
+        let inner = Arc::clone(&self.inner);
         runtime().spawn(async move {
-            let mut guard = shared.handle.lock().await;
-            guard.take();
+            let mut transport_to_disconnect = inner
+                .shared
+                .handle
+                .lock()
+                .await
+                .take()
+                .map(|(_, h)| h);
+            if let Some(old_client) = inner.client.lock().await.take() {
+                old_client.acquired.mark_broken();
+                if transport_to_disconnect.is_none() {
+                    transport_to_disconnect = Some(Arc::clone(&old_client.acquired.handle));
+                }
+                drop(old_client);
+            }
+            if let Some(handle) = transport_to_disconnect
+                && !handle.is_closed()
+            {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
+                )
+                .await;
+            }
         });
     }
 
@@ -1544,6 +1565,50 @@ async fn list_directory_with_client(
     })
 }
 
+fn is_safe_readdir_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', '\0'])
+}
+
+async fn read_bounded_dir_entries(
+    client: &mut SftpClient,
+    remote_dir: &str,
+    max_entries: usize,
+) -> Result<Vec<SftpEntry>, String> {
+    const MAX_READDIR_ROUNDS: usize = 10_000;
+    const MAX_LISTING_BYTES: usize = 32 * 1024 * 1024;
+    let handle = client.opendir(remote_dir).await?;
+    let mut children = Vec::new();
+    let mut rounds: usize = 0;
+    let mut total_name_bytes: usize = 0;
+    while let Some(batch) = client.readdir(&handle).await? {
+        rounds += 1;
+        if batch.is_empty() || rounds > MAX_READDIR_ROUNDS {
+            break;
+        }
+        for entry in batch {
+            if !is_safe_readdir_entry_name(&entry.name) {
+                continue;
+            }
+            total_name_bytes = total_name_bytes.saturating_add(entry.name.len());
+            if total_name_bytes > MAX_LISTING_BYTES {
+                break;
+            }
+            children.push(entry);
+            if children.len() >= max_entries {
+                break;
+            }
+        }
+        if children.len() >= max_entries || total_name_bytes > MAX_LISTING_BYTES {
+            break;
+        }
+    }
+    let _ = client.close_handle(&handle).await;
+    Ok(children)
+}
+
 async fn delete_dir_recursive_with_client(
     client: &mut SftpClient,
     remote_dir: &str,
@@ -1558,27 +1623,15 @@ async fn delete_dir_recursive_with_client(
             "Refusing recursive delete exceeding {MAX_RECURSIVE_ENTRIES} items"
         ));
     }
-    let handle = client.opendir(remote_dir).await?;
-    let mut children = Vec::new();
-    while let Some(batch) = client.readdir(&handle).await? {
-        if batch.is_empty() {
-            break;
-        }
-        for entry in batch {
-            if entry.name != "." && entry.name != ".." {
-                children.push(entry);
-                if children.len() >= MAX_RECURSIVE_ENTRIES {
-                    break;
-                }
-            }
-        }
-        if children.len() >= MAX_RECURSIVE_ENTRIES {
-            break;
-        }
-    }
-    let _ = client.close_handle(&handle).await;
+    let remaining_budget = MAX_RECURSIVE_ENTRIES.saturating_sub(*deleted_count);
+    let children = read_bounded_dir_entries(client, remote_dir, remaining_budget).await?;
 
     for child in children {
+        if *deleted_count >= MAX_RECURSIVE_ENTRIES {
+            return Err(format!(
+                "Refusing recursive delete exceeding {MAX_RECURSIVE_ENTRIES} items"
+            ));
+        }
         let child_path = join_remote_path(remote_dir, &child.name);
         if child.is_dir && !child.is_symlink {
             Box::pin(delete_dir_recursive_with_client(
@@ -1609,25 +1662,8 @@ async fn collect_remote_tree_with_client(
     if depth > MAX_RECURSIVE_DEPTH || out.len() >= MAX_RECURSIVE_ENTRIES {
         return Ok(());
     }
-    let handle = client.opendir(remote_dir).await?;
-    let mut children = Vec::new();
-    while let Some(batch) = client.readdir(&handle).await? {
-        if batch.is_empty() {
-            break;
-        }
-        for entry in batch {
-            if entry.name != "." && entry.name != ".." {
-                children.push(entry);
-                if children.len() >= MAX_RECURSIVE_ENTRIES {
-                    break;
-                }
-            }
-        }
-        if children.len() >= MAX_RECURSIVE_ENTRIES {
-            break;
-        }
-    }
-    let _ = client.close_handle(&handle).await;
+    let remaining_budget = MAX_RECURSIVE_ENTRIES.saturating_sub(out.len());
+    let children = read_bounded_dir_entries(client, remote_dir, remaining_budget).await?;
 
     for child in children {
         if out.len() >= MAX_RECURSIVE_ENTRIES || child.is_symlink {
@@ -1760,11 +1796,7 @@ where
         return Err("Transfer cancelled".to_string());
     }
     let safe_name = sanitize_download_name(remote_path)?;
-    if !dest_dir.is_dir() {
-        tokio::fs::create_dir_all(dest_dir)
-            .await
-            .map_err(|e| format!("Could not create download directory: {e}"))?;
-    }
+    ensure_real_dest_dir(dest_dir).await?;
 
     // Reuse `known_size` from the directory listing/tree walk on non-resume transfers so small
     // files skip an extra `SSH_FXP_STAT` round-trip. Always stat for Resume, conditional overwrite
@@ -1800,12 +1832,17 @@ where
             opts.write(true);
             #[cfg(unix)]
             {
-                opts.custom_flags(libc::O_NOFOLLOW);
+                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            #[cfg(windows)]
+            {
+                opts.custom_flags(0x0020_0000);
             }
             let mut f = opts
                 .open(&existing_write)
                 .await
                 .map_err(|e| format!("Could not reopen {} for resume: {e}", existing_write.display()))?;
+            verify_reopened_regular_file(&f, &lmeta).await?;
             // If the remote file shrank mid-transfer, truncate the staging file and restart from 0
             // instead of leaving stale trailing bytes.
             if total_size.is_some_and(|t| existing_len > t) {
@@ -1906,12 +1943,17 @@ where
                         opts.write(true);
                         #[cfg(unix)]
                         {
-                            opts.custom_flags(libc::O_NOFOLLOW);
+                            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                        }
+                        #[cfg(windows)]
+                        {
+                            opts.custom_flags(0x0020_0000);
                         }
                         let mut f = opts
                             .open(&direct_dest)
                             .await
                             .map_err(|e| format!("Could not open {} for resume: {e}", direct_dest.display()))?;
+                        verify_reopened_regular_file(&f, &lmeta).await?;
                         f.seek(std::io::SeekFrom::Start(existing_len))
                             .await
                             .map_err(|e| format!("Could not seek {} for resume: {e}", direct_dest.display()))?;
@@ -2635,14 +2677,66 @@ pub async fn download_file(
     download_file_with_client(&mut client, remote_path, dest_dir).await
 }
 
+async fn ensure_real_dest_dir(dest_dir: &Path) -> Result<(), String> {
+    match tokio::fs::symlink_metadata(dest_dir).await {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "Refusing symlinked or non-directory download target: {}",
+                    dest_dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            tokio::fs::create_dir_all(dest_dir)
+                .await
+                .map_err(|e| format!("Could not create download directory: {e}"))?;
+            let meta = tokio::fs::symlink_metadata(dest_dir)
+                .await
+                .map_err(|e| format!("Could not verify download directory: {e}"))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "Refusing symlinked or non-directory download target: {}",
+                    dest_dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) => Err(format!("Could not inspect download directory: {err}")),
+    }
+}
+
+async fn verify_reopened_regular_file(
+    file: &tokio::fs::File,
+    lmeta: &std::fs::Metadata,
+) -> Result<(), String> {
+    let fmeta = file
+        .metadata()
+        .await
+        .map_err(|e| format!("Could not inspect reopened resume file: {e}"))?;
+    if !fmeta.file_type().is_file() {
+        return Err("Refusing to resume into symlink or non-regular file".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err("Resume target changed during open".to_string());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = lmeta;
+    Ok(())
+}
+
 async fn download_file_with_client(
     client: &mut SftpClient,
     remote_path: &str,
     dest_dir: &Path,
 ) -> Result<PathBuf, String> {
     let safe_name = sanitize_download_name(remote_path)?;
-    std::fs::create_dir_all(dest_dir)
-        .map_err(|e| format!("Could not create download directory: {e}"))?;
+    ensure_real_dest_dir(dest_dir).await?;
 
     let handle = client.open_file(remote_path, SSH_FXF_READ).await?;
 

@@ -296,8 +296,6 @@ impl PortForwardManager {
             }
             info!(
                 %tunnel_id,
-                %bind_addr,
-                %target_host,
                 target_port,
                 multiplexed = acquired.reused,
                 "SSH local port forward started"
@@ -628,9 +626,7 @@ impl PortForwardManager {
 
             info!(
                 %tunnel_id,
-                remote_bind = %remote_bind_for_task,
                 bound_port,
-                local_host = %local_host_for_task,
                 local_target_port,
                 "SSH remote port forward started"
             );
@@ -789,7 +785,6 @@ impl PortForwardManager {
             }
             info!(
                 %tunnel_id,
-                %bind_addr,
                 multiplexed = acquired.reused,
                 "SSH dynamic SOCKS5 proxy started"
             );

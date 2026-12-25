@@ -392,16 +392,35 @@ pub async fn connect_raw_agent_stream() -> Result<Box<dyn RawAgentStream>, Strin
 }
 
 #[cfg(unix)]
-fn current_user_uid() -> Result<u32, String> {
-    use std::os::unix::fs::MetadataExt;
-    #[cfg(target_os = "linux")]
-    if let Ok(meta) = std::fs::metadata("/proc/self") {
-        return Ok(meta.uid());
+pub(crate) fn current_user_uid() -> Result<u32, String> {
+    static CACHED_UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if let Some(&uid) = CACHED_UID.get() {
+        return Ok(uid);
     }
-    let home = home_dir().ok_or_else(|| "unable to determine current user UID (HOME unset)".to_string())?;
-    let home_meta = std::fs::metadata(&home)
-        .map_err(|err| format!("unable to stat HOME for UID verification: {err}"))?;
-    Ok(home_meta.uid())
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata("/proc/self") {
+            let uid = meta.uid();
+            let _ = CACHED_UID.set(uid);
+            return Ok(uid);
+        }
+    }
+    // Derive the effective UID directly from the kernel via an anonymous local Unix socket pair
+    // (immune to `$HOME` tampering and compatible with `#![forbid(unsafe_code)]`).
+    let _rt_guard = if tokio::runtime::Handle::try_current().is_ok() {
+        None
+    } else {
+        Some(crate::ssh::runtime().enter())
+    };
+    let (a, _b) = tokio::net::UnixStream::pair()
+        .map_err(|err| format!("unable to create socket pair for UID verification: {err}"))?;
+    let cred = a
+        .peer_cred()
+        .map_err(|err| format!("unable to query process UID from kernel: {err}"))?;
+    let uid = cred.uid();
+    let _ = CACHED_UID.set(uid);
+    Ok(uid)
 }
 
 #[cfg(unix)]
@@ -464,6 +483,17 @@ async fn connect_verified_named_pipe(
 #[cfg(unix)]
 pub(crate) fn verify_unix_agent_socket(path: &Path) -> Result<u32, String> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::path::Component;
+
+    if !path.is_absolute() {
+        return Err("refusing relative SSH agent socket path".to_string());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err("refusing SSH agent socket path containing '.' or '..'".to_string());
+    }
 
     let expected_uid = current_user_uid()?;
     let meta = std::fs::symlink_metadata(path)
@@ -484,7 +514,10 @@ pub(crate) fn verify_unix_agent_socket(path: &Path) -> Result<u32, String> {
             .parent()
             .and_then(|p| std::fs::symlink_metadata(p).ok())
             .is_some_and(|pm| {
-                pm.file_type().is_dir() && pm.uid() == expected_uid && (pm.mode() & 0o077) == 0
+                !pm.file_type().is_symlink()
+                    && pm.file_type().is_dir()
+                    && pm.uid() == expected_uid
+                    && (pm.mode() & 0o077) == 0
             });
         if !parent_private {
             return Err(

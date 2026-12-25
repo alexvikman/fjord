@@ -7,7 +7,7 @@
 //! atomic load with zero syscalls and zero allocations.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -98,22 +98,49 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn open_append_writer(path: &Path) -> Option<BufWriter<fs::File>> {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(meta) = fs::metadata(path)
+fn open_append_writer(path: &Path) -> Option<(BufWriter<fs::File>, u64)> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_file()
         && meta.len() >= MAX_LOG_FILE_BYTES
     {
         let prev = path.with_extension("prev.jsonl");
         let _ = fs::rename(path, prev);
     }
-    match OpenOptions::new().create(true).append(true).open(path) {
-        Ok(file) => Some(BufWriter::with_capacity(64 * 1024, file)),
+    match crate::diagnostics::open_private_append_file(path) {
+        Ok(file) => {
+            let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+            Some((BufWriter::with_capacity(64 * 1024, file), bytes))
+        }
         Err(err) => {
-            tracing::warn!(path = %path.display(), "Failed to open perf log: {err}");
+            let display_path = crate::diagnostics::shorten_path_for_debug(path);
+            tracing::warn!(path = %display_path, "Failed to open perf log: {err}");
             None
         }
+    }
+}
+
+fn write_perf_line(
+    writer: &mut BufWriter<fs::File>,
+    bytes_written: &mut u64,
+    worker_path: &Path,
+    line: &str,
+) {
+    let added = line.len() as u64 + 1;
+    if bytes_written.saturating_add(added) >= MAX_LOG_FILE_BYTES {
+        let _ = writer.flush();
+        if let Ok(meta) = fs::symlink_metadata(worker_path)
+            && meta.file_type().is_file()
+        {
+            let prev = worker_path.with_extension("prev.jsonl");
+            let _ = fs::rename(worker_path, prev);
+        }
+        if let Some((reopened, size)) = open_append_writer(worker_path) {
+            *writer = reopened;
+            *bytes_written = size;
+        }
+    }
+    if writeln!(writer, "{line}").is_ok() {
+        *bytes_written = bytes_written.saturating_add(added);
     }
 }
 
@@ -126,7 +153,7 @@ fn ensure_worker_started(path: PathBuf) -> bool {
         return true;
     }
 
-    let Some(mut writer) = open_append_writer(&path) else {
+    let Some((mut writer, mut bytes_written)) = open_append_writer(&path) else {
         return false;
     };
 
@@ -170,8 +197,9 @@ fn ensure_worker_started(path: PathBuf) -> bool {
                 "arch": arch,
                 "cpus": cpus,
                 "pid": pid,
-            });
-            let _ = writeln!(writer, "{start_line}");
+            })
+            .to_string();
+            write_perf_line(&mut writer, &mut bytes_written, &worker_path, &start_line);
             let _ = writer.flush();
 
             let mut buckets: BTreeMap<&'static str, Vec<u64>> = BTreeMap::new();
@@ -198,8 +226,9 @@ fn ensure_worker_started(path: PathBuf) -> bool {
                                 "us": us,
                                 "ms": (us as f64) / 1000.0,
                                 "detail": detail,
-                            });
-                            let _ = writeln!(writer, "{line}");
+                            })
+                            .to_string();
+                            write_perf_line(&mut writer, &mut bytes_written, &worker_path, &line);
                         }
                     }
                     Ok(PerfMsg::Marker(event)) => {
@@ -207,12 +236,19 @@ fn ensure_worker_started(path: PathBuf) -> bool {
                             "ts_ms": now_unix_ms(),
                             "kind": "marker",
                             "event": event,
-                        });
-                        let _ = writeln!(writer, "{line}");
+                        })
+                        .to_string();
+                        write_perf_line(&mut writer, &mut bytes_written, &worker_path, &line);
                         let _ = writer.flush();
                     }
                     Ok(PerfMsg::Flush) => {
-                        flush_summary(&mut writer, &mut buckets, last_summary.elapsed());
+                        flush_summary(
+                            &mut writer,
+                            &mut bytes_written,
+                            &worker_path,
+                            &mut buckets,
+                            last_summary.elapsed(),
+                        );
                         last_summary = Instant::now();
                         let _ = writer.flush();
                     }
@@ -221,24 +257,29 @@ fn ensure_worker_started(path: PathBuf) -> bool {
                         DROPPED.store(0, Ordering::Relaxed);
                         let _ = writer.flush();
                         let prev = worker_path.with_extension("prev.jsonl");
-                        let _ = fs::remove_file(prev);
-                        if let Ok(trunc) = OpenOptions::new()
-                            .create(true)
-                            .write(true)
-                            .truncate(true)
-                            .open(&worker_path)
-                        {
-                            drop(trunc);
+                        if fs::symlink_metadata(&prev).is_ok_and(|m| m.file_type().is_file()) {
+                            let _ = fs::remove_file(&prev);
                         }
-                        if let Some(reopened) = open_append_writer(&worker_path) {
+                        if fs::symlink_metadata(&worker_path).is_ok_and(|m| m.file_type().is_file())
+                        {
+                            let _ = fs::remove_file(&worker_path);
+                        }
+                        if let Some((reopened, size)) = open_append_writer(&worker_path) {
                             writer = reopened;
+                            bytes_written = size;
                             if is_enabled() {
                                 let line = serde_json::json!({
                                     "ts_ms": now_unix_ms(),
                                     "kind": "marker",
                                     "event": "log_cleared",
-                                });
-                                let _ = writeln!(writer, "{line}");
+                                })
+                                .to_string();
+                                write_perf_line(
+                                    &mut writer,
+                                    &mut bytes_written,
+                                    &worker_path,
+                                    &line,
+                                );
                                 let _ = writer.flush();
                             }
                         }
@@ -246,21 +287,34 @@ fn ensure_worker_started(path: PathBuf) -> bool {
                     }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => {
-                        flush_summary(&mut writer, &mut buckets, last_summary.elapsed());
+                        flush_summary(
+                            &mut writer,
+                            &mut bytes_written,
+                            &worker_path,
+                            &mut buckets,
+                            last_summary.elapsed(),
+                        );
                         let _ = writer.flush();
                         break;
                     }
                 }
 
                 if last_summary.elapsed() >= SUMMARY_INTERVAL {
-                    flush_summary(&mut writer, &mut buckets, last_summary.elapsed());
+                    flush_summary(
+                        &mut writer,
+                        &mut bytes_written,
+                        &worker_path,
+                        &mut buckets,
+                        last_summary.elapsed(),
+                    );
                     last_summary = Instant::now();
                     let _ = writer.flush();
                 }
             }
         });
 
-    tracing::info!(path = %path.display(), "Performance telemetry enabled");
+    let display_path = crate::diagnostics::shorten_path_for_debug(&path);
+    tracing::info!(path = %display_path, "Performance telemetry enabled");
     true
 }
 
@@ -302,8 +356,13 @@ pub fn clear_log() {
         let _ = tx.try_send(PerfMsg::Clear);
     } else {
         let path = display_log_path();
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(path.with_extension("prev.jsonl"));
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = fs::remove_file(&path);
+        }
+        let prev = path.with_extension("prev.jsonl");
+        if fs::symlink_metadata(&prev).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = fs::remove_file(&prev);
+        }
     }
 }
 
@@ -311,37 +370,64 @@ pub fn clear_log() {
 pub fn reveal_log_in_file_manager() {
     let path = display_log_path();
     let parent = path.parent().map(Path::to_path_buf);
-    if let Some(dir) = &parent {
-        let _ = fs::create_dir_all(dir);
+    if let Some(dir) = &parent
+        && crate::diagnostics::ensure_private_dir(dir).is_err()
+    {
+        return;
     }
 
     #[cfg(target_os = "macos")]
     {
-        if path.exists() {
-            let _ = std::process::Command::new("open")
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+            && let Ok(canon) = fs::canonicalize(&path)
+        {
+            let _ = std::process::Command::new("/usr/bin/open")
                 .arg("-R")
-                .arg(&path)
+                .arg("--")
+                .arg(&canon)
                 .spawn();
-        } else if let Some(dir) = parent {
-            let _ = std::process::Command::new("open").arg(dir).spawn();
+        } else if let Some(dir) = parent
+            && let Ok(canon) = fs::canonicalize(&dir)
+        {
+            let _ = std::process::Command::new("/usr/bin/open")
+                .arg("--")
+                .arg(canon)
+                .spawn();
         }
     }
 
     #[cfg(target_os = "windows")]
     {
-        if path.exists() {
-            let _ = std::process::Command::new("explorer")
-                .arg(format!("/select,{}", path.display()))
-                .spawn();
-        } else if let Some(dir) = parent {
-            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+        let explorer = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("explorer.exe");
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+            && let Ok(canon) = fs::canonicalize(&path)
+        {
+            let s = canon.to_string_lossy();
+            if s.contains(',') {
+                if let Some(dir) = canon.parent() {
+                    let _ = std::process::Command::new(&explorer).arg(dir).spawn();
+                }
+            } else {
+                let _ = std::process::Command::new(&explorer)
+                    .arg(format!("/select,{s}"))
+                    .spawn();
+            }
+        } else if let Some(dir) = parent
+            && let Ok(canon) = fs::canonicalize(&dir)
+        {
+            let _ = std::process::Command::new(&explorer).arg(canon).spawn();
         }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Some(dir) = parent {
-            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+        if let Some(dir) = parent
+            && let Ok(canon) = fs::canonicalize(&dir)
+        {
+            let _ = std::process::Command::new("xdg-open").arg(canon).spawn();
         }
     }
 }
@@ -356,6 +442,8 @@ fn percentile(sorted: &[u64], pct: f64) -> u64 {
 
 fn flush_summary(
     writer: &mut BufWriter<fs::File>,
+    bytes_written: &mut u64,
+    worker_path: &Path,
     buckets: &mut BTreeMap<&'static str, Vec<u64>>,
     elapsed: Duration,
 ) {
@@ -394,8 +482,9 @@ fn flush_summary(
         "window_s": (elapsed.as_secs_f64() * 100.0).round() / 100.0,
         "dropped": dropped,
         "scopes": scopes,
-    });
-    let _ = writeln!(writer, "{line}");
+    })
+    .to_string();
+    write_perf_line(writer, bytes_written, worker_path, &line);
 }
 
 #[inline]
@@ -498,14 +587,15 @@ pub fn export_report_markdown(debug_header: &str) -> String {
     let path = display_log_path();
     let prev = path.with_extension("prev.jsonl");
     let mut combined = String::new();
-    if let Ok(prev_text) = fs::read_to_string(&prev) {
+    if let Ok(prev_bytes) = fjord_vault::read_bounded_regular_file(&prev, MAX_LOG_FILE_BYTES) {
+        let prev_text = String::from_utf8_lossy(&prev_bytes);
         combined.push_str(&prev_text);
         if !combined.ends_with('\n') && !combined.is_empty() {
             combined.push('\n');
         }
     }
-    if let Ok(cur_text) = fs::read_to_string(&path) {
-        combined.push_str(&cur_text);
+    if let Ok(cur_bytes) = fjord_vault::read_bounded_regular_file(&path, MAX_LOG_FILE_BYTES) {
+        combined.push_str(&String::from_utf8_lossy(&cur_bytes));
     }
     summarize_perf_jsonl(&combined, debug_header)
 }

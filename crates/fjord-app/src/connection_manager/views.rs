@@ -114,7 +114,7 @@ impl ConnectionManagerModal {
         let masked = matches!(
             field,
             ActiveField::VaultPassphrase | ActiveField::EditPassword
-        );
+        ) || (field == ActiveField::EditProxy && field_state.text().contains('@'));
         let weak = cx.entity().downgrade();
 
         div()

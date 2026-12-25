@@ -635,7 +635,8 @@ impl Workspace {
         prompt: KeyboardInteractivePrompt,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> async_channel::Receiver<()> {
+        let (done_tx, done_rx) = async_channel::bounded::<()>(1);
         let theme = self.theme.clone();
         let ui_font = self.ui_font_family.clone();
         let save_password_label = if prompt.is_password_prompt && self.sidebar.read(cx).is_unlocked()
@@ -659,22 +660,26 @@ impl Workspace {
                 }
             }
         });
-        self.mfa_modal = Some(ActiveMfa { view, _sub: sub });
+        self.mfa_modal = Some(ActiveMfa {
+            view,
+            _sub: sub,
+            _done_tx: done_tx,
+        });
         cx.notify();
+        done_rx
     }
 
-    /// Scrub decrypted UI overlays, closed-tab SSH passwords, and SFTP cached session passwords
-    /// in this window when the encrypted vault locks.
+    /// Scrub decrypted UI overlays, active MFA/Quick Connect modals, port forwards, closed-tab
+    /// SSH passwords, and SFTP cached session passwords/channels in this window when vault locks.
     pub(super) fn cleanup_unlocked_ui_state(&mut self, cx: &mut Context<Self>) {
-        if matches!(
-            self.overlay,
-            Some(ActiveOverlay::Tools { .. } | ActiveOverlay::CommandPalette { .. })
-        ) {
-            self.overlay = None;
-        }
+        // Close all interactive overlays (Tools, Command Palette, Quick Connect) and active MFA
+        // prompts so entered secrets and decrypted vault views never linger after auto-lock.
+        self.overlay = None;
+        self.mfa_modal = None;
+        self.forwards.stop_all();
         for tab in &self.tabs {
             if let Some(sftp) = &tab.sftp {
-                sftp.view.read(cx).purge_cached_credentials();
+                sftp.view.update(cx, |v, cx| v.purge_cached_credentials(cx));
             }
         }
         for item in &mut self.closed_items {

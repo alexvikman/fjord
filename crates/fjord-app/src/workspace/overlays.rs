@@ -169,6 +169,9 @@ impl Workspace {
                 ConnectionManagerEvent::Close => this.close_connections_tab(true, window, cx),
             },
         );
+        let obs = cx.observe_in(&modal, window, |this, _, window, cx| {
+            this.sync_secure_keyboard_entry(window, cx);
+        });
         let tab = Tab {
             id: Uuid::new_v4(),
             root: None,
@@ -177,6 +180,7 @@ impl Workspace {
             connections: Some(ConnectionsTabEntry {
                 view: modal,
                 _sub: sub,
+                _obs: obs,
                 return_to_tab,
             }),
             active_pane: Uuid::nil(),
@@ -467,6 +471,25 @@ impl Workspace {
                     }
                     this.close_settings_tab(false, window, cx);
                     this.schedule_persist_window_state(window, cx);
+                    // Broadcast updated local security policies (auto-lock, host-key policy,
+                    // paste protection, Secure Keyboard Entry) to all sibling windows.
+                    let updated_local = this.config.clone();
+                    let origin_window_id = this.window_id;
+                    cx.defer(move |cx| {
+                        for handle in cx.windows() {
+                            if let Some(ws_handle) = handle.downcast::<Workspace>() {
+                                let _ = ws_handle.update(cx, |ws, window, cx| {
+                                    if ws.window_id != origin_window_id {
+                                        ws.config.apply_local_settings_from(&updated_local);
+                                        ws.config.sanitize();
+                                        ws.apply_config_to_views(window, cx);
+                                        ws.sync_secure_keyboard_entry(window, cx);
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        }
+                    });
                     if needs_vault_unlock {
                         this.open_connection_manager(window, cx);
                     }
@@ -475,6 +498,7 @@ impl Workspace {
                     let dir_changed = this.config.vault_dir != cfg.vault_dir;
                     this.config.vault_dir = cfg.vault_dir.clone();
                     this.config.remember_in_keychain = cfg.remember_in_keychain;
+                    this.config.require_biometric_unlock = cfg.require_biometric_unlock;
                     let _ = this.config.save_local();
                     if dir_changed && this.config.reload_synced_dotfiles() {
                         bind_keys_with_overrides(cx, &this.config.keybindings);
@@ -514,6 +538,9 @@ impl Workspace {
                 }
             },
         );
+        let obs = cx.observe_in(&modal, window, |this, _, window, cx| {
+            this.sync_secure_keyboard_entry(window, cx);
+        });
         let tab_id = Uuid::new_v4();
         let tab = Tab {
             id: tab_id,
@@ -521,6 +548,7 @@ impl Workspace {
             settings: Some(SettingsTabEntry {
                 view: modal,
                 _sub: sub,
+                _obs: obs,
             }),
             sftp: None,
             connections: None,
@@ -1409,7 +1437,8 @@ impl Workspace {
                 .await;
             let _ = cx.update(|_window, cx| match write_res {
                 Ok(()) => {
-                    info!(path = %dest_path.display(), "Exported performance report");
+                    let display_path = crate::diagnostics::shorten_path_for_debug(&dest_path);
+                    info!(path = %display_path, "Exported performance report");
                     if let Some(target) = weak_view.as_ref().and_then(gpui::WeakEntity::upgrade) {
                         target.update(cx, |v, cx| {
                             v.show_toast("Performance report exported", cx);
@@ -1417,7 +1446,8 @@ impl Workspace {
                     }
                 }
                 Err(err) => {
-                    warn!(path = %dest_path.display(), "Failed to export performance report: {err}");
+                    let display_path = crate::diagnostics::shorten_path_for_debug(&dest_path);
+                    warn!(path = %display_path, "Failed to export performance report: {err}");
                     if let Some(target) = weak_view.as_ref().and_then(gpui::WeakEntity::upgrade) {
                         target.update(cx, |v, cx| {
                             v.show_toast(format!("Export failed: {err}"), cx);

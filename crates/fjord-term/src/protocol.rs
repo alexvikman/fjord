@@ -691,10 +691,17 @@ impl ProtocolInterceptor {
         }
 
         if self.state != ScanState::Ground {
-            // Chunk ended mid-sequence (e.g. split `ESC ]`, `CSI ! p`, `DCS $ q`, or VT420 rect op):
+            // Chunk ended mid-sequence (e.g. split `ESC ]`, `DCS ... ESC`, `APC ... ESC`):
             // ensure both `OscLengthGuard` and `InlineExtState` observe the partial tail.
             outcome.has_inline_ext = true;
-            if matches!(self.state, ScanState::Esc | ScanState::Osc | ScanState::OscEsc) {
+            if matches!(
+                self.state,
+                ScanState::Esc
+                    | ScanState::Osc
+                    | ScanState::OscEsc
+                    | ScanState::DcsEsc
+                    | ScanState::ApcEsc
+            ) {
                 outcome.has_osc = true;
             }
         }
@@ -1458,9 +1465,14 @@ fn local_machine_hostname() -> Option<&'static str> {
                 return Some(h.trim().to_string());
             }
             #[cfg(unix)]
-            let hostname_cmd = "/bin/hostname";
-            #[cfg(not(unix))]
-            let hostname_cmd = "hostname";
+            let hostname_cmd = std::path::PathBuf::from("/bin/hostname");
+            #[cfg(windows)]
+            let hostname_cmd = std::env::var_os("SystemRoot")
+                .map(|r| std::path::PathBuf::from(r).join("System32").join("hostname.exe"))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\hostname.exe"));
+            #[cfg(not(any(unix, windows)))]
+            let hostname_cmd = std::path::PathBuf::from("hostname");
             let out = std::process::Command::new(hostname_cmd).output().ok()?;
             if !out.status.success() {
                 return None;

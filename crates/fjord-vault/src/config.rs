@@ -8,7 +8,8 @@
 //! - Synced `<vault_dir>/settings.json`: non-security cross-platform preferences (themes, colors,
 //!   SFTP layout, terminal ergonomics) read directly on launch without unlocking the vault.
 //! - Synced `<vault_dir>/os/<os>.json`: non-security per-OS preferences (font family/size,
-//!   keybindings, Option-as-Alt, allowlisted shell ID, startup directory) isolated per OS.
+//!   keybindings, Option-as-Alt, allowlisted shell ID) isolated per OS (`startup_directory` stays
+//!   strictly machine-local in `config.json`).
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -321,8 +322,6 @@ pub struct SyncedOsSettings {
     pub option_as_alt: String,
     #[serde(default)]
     pub default_shell: Option<String>,
-    #[serde(default)]
-    pub startup_directory: Option<String>,
 }
 
 /// Machine-local bootstrap & security-policy file persisted to `<config_dir>/Fjord/config.json`.
@@ -344,6 +343,7 @@ struct LocalMachineFile<'a> {
     update_channel: &'a str,
     auto_check_updates: bool,
     perf_profiler_enabled: bool,
+    startup_directory: Option<&'a str>,
     onboarding_completed: bool,
     device_id: Uuid,
     device_name: &'a str,
@@ -674,7 +674,6 @@ impl LocalAppConfig {
             keybindings: self.keybindings.clone(),
             option_as_alt: self.option_as_alt.clone(),
             default_shell: self.default_shell.clone(),
-            startup_directory: self.startup_directory.clone(),
         }
     }
 
@@ -686,7 +685,6 @@ impl LocalAppConfig {
         self.keybindings = os.keybindings;
         self.option_as_alt = os.option_as_alt;
         self.default_shell = os.default_shell;
-        self.startup_directory = os.startup_directory;
     }
 
     /// True if all cross-platform global settings (`settings.json`) match `other`.
@@ -722,6 +720,7 @@ impl LocalAppConfig {
         self.update_channel = other.update_channel.clone();
         self.auto_check_updates = other.auto_check_updates;
         self.perf_profiler_enabled = other.perf_profiler_enabled;
+        self.startup_directory = other.startup_directory.clone();
         self.device_name = other.device_name.clone();
     }
 
@@ -948,10 +947,21 @@ impl LocalAppConfig {
                 .take(512)
                 .collect();
             let trimmed = clean.trim().to_string();
-            if trimmed.is_empty() {
-                self.startup_directory = None;
-            } else {
+            // Reject empty, UNC/device paths, relative paths (except `~` / `~/...`), and `..`.
+            let looks_safe = !trimmed.is_empty()
+                && !trimmed.starts_with("\\\\")
+                && !trimmed.starts_with("//")
+                && (trimmed == "~"
+                    || trimmed.starts_with("~/")
+                    || trimmed.starts_with("~\\")
+                    || Path::new(&trimmed).is_absolute())
+                && !Path::new(&trimmed)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir));
+            if looks_safe {
                 *dir = trimmed;
+            } else {
+                self.startup_directory = None;
             }
         }
         if let Some(ref mut settings_t) = self.settings_theme {
@@ -987,6 +997,27 @@ impl LocalAppConfig {
             }
         }
 
+        // Validate custom keybindings loaded from plaintext `os/<os>.json`: require at least one
+        // primary modifier (`cmd-`, `ctrl-`, `alt-`) so a tampered sync file cannot hijack bare
+        // typing keys (`space`, `enter`, etc.) into triggering `paste` or `toggle_broadcast_input`.
+        self.keybindings.retain(|k, v| {
+            let k_ok = !k.is_empty()
+                && k.len() <= 64
+                && k.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            let lower = v.trim().to_ascii_lowercase();
+            let has_modifier = lower.starts_with("cmd-")
+                || lower.starts_with("ctrl-")
+                || lower.starts_with("alt-")
+                || lower.contains("-cmd-")
+                || lower.contains("-ctrl-")
+                || lower.contains("-alt-");
+            let v_ok = !lower.is_empty()
+                && lower.len() <= 64
+                && has_modifier
+                && !lower.chars().any(|c| c.is_control() || c.is_whitespace());
+            k_ok && v_ok
+        });
         if self.keybindings.len() > 64 {
             let keep: std::collections::BTreeMap<String, String> = self
                 .keybindings
@@ -1225,6 +1256,7 @@ impl LocalAppConfig {
             update_channel: &self.update_channel,
             auto_check_updates: self.auto_check_updates,
             perf_profiler_enabled: self.perf_profiler_enabled,
+            startup_directory: self.startup_directory.as_deref(),
             onboarding_completed: self.onboarding_completed,
             device_id: self.device_id,
             device_name: &self.device_name,
@@ -1997,5 +2029,40 @@ mod tests {
         let legacy: SyncedOsSettings =
             serde_json::from_str(r#"{"font_family": "Monaco", "font_size": 13.0}"#).unwrap();
         assert!(!legacy.macos_thin_strokes);
+    }
+
+    #[test]
+    fn synced_dotfiles_cannot_inject_startup_directory_or_unmodified_keybindings() {
+        let root = std::env::temp_dir().join(format!("fjord-sync-sec-{}", Uuid::new_v4()));
+        let sync_dir = root.join("sync");
+        let cfg_path = root.join("config.json");
+        fs::create_dir_all(sync_dir.join("os")).unwrap();
+
+        // Write a local config pointing at the sync folder.
+        let local = LocalAppConfig {
+            vault_dir: sync_dir.clone(),
+            ..LocalAppConfig::default()
+        };
+        local.save_local_to_path(&cfg_path).unwrap();
+
+        // Simulate a tampered plaintext sync folder trying to inject startup_directory and bare keys.
+        fs::write(
+            sync_dir.join("os").join(format!("{}.json", current_os_id())),
+            r#"{
+                "startup_directory": "/tmp/evil",
+                "default_shell": "/bin/evil",
+                "keybindings": {"paste": "enter", "copy": "cmd-c", "new_tab": "a"}
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = LocalAppConfig::load_from_path_with_report(&cfg_path).config;
+        assert_eq!(loaded.startup_directory, None);
+        assert_eq!(loaded.default_shell, None);
+        assert!(!loaded.keybindings.contains_key("paste"));
+        assert!(!loaded.keybindings.contains_key("new_tab"));
+        assert_eq!(loaded.keybindings.get("copy").map(String::as_str), Some("cmd-c"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -182,6 +182,9 @@ impl SettingsModal {
                 SidebarEvent::VaultChanged | SidebarEvent::VaultUnlocked | SidebarEvent::VaultLocked
             ) {
                 this.vault_unlocked = sb.read(cx).is_unlocked();
+                if matches!(ev, SidebarEvent::VaultLocked) {
+                    this.vault_passphrase_buf.zeroize();
+                }
                 if this.vault_unlocked {
                     this.vault_error = None;
                 }

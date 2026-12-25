@@ -372,7 +372,11 @@ impl InstallTarget {
                 let staging_msi = cache_base
                     .join("Fjord")
                     .join("updates")
-                    .join(format!("Fjord-update-{}.msi", std::process::id()));
+                    .join(format!(
+                        "Fjord-update-{}-{}.msi",
+                        std::process::id(),
+                        uuid::Uuid::new_v4().simple()
+                    ));
                 Some(Self::WindowsMsi { exe, staging_msi })
             }
         }
@@ -932,15 +936,18 @@ fn verify_anti_rollback(
     running_nightly_seq: Option<u64>,
 ) -> Result<()> {
     if release.is_nightly() {
-        if let Some(running_seq) = running_nightly_seq {
-            let signed_seq = parse_signed_nightly_seq(sums_text).context(
-                "refusing nightly update: signed SHA256SUMS.txt is missing monotonic build sequence metadata",
-            )?;
-            if signed_seq <= running_seq {
-                bail!(
-                    "refusing nightly rollback/replay (signed build seq {signed_seq} <= running seq {running_seq})"
-                );
-            }
+        // Always require signed monotonic build sequence metadata on nightly updates — even
+        // when switching from Stable (`running_nightly_seq == None`) — so ancient pre-metadata
+        // nightly artifacts cannot be replayed under a forged release tag.
+        let signed_seq = parse_signed_nightly_seq(sums_text).context(
+            "refusing nightly update: signed SHA256SUMS.txt is missing monotonic build sequence metadata",
+        )?;
+        if let Some(running_seq) = running_nightly_seq
+            && signed_seq <= running_seq
+        {
+            bail!(
+                "refusing nightly rollback/replay (signed build seq {signed_seq} <= running seq {running_seq})"
+            );
         }
     } else {
         let candidate_ver = release.asset_version();
@@ -1104,23 +1111,68 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
 const EXPECTED_BUNDLE_ID: &str = "io.github.alexvikman.fjord";
 
-/// Extract the `<string>` value for `key` from an XML plist document.
+/// Extract the top-level (`<dict>` depth == 1) `<string>` value for `key` from an XML plist
+/// document so nested dictionaries can never spoof `CFBundleIdentifier` or version keys.
 fn plist_string_value(xml: &str, key: &str) -> Option<String> {
-    let needle = format!("<key>{key}</key>");
-    let after_key = xml.split_once(&needle)?.1.trim_start();
-    let after_open = after_key.strip_prefix("<string>")?;
-    let value = after_open.split_once("</string>")?.0.trim();
-    (!value.is_empty()).then(|| value.to_string())
+    let mut depth: usize = 0;
+    let mut pos: usize = 0;
+    let mut want_string_at_depth_1 = false;
+    while pos < xml.len() {
+        let rel = xml[pos..].find('<')?;
+        let tag_start = pos + rel;
+        let rel_end = xml[tag_start..].find('>')?;
+        let tag_end = tag_start + rel_end + 1;
+        let tag = xml[tag_start..tag_end].trim();
+        pos = tag_end;
+
+        if tag.starts_with("<!--") {
+            continue;
+        }
+        if tag == "<dict>" {
+            depth += 1;
+            want_string_at_depth_1 = false;
+        } else if tag == "</dict>" {
+            depth = depth.saturating_sub(1);
+            want_string_at_depth_1 = false;
+        } else if depth == 1 && tag == "<key>" {
+            let close = xml[pos..].find("</key>")?;
+            let found_key = xml[pos..pos + close].trim();
+            pos += close + "</key>".len();
+            want_string_at_depth_1 = found_key == key;
+        } else if depth == 1 && want_string_at_depth_1 {
+            if tag == "<string>" {
+                let close = xml[pos..].find("</string>")?;
+                let value = xml[pos..pos + close].trim();
+                return (!value.is_empty()).then(|| value.to_string());
+            }
+            want_string_at_depth_1 = false;
+        }
+    }
+    None
 }
 
 /// Verify an unpacked macOS `Info.plist` XML matches the expected bundle ID and release identity.
+#[cfg(test)]
 fn verify_bundle_plist_xml(xml: &str, release: &ReleaseInfo) -> Result<()> {
+    verify_bundle_plist_xml_with_min_semver(xml, release, None)
+}
+
+fn verify_bundle_plist_xml_with_min_semver(
+    xml: &str,
+    release: &ReleaseInfo,
+    min_nightly_semver: Option<&str>,
+) -> Result<()> {
     let bundle_id = plist_string_value(xml, "CFBundleIdentifier")
         .context("updated Fjord.app Info.plist is missing CFBundleIdentifier")?;
     if bundle_id != EXPECTED_BUNDLE_ID {
         bail!(
             "updated Fjord.app has unexpected CFBundleIdentifier {bundle_id:?} (expected {EXPECTED_BUNDLE_ID:?})"
         );
+    }
+    if let Some(exec) = plist_string_value(xml, "CFBundleExecutable")
+        && exec != "fjord-app"
+    {
+        bail!("updated Fjord.app has unexpected CFBundleExecutable {exec:?}");
     }
 
     let plist_commit =
@@ -1145,6 +1197,15 @@ fn verify_bundle_plist_xml(xml: &str, release: &ReleaseInfo) -> Result<()> {
                 "updated nightly Fjord.app commit mismatch (expected {expected_commit}, got {actual})"
             );
         }
+        if let (Some(min_ver), Some(actual_ver)) = (
+            min_nightly_semver,
+            plist_string_value(xml, "CFBundleShortVersionString"),
+        ) && semver_tuple(&actual_ver) < semver_tuple(min_ver)
+        {
+            bail!(
+                "refusing nightly bundle downgrade to base version {actual_ver} (running {min_ver})"
+            );
+        }
     } else {
         if plist_commit.is_some() {
             bail!("expected a stable Fjord.app bundle, but Info.plist carries FjordNightlyCommit");
@@ -1161,6 +1222,17 @@ fn verify_bundle_plist_xml(xml: &str, release: &ReleaseInfo) -> Result<()> {
 
 fn verify_macos_bundle_identity(app: &Path, release: &ReleaseInfo) -> Result<()> {
     let plist_path = app.join("Contents").join("Info.plist");
+    let plist_meta = fs::symlink_metadata(&plist_path)
+        .with_context(|| format!("missing {}", plist_path.display()))?;
+    if plist_meta.file_type().is_symlink() || !plist_meta.file_type().is_file() {
+        bail!("updated Fjord.app Info.plist is a symlink or non-regular file");
+    }
+    let bin_path = app.join("Contents").join("MacOS").join("fjord-app");
+    let bin_meta = fs::symlink_metadata(&bin_path)
+        .with_context(|| format!("missing {}", bin_path.display()))?;
+    if bin_meta.file_type().is_symlink() || !bin_meta.file_type().is_file() {
+        bail!("updated Fjord.app binary is a symlink or non-regular file");
+    }
     let output = Command::new("/usr/bin/plutil")
         .args(["-convert", "xml1", "-o", "-"])
         .arg(&plist_path)
@@ -1174,17 +1246,61 @@ fn verify_macos_bundle_identity(app: &Path, release: &ReleaseInfo) -> Result<()>
         );
     }
     let xml = String::from_utf8(output.stdout).context("Info.plist XML is not valid UTF-8")?;
-    verify_bundle_plist_xml(&xml, release)
+    verify_bundle_plist_xml_with_min_semver(&xml, release, Some(current_semver()))
+}
+
+/// Pre-validate a macOS `.app.zip` archive before invoking `/usr/bin/ditto` to block zip-slip,
+/// archive symlinks, excessive entry counts, and decompression bombs.
+fn validate_mac_app_zip(zip_bytes: &[u8]) -> Result<()> {
+    const MAX_MAC_ZIP_ENTRIES: usize = 512;
+    const MAX_MAC_ZIP_UNCOMPRESSED: u64 = 512 * 1024 * 1024;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
+        .context("failed to inspect macOS update zip archive")?;
+    if archive.is_empty() || archive.len() > MAX_MAC_ZIP_ENTRIES {
+        bail!(
+            "macOS update zip entry count {} out of bounds (1..={MAX_MAC_ZIP_ENTRIES})",
+            archive.len()
+        );
+    }
+    let mut total_uncompressed: u64 = 0;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)?;
+        let entry_name = entry
+            .name()
+            .map_err(|e| anyhow::anyhow!("invalid entry name in macOS update zip: {e}"))?
+            .into_owned();
+        if entry.is_symlink() {
+            bail!("refusing symlink entry `{entry_name}` inside macOS update zip");
+        }
+        let Some(enclosed) = entry.enclosed_name() else {
+            bail!("refusing unsafe path `{entry_name}` inside macOS update zip");
+        };
+        let first = enclosed.components().next();
+        if first != Some(std::path::Component::Normal(std::ffi::OsStr::new("Fjord.app"))) {
+            bail!("refusing entry `{entry_name}` outside Fjord.app/ inside macOS update zip");
+        }
+        total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        if total_uncompressed > MAX_MAC_ZIP_UNCOMPRESSED {
+            bail!("macOS update zip exceeds 512 MiB uncompressed safety limit");
+        }
+    }
+    Ok(())
 }
 
 fn install_mac_app(app: &Path, release: &ReleaseInfo, zip_bytes: &[u8]) -> Result<()> {
+    validate_mac_app_zip(zip_bytes)?;
+
     let nonce = format!("update-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
     let staging = sibling_hidden(app, &nonce)?;
-    let old = sibling_hidden(app, "old")?;
+    let old = sibling_hidden(app, &format!("old-{nonce}"))?;
     let archive = sibling_hidden(app, &format!("{nonce}.zip"))?;
 
     let _ = fs::remove_dir_all(&staging);
-    let _ = fs::remove_dir_all(&old);
+    if let Ok(m) = fs::symlink_metadata(&old)
+        && !m.file_type().is_symlink()
+    {
+        let _ = fs::remove_dir_all(&old);
+    }
     let _ = fs::remove_file(&archive);
 
     #[cfg(unix)]
@@ -1370,15 +1486,18 @@ fn launch_windows_msi_upgrade(exe: &Path, staging_msi: &Path) -> Result<()> {
         bail!("staged MSI path contains disallowed characters");
     }
 
-    // PowerShell's `Start-Process -ArgumentList @(...)` joins array elements with spaces without
-    // quoting paths that contain spaces (e.g. `C:\Users\Alexander Vikman\...`), causing
-    // `msiexec.exe` to fail with its usage dialog. Explicitly wrap `$env:FJORD_UPDATE_MSI` in
-    // double quotes after rejecting embedded quotes above, and delete the staged MSI in `finally`.
+    // Hold a read-only FileShare.Read handle open on the staged MSI from SHA-256 verification
+    // straight through `msiexec.exe` completion so no unprivileged local process can swap,
+    // overwrite, or rename the MSI during the UAC elevation window (eliminating LPE TOCTOU).
     const UPGRADE_SCRIPT: &str = "\
         $ErrorActionPreference='Stop'; \
+        $fs = $null; \
         try { \
             try { Wait-Process -Id ([int]$env:FJORD_UPDATE_PID) -Timeout 30 } catch {}; \
-            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $env:FJORD_UPDATE_MSI).Hash.ToLowerInvariant(); \
+            $fs = [System.IO.File]::Open($env:FJORD_UPDATE_MSI, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read); \
+            $sha = [System.Security.Cryptography.SHA256]::Create(); \
+            try { $hashBytes = $sha.ComputeHash($fs) } finally { $sha.Dispose() }; \
+            $actual = ([System.BitConverter]::ToString($hashBytes) -replace '-','').ToLowerInvariant(); \
             if ($actual -ne $env:FJORD_UPDATE_SHA256) { exit 2 }; \
             $msiexec = Join-Path $env:SystemRoot 'System32\\msiexec.exe'; \
             $quotedMsi = '\"' + $env:FJORD_UPDATE_MSI + '\"'; \
@@ -1387,6 +1506,7 @@ fn launch_windows_msi_upgrade(exe: &Path, staging_msi: &Path) -> Result<()> {
                 Start-Process -FilePath $env:FJORD_UPDATE_EXE \
             } \
         } finally { \
+            if ($fs) { try { $fs.Dispose() } catch {} }; \
             Remove-Item -LiteralPath $env:FJORD_UPDATE_MSI -Force -ErrorAction SilentlyContinue \
         }";
 
@@ -1860,5 +1980,60 @@ mod tests {
         assert!(keep_file.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn updater_enforces_nightly_meta_top_level_plist_and_mac_zip_validation() {
+        // Stable -> Nightly without `# fjord-meta: channel=nightly seq=<N>` must fail closed.
+        let nightly_rel = fake_release(
+            "nightly-20261220-120000-abcdef1",
+            "abcdef1234567890",
+            true,
+            "2026-12-20T12:00:00Z",
+        );
+        let sums_no_meta = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Fjord-nightly-abcdef1-macos-arm64.app.zip\n";
+        assert!(verify_anti_rollback(&nightly_rel, sums_no_meta, "0.4.0", None, None).is_err());
+
+        // Nested `<dict>` keys inside Info.plist must NOT shadow top-level CFBundleIdentifier.
+        let spoofed_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Nested</key>
+    <dict>
+        <key>CFBundleIdentifier</key>
+        <string>com.fjord.terminal</string>
+    </dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.attacker.evil</string>
+</dict>
+</plist>"#;
+        assert_eq!(
+            plist_string_value(spoofed_plist, "CFBundleIdentifier").as_deref(),
+            Some("com.attacker.evil")
+        );
+
+        // validate_mac_app_zip must accept clean Fjord.app/ entries and reject paths outside Fjord.app/ or zip-slip.
+        let make_zip = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut buf);
+                let opts = zip::write::SimpleFileOptions::default();
+                for (name, data) in entries {
+                    zw.start_file(*name, opts).unwrap();
+                    std::io::Write::write_all(&mut zw, data).unwrap();
+                }
+                zw.finish().unwrap();
+            }
+            buf.into_inner()
+        };
+
+        let good_zip = make_zip(&[("Fjord.app/Contents/Info.plist", b"<plist/>")]);
+        assert!(validate_mac_app_zip(&good_zip).is_ok());
+
+        let outside_zip = make_zip(&[("Other.app/Contents/Info.plist", b"<plist/>")]);
+        assert!(validate_mac_app_zip(&outside_zip).is_err());
+
+        let slip_zip = make_zip(&[("../evil.sh", b"echo pwn")]);
+        assert!(validate_mac_app_zip(&slip_zip).is_err());
     }
 }

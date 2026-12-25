@@ -91,9 +91,7 @@ impl TextFieldState {
 
     pub fn set_text(&self, text: impl Into<String>) {
         let mut core = self.core.borrow_mut();
-        if core.layout.masked {
-            core.value.zeroize();
-        }
+        core.value.zeroize();
         core.value = text.into();
         let len = core.value.len();
         core.cursor = len;
@@ -102,12 +100,14 @@ impl TextFieldState {
         core.dragging = false;
     }
 
-    /// Truncate the field in-place to at most `max_chars` Unicode scalar values without cloning
-    /// secret contents into an unzeroized temporary buffer.
+    /// Truncate the field in-place to at most `max_chars` Unicode scalar values, zeroizing the
+    /// truncated tail bytes so discarded secret characters do not linger in spare heap capacity.
     pub fn truncate_chars(&self, max_chars: usize) {
         let mut core = self.core.borrow_mut();
         if let Some((byte_idx, _)) = core.value.char_indices().nth(max_chars) {
-            core.value.truncate(byte_idx);
+            let kept = core.value[..byte_idx].to_string();
+            core.value.zeroize();
+            core.value = kept;
             let len = core.value.len();
             core.cursor = core.cursor.min(len);
             core.anchor = core.anchor.min(len);
@@ -248,7 +248,10 @@ impl TextFieldState {
         } else {
             mods.control && !mods.platform && !mods.alt
         };
-        let word_mod = if cfg!(target_os = "macos") {
+        // Never expose word/punctuation boundaries in masked secret fields via word-wise navigation/deletion.
+        let word_mod = if masked {
+            false
+        } else if cfg!(target_os = "macos") {
             mods.alt && !mods.platform && !mods.control
         } else {
             mods.control && !mods.platform && !mods.alt

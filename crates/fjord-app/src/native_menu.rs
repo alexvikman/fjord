@@ -294,18 +294,10 @@ pub fn open_with_apps_for_file(local_path: Option<&Path>, file_name: &str) -> Ve
                 .extension()
                 .and_then(|e| e.to_str())
                 .filter(|e| !e.is_empty() && e.len() <= 16 && e.chars().all(|c| c.is_ascii_alphanumeric()));
-            let dir = std::env::temp_dir().join(format!("fjord-openwith-probe-{}", std::process::id()));
-            if let Ok(meta) = std::fs::symlink_metadata(&dir)
-                && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
-            {
-                return Vec::new();
-            }
-            let _ = std::fs::create_dir_all(&dir);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-            }
+            let dir = match private_probe_temp_dir() {
+                Ok(d) => d,
+                Err(_) => return Vec::new(),
+            };
             let probe = match ext {
                 Some(e) => dir.join(format!("sample.{e}")),
                 None => dir.join("sample.txt"),
@@ -382,71 +374,218 @@ pub fn open_with_apps_for_file(
 
 /// Open a local file or directory with the OS default application (or a specific app bundle).
 pub fn open_path_with_os(path: &Path, app: Option<&Path>) {
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return;
+    };
+    if !canonical.is_absolute() {
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
-        let mut cmd = std::process::Command::new("open");
-        if let Some(app_path) = app {
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        if let Some(app_path) = app
+            && app_path.is_absolute()
+        {
             cmd.arg("-a").arg(app_path);
         }
-        let _ = cmd.arg(path).spawn();
+        let _ = cmd.arg("--").arg(&canonical).spawn();
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = app;
-        // Invoke `explorer.exe` directly instead of `cmd /C start` so shell metacharacters
-        // (`&`, `|`, `^`, `%VAR%`) in downloaded filenames can never execute commands and no
-        // console window flashes.
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(path)
+        let explorer = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("explorer.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\explorer.exe"));
+        let _ = std::process::Command::new(explorer)
+            .arg(&canonical)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = app;
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(&canonical).spawn();
     }
 }
 
 /// Open the OS "Open With…" picker dialog on Windows (on macOS, apps are listed inline in the submenu).
 #[cfg(windows)]
 pub fn open_with_dialog_windows(path: &Path) {
-    let _ = std::process::Command::new("rundll32.exe")
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return;
+    };
+    let rundll = std::env::var_os("SystemRoot")
+        .map(|r| PathBuf::from(r).join("System32").join("rundll32.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\rundll32.exe"));
+    let _ = std::process::Command::new(rundll)
         .arg("shell32.dll,OpenAs_RunDLL")
-        .arg(path)
+        .arg(canonical)
         .spawn();
 }
 
 /// Launch macOS Quick Look (`qlmanage -p`) for a local file.
 #[cfg(target_os = "macos")]
 pub fn quick_look_path(path: &Path) {
-    let _ = std::process::Command::new("qlmanage")
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return;
+    };
+    let _ = std::process::Command::new("/usr/bin/qlmanage")
         .arg("-p")
-        .arg(path)
+        .arg("--")
+        .arg(canonical)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
 }
 
-/// Create a private per-user temporary preview directory (`0o700` on Unix) for opening or
-/// Quick Looking remote SFTP files without touching the local pane directory.
-pub fn remote_preview_temp_dir() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("fjord-sftp-preview-{}", std::process::id()));
-    if let Ok(meta) = std::fs::symlink_metadata(&dir)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
-    {
-        return Err("Refusing symlinked or non-directory temp preview path".to_string());
-    }
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Could not create temp preview folder: {e}"))?;
+/// Returns `true` when `file_name` has an executable, script, or OS launcher extension that
+/// should never be launched automatically from an untrusted remote SFTP server.
+pub fn is_dangerous_remote_open_filename(file_name: &str) -> bool {
+    let Some(ext) = Path::new(file_name).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "app"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "command"
+            | "cpl"
+            | "csh"
+            | "desktop"
+            | "dmg"
+            | "exe"
+            | "hta"
+            | "inetloc"
+            | "jar"
+            | "jse"
+            | "js"
+            | "ksh"
+            | "lnk"
+            | "msi"
+            | "msp"
+            | "pkg"
+            | "ps1"
+            | "psm1"
+            | "reg"
+            | "scf"
+            | "scpt"
+            | "scr"
+            | "sh"
+            | "terminal"
+            | "tool"
+            | "url"
+            | "vb"
+            | "vbe"
+            | "vbs"
+            | "webloc"
+            | "workflow"
+            | "wsf"
+            | "wsh"
+            | "zsh"
+    )
+}
+
+fn process_temp_nonce() -> &'static str {
+    static NONCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NONCE.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+}
+
+fn preview_temp_root_parent() -> PathBuf {
+    dirs::cache_dir()
+        .or_else(dirs::data_local_dir)
+        .map(|base| base.join("Fjord").join("tmp"))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+fn ensure_owned_private_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        // SAFETY: `geteuid()` is a thread-safe read-only POSIX syscall.
+        #[allow(unsafe_code)]
+        let expected_uid = unsafe { libc::geteuid() };
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err("Refusing symlinked or non-directory temp preview path".to_string());
+                }
+                if meta.uid() != expected_uid {
+                    return Err("Refusing temp preview directory owned by another user".to_string());
+                }
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("Could not secure temp preview directory: {e}"))?;
+                let verified = std::fs::symlink_metadata(dir)
+                    .map_err(|e| format!("Could not verify temp preview directory: {e}"))?;
+                if (verified.mode() & 0o077) != 0 {
+                    return Err("Temp preview directory permissions are not private".to_string());
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)
+                    .map_err(|e| format!("Could not create temp preview folder: {e}"))?;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("Could not secure temp preview folder: {e}"))?;
+                let verified = std::fs::symlink_metadata(dir)
+                    .map_err(|e| format!("Could not verify temp preview folder: {e}"))?;
+                if verified.file_type().is_symlink()
+                    || !verified.file_type().is_dir()
+                    || verified.uid() != expected_uid
+                    || (verified.mode() & 0o077) != 0
+                {
+                    return Err("Temp preview directory failed ownership/permission check".to_string());
+                }
+                Ok(())
+            }
+            Err(err) => Err(format!("Could not inspect temp preview folder: {err}")),
+        }
     }
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(dir)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+        {
+            return Err("Refusing symlinked or non-directory temp preview path".to_string());
+        }
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Could not create temp preview folder: {e}"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn private_probe_temp_dir() -> Result<PathBuf, String> {
+    let parent = preview_temp_root_parent();
+    ensure_owned_private_dir(&parent)?;
+    let dir = parent.join(format!(
+        "fjord-openwith-probe-{}-{}",
+        std::process::id(),
+        process_temp_nonce()
+    ));
+    ensure_owned_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Create a private per-user temporary preview directory (`0o700` on Unix, random nonce) for
+/// opening or Quick Looking remote SFTP files without touching the local pane directory.
+pub fn remote_preview_temp_dir() -> Result<PathBuf, String> {
+    let parent = preview_temp_root_parent();
+    ensure_owned_private_dir(&parent)?;
+    let dir = parent.join(format!(
+        "fjord-sftp-preview-{}-{}",
+        std::process::id(),
+        process_temp_nonce()
+    ));
+    ensure_owned_private_dir(&dir)?;
     Ok(dir)
 }
 
@@ -458,18 +597,7 @@ pub fn remote_preview_temp_dir_for(scope_key: &str, remote_path: &str) -> Result
     let base = remote_preview_temp_dir()?;
     let bucket = remote_preview_scope_hash(scope_key, remote_path);
     let sub = base.join(bucket);
-    if let Ok(meta) = std::fs::symlink_metadata(&sub)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
-    {
-        return Err("Refusing symlinked or non-directory temp preview subdirectory".to_string());
-    }
-    std::fs::create_dir_all(&sub)
-        .map_err(|e| format!("Could not create temp preview subdirectory: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700));
-    }
+    ensure_owned_private_dir(&sub)?;
     Ok(sub)
 }
 
@@ -495,6 +623,7 @@ fn remote_preview_scope_hash(scope_key: &str, remote_path: &str) -> String {
 /// Remove stale `fjord-sftp-preview-<pid>` and `fjord-openwith-probe-<pid>` temporary directories
 /// left behind by exited Fjord processes so sensitive remote file previews do not accumulate.
 pub fn cleanup_stale_temp_dirs() {
+    cleanup_stale_temp_dirs_in(&preview_temp_root_parent(), std::process::id());
     cleanup_stale_temp_dirs_in(&std::env::temp_dir(), std::process::id());
 }
 
@@ -525,12 +654,13 @@ fn cleanup_stale_temp_dirs_in(base_dir: &Path, current_pid: u32) {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        let pid_str = name_str
+        let suffix = name_str
             .strip_prefix("fjord-sftp-preview-")
             .or_else(|| name_str.strip_prefix("fjord-openwith-probe-"));
-        let Some(pid_str) = pid_str else {
+        let Some(suffix) = suffix else {
             continue;
         };
+        let pid_str = suffix.split('-').next().unwrap_or(suffix);
         let Ok(pid) = pid_str.parse::<u32>() else {
             continue;
         };
@@ -543,6 +673,15 @@ fn cleanup_stale_temp_dirs_in(base_dir: &Path, current_pid: u32) {
         };
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
             continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            #[allow(unsafe_code)]
+            let my_uid = unsafe { libc::geteuid() };
+            if meta.uid() != my_uid {
+                continue;
+            }
         }
         #[cfg(unix)]
         let should_remove = is_process_dead(pid);

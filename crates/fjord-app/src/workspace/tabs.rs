@@ -43,17 +43,50 @@ impl Workspace {
     }
 
     pub(super) fn run_snippet_text(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(view) = self.active_pane_view() {
-            let payload = if command.ends_with('\n') || command.ends_with('\r') {
-                command.to_string()
-            } else {
-                format!("{command}\r")
-            };
-            view.update(cx, |view, cx| {
-                view.send_text(&payload);
-                view.focus(window, cx);
-            });
+        let Some(view) = self.active_pane_view() else {
+            return;
+        };
+        let payload = if command.ends_with('\n') || command.ends_with('\r') {
+            command.to_string()
+        } else {
+            format!("{command}\r")
+        };
+        let needs_confirm = self.config.confirm_multiline_paste
+            && (command.contains('\n')
+                || command.contains('\r')
+                || command.chars().any(|c| c.is_control() && c != '\t'));
+        if needs_confirm {
+            let trimmed: String = fjord_ssh::sanitize_terminal_text(command.trim())
+                .chars()
+                .take(120)
+                .collect();
+            let prompt = window.prompt(
+                PromptLevel::Warning,
+                "Run multi-line or control-character snippet?",
+                Some(&format!(
+                    "This snippet contains newlines or control characters and will execute immediately:\n\n{trimmed}"
+                )),
+                &[PromptButton::cancel("Cancel"), PromptButton::ok("Run Snippet")],
+                cx,
+            );
+            let target_view = view.clone();
+            cx.spawn_in(window, async move |_weak, cx| {
+                if matches!(prompt.await, Ok(1)) {
+                    let _ = cx.update(|window, cx| {
+                        target_view.update(cx, |v, cx| {
+                            v.perform_paste(payload, cx);
+                            v.focus(window, cx);
+                        });
+                    });
+                }
+            })
+            .detach();
+            return;
         }
+        view.update(cx, |view, cx| {
+            view.perform_paste(payload, cx);
+            view.focus(window, cx);
+        });
     }
 
     pub(super) fn subscribe_pane(
@@ -290,13 +323,24 @@ impl Workspace {
     }
 
     pub(super) fn resolve_startup_directory(&self) -> Option<PathBuf> {
-        self.config
+        let candidate = self
+            .config
             .startup_directory
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(fjord_vault::expand_user_path)
-            .filter(|p| p.is_dir())
+            .map(fjord_vault::expand_user_path)?;
+        let meta = std::fs::symlink_metadata(&candidate).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return None;
+        }
+        let canonical = std::fs::canonicalize(&candidate).ok()?;
+        if let Ok(vault_canon) = std::fs::canonicalize(&self.config.vault_dir)
+            && canonical.starts_with(&vault_canon)
+        {
+            return None;
+        }
+        Some(canonical)
     }
 
     pub(super) fn resolve_local_working_dir(
@@ -765,6 +809,15 @@ impl Workspace {
     pub(super) fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
+        }
+        // Explicitly clear focus on the deactivated tab so background SSH panes never retain
+        // stale `is_focused == true` (which gates OSC 52 clipboard writes).
+        if index != self.active_tab
+            && let Some(prev_tab) = self.tabs.get(self.active_tab)
+        {
+            prev_tab.for_each_view(&mut |view| {
+                view.update(cx, |v, cx| v.sync_window_focus(false, window, cx));
+            });
         }
         self.active_tab = index;
         self.tabs[index].has_bell = false;
@@ -1581,7 +1634,8 @@ impl Workspace {
             let _ = cx.update(|_window, cx| {
                 match write_res {
                     Ok(()) => {
-                        info!(path = %dest_path.display(), "Exported terminal scrollback log");
+                        let display_path = crate::diagnostics::shorten_path_for_debug(&dest_path);
+                        info!(path = %display_path, "Exported terminal scrollback log");
                         if let Some(target) = weak_view.upgrade() {
                             target.update(cx, |v, cx| {
                                 v.show_toast("Scrollback exported".to_string(), cx);
@@ -1589,7 +1643,8 @@ impl Workspace {
                         }
                     }
                     Err(err) => {
-                        warn!(path = %dest_path.display(), "Failed to write exported scrollback: {err}");
+                        let display_path = crate::diagnostics::shorten_path_for_debug(&dest_path);
+                        warn!(path = %display_path, "Failed to write exported scrollback: {err}");
                         if let Some(target) = weak_view.upgrade() {
                             target.update(cx, |v, cx| {
                                 v.show_toast(format!("Export failed: {err}"), cx);
@@ -1636,7 +1691,8 @@ impl Workspace {
                 if let Some(target) = weak_view.upgrade() {
                     let res = target.update(cx, |v, cx| v.start_session_log(dest_path.clone(), cx));
                     if let Err(err) = res {
-                        warn!(path = %dest_path.display(), "Failed to start session logging: {err}");
+                        let display_path = crate::diagnostics::shorten_path_for_debug(&dest_path);
+                        warn!(path = %display_path, "Failed to start session logging: {err}");
                         target.update(cx, |v, cx| {
                             v.show_toast(format!("Log failed: {err}"), cx);
                         });
@@ -1659,10 +1715,17 @@ impl Workspace {
         }
         self.last_notification_at = Some(now);
 
-        let title = note
+        let raw_title = note
             .title
-            .clone()
-            .unwrap_or_else(|| "Fjord".to_string());
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        // Always prefix OS notifications with "Fjord" so untrusted remote OSC 9/777/99
+        // sequences cannot impersonate macOS/Windows system or password-manager alerts.
+        let title = match raw_title {
+            Some(t) => format!("Fjord · {t}"),
+            None => "Fjord".to_string(),
+        };
         let body = note.body.clone();
         send_desktop_notification(title, body);
     }

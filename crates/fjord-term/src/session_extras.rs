@@ -185,22 +185,27 @@ impl AnsiPlainTextFilter {
     }
 }
 
+/// Hard byte cap per live session log file (256 MiB) to prevent disk exhaustion from runaway output.
+const MAX_SESSION_LOG_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Real-time plain-text session transcript writer.
 pub(crate) struct SessionLogger {
     path: PathBuf,
     writer: std::io::BufWriter<std::fs::File>,
     filter: AnsiPlainTextFilter,
     scratch: Vec<u8>,
+    bytes_written: u64,
+    cap_reached: bool,
 }
 
 impl SessionLogger {
     pub(crate) fn open(path: PathBuf, session_label: &str) -> std::io::Result<Self> {
         if let Ok(meta) = std::fs::symlink_metadata(&path)
-            && meta.file_type().is_symlink()
+            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "refusing to log session over a symlink",
+                "refusing to log session over a symlink or non-regular file",
             ));
         }
         let mut opts = std::fs::OpenOptions::new();
@@ -208,15 +213,18 @@ impl SessionLogger {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         let file = opts.open(&path)?;
-        if !file.metadata()?.file_type().is_file() {
+        let fmeta = file.metadata()?;
+        if !fmeta.file_type().is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "refusing non-regular session log target",
             ));
         }
+        let initial_len = fmeta.len();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -227,13 +235,19 @@ impl SessionLogger {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let _ = writeln!(writer, "--- Fjord session log started ({session_label}, unix={ts}) ---");
+        let header = format!(
+            "--- Fjord session log started ({}, unix={ts}) ---\n",
+            fjord_ssh::sanitize_terminal_text(session_label)
+        );
+        let _ = writer.write_all(header.as_bytes());
         let _ = writer.flush();
         Ok(Self {
             path,
             writer,
             filter: AnsiPlainTextFilter::default(),
             scratch: Vec::with_capacity(4096),
+            bytes_written: initial_len.saturating_add(header.len() as u64),
+            cap_reached: initial_len >= MAX_SESSION_LOG_BYTES,
         })
     }
 
@@ -242,12 +256,36 @@ impl SessionLogger {
     }
 
     pub(crate) fn write_chunk(&mut self, raw: &[u8]) {
+        if self.cap_reached {
+            return;
+        }
         self.filter.filter(raw, &mut self.scratch);
         if self.scratch.is_empty() {
             return;
         }
-        if self.writer.write_all(&self.scratch).is_ok() && self.scratch.contains(&b'\n') {
+        let remaining = MAX_SESSION_LOG_BYTES.saturating_sub(self.bytes_written) as usize;
+        if remaining == 0 {
+            self.cap_reached = true;
+            let _ = writeln!(
+                self.writer,
+                "\n--- Fjord session log paused (reached 256 MiB safety limit) ---"
+            );
             let _ = self.writer.flush();
+            return;
+        }
+        let to_write = &self.scratch[..self.scratch.len().min(remaining)];
+        if self.writer.write_all(to_write).is_ok() {
+            self.bytes_written = self.bytes_written.saturating_add(to_write.len() as u64);
+            if to_write.len() < self.scratch.len() || self.bytes_written >= MAX_SESSION_LOG_BYTES {
+                self.cap_reached = true;
+                let _ = writeln!(
+                    self.writer,
+                    "\n--- Fjord session log paused (reached 256 MiB safety limit) ---"
+                );
+                let _ = self.writer.flush();
+            } else if to_write.contains(&b'\n') {
+                let _ = self.writer.flush();
+            }
         }
     }
 
@@ -416,7 +454,10 @@ fn process_plain_text(
                     }
                     if rule.regex.is_match(trimmed) {
                         rule.last_fired = Some(now);
-                        let snippet: String = trimmed.chars().take(180).collect();
+                        let snippet: String = fjord_ssh::sanitize_terminal_text(trimmed)
+                            .chars()
+                            .take(180)
+                            .collect();
                         out.push(TriggerMatchEvent {
                             rule_name: rule.name.clone(),
                             action: rule.action,

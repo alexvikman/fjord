@@ -7,7 +7,7 @@
 use std::backtrace::Backtrace;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -44,7 +44,16 @@ pub fn logs_dir() -> PathBuf {
     if let Some(state) = dirs::state_dir().or_else(dirs::data_local_dir) {
         return state.join("fjord");
     }
-    std::env::temp_dir().join("fjord-logs")
+    #[cfg(unix)]
+    {
+        #[allow(unsafe_code)]
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("fjord-logs-{uid}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("fjord-logs")
+    }
 }
 
 /// Active rolling application log path (`<logs_dir>/fjord.log`).
@@ -65,60 +74,124 @@ pub fn crash_report_count() -> usize {
 /// Open the Fjord logs directory in Finder / Explorer / file manager.
 pub fn open_logs_dir_in_file_manager() {
     let dir = logs_dir();
-    let _ = ensure_private_dir(&dir);
+    if ensure_private_dir(&dir).is_err() {
+        return;
+    }
+    let Ok(canonical) = fs::canonicalize(&dir) else {
+        return;
+    };
 
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(&dir).spawn();
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg("--")
+            .arg(&canonical)
+            .spawn();
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+        let explorer = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("explorer.exe");
+        let _ = std::process::Command::new(explorer).arg(&canonical).spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+        let _ = std::process::Command::new("xdg-open")
+            .arg(&canonical)
+            .spawn();
     }
 }
 
-fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     if let Ok(meta) = fs::symlink_metadata(dir)
         && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
     {
-        return Err(io::Error::other(
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
             "Refusing symlinked or non-directory logs path",
         ));
     }
-    fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        if !dir.exists() {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir)?;
+        }
+        let meta = fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refusing symlinked or non-directory logs path",
+            ));
+        }
+        #[allow(unsafe_code)]
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refusing logs directory owned by another user",
+            ));
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        let post = fs::symlink_metadata(dir)?;
+        if (post.mode() & 0o077) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refusing logs directory with overly permissive permissions",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
     }
     Ok(())
 }
 
-fn open_private_append_file(path: &Path) -> io::Result<File> {
+pub(crate) fn open_private_append_file(path: &Path) -> io::Result<File> {
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
     if let Ok(meta) = fs::symlink_metadata(path)
         && !meta.file_type().is_file()
     {
-        return Err(io::Error::other("Refusing symlinked or non-regular log file"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Refusing symlinked or non-regular log file",
+        ));
     }
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Refusing non-regular log file",
+        ));
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        #[allow(unsafe_code)]
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refusing log file owned by another user",
+            ));
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
 }
@@ -132,13 +205,14 @@ fn open_private_new_file(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
 }
@@ -449,13 +523,37 @@ fn prune_old_crash_reports(dir: &Path, keep_newest: usize) {
 }
 
 fn read_recent_log_tail(path: &Path, max_lines: usize, max_bytes: usize) -> Vec<String> {
-    let Ok(file) = File::open(path) else {
+    const MAX_TAIL_READ_BYTES: u64 = 64 * 1024;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Ok(mut file) = opts.open(path) else {
         return Vec::new();
     };
-    let reader = BufReader::new(file);
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_file() {
+        return Vec::new();
+    }
+    let len = meta.len();
+    let skip_partial_first = len > MAX_TAIL_READ_BYTES;
+    if skip_partial_first && file.seek(SeekFrom::Start(len - MAX_TAIL_READ_BYTES)).is_err() {
+        return Vec::new();
+    }
+    let reader = BufReader::new(file.take(MAX_TAIL_READ_BYTES));
     let mut ring: VecDeque<String> = VecDeque::with_capacity(max_lines + 1);
     let mut total_bytes = 0usize;
-    for line in reader.lines().map_while(Result::ok) {
+    let mut lines = reader.lines().map_while(Result::ok);
+    if skip_partial_first {
+        // Drop the potentially mid-line fragment when seeking from the middle of the file.
+        let _ = lines.next();
+    }
+    for line in lines {
         let trimmed = if line.len() > 512 {
             let mut cut = 512;
             while cut > 0 && !line.is_char_boundary(cut) {
@@ -640,7 +738,8 @@ pub fn write_private_report_file(dest_path: &Path, contents: &str) -> Result<(),
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut file = opts
         .open(dest_path)
@@ -656,7 +755,8 @@ pub fn write_private_report_file(dest_path: &Path, contents: &str) -> Result<(),
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Could not secure report permissions: {e}"))?;
     }
     file.write_all(contents.as_bytes())
         .map_err(|e| format!("Could not write report: {e}"))?;

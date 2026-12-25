@@ -80,18 +80,23 @@ pub fn suspicious_url_reason(link: &UrlMatch) -> Option<String> {
     }
     let actual_host = raw_host.to_ascii_lowercase();
 
-    if actual_host.contains("xn--") || !actual_host.is_ascii() {
+    if actual_host.contains("xn--")
+        || actual_host.contains('%')
+        || !actual_host.is_ascii()
+        || (!actual_host.contains(':')
+            && !actual_host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
+    {
         return Some(format!(
-            "Target host `{actual_host}` uses Punycode or non-ASCII characters (potential lookalike domain)."
+            "Target host `{actual_host}` uses Punycode, percent-encoding, or non-ASCII characters (potential lookalike domain)."
         ));
     }
 
     if link.is_osc8
         && let Some(ref visible) = link.visible_text
     {
-        let trimmed = visible.trim();
-        if let Some(displayed_host) = extract_displayed_host(trimmed) {
-            let disp = displayed_host.to_ascii_lowercase();
+        for disp in extract_all_displayed_hosts(visible) {
             if disp != actual_host && !actual_host.ends_with(&format!(".{disp}")) {
                 return Some(format!(
                     "Link text appears to point to `{disp}`, but actually opens `{actual_host}`."
@@ -134,33 +139,74 @@ fn extract_url_authority_and_host(url: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn extract_displayed_host(visible: &str) -> Option<&str> {
-    for raw_token in visible.split_whitespace() {
-        let token = raw_token.trim_matches(|c: char| {
-            matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';' | '!' | '?')
-        });
-        if token.is_empty() {
-            continue;
-        }
-        if let Some((_, host)) = extract_url_authority_and_host(token) {
-            return Some(host);
-        }
-        // Also detect bare domain-like labels such as `github.com/org/repo`.
-        let candidate = token.split(['/', '\\', '?', '#']).next()?.trim();
-        let candidate = candidate.trim_end_matches('.');
-        if candidate.contains('.')
-            && candidate
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+fn extract_all_displayed_hosts(visible: &str) -> Vec<String> {
+    // Strip invisible/format/bidi characters first so `g\u{200b}ithub.com` cannot evade detection.
+    let cleaned: String = visible
+        .chars()
+        .filter(|&c| !is_disallowed_url_format_char(c))
+        .collect();
+    let mut hosts = Vec::new();
+    for raw_token in cleaned.split_whitespace() {
+        // Also inspect suffixes after prefixes like `Link:https://...` or `url=github.com`.
+        let mut slices = vec![raw_token];
+        if let Some(pos) = raw_token.find("https://").or_else(|| raw_token.find("http://"))
+            && pos > 0
         {
-            let host = candidate.split(':').next()?;
-            let tld = host.rsplit('.').next()?;
-            if tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()) {
-                return Some(host);
+            slices.push(&raw_token[pos..]);
+        }
+        for sep in [':', '='] {
+            if let Some((_, after)) = raw_token.split_once(sep)
+                && !after.is_empty()
+                && !after.starts_with("//")
+            {
+                slices.push(after);
+            }
+        }
+        // Strip leading non-ASCII emoji/icon prefixes (e.g. `🔒github.com`).
+        let ascii_trimmed = raw_token.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+        if !ascii_trimmed.is_empty() && ascii_trimmed != raw_token {
+            slices.push(ascii_trimmed);
+        }
+
+        for candidate_raw in slices {
+            let token = candidate_raw.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';' | '!' | '?'
+                )
+            });
+            if token.is_empty() {
+                continue;
+            }
+            if let Some((_, host)) = extract_url_authority_and_host(token) {
+                let lower = host.to_ascii_lowercase();
+                if !hosts.contains(&lower) {
+                    hosts.push(lower);
+                }
+                continue;
+            }
+            // Detect bare domain-like labels such as `github.com/org/repo`.
+            let Some(candidate) = token.split(['/', '\\', '?', '#']).next() else {
+                continue;
+            };
+            let candidate = candidate.trim().trim_end_matches('.');
+            if candidate.contains('.')
+                && candidate
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+                && let Some(host) = candidate.split(':').next()
+                && let Some(tld) = host.rsplit('.').next()
+                && tld.len() >= 2
+                && tld.chars().all(|c| c.is_ascii_alphabetic())
+            {
+                let lower = host.to_ascii_lowercase();
+                if !hosts.contains(&lower) {
+                    hosts.push(lower);
+                }
             }
         }
     }
-    None
+    hosts
 }
 
 /// A single search match located inside the terminal's grid + scrollback history.
@@ -3495,9 +3541,12 @@ pub fn is_safe_http_url(url: &str) -> bool {
     if strip_http_scheme_ci(url).is_none() {
         return false;
     }
-    !url
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || c == '\\' || is_disallowed_url_format_char(c))
+    !url.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '\\' | '"' | '<' | '>' | '`')
+            || is_disallowed_url_format_char(c)
+    })
 }
 
 fn trim_url_trailing_punctuation(raw: &str) -> &str {
@@ -5112,5 +5161,42 @@ mod tests {
         assert_eq!(reversed.background, palette.foreground);
         assert_eq!(reversed.row_cells(0)[0].fg, palette.background);
         assert_eq!(reversed.row_cells(0)[1].fg, palette.foreground);
+    }
+
+    #[test]
+    fn suspicious_url_catches_percent_encoded_hosts_and_invisible_osc8_spoofing() {
+        let mk = |url: &str, visible: Option<&str>| UrlMatch {
+            row: 0,
+            start_col: 0,
+            end_col: 10,
+            spans: vec![(0, 0, 10)],
+            url: url.to_string(),
+            is_osc8: visible.is_some(),
+            visible_text: visible.map(ToString::to_string),
+        };
+        // Percent-encoded punycode host must be flagged as suspicious.
+        assert!(suspicious_url_reason(&mk("https://%78n--pple-43d.com/login", None)).is_some());
+        // Multi-token OSC 8 display label where a second token mimics a trusted domain must be flagged.
+        assert!(
+            suspicious_url_reason(&mk(
+                "https://attacker.example/phish",
+                Some("click https://github.com/org/repo")
+            ))
+            .is_some()
+        );
+        // Zero-width space split inside a spoofed display domain must be stripped and caught.
+        assert!(
+            suspicious_url_reason(&mk(
+                "https://attacker.example/phish",
+                Some("g\u{200b}ithub.com")
+            ))
+            .is_some()
+        );
+        // Safe matching host remains unsuspicious.
+        assert!(
+            suspicious_url_reason(&mk("https://github.com/org/repo", Some("github.com"))).is_none()
+        );
+        // Unsafe characters for Windows/OS launcher must fail is_safe_http_url.
+        assert!(!is_safe_http_url("https://example.com/\"bad\""));
     }
 }

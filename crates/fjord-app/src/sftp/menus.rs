@@ -26,6 +26,22 @@ impl SftpBrowserView {
         let session = self.browse_session.clone_for_worker();
         let target_scope = self.ssh_target_key();
         let display = sanitize_terminal_text(&entry_name);
+        // Never directly execute unquarantined remote executables/scripts/launchers with the OS default handler.
+        if !quick_look
+            && !auto_upload_on_save
+            && app.is_none()
+            && !windows_open_with
+            && native_menu::is_dangerous_remote_open_filename(&entry_name)
+        {
+            self.push_log(
+                LogLevel::Error,
+                format!(
+                    "Blocked direct OS execution of remote executable/script \"{display}\" — download it locally or use Edit / Open With instead."
+                ),
+            );
+            cx.notify();
+            return;
+        }
         let verb = if quick_look {
             "Quick Look"
         } else if auto_upload_on_save {

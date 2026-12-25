@@ -12,13 +12,13 @@ impl Workspace {
         cx.activate(true);
         window.activate_window();
 
-        if self.setup_screen.is_some() {
-            warn!("Ignoring IPC command while first-run setup screen is active");
+        if self.setup_screen.is_some() || self.mfa_modal.is_some() {
+            warn!("Ignoring IPC command while setup or authentication modal is active");
             return;
         }
 
         // Untrusted external `fjord://` URLs must be explicitly confirmed before initiating SSH/SFTP
-        // connections or opening shells in arbitrary directories.
+        // connections or spawning local shells.
         if dispatched.origin == CommandOrigin::ExternalUrl {
             let confirmation_detail = match &dispatched.command {
                 IpcCommand::Ssh { target, .. } => {
@@ -53,27 +53,34 @@ impl Workspace {
                     ))
                 }
                 IpcCommand::NewTab { cwd: Some(dir) } | IpcCommand::Split { cwd: Some(dir), .. } => {
-                    let safe = fjord_ssh::sanitize_terminal_text(dir);
+                    let Some(canon) = resolve_existing_cwd(dir.as_str()) else {
+                        warn!("Rejected external fjord:// request with invalid or non-existent directory");
+                        return;
+                    };
+                    let safe = fjord_ssh::sanitize_terminal_text(&canon.display().to_string());
                     Some(format!(
                         "An external link requested opening a local shell in:\n\n{safe}"
                     ))
                 }
-                IpcCommand::Focus | IpcCommand::NewTab { cwd: None } | IpcCommand::Split { cwd: None, .. } => {
-                    None
-                }
+                IpcCommand::NewTab { cwd: None } | IpcCommand::Split { cwd: None, .. } => Some(
+                    "An external link requested opening a new local terminal shell.".to_string(),
+                ),
+                IpcCommand::Focus => None,
             };
 
             if let Some(detail) = confirmation_detail {
                 let cmd = dispatched.command;
+                // Place Cancel as the primary default (Return/Escape) button so a focus-stealing
+                // external link can never be accidentally approved mid-keystroke.
                 let prompt = window.prompt(
                     PromptLevel::Warning,
                     "Allow external fjord:// request?",
                     Some(&detail),
-                    &[PromptButton::ok("Allow"), PromptButton::cancel("Cancel")],
+                    &[PromptButton::cancel("Cancel"), PromptButton::ok("Allow")],
                     cx,
                 );
                 cx.spawn_in(window, async move |weak, cx| {
-                    if matches!(prompt.await, Ok(0)) {
+                    if matches!(prompt.await, Ok(1)) {
                         let _ = weak.update_in(cx, |this, window, cx| {
                             this.execute_ipc_command(cmd, window, cx);
                         });
@@ -128,14 +135,14 @@ impl Workspace {
                         None => self.add_ssh_tab(ssh_cfg, window, cx),
                     },
                     Err(err) => {
-                        warn!(target = %target, "IPC SSH command failed to resolve target: {err}");
+                        warn!("IPC SSH command failed to resolve target: {err}");
                     }
                 }
             }
             IpcCommand::Sftp { target } => match self.resolve_ipc_ssh_config(&target, cx) {
                 Ok(ssh_cfg) => self.open_sftp_for_config(ssh_cfg, None, window, cx),
                 Err(err) => {
-                    warn!(target = %target, "IPC SFTP command failed to resolve target: {err}");
+                    warn!("IPC SFTP command failed to resolve target: {err}");
                 }
             },
         }

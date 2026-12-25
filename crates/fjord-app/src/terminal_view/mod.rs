@@ -374,7 +374,7 @@ impl EntityInputHandler for TerminalView {
         &mut self,
         _range_utf16: Option<Range<usize>>,
         new_text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.ime_marked_text = None;
@@ -387,7 +387,26 @@ impl EntityInputHandler for TerminalView {
             return;
         }
         self.reset_cursor_blink();
-        if new_text.contains('\n') || new_text.contains('\r') {
+        if let Some((title, detail)) = unsafe_paste_summary(new_text) {
+            if self.confirm_multiline_paste {
+                let text = new_text.to_string();
+                let prompt = window.prompt(
+                    PromptLevel::Warning,
+                    &title,
+                    Some(&detail),
+                    &[PromptButton::cancel("Cancel"), PromptButton::ok("Paste")],
+                    cx,
+                );
+                cx.spawn_in(window, async move |weak, cx| {
+                    if matches!(prompt.await, Ok(1)) {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.perform_paste(text, cx);
+                        });
+                    }
+                })
+                .detach();
+                return;
+            }
             self.perform_paste(new_text.to_string(), cx);
             return;
         }
@@ -1582,11 +1601,6 @@ impl TerminalView {
         self.focus_handle.focus(window, cx);
         self.terminal.set_focused(window.is_window_active());
     }
-
-    pub fn send_text(&self, text: &str) {
-        self.terminal.write_bytes(text.as_bytes());
-    }
-
 }
 
 impl Render for TerminalView {

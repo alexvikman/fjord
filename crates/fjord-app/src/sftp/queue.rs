@@ -258,38 +258,54 @@ impl SftpBrowserView {
                             let Ok(safe_root) = sanitize_download_name(&dir_name) else {
                                 continue;
                             };
-                            let local_root_dir = local_base.join(&safe_root);
-                            if !local_root_dir.exists()
-                                && std::fs::create_dir_all(&local_root_dir).is_ok()
-                            {
+                            let (local_root_dir, root_created) =
+                                match helpers::ensure_confined_dir_nofollow(
+                                    &local_base,
+                                    std::slice::from_ref(&safe_root),
+                                ) {
+                                    Ok(v) => v,
+                                    Err(err) => return Err(err),
+                                };
+                            if root_created {
                                 created_dirs += 1;
                             }
                             let remote_dir = join_remote_path(&remote_base, &dir_name);
                             let tree = session.collect_remote_tree_blocking(remote_dir)?;
                             for node in tree {
-                                let mut local_dest = local_base.join(&safe_root);
-                                for seg in &node.rel_components {
-                                    local_dest.push(seg);
-                                }
                                 if node.is_dir {
-                                    // Preserve empty directories locally during recursive download.
-                                    if !local_dest.exists()
-                                        && std::fs::create_dir_all(&local_dest).is_ok()
+                                    // Preserve empty directories locally while blocking symlink traversal.
+                                    if let Ok((_, created)) = helpers::ensure_confined_dir_nofollow(
+                                        &local_root_dir,
+                                        &node.rel_components,
+                                    ) && created
                                     {
                                         created_dirs += 1;
                                     }
                                 } else {
-                                    let label = format!(
-                                        "{safe_root}/{}",
-                                        node.rel_components.join("/")
-                                    );
-                                    files.push((
-                                        local_dest,
-                                        node.remote_path,
-                                        label,
-                                        node.size,
-                                        node.mtime,
-                                    ));
+                                    let parent_segs =
+                                        &node.rel_components[..node.rel_components.len().saturating_sub(1)];
+                                    let Some(leaf_name) = node.rel_components.last() else {
+                                        continue;
+                                    };
+                                    if let Ok((local_parent, _)) =
+                                        helpers::ensure_confined_dir_nofollow(
+                                            &local_root_dir,
+                                            parent_segs,
+                                        )
+                                    {
+                                        let local_dest = local_parent.join(leaf_name);
+                                        let label = format!(
+                                            "{safe_root}/{}",
+                                            node.rel_components.join("/")
+                                        );
+                                        files.push((
+                                            local_dest,
+                                            node.remote_path,
+                                            label,
+                                            node.size,
+                                            node.mtime,
+                                        ));
+                                    }
                                 }
                             }
                         }

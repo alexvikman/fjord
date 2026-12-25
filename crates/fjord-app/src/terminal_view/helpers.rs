@@ -191,8 +191,55 @@ pub(super) fn derive_env_badge(color: Option<&str>, tags: &[String]) -> Option<S
     }
 }
 
+/// Target shell quoting family for safely escaping drag-and-dropped filesystem paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DropShellFamily {
+    Posix,
+    Fish,
+    Nushell,
+    PowerShell,
+    CmdExe,
+}
+
+impl DropShellFamily {
+    pub(super) fn detect(is_windows_local: bool, shell_label: &str) -> Self {
+        let lower = shell_label.trim().to_ascii_lowercase();
+        if lower == "fish" {
+            Self::Fish
+        } else if matches!(lower.as_str(), "nu" | "nushell") {
+            Self::Nushell
+        } else if is_windows_local {
+            if matches!(lower.as_str(), "cmd" | "cmd.exe") {
+                Self::CmdExe
+            } else if matches!(lower.as_str(), "bash" | "sh" | "zsh" | "wsl" | "wsl.exe") {
+                Self::Posix
+            } else {
+                Self::PowerShell
+            }
+        } else {
+            Self::Posix
+        }
+    }
+}
+
 /// Safely shell-escape dropped filesystem paths for insertion at a terminal prompt.
-pub(super) fn format_dropped_paths(paths: &[std::path::PathBuf], is_windows_local: bool) -> Option<String> {
+#[cfg(test)]
+pub(super) fn format_dropped_paths(
+    paths: &[std::path::PathBuf],
+    is_windows_local: bool,
+) -> Option<String> {
+    let family = if is_windows_local {
+        DropShellFamily::PowerShell
+    } else {
+        DropShellFamily::Posix
+    };
+    format_dropped_paths_for_shell(paths, family)
+}
+
+pub(super) fn format_dropped_paths_for_shell(
+    paths: &[std::path::PathBuf],
+    shell: DropShellFamily,
+) -> Option<String> {
     let mut parts = Vec::with_capacity(paths.len());
     for path in paths.iter().take(64) {
         let raw = path.to_string_lossy();
@@ -204,39 +251,82 @@ pub(super) fn format_dropped_paths(paths: &[std::path::PathBuf], is_windows_loca
         if clean.is_empty() {
             continue;
         }
-        if is_windows_local {
-            let needs_quote = clean.chars().any(|c| {
-                c.is_whitespace()
-                    || matches!(
-                        c,
-                        '\'' | '"'
-                            | '$'
-                            | '`'
-                            | '&'
-                            | '|'
-                            | ';'
-                            | '('
-                            | ')'
-                            | '{'
-                            | '}'
-                            | '#'
-                            | '@'
-                    )
-            });
-            if needs_quote {
-                parts.push(format!("'{}'", clean.replace('\'', "''")));
-            } else {
-                parts.push(clean);
+        match shell {
+            DropShellFamily::PowerShell => {
+                let needs_quote = clean.chars().any(|c| {
+                    !(c.is_ascii_alphanumeric() || matches!(c, '\\' | '/' | ':' | '.' | '_' | '-'))
+                });
+                if needs_quote {
+                    // PowerShell treats ASCII `'` AND Unicode curly single quotes U+2018..=U+201B
+                    // as single-quote string delimiters; double all of them to prevent breakout.
+                    let mut escaped = String::with_capacity(clean.len() + 8);
+                    for c in clean.chars() {
+                        match c {
+                            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                                escaped.push(c);
+                                escaped.push(c);
+                            }
+                            other => escaped.push(other),
+                        }
+                    }
+                    parts.push(format!("'{escaped}'"));
+                } else {
+                    parts.push(clean);
+                }
             }
-        } else {
-            let needs_quote = clean.chars().any(|c| {
-                !(c.is_ascii_alphanumeric()
-                    || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@'))
-            });
-            if needs_quote {
-                parts.push(format!("'{}'", clean.replace('\'', "'\\''")));
-            } else {
-                parts.push(clean);
+            DropShellFamily::CmdExe => {
+                // `cmd.exe` does not treat `'` as a quote delimiter; use double quotes and strip
+                // `"` and `%`/`!` (delayed expansion / env expansion) when quoting unsafe paths.
+                let safe: String = clean
+                    .chars()
+                    .filter(|c| !matches!(c, '"' | '%' | '!'))
+                    .collect();
+                if safe.is_empty() {
+                    continue;
+                }
+                let needs_quote = safe.chars().any(|c| {
+                    !(c.is_ascii_alphanumeric() || matches!(c, '\\' | '/' | ':' | '.' | '_' | '-'))
+                });
+                if needs_quote {
+                    parts.push(format!("\"{safe}\""));
+                } else {
+                    parts.push(safe);
+                }
+            }
+            DropShellFamily::Fish => {
+                let needs_quote = clean.chars().any(|c| {
+                    !(c.is_ascii_alphanumeric()
+                        || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@'))
+                });
+                if needs_quote {
+                    // In Fish single-quoted strings, `\` escapes `\` and `'`.
+                    let escaped = clean.replace('\\', "\\\\").replace('\'', "\\'");
+                    parts.push(format!("'{escaped}'"));
+                } else {
+                    parts.push(clean);
+                }
+            }
+            DropShellFamily::Nushell => {
+                let needs_quote = clean.chars().any(|c| {
+                    !(c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | ':'))
+                });
+                if needs_quote {
+                    let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
+                    parts.push(format!("\"{escaped}\""));
+                } else {
+                    parts.push(clean);
+                }
+            }
+            DropShellFamily::Posix => {
+                let needs_quote = clean.chars().any(|c| {
+                    !(c.is_ascii_alphanumeric()
+                        || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@'))
+                });
+                if needs_quote {
+                    parts.push(format!("'{}'", clean.replace('\'', "'\\''")));
+                } else {
+                    parts.push(clean);
+                }
             }
         }
     }
@@ -470,5 +560,28 @@ mod pane_header_tests {
         let (utf8_mid, adj_mid) = utf16_range_to_utf8(s, 3..5);
         assert_eq!(&s[utf8_mid], "🚀日");
         assert_eq!(adj_mid, 2..5);
+    }
+
+    #[test]
+    fn formats_dropped_paths_safely_for_fish_powershell_unicode_quotes_and_cmd() {
+        use std::path::PathBuf;
+
+        // Fish treats backslash before single quote as an escape inside single quotes.
+        let fish_path = PathBuf::from(r"/tmp/a\';id;#");
+        let fish_out = format_dropped_paths_for_shell(&[fish_path], DropShellFamily::Fish);
+        assert_eq!(fish_out.as_deref(), Some(r"'/tmp/a\\\';id;#'"));
+
+        // PowerShell treats Unicode curly single quotes U+2018..U+201B as string delimiters.
+        let ps_path = PathBuf::from("C:\\tmp\\a\u{2019};calc;\u{2018}.txt");
+        let ps_out = format_dropped_paths_for_shell(&[ps_path], DropShellFamily::PowerShell);
+        assert_eq!(
+            ps_out.as_deref(),
+            Some("'C:\\tmp\\a\u{2019}\u{2019};calc;\u{2018}\u{2018}.txt'")
+        );
+
+        // cmd.exe does not treat single quotes as delimiters; wrap in double quotes and strip `"` / `%` / `!`.
+        let cmd_path = PathBuf::from("C:\\tmp\\a & calc.exe %TEMP%\"!x!");
+        let cmd_out = format_dropped_paths_for_shell(&[cmd_path], DropShellFamily::CmdExe);
+        assert_eq!(cmd_out.as_deref(), Some("\"C:\\tmp\\a & calc.exe TEMPx\""));
     }
 }

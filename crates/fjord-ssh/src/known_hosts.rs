@@ -173,21 +173,29 @@ pub fn check_known_host_key_in_path(
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(KnownHostCheck::Unknown),
         Err(err) => return Err(err),
     };
+    Ok(check_entries_for_host(host, port, key, &entries))
+}
 
-    for entry in &entries {
+fn check_entries_for_host(
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    entries: &[KnownHostEntry],
+) -> KnownHostCheck {
+    for entry in entries {
         if entry.kind == EntryKind::Revoked
             && match_host_patterns(host, port, &entry.patterns)
             && entry.key.key_data() == key.key_data()
         {
-            return Ok(KnownHostCheck::Revoked { line: entry.line });
+            return KnownHostCheck::Revoked { line: entry.line };
         }
     }
 
     let mut first_mismatch_line: Option<usize> = None;
-    for entry in &entries {
+    for entry in entries {
         if entry.kind == EntryKind::Plain && match_host_patterns(host, port, &entry.patterns) {
             if entry.key.key_data() == key.key_data() {
-                return Ok(KnownHostCheck::Matched);
+                return KnownHostCheck::Matched;
             }
             if first_mismatch_line.is_none() {
                 first_mismatch_line = Some(entry.line);
@@ -196,8 +204,8 @@ pub fn check_known_host_key_in_path(
     }
 
     match first_mismatch_line {
-        Some(line) => Ok(KnownHostCheck::KeyChanged { line }),
-        None => Ok(KnownHostCheck::Unknown),
+        Some(line) => KnownHostCheck::KeyChanged { line },
+        None => KnownHostCheck::Unknown,
     }
 }
 
@@ -219,25 +227,37 @@ pub fn learn_known_hosts_in_path(
     key: &PublicKey,
     path: &Path,
 ) -> io::Result<()> {
+    crate::ssh::validate_ssh_host(host)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    if port == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing port 0 in known_hosts",
+        ));
+    }
+
     let _guard = write_lock().lock();
 
     if let Some(parent) = path.parent() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            if !parent.exists() {
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)?;
-            } else {
-                let meta = std::fs::symlink_metadata(parent)?;
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "refusing symlinked ~/.ssh directory",
-                    ));
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "refusing symlinked ~/.ssh directory",
+                        ));
+                    }
                 }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    std::fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(parent)?;
+                }
+                Err(err) => return Err(err),
             }
         }
         #[cfg(not(unix))]
@@ -260,7 +280,7 @@ pub fn learn_known_hosts_in_path(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut file = opts.open(path)?;
     let meta = file.metadata()?;
@@ -270,13 +290,52 @@ pub fn learn_known_hosts_in_path(
             "refusing non-regular known_hosts target",
         ));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.mode() & 0o022) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing group/world-writable known_hosts file",
+            ));
+        }
+        if let Ok(uid) = crate::agent::current_user_uid()
+            && meta.uid() != uid
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing known_hosts file owned by another user",
+            ));
+        }
+    }
 
-    // Deduplicate concurrent TOFU learns for the same `(host, port, key)`.
-    if matches!(
-        check_known_host_key_in_path(host, port, key, path),
-        Ok(KnownHostCheck::Matched)
-    ) {
-        return Ok(());
+    // Re-verify directly against the opened file descriptor (eliminating path TOCTOU):
+    // deduplicate identical keys, and fail closed if a conflicting key or @revoked entry
+    // appeared during the interactive TOFU confirmation window.
+    {
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(0))?;
+        let entries = parse_known_hosts_from_reader(BufReader::new(&file))?;
+        match check_entries_for_host(host, port, key, &entries) {
+            KnownHostCheck::Matched => return Ok(()),
+            KnownHostCheck::KeyChanged { line } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "conflicting host key already recorded in known_hosts:{line}; refusing TOFU append"
+                    ),
+                ));
+            }
+            KnownHostCheck::Revoked { line } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "host key is marked @revoked in known_hosts:{line}; refusing TOFU append"
+                    ),
+                ));
+            }
+            KnownHostCheck::Unknown => {}
+        }
     }
 
     // If the existing file is non-empty and lacks a trailing newline, insert one first so we
@@ -324,10 +383,13 @@ pub fn verify_server_certificate(host: &str, port: u16, cert: &Certificate) -> C
     let Some(path) = default_known_hosts_path() else {
         return CertCheckOutcome::NoMatchingCa;
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return CertCheckOutcome::Invalid("system clock is before UNIX epoch".to_string());
+    };
+    let now = dur.as_secs();
+    if now == 0 {
+        return CertCheckOutcome::Invalid("system clock is invalid (UNIX epoch 0)".to_string());
+    }
     verify_server_certificate_in_path(host, port, cert, now, &path)
 }
 
@@ -420,6 +482,15 @@ pub fn verify_server_certificate_in_path(
 }
 
 fn open_known_hosts_readonly(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent()
+        && let Ok(pmeta) = std::fs::symlink_metadata(parent)
+        && (pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing symlinked or non-directory known_hosts parent",
+        ));
+    }
     let lmeta = std::fs::symlink_metadata(path)?;
     if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
         return Err(io::Error::new(
@@ -458,13 +529,30 @@ fn open_known_hosts_readonly(path: &Path) -> io::Result<File> {
                 "known_hosts changed during open",
             ));
         }
+        if (fmeta.mode() & 0o022) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing group/world-writable known_hosts file",
+            ));
+        }
+        if let Ok(uid) = crate::agent::current_user_uid()
+            && fmeta.uid() != uid
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing known_hosts file owned by another user",
+            ));
+        }
     }
     Ok(file)
 }
 
 fn load_known_hosts_entries(path: &Path) -> io::Result<Vec<KnownHostEntry>> {
     let file = open_known_hosts_readonly(path)?;
-    let mut reader = BufReader::new(file);
+    parse_known_hosts_from_reader(BufReader::new(file))
+}
+
+fn parse_known_hosts_from_reader<R: BufRead>(mut reader: R) -> io::Result<Vec<KnownHostEntry>> {
     let mut out = Vec::new();
     let mut raw_line = Vec::new();
     let mut total_read: u64 = 0;
@@ -1067,6 +1155,60 @@ mod tests {
         );
         let contents = std::fs::read_to_string(&kh).unwrap();
         assert_eq!(contents.lines().count(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn learn_known_hosts_refuses_wildcards_conflicts_revoked_and_writable_files() {
+        let key_a = test_ed25519_key(31);
+        let key_b = test_ed25519_key(32);
+
+        let dir = std::env::temp_dir().join(format!("fjord-kh-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let kh = dir.join("known_hosts");
+
+        // Wildcard or metacharacter hostnames must never be written to known_hosts.
+        assert!(learn_known_hosts_in_path("*", 22, key_a.public_key(), &kh).is_err());
+        assert!(learn_known_hosts_in_path("a,b.example.com", 22, key_a.public_key(), &kh).is_err());
+
+        // Learn key_a for prod.example.com, then refuse silently appending a conflicting key_b.
+        learn_known_hosts_in_path("prod.example.com", 22, key_a.public_key(), &kh).unwrap();
+        let conflict = learn_known_hosts_in_path("prod.example.com", 22, key_b.public_key(), &kh);
+        assert!(conflict.is_err());
+        assert_eq!(
+            conflict.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        // Refuse TOFU append for a revoked host key.
+        let revoked_line = format!(
+            "\n@revoked revoked.example.com {}\n",
+            key_b.public_key().to_openssh().unwrap()
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&kh)
+            .unwrap()
+            .write_all(revoked_line.as_bytes())
+            .unwrap();
+        let rev_err = learn_known_hosts_in_path("revoked.example.com", 22, key_b.public_key(), &kh);
+        assert!(rev_err.is_err());
+
+        // Group/world-writable known_hosts must be refused for both read and write on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&kh, std::fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(
+                check_known_host_key_in_path("prod.example.com", 22, key_a.public_key(), &kh)
+                    .is_err()
+            );
+            assert!(
+                learn_known_hosts_in_path("new.example.com", 22, key_a.public_key(), &kh).is_err()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

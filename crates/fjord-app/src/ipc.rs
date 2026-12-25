@@ -753,7 +753,7 @@ mod platform {
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("Failed to set 0600 permissions on IPC socket: {e}"))?;
 
-        info!(path = %sock_path.display(), "Started local IPC control socket");
+        info!("Started local IPC control socket");
 
         std::thread::Builder::new()
             .name("fjord-ipc-server".to_string())
@@ -773,10 +773,11 @@ mod platform {
                         continue;
                     }
                     let tx = tx.clone();
-                    let active = Arc::clone(&active_conns);
-                    let _ = std::thread::Builder::new()
+                    let guard = ConnSlotGuard(Arc::clone(&active_conns));
+                    if std::thread::Builder::new()
                         .name("fjord-ipc-conn".to_string())
                         .spawn(move || {
+                            let _guard = guard;
                             let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
                             let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
 
@@ -789,8 +790,11 @@ mod platform {
                                     let _ = stream.flush();
                                 }
                             }
-                            active.fetch_sub(1, Ordering::AcqRel);
-                        });
+                        })
+                        .is_err()
+                    {
+                        debug!("Failed to spawn IPC connection handler thread");
+                    }
                 }
             })
             .map_err(|e| format!("Failed to spawn IPC listener thread: {e}"))?;
@@ -882,6 +886,92 @@ mod platform {
         Ok(hex)
     }
 
+    fn compute_ipc_mac(token: &str, client_nonce: &str, server_nonce: &str) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let mut h = Sha256::new();
+        h.update(b"fjord-ipc-auth-v1\0");
+        h.update(token.as_bytes());
+        h.update(b"\0");
+        h.update(client_nonce.as_bytes());
+        h.update(b"\0");
+        h.update(server_nonce.as_bytes());
+        let digest = h.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
+    }
+
+    /// Perform mutual challenge-response server authentication over loopback TCP so a rogue
+    /// local process squatting on a stale port can never receive `IpcRequest` or block startup.
+    fn authenticate_server_handshake(stream: &mut TcpStream, token: &str) -> Result<(), String> {
+        let client_nonce = generate_token()?;
+        writeln!(stream, "HELLO {client_nonce}")
+            .and_then(|()| stream.flush())
+            .map_err(|e| format!("IPC handshake write failed: {e}"))?;
+
+        let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+        let mut line = String::new();
+        let n = reader
+            .by_ref()
+            .take(512)
+            .read_line(&mut line)
+            .map_err(|e| format!("IPC handshake read failed: {e}"))?;
+        if n == 0 {
+            return Err("IPC peer closed connection during handshake".to_string());
+        }
+        let mut parts = line.trim().split_whitespace();
+        if parts.next() != Some("AUTH") {
+            return Err("IPC peer failed mutual authentication banner".to_string());
+        }
+        let Some(server_nonce) = parts.next() else {
+            return Err("IPC peer omitted server nonce".to_string());
+        };
+        let Some(server_mac) = parts.next() else {
+            return Err("IPC peer omitted server MAC".to_string());
+        };
+        if server_nonce.len() < 32 {
+            return Err("IPC peer server nonce too short".to_string());
+        }
+        let expected = compute_ipc_mac(token, &client_nonce, server_nonce);
+        if !ct_eq(server_mac.as_bytes(), expected.as_bytes()) {
+            return Err("IPC server failed token authentication (stale/hijacked port)".to_string());
+        }
+        Ok(())
+    }
+
+    fn answer_client_handshake(stream: &mut TcpStream, token: &str) -> Result<bool, String> {
+        let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+        let mut line = String::new();
+        let n = reader
+            .by_ref()
+            .take(512)
+            .read_line(&mut line)
+            .map_err(|e| format!("IPC client hello read failed: {e}"))?;
+        if n == 0 {
+            return Err("EOF before IPC hello".to_string());
+        }
+        let trimmed = line.trim();
+        let (is_probe, client_nonce) = if let Some(rest) = trimmed.strip_prefix("PROBE ") {
+            (true, rest.trim())
+        } else if let Some(rest) = trimmed.strip_prefix("HELLO ") {
+            (false, rest.trim())
+        } else {
+            return Err("Invalid IPC handshake prefix".to_string());
+        };
+        if client_nonce.len() < 32 || client_nonce.len() > 128 {
+            return Err("Invalid IPC client nonce length".to_string());
+        }
+        let server_nonce = generate_token()?;
+        let mac = compute_ipc_mac(token, client_nonce, &server_nonce);
+        writeln!(stream, "AUTH {server_nonce} {mac}")
+            .and_then(|()| stream.flush())
+            .map_err(|e| format!("IPC handshake reply failed: {e}"))?;
+        Ok(is_probe)
+    }
+
     pub fn start_server_in(
         dir: &Path,
         tx: async_channel::Sender<DispatchedCommand>,
@@ -890,11 +980,33 @@ mod platform {
             .map_err(|e| format!("Failed to create IPC runtime directory: {e}"))?;
         let desc_path = descriptor_path(dir);
 
-        // If an existing descriptor points to a live Fjord instance, do not overwrite it.
+        // Only treat an existing descriptor as live if the listener proves knowledge of
+        // `existing.token` via challenge-response (prevents stale-port squatting takeover).
         if let Ok(existing) = read_descriptor(&desc_path) {
             let addr = SocketAddr::from(([127, 0, 0, 1], existing.port));
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
-                return Err("Another Fjord IPC server is already active".to_string());
+            if let Ok(mut probe) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+                let _ = probe.set_read_timeout(Some(Duration::from_millis(300)));
+                let _ = probe.set_write_timeout(Some(Duration::from_millis(300)));
+                if let Ok(nonce) = generate_token()
+                    && writeln!(probe, "PROBE {nonce}").is_ok()
+                    && probe.flush().is_ok()
+                {
+                    let mut reader = BufReader::new(&probe);
+                    let mut line = String::new();
+                    if reader.take(512).read_line(&mut line).is_ok() {
+                        let mut parts = line.trim().split_whitespace();
+                        if parts.next() == Some("AUTH")
+                            && let (Some(sn), Some(mac)) = (parts.next(), parts.next())
+                            && sn.len() >= 32
+                            && ct_eq(
+                                mac.as_bytes(),
+                                compute_ipc_mac(&existing.token, &nonce, sn).as_bytes(),
+                            )
+                        {
+                            return Err("Another Fjord IPC server is already active".to_string());
+                        }
+                    }
+                }
             }
         }
 
@@ -942,20 +1054,33 @@ mod platform {
                     }
                     let token = token.clone();
                     let tx = tx.clone();
-                    let active = Arc::clone(&active_conns);
-                    let _ = std::thread::Builder::new()
+                    let guard = ConnSlotGuard(Arc::clone(&active_conns));
+                    if std::thread::Builder::new()
                         .name("fjord-ipc-conn".to_string())
                         .spawn(move || {
+                            let _guard = guard;
                             let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
                             let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
+
+                            match answer_client_handshake(&mut stream, &token) {
+                                Ok(true) => return, // Liveness probe completed.
+                                Ok(false) => {}
+                                Err(err) => {
+                                    debug!("IPC handshake rejected: {err}");
+                                    return;
+                                }
+                            }
 
                             let response = handle_stream(&stream, Some(&token), &tx);
                             if let Ok(json) = serde_json::to_string(&response) {
                                 let _ = writeln!(stream, "{json}");
                                 let _ = stream.flush();
                             }
-                            active.fetch_sub(1, Ordering::AcqRel);
-                        });
+                        })
+                        .is_err()
+                    {
+                        debug!("Failed to spawn IPC connection handler thread");
+                    }
                 }
             })
             .map_err(|e| format!("Failed to spawn IPC listener thread: {e}"))?;
@@ -984,6 +1109,11 @@ mod platform {
         let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
 
+        // Authenticate the server BEFORE sending `IpcRequest` (prevents leaking token/targets to squatters).
+        if authenticate_server_handshake(&mut stream, &desc.token).is_err() {
+            return Ok(false);
+        }
+
         let req = IpcRequest {
             token: Some(desc.token),
             origin: dispatched.origin,
@@ -996,6 +1126,14 @@ mod platform {
             .map_err(|e| format!("Failed to send IPC request: {e}"))?;
 
         read_ipc_response(&stream)
+    }
+}
+
+struct ConnSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

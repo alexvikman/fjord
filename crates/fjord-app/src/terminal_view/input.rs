@@ -1207,7 +1207,8 @@ impl TerminalView {
             return;
         }
         let is_windows_local = cfg!(windows) && self.kind == SessionKind::Local;
-        let Some(formatted) = format_dropped_paths(paths.paths(), is_windows_local) else {
+        let shell_family = DropShellFamily::detect(is_windows_local, self.terminal.default_label());
+        let Some(formatted) = format_dropped_paths_for_shell(paths.paths(), shell_family) else {
             return;
         };
         self.focus_handle.focus(window, cx);
@@ -1231,7 +1232,7 @@ impl TerminalView {
         self.copy_last_command_output_to_clipboard(cx);
     }
 
-    pub(super) fn perform_paste(&mut self, text: String, cx: &mut Context<Self>) {
+    pub(crate) fn perform_paste(&mut self, text: String, cx: &mut Context<Self>) {
         self.terminal.paste_text(&text);
         if self.broadcast_enabled {
             cx.emit(TerminalViewEvent::BroadcastPaste(text));

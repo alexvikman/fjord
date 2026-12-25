@@ -125,8 +125,9 @@ pub(super) fn current_hms() -> String {
 }
 
 pub(super) fn file_mtime_size(path: &Path) -> Option<(std::time::SystemTime, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() {
+    // Use symlink_metadata so a swapped symlink inside a preview dir can never redirect auto-upload.
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
         return None;
     }
     let modified = meta.modified().ok()?;
@@ -572,24 +573,88 @@ pub(super) fn find_type_ahead_match(names: &[&str], query: &str, current_idx: Op
 }
 
 pub(super) fn reveal_in_os_file_manager(path: &Path) {
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return;
+    };
+    if !canonical.is_absolute() {
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open")
+        let _ = std::process::Command::new("/usr/bin/open")
             .arg("-R")
-            .arg(path)
+            .arg("--")
+            .arg(&canonical)
             .spawn();
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
-            .spawn();
+        let explorer = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("explorer.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\explorer.exe"));
+        let display = canonical.to_string_lossy();
+        // `explorer.exe /select,` splits on commas; if the filename contains `,`, open its parent folder safely.
+        if display.contains(',') {
+            let parent = canonical.parent().unwrap_or(&canonical);
+            let _ = std::process::Command::new(explorer).arg(parent).spawn();
+        } else {
+            let _ = std::process::Command::new(explorer)
+                .arg(format!("/select,{display}"))
+                .spawn();
+        }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let dir = path.parent().unwrap_or(path);
+        let dir = canonical.parent().unwrap_or(&canonical);
         let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
     }
+}
+
+/// Safely create nested directories under `root` component-by-component, rejecting any
+/// symlinked intermediate directory or escape outside `root`.
+pub(super) fn ensure_confined_dir_nofollow(
+    root: &Path,
+    rel_components: &[String],
+) -> Result<(PathBuf, bool), String> {
+    let canonical_root = std::fs::canonicalize(root)
+        .map_err(|e| format!("Could not resolve destination root: {e}"))?;
+    let mut cur = canonical_root.clone();
+    let mut created_any = false;
+    for seg in rel_components {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.contains(['/', '\\', '\0'])
+        {
+            return Err(format!("Refusing unsafe directory segment `{seg}`"));
+        }
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "Refusing symlinked or non-directory download target: {}",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur)
+                    .map_err(|e| format!("Could not create directory {}: {e}", cur.display()))?;
+                created_any = true;
+            }
+            Err(err) => {
+                return Err(format!("Could not inspect {}: {err}", cur.display()));
+            }
+        }
+    }
+    let canonical_dest = std::fs::canonicalize(&cur)
+        .map_err(|e| format!("Could not verify destination directory: {e}"))?;
+    if !canonical_dest.starts_with(&canonical_root) {
+        return Err("Refusing destination directory escaping download root".to_string());
+    }
+    Ok((canonical_dest, created_any))
 }
 
 pub(super) const SHORT_MONTHS: [&str; 12] = [

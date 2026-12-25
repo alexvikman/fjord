@@ -50,7 +50,12 @@ impl MfaModal {
         let answers = (0..prompt.fields.len())
             .map(|_| TextFieldState::new())
             .collect();
-        let save_password_label = if prompt.is_password_prompt {
+        // Only allow saving a password to the local vault when the server did not attach custom
+        // instructions or a challenge banner that could be used to phish a vault passphrase.
+        let save_password_label = if prompt.is_password_prompt
+            && prompt.name.trim().is_empty()
+            && prompt.instructions.trim().is_empty()
+        {
             save_password_label
         } else {
             None
@@ -177,7 +182,16 @@ impl Render for MfaModal {
                     format!("{}@{}:{}", p.username, p.host, p.port)
                 };
                 let server_name: String = p.name.trim().chars().take(128).collect();
-                let instructions: String = p.instructions.trim().chars().take(1024).collect();
+                let instructions: String = p
+                    .instructions
+                    .trim()
+                    .lines()
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .chars()
+                    .take(512)
+                    .collect();
                 (host_str, server_name, instructions, p.fields.clone())
             }
             None => (String::new(), String::new(), String::new(), Vec::new()),
@@ -344,20 +358,40 @@ impl Render for MfaModal {
                             .max_h(px(440.0))
                             .overflow_y_scroll()
                             .restrict_scroll_to_axis()
-                            .when(!server_name.is_empty(), |el| {
+                            .when(!server_name.is_empty() || !instructions.trim().is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .text_size(px(11.5))
-                                        .text_color(theme.text_muted)
-                                        .child(format!("Server prompt: {server_name}")),
-                                )
-                            })
-                            .when(!instructions.trim().is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(theme.text_muted)
-                                        .child(instructions.trim().to_string()),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .px(px(10.0))
+                                        .py(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.chrome_bg)
+                                        .border_1()
+                                        .border_color(theme.chrome_border)
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(theme.text_muted)
+                                                .child("Remote server message (untrusted)"),
+                                        )
+                                        .when(!server_name.is_empty(), |box_el| {
+                                            box_el.child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_secondary)
+                                                    .child(server_name.clone()),
+                                            )
+                                        })
+                                        .when(!instructions.trim().is_empty(), |box_el| {
+                                            box_el.child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(instructions.trim().to_string()),
+                                            )
+                                        }),
                                 )
                             })
                             .children(field_els)

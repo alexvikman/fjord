@@ -93,6 +93,7 @@ struct PaneEntry {
 struct SettingsTabEntry {
     view: Entity<SettingsModal>,
     _sub: Subscription,
+    _obs: Subscription,
 }
 
 struct SftpTabEntry {
@@ -103,6 +104,7 @@ struct SftpTabEntry {
 struct ConnectionsTabEntry {
     view: Entity<ConnectionManagerModal>,
     _sub: Subscription,
+    _obs: Subscription,
     return_to_tab: Option<Uuid>,
 }
 
@@ -337,6 +339,7 @@ struct ActiveSetup {
 struct ActiveMfa {
     view: Entity<MfaModal>,
     _sub: Subscription,
+    _done_tx: async_channel::Sender<()>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -555,18 +558,26 @@ impl Workspace {
                         cx.notify();
                     }
                 }
-                if let Some(tab) = this.tabs.get_mut(this.active_tab) {
-                    if active
-                        && (tab.has_bell || tab.has_activity || tab.finished_command.is_some())
-                    {
-                        tab.has_bell = false;
-                        tab.has_activity = false;
-                        tab.finished_command = None;
-                        cx.notify();
+                if active {
+                    if let Some(tab) = this.tabs.get_mut(this.active_tab) {
+                        if tab.has_bell || tab.has_activity || tab.finished_command.is_some() {
+                            tab.has_bell = false;
+                            tab.has_activity = false;
+                            tab.finished_command = None;
+                            cx.notify();
+                        }
+                        tab.for_each_view(&mut |view| {
+                            view.update(cx, |v, cx| v.sync_window_focus(true, window, cx));
+                        });
                     }
-                    tab.for_each_view(&mut |view| {
-                        view.update(cx, |v, cx| v.sync_window_focus(active, window, cx));
-                    });
+                } else {
+                    // Clear focus across ALL tabs when window deactivates so no background tab
+                    // retains stale `is_focused == true` (gating OSC 52 clipboard writes).
+                    for tab in &this.tabs {
+                        tab.for_each_view(&mut |view| {
+                            view.update(cx, |v, cx| v.sync_window_focus(false, window, cx));
+                        });
+                    }
                 }
             });
 

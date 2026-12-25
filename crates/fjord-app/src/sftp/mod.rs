@@ -808,10 +808,25 @@ impl SftpBrowserView {
         cx.notify();
     }
 
-    /// Immediately zeroize any RAM-cached session password and cached shared SSH transport
-    /// handle for this SFTP tab (called whenever the encrypted vault locks).
-    pub fn purge_cached_credentials(&self) {
+    /// Immediately zeroize any RAM-cached session password, cancel queued/active transfers,
+    /// and disconnect all live SFTP channels/transports (called whenever the encrypted vault locks).
+    pub fn purge_cached_credentials(&mut self, cx: &mut Context<Self>) {
+        for item in &mut self.queue {
+            if matches!(
+                item.status,
+                TransferStatus::Queued
+                    | TransferStatus::Running
+                    | TransferStatus::AwaitingConflict
+            ) {
+                item.cancel_flag.store(true, Ordering::Release);
+                item.status = TransferStatus::Cancelled;
+            }
+        }
         self.browse_session.purge_cached_credentials();
+        for ws in &self.worker_sessions {
+            ws.purge_cached_credentials();
+        }
+        cx.notify();
     }
 
     pub fn set_prefs(&mut self, prefs: SftpViewPrefs, cx: &mut Context<Self>) {

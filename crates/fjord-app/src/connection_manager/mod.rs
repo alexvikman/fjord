@@ -681,7 +681,7 @@ impl ConnectionManagerModal {
             ActiveField::EditUsername => Some((&self.edit_username, false)),
             ActiveField::EditPassword => Some((&self.edit_password, true)),
             ActiveField::EditTags => Some((&self.edit_tag_input, false)),
-            ActiveField::EditProxy => Some((&self.edit_proxy, false)),
+            ActiveField::EditProxy => Some((&self.edit_proxy, self.edit_proxy.text().contains('@'))),
             ActiveField::EditEnv => Some((&self.edit_env, false)),
             ActiveField::EditNotes => Some((&self.edit_notes, false)),
         }
