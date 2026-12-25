@@ -8,6 +8,7 @@ mod command_palette;
 mod connection_manager;
 mod diagnostics;
 mod ipc;
+mod mcp;
 mod mfa_modal;
 mod native_menu;
 mod pane_tree;
@@ -24,6 +25,7 @@ mod terminal_view;
 mod text_input;
 mod theme;
 mod tools_modal;
+mod ui_mods;
 mod updater;
 mod workspace;
 
@@ -78,9 +80,22 @@ fn main() {
             println!("fjord {}", updater::current_version_label());
             return;
         }
+        Ok(CliAction::RunMcpServer) => {
+            if let Err(err) = mcp::run_stdio_server() {
+                eprintln!("fjord mcp: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Ok(CliAction::Dispatch(cmd)) => match ipc::send_ipc_command(&cmd) {
             Ok(true) => return,
-            Ok(false) => Some(cmd),
+            Ok(false) => {
+                if cmd.command == ipc::IpcCommand::ReloadConfig {
+                    // Nothing running to reload — exit cleanly.
+                    return;
+                }
+                Some(cmd)
+            }
             Err(err) => {
                 eprintln!("fjord: {err}");
                 std::process::exit(1);

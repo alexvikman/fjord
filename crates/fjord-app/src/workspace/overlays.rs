@@ -536,9 +536,16 @@ impl Workspace {
                     this.config.remember_in_keychain = cfg.remember_in_keychain;
                     this.config.require_biometric_unlock = cfg.require_biometric_unlock;
                     let _ = this.config.save_local();
-                    if dir_changed && this.config.reload_synced_dotfiles() {
-                        bind_keys_with_overrides(cx, &this.config.keybindings);
+                    if dir_changed {
+                        let reloaded = this.config.reload_synced_dotfiles();
+                        this.schemes = load_all_color_schemes_for(&this.config.vault_dir);
+                        this.mod_registry =
+                            crate::ui_mods::ModRegistry::load_for_vault(&this.config.vault_dir);
+                        if reloaded {
+                            bind_keys_with_overrides(cx, &this.config.keybindings);
+                        }
                         this.apply_config_to_views(window, cx);
+                        this.sync_mod_animation_loop(window, cx);
                     }
                     cx.notify();
                 }

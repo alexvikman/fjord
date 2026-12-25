@@ -9,6 +9,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Local hot-reload updates all open windows in place without stealing focus from an
+        // external chat/editor window, and is never accepted from untrusted `fjord://` URLs.
+        if dispatched.command == IpcCommand::ReloadConfig {
+            if dispatched.origin != CommandOrigin::Cli {
+                warn!("Rejected ReloadConfig request from non-CLI origin");
+                return;
+            }
+            self.reload_config_and_themes_all_windows(window, cx);
+            return;
+        }
+
         cx.activate(true);
         window.activate_window();
 
@@ -65,7 +76,7 @@ impl Workspace {
                 IpcCommand::NewTab { cwd: None } | IpcCommand::Split { cwd: None, .. } => Some(
                     "An external link requested opening a new local terminal shell.".to_string(),
                 ),
-                IpcCommand::Focus => None,
+                IpcCommand::Focus | IpcCommand::ReloadConfig => None,
             };
 
             if let Some(detail) = confirmation_detail {
@@ -101,7 +112,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match cmd {
-            IpcCommand::Focus => {}
+            IpcCommand::Focus | IpcCommand::ReloadConfig => {}
             IpcCommand::NewTab { cwd } => {
                 self.overlay = None;
                 let dir = cwd.as_deref().and_then(resolve_existing_cwd);
@@ -146,6 +157,43 @@ impl Workspace {
                 }
             },
         }
+    }
+
+    /// Live-reload config, custom color schemes, keybindings, and declarative UI layout across
+    /// every open Fjord window (used by `fjord reload` and `fjord mcp`).
+    pub(crate) fn reload_config_and_themes_all_windows(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fresh_config = LocalAppConfig::load();
+        let fresh_schemes = load_all_color_schemes_for(&fresh_config.vault_dir);
+        let fresh_mods = crate::ui_mods::ModRegistry::load_for_vault(&fresh_config.vault_dir);
+        crate::actions::bind_keys_with_overrides(cx, &fresh_config.keybindings);
+
+        self.config = fresh_config.clone();
+        self.schemes = fresh_schemes.clone();
+        self.mod_registry = fresh_mods;
+        self.apply_config_to_views(window, cx);
+        self.sync_mod_animation_loop(window, cx);
+
+        let origin_window_id = self.window_id;
+        cx.defer(move |cx| {
+            for handle in cx.windows() {
+                if let Some(ws_handle) = handle.downcast::<Workspace>() {
+                    let _ = ws_handle.update(cx, |ws, win, cx| {
+                        if ws.window_id != origin_window_id {
+                            ws.config = fresh_config.clone();
+                            ws.schemes = fresh_schemes.clone();
+                            ws.mod_registry =
+                                crate::ui_mods::ModRegistry::load_for_vault(&fresh_config.vault_dir);
+                            ws.apply_config_to_views(win, cx);
+                            ws.sync_mod_animation_loop(win, cx);
+                        }
+                    });
+                }
+            }
+        });
     }
 
     /// True while a high-priority modal (first-run setup, MFA challenge, or tab rename) owns

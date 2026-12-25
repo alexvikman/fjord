@@ -523,7 +523,7 @@ impl SettingsModal {
             &self.draft.color_scheme,
             &self.schemes,
         );
-        let themes_dir = custom_themes_dir().to_string_lossy().into_owned();
+        let themes_dir = self.draft.themes_dir().to_string_lossy().into_owned();
 
         let active_ui_name = UI_THEMES
             .iter()
@@ -1121,8 +1121,8 @@ impl SettingsModal {
                                                     })
                                                     .on_mouse_down(
                                                         MouseButton::Left,
-                                                        cx.listener(|_, _, _, cx| {
-                                                            let dir = custom_themes_dir();
+                                                        cx.listener(|this, _, _, cx| {
+                                                            let dir = this.draft.themes_dir();
                                                             let _ = std::fs::create_dir_all(&dir);
                                                             cx.reveal_path(&dir);
                                                             cx.stop_propagation();
@@ -1150,7 +1150,9 @@ impl SettingsModal {
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
                                                             this.schemes =
-                                                                load_all_color_schemes();
+                                                                load_all_color_schemes_for(
+                                                                    &this.draft.vault_dir,
+                                                                );
                                                             this.status_note = Some(format!(
                                                                 "Loaded {} color schemes",
                                                                 this.schemes.len()

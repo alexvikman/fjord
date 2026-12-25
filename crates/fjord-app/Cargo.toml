@@ -21,6 +21,7 @@ fjord-vault = { path = "../fjord-vault" }
 gpui.workspace = true
 gpui_platform = { workspace = true, features = ["font-kit"] }
 image = { version = "0.25", default-features = false }
+rhai.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

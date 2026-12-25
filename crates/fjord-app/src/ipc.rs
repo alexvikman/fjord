@@ -62,6 +62,9 @@ pub enum IpcCommand {
     Sftp { target: String },
     /// Bring the active Fjord window to the foreground.
     Focus,
+    /// Hot-reload configuration, custom themes, keybindings, and declarative UI layout across
+    /// all open Fjord windows without stealing focus (local authenticated CLI / MCP only).
+    ReloadConfig,
 }
 
 /// Where a dispatched command originated from (used to require explicit user confirmation for
@@ -106,6 +109,8 @@ pub enum CliAction {
     ShowHelp,
     /// Print version string and exit 0.
     ShowVersion,
+    /// Run the built-in stdio MCP server for safe live UI/theme/layout customization.
+    RunMcpServer,
     /// Dispatch a command to a running Fjord instance, or cold-launch Fjord with this command.
     Dispatch(DispatchedCommand),
 }
@@ -143,6 +148,8 @@ COMMANDS:
     ssh <TARGET> [--split right|down]       Connect to a saved host, SSH alias, or user@host[:port]
     sftp <TARGET>                           Open the SFTP browser for a host
     focus                                   Bring the running Fjord window to the front
+    reload                                  Hot-reload config, custom themes, and UI layout live
+    mcp                                     Run the local stdio MCP server for live customization
     open <URL>                              Handle a fjord:// URL
     help, -h, --help                        Show this help message
     -V, --version                           Show version information
@@ -195,6 +202,20 @@ where
             Ok(CliAction::Dispatch(DispatchedCommand::from_cli(
                 IpcCommand::Focus,
             )))
+        }
+        "reload" => {
+            if !rest.is_empty() {
+                return Err(format!("Unexpected argument for `reload`: {}", rest[0]));
+            }
+            Ok(CliAction::Dispatch(DispatchedCommand::from_cli(
+                IpcCommand::ReloadConfig,
+            )))
+        }
+        "mcp" => {
+            if !rest.is_empty() {
+                return Err(format!("Unexpected argument for `mcp`: {}", rest[0]));
+            }
+            Ok(CliAction::RunMcpServer)
         }
         "tab" | "new-tab" => {
             let cwd = parse_optional_cwd_flags(rest)?;
@@ -573,7 +594,7 @@ fn validate_command(cmd: &IpcCommand) -> Result<(), String> {
         IpcCommand::Ssh { target, .. } | IpcCommand::Sftp { target } => {
             validate_target_string(target)?;
         }
-        IpcCommand::Focus => {}
+        IpcCommand::Focus | IpcCommand::ReloadConfig => {}
     }
     Ok(())
 }

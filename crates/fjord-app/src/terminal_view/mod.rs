@@ -225,6 +225,7 @@ enum SshReconnectState {
 /// Interactive GPUI entity owning one terminal session.
 pub struct TerminalView {
     id: Uuid,
+    created_at: Instant,
     kind: SessionKind,
     ssh_config: Option<SshConfig>,
     terminal: Terminal,
@@ -237,6 +238,7 @@ pub struct TerminalView {
     _reconnect_timer_task: Option<Task<()>>,
     focus_handle: FocusHandle,
     theme: Theme,
+    pub(super) bg_opacity: f32,
     font_config: TerminalFontConfig,
     cached_fonts: [Font; 4],
     cached_metrics: Option<(MetricsKey, Pixels, Pixels, bool)>,
@@ -830,6 +832,7 @@ impl TerminalView {
 
         Self {
             id: Uuid::new_v4(),
+            created_at: Instant::now(),
             kind,
             ssh_config,
             terminal,
@@ -842,6 +845,7 @@ impl TerminalView {
             _reconnect_timer_task: None,
             focus_handle,
             theme,
+            bg_opacity: 1.0,
             font_config,
             cached_fonts,
             cached_metrics: None,
@@ -978,6 +982,10 @@ impl TerminalView {
 
     pub fn kind(&self) -> SessionKind {
         self.kind
+    }
+
+    pub fn session_elapsed(&self) -> Duration {
+        self.created_at.elapsed()
     }
 
     pub fn ssh_config(&self) -> Option<&SshConfig> {
@@ -1623,6 +1631,14 @@ impl TerminalView {
         self.theme = theme;
         self.cached_frame = None;
         cx.notify();
+    }
+
+    pub fn set_bg_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
+        let clamped = opacity.clamp(0.25, 1.0);
+        if (self.bg_opacity - clamped).abs() > f32::EPSILON {
+            self.bg_opacity = clamped;
+            cx.notify();
+        }
     }
 
     pub fn set_cursor_style(&mut self, style: &str, cx: &mut Context<Self>) {

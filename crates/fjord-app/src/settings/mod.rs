@@ -12,8 +12,8 @@ use std::path::PathBuf;
 
 use fjord_ssh::agent::{AgentStatus, detect_agent_status};
 use fjord_vault::{
-    LocalAppConfig, OutputTriggerConfig, VaultStore, current_os_id, custom_themes_dir,
-    expand_user_path, validate_vault_dir,
+    LocalAppConfig, OutputTriggerConfig, VaultStore, current_os_id, expand_user_path,
+    validate_vault_dir,
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -30,7 +30,7 @@ use crate::sidebar::{SidebarEvent, VaultSidebar};
 use crate::terminal_view::parse_font_weight;
 use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::{
-    ColorScheme, HOST_COLOR_PRESETS, Theme, UI_THEMES, host_color_hex, load_all_color_schemes,
+    ColorScheme, HOST_COLOR_PRESETS, Theme, UI_THEMES, host_color_hex, load_all_color_schemes_for,
     resolve_startup_mono_font_family,
 };
 use crate::updater::{

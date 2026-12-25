@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use fjord_term::{RgbColor, TerminalPalette};
-use fjord_vault::{custom_themes_dir, read_bounded_regular_file};
+use fjord_vault::{custom_themes_dir_for, read_bounded_regular_file};
 use gpui::{Hsla, Window, rgb, rgba};
 use serde::Deserialize;
 use tracing::warn;
@@ -627,10 +627,10 @@ impl Theme {
     }
 }
 
-/// Load built-in terminal color schemes plus any custom `*.json` schemes in `<config_dir>/Fjord/themes/`.
-pub fn load_all_color_schemes() -> Vec<ColorScheme> {
+/// Load built-in terminal color schemes plus any custom `*.json` schemes in `<vault_dir>/themes/`.
+pub fn load_all_color_schemes_for(vault_dir: &Path) -> Vec<ColorScheme> {
     let mut schemes = builtin_color_schemes();
-    let dir = custom_themes_dir();
+    let dir = custom_themes_dir_for(vault_dir);
     if let Ok(custom) = load_custom_schemes_from_dir(&dir) {
         schemes.extend(custom);
     }
