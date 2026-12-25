@@ -363,7 +363,10 @@ impl EntityInputHandler for TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.ime_marked_text = None;
-        if self.exited.is_some() || new_text.is_empty() {
+        if self.exited.is_some()
+            || !matches!(self.ssh_reconnect, SshReconnectState::Idle)
+            || new_text.is_empty()
+        {
             cx.notify();
             return;
         }
@@ -388,7 +391,7 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.exited.is_some() {
+        if self.exited.is_some() || !matches!(self.ssh_reconnect, SshReconnectState::Idle) {
             self.ime_marked_text = None;
             return;
         }
@@ -1384,6 +1387,7 @@ impl TerminalView {
         if focus_changed {
             self.cursor_blink_visible = true;
         }
+        let mut ui_cleared = false;
         if !focused {
             self.is_selecting = false;
             self.drag_select_pos = None;
@@ -1391,8 +1395,20 @@ impl TerminalView {
             self.alt_click_pending = None;
             self.mouse_reported_button = None;
             self.last_mouse_cell = None;
+            self.last_mouse_pos = None;
+            if self.shift_held {
+                self.shift_held = false;
+                ui_cleared = true;
+            }
+            if self.hovered_url.take().is_some() {
+                ui_cleared = true;
+            }
+            if self.scrollbar_dragging.take().is_some() || self.scrollbar_hovered {
+                self.scrollbar_hovered = false;
+                ui_cleared = true;
+            }
         }
-        if (!focused && self.ime_marked_text.take().is_some()) || focus_changed {
+        if (!focused && self.ime_marked_text.take().is_some()) || focus_changed || ui_cleared {
             cx.notify();
         }
     }

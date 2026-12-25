@@ -253,15 +253,35 @@ pub(crate) struct ProtocolInterceptor {
     notif_tokens: u8,
     notif_last_refill: Instant,
     pending_osc99: Option<PendingOsc99>,
+    allow_local_cwd: bool,
 }
 
 impl ProtocolInterceptor {
+    #[cfg(test)]
     pub(crate) fn new(
         color_scheme_reporting: Arc<AtomicBool>,
         is_dark_theme: Arc<AtomicBool>,
         in_band_resize_reporting: Arc<AtomicBool>,
         modify_other_keys: Arc<AtomicU8>,
         size: Arc<Mutex<SessionSize>>,
+    ) -> Self {
+        Self::with_local_cwd(
+            color_scheme_reporting,
+            is_dark_theme,
+            in_band_resize_reporting,
+            modify_other_keys,
+            size,
+            true,
+        )
+    }
+
+    pub(crate) fn with_local_cwd(
+        color_scheme_reporting: Arc<AtomicBool>,
+        is_dark_theme: Arc<AtomicBool>,
+        in_band_resize_reporting: Arc<AtomicBool>,
+        modify_other_keys: Arc<AtomicU8>,
+        size: Arc<Mutex<SessionSize>>,
+        allow_local_cwd: bool,
     ) -> Self {
         Self {
             state: ScanState::Ground,
@@ -291,6 +311,7 @@ impl ProtocolInterceptor {
             notif_tokens: 4,
             notif_last_refill: Instant::now(),
             pending_osc99: None,
+            allow_local_cwd,
         }
     }
 
@@ -1129,9 +1150,12 @@ impl ProtocolInterceptor {
         };
 
         match code {
-            // OSC 7: Current working directory (`file://<host>/<percent-encoded-path>`)
+            // OSC 7: Current working directory (`file://<host>/<percent-encoded-path>`).
+            // Ignored on remote SSH sessions so untrusted servers cannot spoof local CWD paths.
             "7" => {
-                if let Some(path) = parse_osc7_cwd(body) {
+                if self.allow_local_cwd
+                    && let Some(path) = parse_osc7_cwd(body)
+                {
                     outcome.cwd = Some(path);
                 }
             }
@@ -1144,7 +1168,9 @@ impl ProtocolInterceptor {
                 } else if body == "4" {
                     outcome.progress = Some(ProgressState::None);
                 } else if let Some(rest) = body.strip_prefix("9;") {
-                    if let Some(path) = parse_osc9_cwd(rest) {
+                    if self.allow_local_cwd
+                        && let Some(path) = parse_osc9_cwd(rest)
+                    {
                         outcome.cwd = Some(path);
                     }
                 } else {

@@ -145,9 +145,17 @@ impl AnsiPlainTextFilter {
                     if b == b'\\' {
                         self.state = StripState::Ground;
                     } else if b == 0x1b {
-                        self.state = StripState::OscEsc;
-                    } else {
+                        self.state = StripState::Esc;
+                    } else if b == b'[' {
+                        self.state = StripState::Csi;
+                    } else if b == b']' {
                         self.state = StripState::Osc;
+                    } else if matches!(b, b'P' | b'X' | b'^' | b'_') {
+                        self.state = StripState::StringSeq;
+                    } else if (0x20..=0x2f).contains(&b) {
+                        self.state = StripState::EscIntermediate;
+                    } else {
+                        self.state = StripState::Ground;
                     }
                 }
                 StripState::StringSeq => {
@@ -159,9 +167,17 @@ impl AnsiPlainTextFilter {
                     if b == b'\\' {
                         self.state = StripState::Ground;
                     } else if b == 0x1b {
-                        self.state = StripState::StringEsc;
-                    } else {
+                        self.state = StripState::Esc;
+                    } else if b == b'[' {
+                        self.state = StripState::Csi;
+                    } else if b == b']' {
+                        self.state = StripState::Osc;
+                    } else if matches!(b, b'P' | b'X' | b'^' | b'_') {
                         self.state = StripState::StringSeq;
+                    } else if (0x20..=0x2f).contains(&b) {
+                        self.state = StripState::EscIntermediate;
+                    } else {
+                        self.state = StripState::Ground;
                     }
                 }
             }
@@ -255,6 +271,7 @@ pub(crate) struct TriggerEngine {
     highlight_rules: Vec<CompiledTrigger>,
     filter: AnsiPlainTextFilter,
     plain_scratch: Vec<u8>,
+    utf8_carry: Vec<u8>,
     line_buf: String,
 }
 
@@ -262,6 +279,7 @@ impl TriggerEngine {
     pub(crate) fn set_rules(&mut self, specs: &[TriggerRuleSpec]) {
         self.stream_rules.clear();
         self.highlight_rules.clear();
+        self.utf8_carry.clear();
         self.line_buf.clear();
 
         for spec in specs.iter().take(64) {
@@ -312,35 +330,46 @@ impl TriggerEngine {
         if self.plain_scratch.is_empty() {
             return;
         }
-        let text = String::from_utf8_lossy(&self.plain_scratch);
+        // Reassemble multi-byte UTF-8 sequences split across chunk boundaries so non-ASCII
+        // trigger patterns never see spurious replacement characters.
+        let mut combined;
+        let bytes: &[u8] = if self.utf8_carry.is_empty() {
+            &self.plain_scratch
+        } else {
+            combined = std::mem::take(&mut self.utf8_carry);
+            combined.extend_from_slice(&self.plain_scratch);
+            &combined
+        };
+
         let now = Instant::now();
-        for ch in text.chars() {
-            if ch == '\n' {
-                let trimmed = self.line_buf.trim();
-                if !trimmed.is_empty() {
-                    for rule in &mut self.stream_rules {
-                        if let Some(prev) = rule.last_fired
-                            && now.saturating_duration_since(prev) < TRIGGER_NOTIFY_COOLDOWN
-                        {
-                            continue;
-                        }
-                        if rule.regex.is_match(trimmed) {
-                            rule.last_fired = Some(now);
-                            let snippet: String = trimmed.chars().take(180).collect();
-                            out.push(TriggerMatchEvent {
-                                rule_name: rule.name.clone(),
-                                action: rule.action,
-                                matched_line: snippet,
-                            });
-                            if out.len() >= 4 {
-                                break;
-                            }
-                        }
+        let mut slice = bytes;
+        while !slice.is_empty() {
+            match std::str::from_utf8(slice) {
+                Ok(valid) => {
+                    process_plain_text(&mut self.stream_rules, &mut self.line_buf, valid, now, out);
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = std::str::from_utf8(&slice[..valid_up_to]).unwrap_or("");
+                        process_plain_text(
+                            &mut self.stream_rules,
+                            &mut self.line_buf,
+                            valid,
+                            now,
+                            out,
+                        );
+                    }
+                    if let Some(invalid_len) = err.error_len() {
+                        // Permanently invalid UTF-8 byte sequence: advance past it.
+                        slice = &slice[valid_up_to + invalid_len..];
+                    } else {
+                        // Incomplete multi-byte UTF-8 tail at end of chunk: carry to next chunk.
+                        self.utf8_carry.extend_from_slice(&slice[valid_up_to..]);
+                        break;
                     }
                 }
-                self.line_buf.clear();
-            } else if self.line_buf.len() < MAX_TRIGGER_LINE_LEN {
-                self.line_buf.push(ch);
             }
         }
     }
@@ -364,6 +393,44 @@ impl TriggerEngine {
                     }
                 }
             }
+        }
+    }
+}
+
+fn process_plain_text(
+    stream_rules: &mut [CompiledTrigger],
+    line_buf: &mut String,
+    text: &str,
+    now: Instant,
+    out: &mut Vec<TriggerMatchEvent>,
+) {
+    for ch in text.chars() {
+        if ch == '\n' {
+            let trimmed = line_buf.trim();
+            if !trimmed.is_empty() {
+                for rule in stream_rules.iter_mut() {
+                    if let Some(prev) = rule.last_fired
+                        && now.saturating_duration_since(prev) < TRIGGER_NOTIFY_COOLDOWN
+                    {
+                        continue;
+                    }
+                    if rule.regex.is_match(trimmed) {
+                        rule.last_fired = Some(now);
+                        let snippet: String = trimmed.chars().take(180).collect();
+                        out.push(TriggerMatchEvent {
+                            rule_name: rule.name.clone(),
+                            action: rule.action,
+                            matched_line: snippet,
+                        });
+                        if out.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+            line_buf.clear();
+        } else if line_buf.len() < MAX_TRIGGER_LINE_LEN {
+            line_buf.push(ch);
         }
     }
 }
@@ -423,5 +490,32 @@ mod tests {
         let mut hl = Vec::new();
         engine.collect_row_highlights("pod worker-1 status OOMKilled (FATAL)", &mut hl);
         assert_eq!(hl.len(), 2);
+    }
+
+    #[test]
+    fn ansi_filter_recovers_from_interrupted_osc_and_triggers_handle_split_utf8() {
+        let mut filter = AnsiPlainTextFilter::default();
+        let mut out = Vec::new();
+        // Unterminated OSC interrupted by CSI must not swallow subsequent plain text.
+        filter.filter(b"\x1b]0;broken\x1b[31mALERT\n", &mut out);
+        assert_eq!(String::from_utf8_lossy(&out), "ALERT\n");
+
+        // Multi-byte UTF-8 trigger pattern (`Deploy 🚀 klar`) split mid-codepoint across chunks.
+        let mut engine = TriggerEngine::default();
+        engine.set_rules(&[TriggerRuleSpec {
+            name: "Rocket".into(),
+            pattern: "Deploy 🚀 klar".into(),
+            action: TriggerActionKind::Notify,
+            color: None,
+            enabled: true,
+        }]);
+        let full = "Deploy 🚀 klar\n".as_bytes();
+        let split = "Deploy ".len() + 2; // cuts right inside the 4-byte 🚀 UTF-8 sequence
+        let mut events = Vec::new();
+        engine.scan_stream_chunk(&full[..split], &mut events);
+        assert!(events.is_empty());
+        engine.scan_stream_chunk(&full[split..], &mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].rule_name, "Rocket");
     }
 }

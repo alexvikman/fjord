@@ -1707,9 +1707,7 @@ impl Workspace {
             .filter(|t| t.id != keep_id)
             .map(|t| t.id)
             .collect();
-        for id in ids_to_close {
-            self.close_tab_by_id(id, window, cx);
-        }
+        self.confirm_and_close_tabs(ids_to_close, "Close other tabs?", window, cx);
     }
 
     pub(super) fn close_tabs_to_right(&mut self, tab_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
@@ -1722,9 +1720,95 @@ impl Workspace {
             .skip(idx + 1)
             .map(|t| t.id)
             .collect();
-        for id in ids_to_close {
-            self.close_tab_by_id(id, window, cx);
+        self.confirm_and_close_tabs(ids_to_close, "Close tabs to the right?", window, cx);
+    }
+
+    fn confirm_and_close_tabs(
+        &mut self,
+        ids_to_close: Vec<Uuid>,
+        prompt_title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ids_to_close.is_empty() {
+            return;
         }
+        let mut active_sessions = 0usize;
+        let mut active_sftp_transfers = 0usize;
+        let confirm_always = self.config.confirm_quit_always;
+        for id in &ids_to_close {
+            let Some(tab) = self.tabs.iter().find(|t| t.id == *id) else {
+                continue;
+            };
+            if let Some(sftp) = &tab.sftp {
+                active_sftp_transfers += sftp.view.read(cx).active_transfer_count();
+            }
+            tab.for_each_view(&mut |view| {
+                let v = view.read(cx);
+                if v.is_exited() {
+                    return;
+                }
+                if confirm_always || v.kind() == SessionKind::Ssh || v.is_busy() {
+                    active_sessions += 1;
+                }
+            });
+        }
+
+        let needs_confirm =
+            active_sftp_transfers > 0 || (self.config.confirm_before_quit && active_sessions > 0);
+        if !needs_confirm {
+            for id in ids_to_close {
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
+                    self.close_tab_at_inner(idx, true, true, window, cx);
+                }
+            }
+            return;
+        }
+
+        let tab_count = ids_to_close.len();
+        let detail = match (active_sessions, active_sftp_transfers) {
+            (s, t) if s > 0 && t > 0 => format!(
+                "{tab_count} tab{} will be closed, ending {s} active session{} and cancelling {t} running SFTP transfer{}.",
+                if tab_count == 1 { "" } else { "s" },
+                if s == 1 { "" } else { "s" },
+                if t == 1 { "" } else { "s" },
+            ),
+            (_, t) if t > 0 => format!(
+                "{tab_count} tab{} will be closed, cancelling {t} running SFTP transfer{}.",
+                if tab_count == 1 { "" } else { "s" },
+                if t == 1 { "" } else { "s" },
+            ),
+            (s, _) => format!(
+                "{tab_count} tab{} will be closed, ending {s} active session{}.",
+                if tab_count == 1 { "" } else { "s" },
+                if s == 1 { "" } else { "s" },
+            ),
+        };
+        let rx = window.prompt(
+            PromptLevel::Warning,
+            prompt_title,
+            Some(&detail),
+            &[
+                PromptButton::ok("Close Tabs"),
+                PromptButton::cancel("Cancel"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |weak, cx| {
+            let answer = rx.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if matches!(answer, Ok(0)) {
+                    for id in ids_to_close {
+                        if let Some(idx) = this.tabs.iter().position(|t| t.id == id) {
+                            this.close_tab_at_inner(idx, true, true, window, cx);
+                        }
+                    }
+                } else {
+                    this.focus_active_terminal(window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn commit_rename_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {

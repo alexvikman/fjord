@@ -632,6 +632,7 @@ impl GraphicsStore {
         cell_w: u16,
         cell_h: u16,
         screen_cols: usize,
+        screen_rows: usize,
         on_alt_screen: bool,
     ) -> GraphicsCommandOutcome {
         let Some(colon_pos) = payload.iter().position(|&b| b == b':') else {
@@ -661,6 +662,7 @@ impl GraphicsStore {
         }
 
         let mut inline = false;
+        let mut preserve_aspect_ratio = true;
         let mut req_cols = 0u32;
         let mut req_rows = 0u32;
 
@@ -670,11 +672,12 @@ impl GraphicsStore {
             };
             match k.trim() {
                 "inline" => inline = v.trim() == "1",
+                "preserveAspectRatio" => preserve_aspect_ratio = v.trim() != "0",
                 "width" => {
                     req_cols = parse_osc1337_dimension(v.trim(), cell_w, screen_cols);
                 }
                 "height" => {
-                    req_rows = parse_osc1337_dimension(v.trim(), cell_h, 60);
+                    req_rows = parse_osc1337_dimension(v.trim(), cell_h, screen_rows.max(1));
                 }
                 _ => {}
             }
@@ -719,15 +722,27 @@ impl GraphicsStore {
         });
         self.insert_image(img, is_anonymous);
 
-        let (cols, rows) = compute_placement_cells(
-            width,
-            height,
-            req_cols,
-            req_rows,
-            cell_w,
-            cell_h,
-            screen_cols,
-        );
+        let (cols, rows) = if preserve_aspect_ratio && req_cols > 0 && req_rows > 0 {
+            // Fit inside `(req_cols, req_rows)` while preserving the image's natural aspect ratio.
+            let cw = cell_w.max(1) as f32;
+            let ch = cell_h.max(1) as f32;
+            let box_w = req_cols as f32 * cw;
+            let box_h = req_rows as f32 * ch;
+            let scale = (box_w / width.max(1) as f32).min(box_h / height.max(1) as f32);
+            let fit_cols = ((width as f32 * scale) / cw).ceil().max(1.0) as usize;
+            let fit_rows = ((height as f32 * scale) / ch).ceil().max(1.0) as usize;
+            (fit_cols.clamp(1, screen_cols.max(1)), fit_rows.clamp(1, 200))
+        } else {
+            compute_placement_cells(
+                width,
+                height,
+                req_cols,
+                req_rows,
+                cell_w,
+                cell_h,
+                screen_cols,
+            )
+        };
         self.add_placement(StoredPlacement {
             image_id: id,
             placement_id: 0,
@@ -1392,10 +1407,10 @@ mod tests {
             writer.write_image_data(&rgba).unwrap();
         }
         let b64 = BASE64.encode(&png_bytes);
-        let payload = format!("inline=1;width=10;height=4:{b64}");
+        let payload = format!("inline=1;width=10;height=4;preserveAspectRatio=0:{b64}");
 
         let mut store = GraphicsStore::new();
-        let out = store.handle_osc1337_file(payload.as_bytes(), 2, 0, 8, 16, 80, false);
+        let out = store.handle_osc1337_file(payload.as_bytes(), 2, 0, 8, 16, 80, 24, false);
         assert!(out.dirty);
         assert_eq!(out.cursor_advance_rows, 4);
 
@@ -1405,5 +1420,10 @@ mod tests {
         assert_eq!(visible[0].cols, 10);
         assert_eq!(visible[0].rows, 4);
         assert_eq!(&visible[0].image.bgra[..4], &[50, 100, 200, 255]);
+
+        // Percentage height scales against actual `screen_rows` (50% of 24 = 12 rows, not 30).
+        let pct_payload = format!("inline=1;height=50%:{b64}");
+        let out_pct = store.handle_osc1337_file(pct_payload.as_bytes(), 0, 0, 8, 16, 80, 24, false);
+        assert_eq!(out_pct.cursor_advance_rows, 12);
     }
 }

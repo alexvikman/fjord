@@ -787,6 +787,7 @@ struct IoPipelineState {
     pending_chunk_replies: Arc<Mutex<Vec<Vec<u8>>>>,
     exited: Arc<AtomicBool>,
     session_gen: Arc<AtomicU64>,
+    allow_local_cwd: bool,
 }
 
 type ConnectedCallback = Box<dyn FnOnce() + Send + 'static>;
@@ -852,9 +853,10 @@ impl Terminal {
         F: Fn(TerminalEvent) + Send + Sync + 'static,
     {
         let initial_size = config.size;
-        Self::spawn_with(
+        Self::spawn_with_options(
             initial_size,
             None,
+            false,
             on_event,
             move |on_output, on_connected, on_exit| {
                 let session =
@@ -879,9 +881,11 @@ impl Terminal {
 
         self.exited.store(false, Ordering::SeqCst);
         self.command_running.store(false, Ordering::Release);
+        self.modify_other_keys.store(0, Ordering::Release);
         self.io_state.pending_chunk_replies.lock().clear();
 
-        // Exit any stale alternate screen / mouse reporting left active when the remote dropped.
+        // Exit any stale alternate screen, mouse reporting, focus/bracketed-paste, or extended
+        // keyboard modes left active when the remote session dropped.
         {
             let mut locked = self.term.lock();
             let mode = *locked.mode();
@@ -890,7 +894,7 @@ impl Terminal {
                     ansi::NamedPrivateMode::SwapScreenAndSetRestoreCursor,
                 ));
             }
-            if mode.intersects(TermMode::MOUSE_MODE) {
+            if mode.intersects(TermMode::MOUSE_MODE | TermMode::SGR_MOUSE | TermMode::UTF8_MOUSE) {
                 locked.unset_private_mode(ansi::PrivateMode::Named(
                     ansi::NamedPrivateMode::ReportMouseClicks,
                 ));
@@ -903,7 +907,21 @@ impl Terminal {
                 locked.unset_private_mode(ansi::PrivateMode::Named(
                     ansi::NamedPrivateMode::SgrMouse,
                 ));
+                locked.unset_private_mode(ansi::PrivateMode::Named(
+                    ansi::NamedPrivateMode::Utf8Mouse,
+                ));
             }
+            if mode.contains(TermMode::BRACKETED_PASTE) {
+                locked.unset_private_mode(ansi::PrivateMode::Named(
+                    ansi::NamedPrivateMode::BracketedPaste,
+                ));
+            }
+            if mode.contains(TermMode::FOCUS_IN_OUT) {
+                locked.unset_private_mode(ansi::PrivateMode::Named(
+                    ansi::NamedPrivateMode::ReportFocusInOut,
+                ));
+            }
+            locked.pop_keyboard_modes(u16::MAX);
             locked.scroll_display(Scroll::Bottom);
         }
 
@@ -925,6 +943,20 @@ impl Terminal {
     fn spawn_with<F, S>(
         raw_size: SessionSize,
         initial_working_dir: Option<PathBuf>,
+        on_event: F,
+        spawn_transport: S,
+    ) -> Result<Self, SessionError>
+    where
+        F: Fn(TerminalEvent) + Send + Sync + 'static,
+        S: FnOnce(OutputCallback, ConnectedCallback, ExitCallback) -> Result<SpawnedTransport, SessionError>,
+    {
+        Self::spawn_with_options(raw_size, initial_working_dir, true, on_event, spawn_transport)
+    }
+
+    fn spawn_with_options<F, S>(
+        raw_size: SessionSize,
+        initial_working_dir: Option<PathBuf>,
+        allow_local_cwd: bool,
         on_event: F,
         spawn_transport: S,
     ) -> Result<Self, SessionError>
@@ -1015,6 +1047,7 @@ impl Terminal {
             pending_chunk_replies,
             exited: Arc::clone(&exited),
             session_gen,
+            allow_local_cwd,
         };
 
         let (on_output, on_connected, on_exit) = io_state.build_callbacks(1);
@@ -1091,12 +1124,13 @@ impl IoPipelineState {
         let mut osc_scratch = Vec::new();
         let mut trigger_events = Vec::new();
         let mut had_line_attrs = false;
-        let mut interceptor = protocol::ProtocolInterceptor::new(
+        let mut interceptor = protocol::ProtocolInterceptor::with_local_cwd(
             Arc::clone(&self.color_scheme_reporting),
             Arc::clone(&self.is_dark_theme),
             Arc::clone(&self.in_band_resize_reporting),
             Arc::clone(&self.modify_other_keys),
             Arc::clone(&self.size),
+            self.allow_local_cwd,
         );
 
         let mut cmd_started_at: Option<std::time::Instant> = None;
@@ -1175,8 +1209,9 @@ impl IoPipelineState {
                 prev_cursor_line,
                 cursor_line,
                 cursor_col,
-                min_history_line,
+                mut min_history_line,
                 screen_cols,
+                screen_rows,
                 was_alt,
                 is_alt,
             ) = {
@@ -1213,6 +1248,7 @@ impl IoPipelineState {
                 let new_cursor_line = locked.grid().cursor.point.line.0;
                 let new_cursor_col = locked.grid().cursor.point.column.0;
                 let cols = locked.columns();
+                let rows = locked.screen_lines();
 
                 let (tracked_primary, tracked_alt) = grapheme_state.take_scrolled_lines();
                 let history_delta = new_history.saturating_sub(prev_history) as i32;
@@ -1225,6 +1261,7 @@ impl IoPipelineState {
                     new_cursor_col,
                     -(new_history as i32),
                     cols,
+                    rows,
                     was_alt,
                     is_alt,
                 )
@@ -1289,6 +1326,7 @@ impl IoPipelineState {
                 had_line_attrs = false;
             }
 
+            let mut extra_primary_scroll: i32 = 0;
             if !scan.graphics_commands.is_empty()
                 || !scan.inline_image_commands.is_empty()
                 || !scan.sixel_commands.is_empty()
@@ -1336,6 +1374,10 @@ impl IoPipelineState {
                             (delta, pt.line.0, pt.column.0, -(new_h as i32))
                         };
                         if extra_scroll > 0 {
+                            if !is_alt {
+                                extra_primary_scroll = extra_primary_scroll.saturating_add(extra_scroll);
+                                min_history_line = next_min;
+                            }
                             grapheme_state.on_scroll(extra_scroll, next_min);
                             reader_graphics
                                 .lock()
@@ -1353,6 +1395,7 @@ impl IoPipelineState {
                         cell_w,
                         cell_h,
                         screen_cols,
+                        screen_rows,
                         is_alt,
                     );
                     graphics_dirty |= g_out.dirty;
@@ -1380,6 +1423,10 @@ impl IoPipelineState {
                             (delta, pt.line.0, pt.column.0, -(new_h as i32))
                         };
                         if extra_scroll > 0 {
+                            if !is_alt {
+                                extra_primary_scroll = extra_primary_scroll.saturating_add(extra_scroll);
+                                min_history_line = next_min;
+                            }
                             grapheme_state.on_scroll(extra_scroll, next_min);
                             reader_graphics
                                 .lock()
@@ -1444,6 +1491,11 @@ impl IoPipelineState {
                                 (delta, pt.line.0, pt.column.0, -(new_h as i32))
                             };
                             if extra_scroll > 0 {
+                                if !is_alt {
+                                    extra_primary_scroll =
+                                        extra_primary_scroll.saturating_add(extra_scroll);
+                                    min_history_line = next_min;
+                                }
                                 grapheme_state.on_scroll(extra_scroll, next_min);
                                 reader_graphics
                                     .lock()
@@ -1475,6 +1527,11 @@ impl IoPipelineState {
                                 (delta, pt.line.0, pt.column.0, -(new_h as i32))
                             };
                             if extra_scroll > 0 {
+                                if !is_alt {
+                                    extra_primary_scroll =
+                                        extra_primary_scroll.saturating_add(extra_scroll);
+                                    min_history_line = next_min;
+                                }
                                 grapheme_state.on_scroll(extra_scroll, next_min);
                                 reader_graphics
                                     .lock()
@@ -1487,20 +1544,21 @@ impl IoPipelineState {
                 }
             }
 
-            if scrolled_lines > 0 || !scan.prompt_events.is_empty() {
+            let total_primary_scroll = scrolled_lines.saturating_add(extra_primary_scroll);
+            if total_primary_scroll > 0 || !scan.prompt_events.is_empty() {
                 let mut marks = reader_prompts.lock();
                 let mut cmd_ranges = reader_cmd_ranges.lock();
-                if scrolled_lines > 0 {
+                if total_primary_scroll > 0 {
                     for m in marks.iter_mut() {
-                        *m -= scrolled_lines;
+                        *m -= total_primary_scroll;
                     }
                     while marks.front().is_some_and(|&m| m < min_history_line) {
                         marks.pop_front();
                     }
                     for r in cmd_ranges.iter_mut() {
-                        r.start_line -= scrolled_lines;
+                        r.start_line -= total_primary_scroll;
                         if let Some(ref mut end) = r.end_line {
-                            *end -= scrolled_lines;
+                            *end -= total_primary_scroll;
                         }
                     }
                     while cmd_ranges
@@ -1595,6 +1653,9 @@ impl IoPipelineState {
                         ));
                         locked.unset_private_mode(ansi::PrivateMode::Named(
                             ansi::NamedPrivateMode::SgrMouse,
+                        ));
+                        locked.unset_private_mode(ansi::PrivateMode::Named(
+                            ansi::NamedPrivateMode::Utf8Mouse,
                         ));
                     }
                 }
@@ -4927,5 +4988,67 @@ mod tests {
         term.clear_scrollback_and_screen();
         assert!(term.live_image_ids().is_empty());
         assert!(term.prompt_marks.lock().is_empty());
+    }
+
+    #[test]
+    fn remote_sessions_ignore_forged_local_cwd_and_image_scroll_shifts_prompt_marks() {
+        struct NoopTransport;
+        impl SessionTransport for NoopTransport {
+            fn write(&self, _data: &[u8]) -> Result<(), SessionError> {
+                Ok(())
+            }
+            fn resize(&self, _size: SessionSize) -> Result<(), SessionError> {
+                Ok(())
+            }
+            fn close(&self) {}
+            fn label(&self) -> String {
+                "ssh".to_string()
+            }
+        }
+
+        let output_sink: Arc<std::sync::Mutex<Option<OutputCallback>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let sink_slot = Arc::clone(&output_sink);
+        let events: Arc<std::sync::Mutex<Vec<TerminalEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let term = Terminal::spawn_with_options(
+            SessionSize::new(40, 4),
+            None,
+            false,
+            move |ev| events_cb.lock().unwrap().push(ev),
+            move |on_output, _on_connected, _on_exit| {
+                *sink_slot.lock().unwrap() = Some(on_output);
+                Ok((Arc::new(NoopTransport), "ssh".to_string()))
+            },
+        )
+        .expect("spawn remote mock terminal");
+
+        let emit = |bytes: &[u8]| {
+            let mut guard = output_sink.lock().unwrap();
+            (guard.as_mut().unwrap())(bytes);
+        };
+
+        // Forged OSC 7 `file://localhost/tmp` and OSC 9;9 from remote SSH must be ignored.
+        emit(b"\x1b]7;file://localhost/tmp\x1b\\\x1b]9;9;/tmp\x1b\\");
+        assert!(term.current_working_dir.lock().is_none());
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, TerminalEvent::CwdChanged(_)))
+        );
+
+        // Prompt on row 0, followed by a 5-row inline image that scrolls the 4-row screen:
+        // prompt mark must shift into scrollback (`< 0`) along with the scrolled grid.
+        emit(b"\x1b]133;A\x1b\\$ img\r\n");
+        let before_mark = *term.prompt_marks.lock().back().unwrap();
+        emit(b"\x1b_Ga=T,i=1,s=1,v=1,f=32,c=2,r=5;/wAA/w==\x1b\\");
+        let after_mark = *term.prompt_marks.lock().back().unwrap();
+        assert!(
+            after_mark < before_mark,
+            "inline image scroll must shift prompt marks ({before_mark} -> {after_mark})"
+        );
     }
 }
