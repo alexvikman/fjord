@@ -74,6 +74,7 @@ enum EditorDropdown {
     Group,
     SshKey,
     JumpHost,
+    ColorScheme,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +91,8 @@ enum ActiveField {
     EditTags,
     EditProxy,
     EditEnv,
+    EditPortForwards,
+    EditStartupCommand,
     EditNotes,
 }
 
@@ -138,7 +141,13 @@ pub struct ConnectionManagerModal {
     edit_tag_input: TextFieldState,
     edit_proxy: TextFieldState,
     edit_env: TextFieldState,
+    edit_port_forwards: TextFieldState,
+    edit_startup_command: TextFieldState,
+    edit_tunnel_only: bool,
+    edit_color_scheme: Option<String>,
+    edit_auto_log: bool,
     edit_notes: TextFieldState,
+    available_schemes: Vec<String>,
 
     agent_keys: Vec<AgentKeyInfo>,
     agent_keys_loading: bool,
@@ -163,6 +172,8 @@ impl Drop for ConnectionManagerModal {
         self.edit_password.zeroize();
         self.edit_proxy.zeroize();
         self.edit_env.zeroize();
+        self.edit_port_forwards.zeroize();
+        self.edit_startup_command.zeroize();
     }
 }
 
@@ -172,6 +183,7 @@ impl ConnectionManagerModal {
         target: ConnectionManagerTarget,
         theme: Theme,
         ui_font_family: SharedString,
+        available_schemes: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -191,6 +203,11 @@ impl ConnectionManagerModal {
                 this.edit_password.zeroize();
                 this.edit_proxy.zeroize();
                 this.edit_env.zeroize();
+                this.edit_port_forwards.zeroize();
+                this.edit_startup_command.zeroize();
+                this.edit_tunnel_only = false;
+                this.edit_color_scheme = None;
+                this.edit_auto_log = false;
                 this.edit_name.clear();
                 this.edit_hostname.clear();
                 this.edit_port.set_text("22");
@@ -256,7 +273,13 @@ impl ConnectionManagerModal {
             edit_tag_input: TextFieldState::new(),
             edit_proxy: TextFieldState::new(),
             edit_env: TextFieldState::new(),
+            edit_port_forwards: TextFieldState::new(),
+            edit_startup_command: TextFieldState::new(),
+            edit_tunnel_only: false,
+            edit_color_scheme: None,
+            edit_auto_log: false,
             edit_notes: TextFieldState::new(),
+            available_schemes,
             agent_keys: Vec::new(),
             agent_keys_loading: false,
             agent_keys_error: None,
@@ -367,6 +390,11 @@ impl ConnectionManagerModal {
         self.edit_tag_input.clear();
         self.edit_proxy.zeroize();
         self.edit_env.zeroize();
+        self.edit_port_forwards.zeroize();
+        self.edit_startup_command.zeroize();
+        self.edit_tunnel_only = false;
+        self.edit_color_scheme = None;
+        self.edit_auto_log = false;
         self.edit_notes.clear();
         self.error = None;
         self.status = None;
@@ -407,6 +435,23 @@ impl ConnectionManagerModal {
         if !host.env_vars.is_empty() {
             self.edit_env.set_text(format_ssh_env_vars(&host.env_vars));
         }
+        self.edit_port_forwards.zeroize();
+        if !host.port_forwards.is_empty() {
+            self.edit_port_forwards
+                .set_text(fjord_vault::format_host_port_forwards(&host.port_forwards));
+        }
+        self.edit_startup_command.zeroize();
+        if let Some(cmd) = host
+            .startup_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.edit_startup_command.set_text(cmd.to_string());
+        }
+        self.edit_tunnel_only = host.tunnel_only;
+        self.edit_color_scheme = host.color_scheme.clone();
+        self.edit_auto_log = host.auto_log_session;
         self.edit_notes.set_text(host.notes.clone());
         self.error = None;
         self.status = None;
@@ -511,6 +556,37 @@ impl ConnectionManagerModal {
             }
         };
 
+        let forwards_raw = self.edit_port_forwards.text();
+        let port_forwards = match fjord_vault::parse_host_port_forwards(&forwards_raw) {
+            Ok(fwds) => fwds,
+            Err(err) => {
+                self.error = Some(err);
+                self.active_field = ActiveField::EditPortForwards;
+                cx.notify();
+                return;
+            }
+        };
+
+        let startup_raw = self.edit_startup_command.text();
+        let startup_trimmed = startup_raw.trim();
+        let startup_command = if startup_trimmed.is_empty() {
+            None
+        } else {
+            if startup_trimmed.len() > 4096 {
+                self.error = Some("Startup command is too long (max 4096 bytes)".to_string());
+                self.active_field = ActiveField::EditStartupCommand;
+                cx.notify();
+                return;
+            }
+            if startup_trimmed.contains('\0') {
+                self.error = Some("Startup command contains invalid characters".to_string());
+                self.active_field = ActiveField::EditStartupCommand;
+                cx.notify();
+                return;
+            }
+            Some(startup_trimmed.to_string())
+        };
+
         let notes = sanitize_terminal_text(self.edit_notes.text().trim());
 
         let editing_id = match self.view {
@@ -543,6 +619,11 @@ impl ConnectionManagerModal {
             ssh_key_label: self.edit_ssh_key_label.clone(),
             proxy,
             env_vars,
+            port_forwards,
+            startup_command,
+            tunnel_only: self.edit_tunnel_only,
+            color_scheme: self.edit_color_scheme.clone(),
+            auto_log_session: self.edit_auto_log,
             notes,
             updated_at: 0,
             deleted: false,
@@ -556,6 +637,8 @@ impl ConnectionManagerModal {
                 self.edit_password.zeroize();
                 self.edit_proxy.zeroize();
                 self.edit_env.zeroize();
+                self.edit_port_forwards.zeroize();
+                self.edit_startup_command.zeroize();
                 self.error = None;
                 self.view = ManagerView::List;
                 self.active_field = ActiveField::None;
@@ -683,12 +766,14 @@ impl ConnectionManagerModal {
             ActiveField::EditTags => Some((&self.edit_tag_input, false)),
             ActiveField::EditProxy => Some((&self.edit_proxy, self.edit_proxy.text().contains('@'))),
             ActiveField::EditEnv => Some((&self.edit_env, false)),
+            ActiveField::EditPortForwards => Some((&self.edit_port_forwards, false)),
+            ActiveField::EditStartupCommand => Some((&self.edit_startup_command, false)),
             ActiveField::EditNotes => Some((&self.edit_notes, false)),
         }
     }
 
     fn cycle_editor_field(&mut self, forward: bool) {
-        const ORDER: [ActiveField; 9] = [
+        const ORDER: [ActiveField; 11] = [
             ActiveField::EditName,
             ActiveField::EditHostname,
             ActiveField::EditPort,
@@ -697,6 +782,8 @@ impl ConnectionManagerModal {
             ActiveField::EditTags,
             ActiveField::EditProxy,
             ActiveField::EditEnv,
+            ActiveField::EditPortForwards,
+            ActiveField::EditStartupCommand,
             ActiveField::EditNotes,
         ];
         let idx = ORDER

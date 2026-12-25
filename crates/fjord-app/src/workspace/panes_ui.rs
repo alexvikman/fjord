@@ -1410,6 +1410,7 @@ impl Workspace {
                 Some(view.clone().into_any_element())
             }
             Some(ActiveOverlay::Tools { view, .. }) => Some(view.clone().into_any_element()),
+            Some(ActiveOverlay::SshEventLog { view, .. }) => Some(view.clone().into_any_element()),
             None => None,
         }
     }

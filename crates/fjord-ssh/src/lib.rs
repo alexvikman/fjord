@@ -246,6 +246,18 @@ pub trait SessionTransport: Send + Sync {
         ))
     }
 
+    /// Trigger an immediate SSH transport key re-exchange (RFC 4253 §9).
+    fn request_rekey(&self) -> Result<(), SessionError> {
+        Err(SessionError::Unsupported(
+            "SSH transport rekey is only supported on active SSH sessions".to_string(),
+        ))
+    }
+
+    /// Live, sanitized per-session protocol event log (host key, auth, channel, rekey, signals).
+    fn ssh_event_log(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Best-effort OS-level current working directory of the foreground/shell process,
     /// used as a fallback when the shell has not emitted `OSC 7` or `OSC 9;9`.
     fn working_dir(&self) -> Option<std::path::PathBuf> {

@@ -2832,6 +2832,16 @@ impl Terminal {
     pub fn send_signal(&self, signal: fjord_ssh::SshSignal) -> Result<(), SessionError> {
         self.current_transport().send_signal(signal)
     }
+
+    /// Trigger an immediate SSH transport key re-exchange (RFC 4253 §9).
+    pub fn request_rekey(&self) -> Result<(), SessionError> {
+        self.current_transport().request_rekey()
+    }
+
+    /// Live, sanitized per-session protocol event log for active SSH sessions.
+    pub fn ssh_event_log(&self) -> Vec<String> {
+        self.current_transport().ssh_event_log()
+    }
 }
 
 impl Drop for Terminal {

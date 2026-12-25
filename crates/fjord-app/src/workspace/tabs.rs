@@ -139,6 +139,18 @@ impl Workspace {
                     this.focus_pane_by_id(tab_id, pane_id, window, cx);
                     this.toggle_active_session_logging(window, cx);
                 }
+                TerminalViewEvent::RequestShowSshEventLog => {
+                    this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                    this.open_ssh_event_log(window, cx);
+                }
+                TerminalViewEvent::RequestRestartSession => {
+                    this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                    this.restart_active_session(window, cx);
+                }
+                TerminalViewEvent::RequestTriggerSshRekey => {
+                    this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                    this.trigger_active_ssh_rekey(window, cx);
+                }
                 TerminalViewEvent::SplitRight => {
                     this.focus_pane_by_id(tab_id, pane_id, window, cx);
                     this.split_active_pane_local(SplitAxis::Vertical, window, cx);
@@ -454,7 +466,7 @@ impl Workspace {
         tags: &[String],
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Uuid> {
         if self.config.host_key_policy == "strict" {
             config.host_key_policy = HostKeyPolicy::Strict;
         }
@@ -473,14 +485,17 @@ impl Workspace {
             cx,
         ) {
             Ok(created) => {
+                let pane_id = created.read(cx).id();
                 if color_tag.is_some() || !tags.is_empty() {
                     let host_color = color_tag.clone();
                     created.update(cx, |v, cx| v.set_host_environment(host_color, tags, cx));
                 }
                 self.register_tab_styled(created, custom_title, color_tag, window, cx);
+                Some(pane_id)
             }
             Err(err) => {
                 error!("failed to spawn SSH terminal: {err}");
+                None
             }
         }
     }
@@ -756,7 +771,8 @@ impl Workspace {
             }
         });
 
-        // Release cached GPU textures for the closing pane before dropping its entity.
+        // Release cached GPU textures and stop any host-owned port forwards for the closing pane.
+        self.stop_pane_forwards(pane_id);
         if let Some(entry) = root.find(pane_id) {
             entry.view.update(cx, |v, _| v.release_gpu_images(window));
         }
@@ -1071,6 +1087,11 @@ impl Workspace {
         }
 
         let removed_tab = self.tabs.remove(index);
+        if let Some(root) = &removed_tab.root {
+            for pid in root.leaf_ids() {
+                self.stop_pane_forwards(pid);
+            }
+        }
         removed_tab.for_each_view(&mut |view| {
             view.update(cx, |v, _| v.release_gpu_images(window));
         });
@@ -1387,12 +1408,11 @@ impl Workspace {
         tags: &[String],
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Uuid> {
         if self.tabs.is_empty()
             || self.tabs.get(self.active_tab).is_some_and(Tab::is_special)
         {
-            self.add_ssh_tab_with_env(config, None, host_color, tags, window, cx);
-            return;
+            return self.add_ssh_tab_with_env(config, None, host_color, tags, window, cx);
         }
         if self.config.host_key_policy == "strict" {
             config.host_key_policy = HostKeyPolicy::Strict;
@@ -1412,13 +1432,16 @@ impl Workspace {
             cx,
         ) {
             Ok(created) => {
+                let pane_id = created.read(cx).id();
                 if host_color.is_some() || !tags.is_empty() {
                     created.update(cx, |v, cx| v.set_host_environment(host_color, tags, cx));
                 }
                 self.attach_split_pane(axis, created, window, cx);
+                Some(pane_id)
             }
             Err(err) => {
                 error!("failed to spawn SSH split pane: {err}");
+                None
             }
         }
     }
@@ -1500,10 +1523,9 @@ impl Workspace {
         tags: &[String],
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Uuid> {
         let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id && !t.is_special()) else {
-            self.add_ssh_tab_with_env(config, None, host_color, tags, window, cx);
-            return;
+            return self.add_ssh_tab_with_env(config, None, host_color, tags, window, cx);
         };
         if self.tabs[tab_idx]
             .root
@@ -1511,9 +1533,9 @@ impl Workspace {
             .and_then(|r| r.find(pane_id))
             .is_none()
         {
-            self.add_ssh_tab_with_env(config, None, host_color, tags, window, cx);
-            return;
+            return self.add_ssh_tab_with_env(config, None, host_color, tags, window, cx);
         }
+        self.stop_pane_forwards(pane_id);
         config.keepalive_interval_secs = self.config.ssh_keepalive_secs;
         config.host_key_policy = if self.config.host_key_policy == "strict" {
             HostKeyPolicy::Strict
@@ -1534,7 +1556,7 @@ impl Workspace {
             cx,
         ) else {
             error!("failed to spawn SSH session in target pane");
-            return;
+            return None;
         };
 
         let new_pane_id = created.read(cx).id();
@@ -1546,6 +1568,79 @@ impl Workspace {
                 v.set_host_environment(host_color, tags, cx);
             }
         });
+        let sub = self.subscribe_pane(tab_id, new_pane_id, &created, window, cx);
+
+        if let Some(root) = self.tabs[tab_idx].root.as_mut() {
+            if let Some(old_entry) = root.find(pane_id) {
+                old_entry.view.update(cx, |v, _| v.release_gpu_images(window));
+            }
+            if root.replace_leaf(
+                pane_id,
+                new_pane_id,
+                PaneEntry {
+                    view: created.clone(),
+                    _subscription: sub,
+                },
+            ) {
+                self.active_tab = tab_idx;
+                self.tabs[tab_idx].active_pane = new_pane_id;
+                if self.tabs[tab_idx].zoomed_pane == Some(pane_id) {
+                    self.tabs[tab_idx].zoomed_pane = Some(new_pane_id);
+                }
+                created.update(cx, |v, cx| v.focus(window, cx));
+                self.sync_window_title(window, cx);
+                self.schedule_persist_window_state(window, cx);
+                cx.notify();
+                return Some(new_pane_id);
+            }
+        }
+        None
+    }
+
+    pub(super) fn replace_pane_with_local(
+        &mut self,
+        tab_id: Uuid,
+        pane_id: Uuid,
+        cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id && !t.is_special()) else {
+            return;
+        };
+        if self.tabs[tab_idx]
+            .root
+            .as_ref()
+            .and_then(|r| r.find(pane_id))
+            .is_none()
+        {
+            return;
+        }
+        self.stop_pane_forwards(pane_id);
+        let font_config = self.current_font_config();
+        let theme = self.theme.clone();
+        let cursor_style = self.config.cursor_style.clone();
+        let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
+        let shell = self.config.default_shell.clone();
+        let resolved_cwd = self.resolve_local_working_dir(cwd, cx);
+
+        let Ok(created) = TerminalView::spawn_local_entity(
+            font_config,
+            theme,
+            &cursor_style,
+            scrollback,
+            resolved_cwd,
+            shell,
+            cx,
+        ) else {
+            error!("failed to restart local terminal pane");
+            return;
+        };
+
+        let new_pane_id = created.read(cx).id();
+        let broadcast = self.tabs[tab_idx].broadcast_input;
+        self.configure_terminal_view(&created, cx);
+        created.update(cx, |v, _| v.set_broadcast_enabled(broadcast));
         let sub = self.subscribe_pane(tab_id, new_pane_id, &created, window, cx);
 
         if let Some(root) = self.tabs[tab_idx].root.as_mut() {

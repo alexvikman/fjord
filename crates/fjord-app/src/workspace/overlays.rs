@@ -100,8 +100,17 @@ impl Workspace {
             &self.schemes,
         );
         let ui_font = self.ui_font_family.clone();
+        let scheme_names: Vec<String> = self.schemes.iter().map(|s| s.name.clone()).collect();
         let modal = cx.new(|cx| {
-            ConnectionManagerModal::new(sidebar, modal_target, theme, ui_font, window, cx)
+            ConnectionManagerModal::new(
+                sidebar,
+                modal_target,
+                theme,
+                ui_font,
+                scheme_names,
+                window,
+                cx,
+            )
         });
         let sub = cx.subscribe_in(
             &modal,
@@ -118,31 +127,48 @@ impl Workspace {
                     let color_tag = profile.color.clone();
                     let tags = profile.tags.clone();
                     this.close_connections_tab(false, window, cx);
-                    if let Some((tab_id, pane_id)) = resolved_pane {
+                    let new_pane_id = if let Some((tab_id, pane_id)) = resolved_pane {
                         this.replace_pane_with_ssh(
-                            tab_id, pane_id, config, color_tag, &tags, window, cx,
-                        );
+                            tab_id,
+                            pane_id,
+                            config.clone(),
+                            color_tag,
+                            &tags,
+                            window,
+                            cx,
+                        )
                     } else {
-                        this.add_ssh_tab_with_env(config, None, color_tag, &tags, window, cx);
+                        this.add_ssh_tab_with_env(
+                            config.clone(),
+                            None,
+                            color_tag,
+                            &tags,
+                            window,
+                            cx,
+                        )
+                    };
+                    if let Some(pid) = new_pane_id {
+                        this.apply_host_profile_launch_extras(pid, &profile, &config, window, cx);
                     }
                 }
                 ConnectionManagerEvent::SplitRight(profile) => {
-                    let config = this.ssh_config_for_host(profile, cx);
+                    let profile = profile.clone();
+                    let config = this.ssh_config_for_host(&profile, cx);
                     let color_tag = profile.color.clone();
                     let tags = profile.tags.clone();
                     this.close_connections_tab(false, window, cx);
-                    if let Some((tab_id, _)) = resolved_pane
+                    let new_pane_id = if let Some((tab_id, _)) = resolved_pane
                         && let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id)
                     {
                         this.active_tab = tab_idx;
                         this.split_active_pane_ssh_with_env(
                             SplitAxis::Vertical,
-                            config,
+                            config.clone(),
                             color_tag,
                             &tags,
                             window,
                             cx,
-                        );
+                        )
                     } else if this
                         .tabs
                         .get(this.active_tab)
@@ -150,14 +176,24 @@ impl Workspace {
                     {
                         this.split_active_pane_ssh_with_env(
                             SplitAxis::Vertical,
-                            config,
+                            config.clone(),
                             color_tag,
                             &tags,
                             window,
                             cx,
-                        );
+                        )
                     } else {
-                        this.add_ssh_tab_with_env(config, None, color_tag, &tags, window, cx);
+                        this.add_ssh_tab_with_env(
+                            config.clone(),
+                            None,
+                            color_tag,
+                            &tags,
+                            window,
+                            cx,
+                        )
+                    };
+                    if let Some(pid) = new_pane_id {
+                        this.apply_host_profile_launch_extras(pid, &profile, &config, window, cx);
                     }
                 }
                 ConnectionManagerEvent::OpenSftp(profile) => {
@@ -1076,6 +1112,9 @@ impl Workspace {
                 self.export_perf_report(window, cx);
             }
             PaletteCommand::OpenSftp => self.open_sftp(window, cx),
+            PaletteCommand::ShowSshEventLog => self.open_ssh_event_log(window, cx),
+            PaletteCommand::TriggerSshRekey => self.trigger_active_ssh_rekey(window, cx),
+            PaletteCommand::RestartSession => self.restart_active_session(window, cx),
             PaletteCommand::SendSshSignal(sig) => {
                 if let Some(view) = self.active_pane_view() {
                     view.update(cx, |v, cx| {
@@ -1209,6 +1248,8 @@ impl Workspace {
             jump_host,
             proxy,
             env_vars: profile.env_vars.clone(),
+            startup_command: profile.startup_command.clone(),
+            tunnel_only: profile.tunnel_only,
         }
     }
 
@@ -1220,7 +1261,271 @@ impl Workspace {
     ) {
         let config = self.ssh_config_for_host(profile, cx);
         let color_tag = profile.color.clone();
-        self.add_ssh_tab_with_env(config, None, color_tag, &profile.tags, window, cx);
+        if let Some(pane_id) = self.add_ssh_tab_with_env(
+            config.clone(),
+            None,
+            color_tag,
+            &profile.tags,
+            window,
+            cx,
+        ) {
+            self.apply_host_profile_launch_extras(pane_id, profile, &config, window, cx);
+        }
+    }
+
+    /// Find a live terminal pane entity anywhere in this window by its `pane_id`.
+    fn find_pane_view(&self, pane_id: Uuid) -> Option<Entity<TerminalView>> {
+        self.tabs
+            .iter()
+            .find_map(|t| t.root.as_ref().and_then(|r| r.find(pane_id)).map(|e| e.view.clone()))
+    }
+
+    /// Apply per-host terminal color scheme override, automatic local session logging, and
+    /// auto-started saved port forwards (`-L`/`-R`/`-D`) bound to `pane_id`'s lifetime.
+    pub(super) fn apply_host_profile_launch_extras(
+        &mut self,
+        pane_id: Uuid,
+        profile: &HostProfile,
+        ssh_config: &SshConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.find_pane_view(pane_id) {
+            if let Some(scheme_name) = profile
+                .color_scheme
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let host_theme =
+                    Theme::compose(&self.config.ui_theme, scheme_name, &self.schemes);
+                let scheme_owned = scheme_name.to_string();
+                view.update(cx, |v, cx| {
+                    v.set_scheme_override(Some(scheme_owned), host_theme, cx);
+                });
+            }
+
+            if profile.auto_log_session {
+                let sessions_dir = crate::diagnostics::logs_dir().join("sessions");
+                if crate::diagnostics::ensure_private_dir(&sessions_dir).is_ok() {
+                    let unix_secs = SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let (ts, _) = crate::diagnostics::utc_timestamp_strings(unix_secs);
+                    let safe_host: String = profile
+                        .hostname
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .take(48)
+                        .collect();
+                    let prefix = if safe_host.is_empty() {
+                        "ssh"
+                    } else {
+                        safe_host.as_str()
+                    };
+                    let log_path = sessions_dir.join(format!("{prefix}-{ts}.log"));
+                    let res = view.update(cx, |v, cx| v.start_session_log(log_path, cx));
+                    if let Err(err) = res {
+                        warn!("Could not auto-start SSH session log: {err}");
+                    }
+                }
+            }
+        }
+
+        if !profile.port_forwards.is_empty() {
+            let forwards_mgr = Arc::clone(&self.forwards);
+            let rules = profile.port_forwards.clone();
+            let base_cfg = ssh_config.clone();
+            let mut ids = Vec::with_capacity(rules.len());
+            for idx in 0..rules.len() {
+                ids.push(format!("host-{pane_id}-{idx}"));
+            }
+            self.pane_forwards.insert(pane_id, ids.clone());
+            let weak_view = self.find_pane_view(pane_id).map(|v| v.downgrade());
+
+            window
+                .spawn(cx, async move |cx| {
+                    let results: Vec<(String, Result<(), String>)> = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let mut out = Vec::with_capacity(rules.len());
+                            for (rule, id) in rules.into_iter().zip(ids) {
+                                let label = fjord_vault::format_host_port_forwards(
+                                    std::slice::from_ref(&rule),
+                                );
+                                let res = match rule.direction {
+                                    fjord_vault::ForwardDirection::Local => {
+                                        forwards_mgr.start_local(
+                                            fjord_ssh::forward::LocalForwardSpec {
+                                                id,
+                                                ssh: base_cfg.clone(),
+                                                bind_host: rule.bind_host,
+                                                bind_port: rule.bind_port,
+                                                target_host: rule.target_host,
+                                                target_port: rule.target_port,
+                                            },
+                                        )
+                                    }
+                                    fjord_vault::ForwardDirection::Remote => {
+                                        forwards_mgr.start_remote(
+                                            fjord_ssh::forward::RemoteForwardSpec {
+                                                id,
+                                                ssh: base_cfg.clone(),
+                                                remote_bind_host: rule.bind_host,
+                                                remote_bind_port: rule.bind_port,
+                                                local_target_host: rule.target_host,
+                                                local_target_port: rule.target_port,
+                                            },
+                                        )
+                                        .map(|_| ())
+                                    }
+                                    fjord_vault::ForwardDirection::Dynamic => {
+                                        forwards_mgr.start_dynamic(
+                                            fjord_ssh::forward::DynamicForwardSpec {
+                                                id,
+                                                ssh: base_cfg.clone(),
+                                                bind_host: rule.bind_host,
+                                                bind_port: rule.bind_port,
+                                            },
+                                        )
+                                    }
+                                };
+                                out.push((label, res));
+                            }
+                            out
+                        })
+                        .await;
+
+                    let ok_count = results.iter().filter(|(_, r)| r.is_ok()).count();
+                    let first_err = results.iter().find_map(|(lbl, r)| {
+                        r.as_ref().err().map(|e| format!("{lbl}: {e}"))
+                    });
+                    if let Some(weak) = weak_view
+                        && let Some(view) = weak.upgrade()
+                    {
+                        let _ = cx.update(|_, cx| {
+                            view.update(cx, |v, cx| {
+                                if let Some(err) = first_err {
+                                    v.show_toast(format!("Port forward failed ({err})"), cx);
+                                } else if ok_count > 0 {
+                                    v.show_toast(
+                                        format!(
+                                            "Started {ok_count} saved port forward{}",
+                                            if ok_count == 1 { "" } else { "s" }
+                                        ),
+                                        cx,
+                                    );
+                                }
+                            });
+                        });
+                    }
+                })
+                .detach();
+        }
+    }
+
+    pub(super) fn stop_pane_forwards(&mut self, pane_id: Uuid) {
+        if let Some(ids) = self.pane_forwards.remove(&pane_id) {
+            for id in ids {
+                self.forwards.stop(&id);
+            }
+        }
+    }
+
+    pub(super) fn open_ssh_event_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        let Some(view) = self.active_pane_view() else {
+            return;
+        };
+        let (target_label, lines) = {
+            let v = view.read(cx);
+            if v.kind() != SessionKind::Ssh {
+                return;
+            }
+            let target = v
+                .ssh_config()
+                .map(SshConfig::display_target)
+                .unwrap_or_else(|| v.default_tab_title().to_string());
+            (target, v.ssh_event_log())
+        };
+        let theme = self.theme.clone();
+        let ui_font = self.ui_font_family.clone();
+        let mono_font = self.mono_font_family.clone();
+        let modal = cx.new(|cx| {
+            SshEventLogModal::new(theme, ui_font, mono_font, target_label, lines, window, cx)
+        });
+        let weak_pane = view.downgrade();
+        let modal_for_sub = modal.clone();
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            move |this, _, event: &SshEventLogEvent, window, cx| match event {
+                SshEventLogEvent::Refresh => {
+                    if let Some(pane) = weak_pane.upgrade() {
+                        let fresh = pane.read(cx).ssh_event_log();
+                        modal_for_sub.update(cx, |m, cx| m.set_lines(fresh, cx));
+                    }
+                }
+                SshEventLogEvent::TriggerRekey => {
+                    if let Some(pane) = weak_pane.upgrade() {
+                        pane.update(cx, |v, cx| v.trigger_ssh_rekey(cx));
+                        let fresh = pane.read(cx).ssh_event_log();
+                        modal_for_sub.update(cx, |m, cx| m.set_lines(fresh, cx));
+                    }
+                }
+                SshEventLogEvent::Close => this.close_overlay(window, cx),
+            },
+        );
+        self.overlay = Some(ActiveOverlay::SshEventLog {
+            view: modal,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn trigger_active_ssh_rekey(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.active_pane_view() {
+            view.update(cx, |v, cx| {
+                v.trigger_ssh_rekey(cx);
+                v.focus(window, cx);
+            });
+        }
+    }
+
+    pub(super) fn restart_active_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if tab.is_special() {
+            return;
+        }
+        let tab_id = tab.id;
+        let pane_id = tab.active_pane;
+        let Some(view) = tab.active_view().cloned() else {
+            return;
+        };
+        let kind = view.read(cx).kind();
+        match kind {
+            SessionKind::Ssh => {
+                view.update(cx, |v, cx| {
+                    v.restart_ssh_now(cx);
+                    v.focus(window, cx);
+                });
+            }
+            SessionKind::Local => {
+                let cwd = view.read(cx).current_working_dir();
+                self.replace_pane_with_local(tab_id, pane_id, cwd, window, cx);
+            }
+        }
     }
 
     pub(super) fn build_imported_ssh_config(
@@ -1287,6 +1592,8 @@ impl Workspace {
             jump_host,
             proxy: None,
             env_vars: entry.env_vars.clone(),
+            startup_command: None,
+            tunnel_only: false,
         };
         cfg.validate()?;
         Ok(cfg)

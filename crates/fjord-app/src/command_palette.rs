@@ -35,6 +35,9 @@ pub enum PaletteCommand {
     OpenLogsFolder,
     ExportPerfReport,
     OpenSftp,
+    ShowSshEventLog,
+    TriggerSshRekey,
+    RestartSession,
     SendSshSignal(SshSignal),
     OpenSnippetsAndForwards,
     ImportSshConfig,
@@ -239,7 +242,25 @@ impl CommandPalette {
             "Close the focused split pane (or tab if only one pane remains)",
             PaletteCommand::ClosePane,
         ));
+        entries.push(PaletteEntry::new(
+            "PANE",
+            "Restart Active Session",
+            "Reconnect SSH or spawn a fresh local shell in the active pane",
+            PaletteCommand::RestartSession,
+        ));
         if has_active_ssh {
+            entries.push(PaletteEntry::new(
+                "SSH",
+                "Show SSH Event Log",
+                "Inspect peer IP, host key fingerprint, auth, rekey, and channel events",
+                PaletteCommand::ShowSshEventLog,
+            ));
+            entries.push(PaletteEntry::new(
+                "SSH",
+                "Trigger SSH Transport Rekey",
+                "Force immediate SSH session key re-exchange (RFC 4253)",
+                PaletteCommand::TriggerSshRekey,
+            ));
             entries.push(PaletteEntry::new(
                 "SSH",
                 "Open SFTP File Browser",

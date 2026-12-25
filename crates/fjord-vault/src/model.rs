@@ -26,6 +26,265 @@ pub fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
+fn default_loopback_bind() -> String {
+    "127.0.0.1".to_string()
+}
+
+/// Per-host SSH port-forwarding rule stored inside `HostProfile` and auto-started on connect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPortForward {
+    pub direction: ForwardDirection,
+    #[serde(default = "default_loopback_bind")]
+    pub bind_host: String,
+    pub bind_port: u16,
+    #[serde(default)]
+    pub target_host: String,
+    #[serde(default)]
+    pub target_port: u16,
+}
+
+impl Zeroize for HostPortForward {
+    fn zeroize(&mut self) {
+        self.bind_host.zeroize();
+        self.bind_port.zeroize();
+        self.target_host.zeroize();
+        self.target_port.zeroize();
+    }
+}
+
+fn is_loopback_host_str(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_valid_forward_target_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 || trimmed.starts_with('-') {
+        return false;
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+fn parse_host_port_parts(spec: &str) -> Result<Vec<&str>, String> {
+    // Split on `:` while preserving bracketed IPv6 literals such as `[::1]`.
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_brackets = false;
+    for (idx, ch) in spec.char_indices() {
+        match ch {
+            '[' => in_brackets = true,
+            ']' => in_brackets = false,
+            ':' if !in_brackets => {
+                parts.push(&spec[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_brackets {
+        return Err("Unclosed '[' in port forward specification".to_string());
+    }
+    parts.push(&spec[start..]);
+    Ok(parts)
+}
+
+/// Parse compact comma/semicolon/newline-separated per-host port forwards:
+/// - `L 5432:127.0.0.1:5432` or `L 127.0.0.1:5432:db.internal:5432`
+/// - `R 8080:127.0.0.1:3000` or `R 127.0.0.1:8080:127.0.0.1:3000`
+/// - `D 1080` or `D 127.0.0.1:1080`
+pub fn parse_host_port_forwards(raw: &str) -> Result<Vec<HostPortForward>, String> {
+    const MAX_HOST_FORWARDS: usize = 16;
+    let mut out = Vec::new();
+    for entry in raw.split([',', ';', '\n']) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if out.len() >= MAX_HOST_FORWARDS {
+            return Err(format!(
+                "At most {MAX_HOST_FORWARDS} saved port forwards are allowed per host"
+            ));
+        }
+        let mut tokens = trimmed.split_whitespace();
+        let kind_tok = tokens
+            .next()
+            .ok_or_else(|| "Empty port forward entry".to_string())?;
+        let spec_tok = tokens.next().ok_or_else(|| {
+            format!(
+                "Invalid port forward `{trimmed}` (expected e.g. `L 5432:127.0.0.1:5432` or `D 1080`)"
+            )
+        })?;
+        if tokens.next().is_some() {
+            return Err(format!("Unexpected extra token in port forward `{trimmed}`"));
+        }
+        let direction = match kind_tok.to_ascii_uppercase().as_str() {
+            "L" | "-L" | "LOCAL" => ForwardDirection::Local,
+            "R" | "-R" | "REMOTE" => ForwardDirection::Remote,
+            "D" | "-D" | "DYNAMIC" | "SOCKS" | "SOCKS5" => ForwardDirection::Dynamic,
+            _ => {
+                return Err(format!(
+                    "Unknown forward type `{kind_tok}` (use L, R, or D)"
+                ));
+            }
+        };
+        let parts = parse_host_port_parts(spec_tok)?;
+        let parse_port = |p: &str| -> Result<u16, String> {
+            let port: u16 = p
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid port `{p}` in `{trimmed}`"))?;
+            if port == 0 {
+                return Err(format!("Port must be 1..=65535 in `{trimmed}`"));
+            }
+            Ok(port)
+        };
+        let strip_brackets = |h: &str| -> String {
+            h.trim()
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(h.trim())
+                .to_string()
+        };
+
+        let rule = match direction {
+            ForwardDirection::Dynamic => match parts.as_slice() {
+                [port_s] => HostPortForward {
+                    direction,
+                    bind_host: "127.0.0.1".to_string(),
+                    bind_port: parse_port(port_s)?,
+                    target_host: String::new(),
+                    target_port: 0,
+                },
+                [bind_h, port_s] => {
+                    let bh = strip_brackets(bind_h);
+                    if !is_loopback_host_str(&bh) {
+                        return Err(format!(
+                            "Bind host `{bh}` must be loopback (127.0.0.1, ::1, or localhost)"
+                        ));
+                    }
+                    HostPortForward {
+                        direction,
+                        bind_host: bh,
+                        bind_port: parse_port(port_s)?,
+                        target_host: String::new(),
+                        target_port: 0,
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "Dynamic forward `{trimmed}` must be `D <port>` or `D <bind_host>:<port>`"
+                    ));
+                }
+            },
+            ForwardDirection::Local | ForwardDirection::Remote => match parts.as_slice() {
+                [bind_p, target_h, target_p] => {
+                    let th = strip_brackets(target_h);
+                    if !is_valid_forward_target_host(&th) {
+                        return Err(format!("Invalid target host `{th}` in `{trimmed}`"));
+                    }
+                    HostPortForward {
+                        direction,
+                        bind_host: "127.0.0.1".to_string(),
+                        bind_port: parse_port(bind_p)?,
+                        target_host: th,
+                        target_port: parse_port(target_p)?,
+                    }
+                }
+                [bind_h, bind_p, target_h, target_p] => {
+                    let bh = strip_brackets(bind_h);
+                    if !is_loopback_host_str(&bh) {
+                        return Err(format!(
+                            "Bind host `{bh}` must be loopback (127.0.0.1, ::1, or localhost)"
+                        ));
+                    }
+                    let th = strip_brackets(target_h);
+                    if !is_valid_forward_target_host(&th) {
+                        return Err(format!("Invalid target host `{th}` in `{trimmed}`"));
+                    }
+                    HostPortForward {
+                        direction,
+                        bind_host: bh,
+                        bind_port: parse_port(bind_p)?,
+                        target_host: th,
+                        target_port: parse_port(target_p)?,
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "Forward `{trimmed}` must be `<L|R> [bind_host:]<bind_port>:<target_host>:<target_port>`"
+                    ));
+                }
+            },
+        };
+        out.push(rule);
+    }
+    Ok(out)
+}
+
+/// Format saved per-host port forwards into the compact comma-separated editor string.
+pub fn format_host_port_forwards(forwards: &[HostPortForward]) -> String {
+    let fmt_host = |h: &str| -> String {
+        if h.contains(':') && !h.starts_with('[') {
+            format!("[{h}]")
+        } else {
+            h.to_string()
+        }
+    };
+    forwards
+        .iter()
+        .map(|f| {
+            let default_bind = f.bind_host.is_empty() || f.bind_host == "127.0.0.1";
+            match f.direction {
+                ForwardDirection::Dynamic => {
+                    if default_bind {
+                        format!("D {}", f.bind_port)
+                    } else {
+                        format!("D {}:{}", fmt_host(&f.bind_host), f.bind_port)
+                    }
+                }
+                ForwardDirection::Local | ForwardDirection::Remote => {
+                    let tag = if f.direction == ForwardDirection::Local {
+                        "L"
+                    } else {
+                        "R"
+                    };
+                    if default_bind {
+                        format!(
+                            "{tag} {}:{}:{}",
+                            f.bind_port,
+                            fmt_host(&f.target_host),
+                            f.target_port
+                        )
+                    } else {
+                        format!(
+                            "{tag} {}:{}:{}:{}",
+                            fmt_host(&f.bind_host),
+                            f.bind_port,
+                            fmt_host(&f.target_host),
+                            f.target_port
+                        )
+                    }
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Saved SSH host profile stored as its own encrypted file (`hosts/<id>.fjord`).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostProfile {
@@ -62,6 +321,21 @@ pub struct HostProfile {
     /// Optional RFC 4254 §6.4 SSH environment variables (`SetEnv`) sent when opening the shell.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_vars: Vec<(String, String)>,
+    /// Optional saved port-forwarding rules auto-started when connecting to this host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port_forwards: Vec<HostPortForward>,
+    /// Optional remote command executed with a PTY instead of the default login shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_command: Option<String>,
+    /// Connect in tunnel-only mode (`-N`, no remote shell or command).
+    #[serde(default)]
+    pub tunnel_only: bool,
+    /// Optional per-host terminal color scheme override (falls back to app default when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_scheme: Option<String>,
+    /// Automatically record terminal output to a private local session log file on connect.
+    #[serde(default)]
+    pub auto_log_session: bool,
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
@@ -94,6 +368,11 @@ impl HostProfile {
             ssh_key_label: None,
             proxy: None,
             env_vars: Vec::new(),
+            port_forwards: Vec::new(),
+            startup_command: None,
+            tunnel_only: false,
+            color_scheme: None,
+            auto_log_session: false,
             notes: String::new(),
             updated_at: now_millis(),
             deleted: false,
@@ -133,6 +412,16 @@ impl fmt::Debug for HostProfile {
                 &self.proxy.as_deref().is_some_and(|p| !p.is_empty()),
             )
             .field("env_var_count", &self.env_vars.len())
+            .field("port_forward_count", &self.port_forwards.len())
+            .field(
+                "has_startup_command",
+                &self
+                    .startup_command
+                    .as_deref()
+                    .is_some_and(|c| !c.trim().is_empty()),
+            )
+            .field("tunnel_only", &self.tunnel_only)
+            .field("auto_log_session", &self.auto_log_session)
             .field("forward_agent", &self.forward_agent)
             .field("deleted", &self.deleted)
             .finish()
@@ -173,6 +462,20 @@ impl Zeroize for HostProfile {
             v.zeroize();
         }
         self.env_vars.clear();
+        for fwd in &mut self.port_forwards {
+            fwd.zeroize();
+        }
+        self.port_forwards.clear();
+        if let Some(ref mut cmd) = self.startup_command {
+            cmd.zeroize();
+        }
+        self.startup_command = None;
+        self.tunnel_only = false;
+        if let Some(ref mut scheme) = self.color_scheme {
+            scheme.zeroize();
+        }
+        self.color_scheme = None;
+        self.auto_log_session = false;
         if let Some(fp) = &mut self.ssh_key_fingerprint {
             fp.zeroize();
         }

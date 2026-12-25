@@ -1223,4 +1223,63 @@ mod tests {
         assert!(tomb.proxy.is_none());
         assert!(tomb.env_vars.is_empty());
     }
+
+    #[test]
+    fn roundtrips_host_forwards_startup_command_scheme_and_scrubs_tombstone() {
+        let parsed = crate::parse_host_port_forwards(
+            "L 5432:127.0.0.1:5432, R 8080:127.0.0.1:3000, D 1080, L [::1]:6379:[::1]:6379",
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(
+            crate::format_host_port_forwards(&parsed),
+            "L 5432:127.0.0.1:5432, R 8080:127.0.0.1:3000, D 1080, L [::1]:6379:[::1]:6379"
+        );
+        // Non-loopback bind host must be rejected.
+        assert!(crate::parse_host_port_forwards("L 0.0.0.0:5432:127.0.0.1:5432").is_err());
+        assert!(crate::parse_host_port_forwards("D 0.0.0.0:1080").is_err());
+
+        let dir = tempdir().unwrap();
+        let mut store = VaultStore::open(dir.path());
+        store
+            .initialize_with_params("profile-fields-test-pass", KdfParams::fast_for_tests(), false)
+            .unwrap();
+
+        let mut host = HostProfile::new("Prod API", "prod.example.com", 22, Some("ops".into()), None);
+        host.port_forwards = parsed.clone();
+        host.startup_command = Some("tmux attach -d || tmux new".to_string());
+        host.tunnel_only = true;
+        host.color_scheme = Some("Dracula".to_string());
+        host.auto_log_session = true;
+        let debug_str = format!("{host:?}");
+        assert!(!debug_str.contains("tmux attach"));
+        assert!(debug_str.contains("has_startup_command: true"));
+
+        let id = host.id;
+        store.save_host(host).unwrap();
+        store.reload().unwrap();
+
+        let loaded = store.snapshot().hosts.iter().find(|h| h.id == id).unwrap();
+        assert_eq!(loaded.port_forwards, parsed);
+        assert_eq!(
+            loaded.startup_command.as_deref(),
+            Some("tmux attach -d || tmux new")
+        );
+        assert!(loaded.tunnel_only);
+        assert_eq!(loaded.color_scheme.as_deref(), Some("Dracula"));
+        assert!(loaded.auto_log_session);
+
+        store.delete_host(id).unwrap();
+        let path = dir.path().join(DIR_HOSTS).join(format!("{id}.fjord"));
+        let key = store.key.as_ref().unwrap();
+        let tomb: HostProfile = load_single(&path, &object_aad(DIR_HOSTS, id), key)
+            .unwrap()
+            .unwrap();
+        assert!(tomb.deleted);
+        assert!(tomb.port_forwards.is_empty());
+        assert!(tomb.startup_command.is_none());
+        assert!(!tomb.tunnel_only);
+        assert!(tomb.color_scheme.is_none());
+        assert!(!tomb.auto_log_session);
+    }
 }

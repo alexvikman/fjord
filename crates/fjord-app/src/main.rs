@@ -19,6 +19,7 @@ mod settings;
 mod setup_screen;
 mod sftp;
 mod sidebar;
+mod ssh_event_log_modal;
 mod terminal_view;
 mod text_input;
 mod theme;

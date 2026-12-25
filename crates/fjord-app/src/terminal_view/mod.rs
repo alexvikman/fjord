@@ -106,6 +106,9 @@ pub enum TerminalViewEvent {
     RequestQuickConnectSsh,
     RequestExportScrollback,
     RequestToggleSessionLog,
+    RequestShowSshEventLog,
+    RequestRestartSession,
+    RequestTriggerSshRekey,
     SplitRight,
     SplitDown,
     Bell,
@@ -286,6 +289,7 @@ pub struct TerminalView {
     bell_flash_active: bool,
     _bell_flash_task: Option<Task<()>>,
     host_color: Option<String>,
+    scheme_override: Option<String>,
     env_badge: Option<SharedString>,
     toast_message: Option<SharedString>,
     _toast_task: Option<Task<()>>,
@@ -893,6 +897,7 @@ impl TerminalView {
             bell_flash_active: false,
             _bell_flash_task: None,
             host_color: None,
+            scheme_override: None,
             env_badge: None,
             toast_message: None,
             _toast_task: None,
@@ -1142,6 +1147,52 @@ impl TerminalView {
         });
         self._reconnect_timer_task = Some(task);
         cx.notify();
+    }
+
+    /// Force an immediate in-place restart of this SSH pane (works even while connected).
+    pub fn restart_ssh_now(&mut self, cx: &mut Context<Self>) {
+        if self.kind != SessionKind::Ssh || self.ssh_config.is_none() {
+            return;
+        }
+        self._reconnect_timer_task = None;
+        self.exited = None;
+        self.ssh_connection_log.clear();
+        self.ssh_reconnect = SshReconnectState::Reconnecting {
+            attempt: 1,
+            max_attempts: AUTO_RECONNECT_BACKOFF_SECS.len() as u8,
+        };
+        cx.emit(TerminalViewEvent::RequestReconnect { quiet: false });
+        cx.notify();
+    }
+
+    /// Combined live protocol event log and any reconnect/disconnect log lines for this SSH pane.
+    pub fn ssh_event_log(&self) -> Vec<String> {
+        let mut live = self.terminal.ssh_event_log();
+        if live.is_empty() && !self.ssh_connection_log.is_empty() {
+            live = self.ssh_connection_log.clone();
+        }
+        live
+    }
+
+    pub fn trigger_ssh_rekey(&mut self, cx: &mut Context<Self>) {
+        match self.terminal.request_rekey() {
+            Ok(()) => self.show_toast("Requested SSH transport rekey", cx),
+            Err(err) => self.show_toast(format!("Could not trigger rekey: {err}"), cx),
+        }
+    }
+
+    pub fn scheme_override(&self) -> Option<&str> {
+        self.scheme_override.as_deref()
+    }
+
+    pub fn set_scheme_override(
+        &mut self,
+        scheme_name: Option<String>,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) {
+        self.scheme_override = scheme_name;
+        self.set_theme(theme, cx);
     }
 
     /// Trigger an immediate reconnection attempt (e.g. user clicked Reconnect / pressed Enter).
@@ -1865,6 +1916,122 @@ impl Render for TerminalView {
                                         )
                                         .child("Quick Connect SSH…"),
                                 )
+                                .child(
+                                    div()
+                                        .id("ctx-restart-session")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .text_color(menu_theme.text_primary)
+                                        .cursor_default()
+                                        .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.context_menu = None;
+                                                cx.emit(TerminalViewEvent::RequestRestartSession);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Restart Session"),
+                                )
+                                .when(self.kind == SessionKind::Ssh, |menu| {
+                                    menu.child(
+                                        div()
+                                            .id("ctx-ssh-event-log")
+                                            .px(px(9.0))
+                                            .py(px(5.0))
+                                            .rounded(px(4.0))
+                                            .text_color(menu_theme.text_primary)
+                                            .cursor_default()
+                                            .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.context_menu = None;
+                                                    cx.emit(TerminalViewEvent::RequestShowSshEventLog);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("SSH Event Log…"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ctx-ssh-rekey")
+                                            .px(px(9.0))
+                                            .py(px(5.0))
+                                            .rounded(px(4.0))
+                                            .text_color(menu_theme.text_primary)
+                                            .cursor_default()
+                                            .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.context_menu = None;
+                                                    cx.emit(TerminalViewEvent::RequestTriggerSshRekey);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Trigger SSH Rekey"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ctx-ssh-sigint")
+                                            .px(px(9.0))
+                                            .py(px(5.0))
+                                            .rounded(px(4.0))
+                                            .text_color(menu_theme.text_secondary)
+                                            .cursor_default()
+                                            .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.context_menu = None;
+                                                    this.send_ssh_signal(fjord_ssh::SshSignal::Int, cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Send Signal: SIGINT"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ctx-ssh-sigterm")
+                                            .px(px(9.0))
+                                            .py(px(5.0))
+                                            .rounded(px(4.0))
+                                            .text_color(menu_theme.text_secondary)
+                                            .cursor_default()
+                                            .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.context_menu = None;
+                                                    this.send_ssh_signal(fjord_ssh::SshSignal::Term, cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Send Signal: SIGTERM"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ctx-ssh-sigkill")
+                                            .px(px(9.0))
+                                            .py(px(5.0))
+                                            .rounded(px(4.0))
+                                            .text_color(menu_theme.text_secondary)
+                                            .cursor_default()
+                                            .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.context_menu = None;
+                                                    this.send_ssh_signal(fjord_ssh::SshSignal::Kill, cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Send Signal: SIGKILL"),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .my(px(2.0))

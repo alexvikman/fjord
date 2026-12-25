@@ -38,6 +38,13 @@ impl ConnectionManagerModal {
         let group_dropdown_open = self.open_dropdown == Some(EditorDropdown::Group);
         let ssh_key_dropdown_open = self.open_dropdown == Some(EditorDropdown::SshKey);
         let jump_dropdown_open = self.open_dropdown == Some(EditorDropdown::JumpHost);
+        let scheme_dropdown_open = self.open_dropdown == Some(EditorDropdown::ColorScheme);
+        let selected_scheme_label = self
+            .edit_color_scheme
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Default (Follow App)")
+            .to_string();
         let group_options: Vec<(Option<Uuid>, String)> = std::iter::once((
             None,
             "None (Ungrouped)".to_string(),
@@ -113,6 +120,8 @@ impl ConnectionManagerModal {
                                             this.edit_password.zeroize();
                                             this.edit_proxy.zeroize();
                                             this.edit_env.zeroize();
+                                            this.edit_port_forwards.zeroize();
+                                            this.edit_startup_command.zeroize();
                                             this.view = ManagerView::List;
                                             this.active_field = ActiveField::None;
                                             this.open_dropdown = None;
@@ -1208,6 +1217,297 @@ impl ConnectionManagerModal {
                         cx,
                     ))
                     .child(self.render_input_field(
+                        "conn-edit-port-forwards",
+                        "Port Forwards (Auto-Start on Connect)",
+                        &self.edit_port_forwards,
+                        "Optional: L 5432:127.0.0.1:5432, R 8080:127.0.0.1:3000, D 1080",
+                        ActiveField::EditPortForwards,
+                        cx,
+                    ))
+                    .child(self.render_input_field(
+                        "conn-edit-startup-cmd",
+                        "Startup Command (Remote Exec with PTY)",
+                        &self.edit_startup_command,
+                        "Optional: tmux attach -d || tmux new",
+                        ActiveField::EditStartupCommand,
+                        cx,
+                    ))
+                    .child({
+                        let tunnel_only = self.edit_tunnel_only;
+                        div()
+                            .id("conn-edit-tunnel-only")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(theme.modal_input_bg())
+                            .border_1()
+                            .border_color(theme.modal_border())
+                            .cursor_pointer()
+                            .hover(|h| h.border_color(theme.accent))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.edit_tunnel_only = !this.edit_tunnel_only;
+                                    this.open_dropdown = None;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_primary)
+                                            .child("Tunnel Only (-N, No Remote Shell)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child("Keep the SSH transport alive for saved port forwards without opening a shell"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(if tunnel_only {
+                                        theme.accent
+                                    } else {
+                                        theme.tab_hover_bg
+                                    })
+                                    .text_size(px(11.0))
+                                    .text_color(if tunnel_only {
+                                        theme.accent_fg
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .child(if tunnel_only { "On" } else { "Off" }),
+                            )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .child("Terminal Color Scheme Override"),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .id("conn-edit-scheme-trigger")
+                                            .h(px(32.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.modal_input_bg())
+                                            .border_1()
+                                            .border_color(if scheme_dropdown_open {
+                                                theme.accent
+                                            } else {
+                                                theme.modal_border()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .cursor_pointer()
+                                            .hover(|h| h.border_color(theme.accent))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.open_dropdown =
+                                                        if this.open_dropdown
+                                                            == Some(EditorDropdown::ColorScheme)
+                                                        {
+                                                            None
+                                                        } else {
+                                                            Some(EditorDropdown::ColorScheme)
+                                                        };
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_primary)
+                                                    .child(selected_scheme_label.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child("▾"),
+                                            ),
+                                    )
+                                    .when(scheme_dropdown_open, |wrap| {
+                                        let mut list = div()
+                                            .id("conn-scheme-opt-scroll")
+                                            .max_h(px(180.0))
+                                            .overflow_y_scroll()
+                                            .restrict_scroll_to_axis()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0));
+                                        let scheme_options: Vec<(Option<String>, String)> =
+                                            std::iter::once((
+                                                None,
+                                                "Default (Follow App)".to_string(),
+                                            ))
+                                            .chain(
+                                                self.available_schemes
+                                                    .iter()
+                                                    .map(|s| (Some(s.clone()), s.clone())),
+                                            )
+                                            .collect();
+                                        for (idx, (val, label)) in
+                                            scheme_options.iter().enumerate()
+                                        {
+                                            let selected = *val == self.edit_color_scheme;
+                                            let val_copy = val.clone();
+                                            list = list.child(
+                                                div()
+                                                    .id(("conn-scheme-opt", idx))
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(if selected {
+                                                        theme.button_hover_bg
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .text_size(px(12.0))
+                                                    .text_color(if selected {
+                                                        theme.text_primary
+                                                    } else {
+                                                        theme.text_secondary
+                                                    })
+                                                    .cursor_pointer()
+                                                    .hover(|h| {
+                                                        h.bg(theme.button_hover_bg)
+                                                            .text_color(theme.text_primary)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.edit_color_scheme =
+                                                                val_copy.clone();
+                                                            this.open_dropdown = None;
+                                                            cx.notify();
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child(label.clone())
+                                                    .when(selected, |r| {
+                                                        r.child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .text_color(theme.accent)
+                                                                .child("✓"),
+                                                        )
+                                                    }),
+                                            );
+                                        }
+                                        let menu = div()
+                                            .id("conn-edit-scheme-menu")
+                                            .occlude()
+                                            .absolute()
+                                            .top(px(36.0))
+                                            .left_0()
+                                            .right_0()
+                                            .p(px(4.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.tab_active_bg)
+                                            .border_1()
+                                            .border_color(theme.modal_border())
+                                            .shadow_lg()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .child(list);
+                                        wrap.child(deferred(menu).with_priority(10))
+                                    }),
+                            ),
+                    )
+                    .child({
+                        let auto_log = self.edit_auto_log;
+                        div()
+                            .id("conn-edit-auto-log")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(theme.modal_input_bg())
+                            .border_1()
+                            .border_color(theme.modal_border())
+                            .cursor_pointer()
+                            .hover(|h| h.border_color(theme.accent))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.edit_auto_log = !this.edit_auto_log;
+                                    this.open_dropdown = None;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_primary)
+                                            .child("Auto-Log Session to Disk"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child("Automatically save terminal output to a private local log file on connect"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(if auto_log {
+                                        theme.accent
+                                    } else {
+                                        theme.tab_hover_bg
+                                    })
+                                    .text_size(px(11.0))
+                                    .text_color(if auto_log {
+                                        theme.accent_fg
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .child(if auto_log { "On" } else { "Off" }),
+                            )
+                    })
+                    .child(self.render_input_field(
                         "conn-edit-notes",
                         "Notes",
                         &self.edit_notes,
@@ -1324,6 +1624,8 @@ impl ConnectionManagerModal {
                                             this.edit_password.zeroize();
                                             this.edit_proxy.zeroize();
                                             this.edit_env.zeroize();
+                                            this.edit_port_forwards.zeroize();
+                                            this.edit_startup_command.zeroize();
                                             this.view = ManagerView::List;
                                             this.active_field = ActiveField::None;
                                             this.error = None;

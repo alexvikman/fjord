@@ -64,6 +64,7 @@ use crate::settings::{SettingsEvent, SettingsModal, SettingsSection};
 use crate::setup_screen::{SetupEvent, SetupScreen};
 use crate::sftp::{SftpBrowserView, SftpViewEvent};
 use crate::sidebar::{SidebarEvent, VaultSidebar};
+use crate::ssh_event_log_modal::{SshEventLogEvent, SshEventLogModal};
 use crate::terminal_view::{SessionKind, TerminalFontConfig, TerminalView, TerminalViewEvent};
 use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::{
@@ -362,6 +363,10 @@ enum ActiveOverlay {
         view: Entity<ToolsModal>,
         _sub: Subscription,
     },
+    SshEventLog {
+        view: Entity<SshEventLogModal>,
+        _sub: Subscription,
+    },
 }
 
 enum ClosedItem {
@@ -396,6 +401,7 @@ pub struct Workspace {
     _sidebar_subscription: Subscription,
     sidebar_open: bool,
     forwards: Arc<PortForwardManager>,
+    pane_forwards: HashMap<Uuid, Vec<String>>,
     setup_screen: Option<ActiveSetup>,
     overlay: Option<ActiveOverlay>,
     mfa_modal: Option<ActiveMfa>,
@@ -609,6 +615,7 @@ impl Workspace {
             _sidebar_subscription: sidebar_subscription,
             sidebar_open: false,
             forwards: Arc::new(PortForwardManager::new()),
+            pane_forwards: HashMap::new(),
             setup_screen: None,
             overlay: None,
             mfa_modal: None,
@@ -909,6 +916,21 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_move_tab_right))
             .on_action(cx.listener(Self::on_export_scrollback))
             .on_action(cx.listener(Self::on_toggle_session_logging))
+            .on_action(cx.listener(|this, _: &crate::actions::ShowSshEventLog, w, cx| {
+                if !this.has_any_modal() {
+                    this.open_ssh_event_log(w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::RestartSession, w, cx| {
+                if !this.has_any_modal() {
+                    this.restart_active_session(w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::TriggerSshRekey, w, cx| {
+                if !this.has_any_modal() {
+                    this.trigger_active_ssh_rekey(w, cx);
+                }
+            }))
             .on_action(cx.listener(Self::on_find))
             .on_action(cx.listener(Self::on_open_palette))
             .on_action(cx.listener(Self::on_open_settings))

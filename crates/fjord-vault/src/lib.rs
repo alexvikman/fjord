@@ -23,8 +23,8 @@ pub use config::{
 };
 pub use crypto::KdfParams;
 pub use model::{
-    DeviceProfile, ForwardDirection, HostGroup, HostProfile, PortForwardRule, Snippet,
-    VaultSnapshot, current_os_id,
+    DeviceProfile, ForwardDirection, HostGroup, HostPortForward, HostProfile, PortForwardRule,
+    Snippet, VaultSnapshot, current_os_id, format_host_port_forwards, parse_host_port_forwards,
 };
 pub use notify::RecommendedWatcher as VaultWatcher;
 pub use store::VaultStore;

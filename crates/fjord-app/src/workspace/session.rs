@@ -487,8 +487,15 @@ impl Workspace {
                     .update(cx, |modal, cx| modal.set_theme(settings_theme.clone(), cx));
             }
             tab.for_each_view(&mut |view_entity| {
+                let effective_theme = view_entity
+                    .read(cx)
+                    .scheme_override()
+                    .map(|scheme_name| {
+                        Theme::compose(&self.config.ui_theme, scheme_name, &self.schemes)
+                    })
+                    .unwrap_or_else(|| new_theme.clone());
                 view_entity.update(cx, |view, cx| {
-                    view.set_theme(new_theme.clone(), cx);
+                    view.set_theme(effective_theme, cx);
                     view.set_font_config(new_font_cfg.clone(), cx);
                     view.set_scrollback_lines(scrollback_lines);
                     view.set_cursor_style(&cursor_style, cx);
@@ -501,6 +508,9 @@ impl Workspace {
                     view.set_triggers(&triggers, cx);
                 });
             });
+        }
+        if let Some(ActiveOverlay::SshEventLog { view, .. }) = &self.overlay {
+            view.update(cx, |m, cx| m.set_theme(new_theme.clone(), cx));
         }
         self.sync_secure_keyboard_entry(window, cx);
         cx.notify();
@@ -528,8 +538,13 @@ impl Workspace {
                     .update(cx, |view, cx| view.set_theme(sftp_theme.clone(), cx));
             }
             tab.for_each_view(&mut |view_entity| {
+                let effective_theme = view_entity
+                    .read(cx)
+                    .scheme_override()
+                    .map(|scheme_name| Theme::compose(ui_theme_id, scheme_name, &self.schemes))
+                    .unwrap_or_else(|| new_theme.clone());
                 view_entity.update(cx, |view, cx| {
-                    view.set_theme(new_theme.clone(), cx);
+                    view.set_theme(effective_theme, cx);
                 });
             });
         }
@@ -677,6 +692,7 @@ impl Workspace {
         self.overlay = None;
         self.mfa_modal = None;
         self.forwards.stop_all();
+        self.pane_forwards.clear();
         for tab in &self.tabs {
             if let Some(sftp) = &tab.sftp {
                 sftp.view.update(cx, |v, cx| v.purge_cached_credentials(cx));

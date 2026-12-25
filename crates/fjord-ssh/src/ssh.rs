@@ -630,6 +630,10 @@ pub struct SshConfig {
     pub proxy: Option<SshProxyConfig>,
     /// Optional RFC 4254 §6.4 environment variables (`SetEnv`) sent on session channel open.
     pub env_vars: Vec<(String, String)>,
+    /// Optional remote command executed with a PTY instead of the default login shell.
+    pub startup_command: Option<String>,
+    /// Connect in tunnel-only mode (`-N`, keep transport alive without starting a remote shell).
+    pub tunnel_only: bool,
 }
 
 /// Strip control characters (including ANSI/OSC escapes) and Unicode Bidi overrides
@@ -817,6 +821,14 @@ impl SshConfig {
             for (k, v) in &cfg.env_vars {
                 validate_ssh_env_var(k, v)?;
             }
+            if let Some(ref cmd) = cfg.startup_command {
+                if cmd.len() > 4096 {
+                    return Err("Startup command is too long (max 4096 bytes)".to_string());
+                }
+                if cmd.contains('\0') {
+                    return Err("Startup command contains NUL byte".to_string());
+                }
+            }
             cursor = cfg.jump_host.as_deref();
             hops += 1;
         }
@@ -868,6 +880,8 @@ impl SshConfig {
                 .map(|j| Box::new(j.without_password())),
             proxy: self.proxy.as_ref().map(SshProxyConfig::without_password),
             env_vars: self.env_vars.clone(),
+            startup_command: self.startup_command.clone(),
+            tunnel_only: self.tunnel_only,
         }
     }
 
@@ -905,6 +919,8 @@ impl SshConfig {
             jump_host: None,
             proxy: None,
             env_vars: Vec::new(),
+            startup_command: None,
+            tunnel_only: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -965,7 +981,34 @@ enum SshCommand {
     Write(Vec<u8>),
     Resize(SessionSize),
     Signal(SshSignal),
+    Rekey,
     Close,
+}
+
+const MAX_SSH_EVENT_LOG_ENTRIES: usize = 256;
+
+fn format_utc_hms_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn record_ssh_event(event_log: &Arc<Mutex<Vec<String>>>, message: impl AsRef<str>) {
+    let clean = sanitize_terminal_text(message.as_ref().trim());
+    if clean.is_empty() {
+        return;
+    }
+    let line = format!("[{}] {}", format_utc_hms_now(), clean);
+    let mut guard = event_log.lock();
+    if guard.len() >= MAX_SSH_EVENT_LOG_ENTRIES {
+        guard.remove(0);
+    }
+    guard.push(line);
 }
 
 /// An active native SSH terminal session implementing `SessionTransport`.
@@ -973,6 +1016,7 @@ pub struct SshSession {
     cmd_tx: mpsc::UnboundedSender<SshCommand>,
     closed: Arc<AtomicBool>,
     label: String,
+    event_log: Arc<Mutex<Vec<String>>>,
 }
 
 impl SshSession {
@@ -1009,6 +1053,8 @@ impl SshSession {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let closed = Arc::new(AtomicBool::new(false));
         let task_closed = Arc::clone(&closed);
+        let event_log = Arc::new(Mutex::new(Vec::with_capacity(24)));
+        let task_event_log = Arc::clone(&event_log);
 
         runtime().spawn(async move {
             let exit = run_ssh_session(
@@ -1018,6 +1064,7 @@ impl SshSession {
                 &mut on_output,
                 on_connected,
                 &task_closed,
+                task_event_log,
             )
             .await;
             task_closed.store(true, Ordering::SeqCst);
@@ -1028,6 +1075,7 @@ impl SshSession {
             cmd_tx,
             closed,
             label,
+            event_log,
         }))
     }
 }
@@ -1067,6 +1115,19 @@ impl SessionTransport for SshSession {
         self.cmd_tx
             .send(SshCommand::Signal(signal))
             .map_err(|_| SessionError::Closed)
+    }
+
+    fn request_rekey(&self) -> Result<(), SessionError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(SessionError::Closed);
+        }
+        self.cmd_tx
+            .send(SshCommand::Rekey)
+            .map_err(|_| SessionError::Closed)
+    }
+
+    fn ssh_event_log(&self) -> Vec<String> {
+        self.event_log.lock().clone()
     }
 }
 
@@ -1116,6 +1177,7 @@ pub(crate) struct FjordClientHandler {
     pub(crate) port: u16,
     pub(crate) policy: HostKeyPolicy,
     pub(crate) status_tx: mpsc::Sender<String>,
+    pub(crate) event_log: Option<Arc<Mutex<Vec<String>>>>,
     pub(crate) banner_count: u8,
     /// Opt-in gate permitting `auth-agent@openssh.com` channels ONLY during an active
     /// interactive shell with `ForwardAgent` enabled; `None` rejects fail-closed.
@@ -1495,6 +1557,15 @@ impl Handler for FjordClientHandler {
                         ca = %safe_ca,
                         "host certificate verified via @cert-authority"
                     );
+                    if let Some(ref log) = self.event_log {
+                        record_ssh_event(
+                            log,
+                            format!(
+                                "Verified host certificate for {safe_host}:{} via @cert-authority ({safe_ca})",
+                                self.port
+                            ),
+                        );
+                    }
                     let _ = self.status_tx.try_send(format!(
                         "\x1b[2mVerified host certificate via CA {safe_ca}.\x1b[0m\r\n"
                     ));
@@ -1546,6 +1617,14 @@ impl Handler for FjordClientHandler {
         match check_res {
             Ok(KnownHostCheck::Matched) => {
                 debug!(host = %self.host, port = self.port, "host key verified in known_hosts");
+                if let Some(ref log) = self.event_log {
+                    record_ssh_event(
+                        log,
+                        format!(
+                            "Host key verified in ~/.ssh/known_hosts ({alg} {fingerprint})"
+                        ),
+                    );
+                }
                 Ok(true)
             }
             Ok(KnownHostCheck::Revoked { line }) => {
@@ -2031,12 +2110,13 @@ pub(crate) async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> Result<
 async fn connect_fresh_and_authenticate<F>(
     config: &SshConfig,
     agent_forward_gate: Option<AgentForwardGate>,
+    event_log: Option<Arc<Mutex<Vec<String>>>>,
     on_output: &mut F,
 ) -> Result<(Handle<FjordClientHandler>, bool, Option<Zeroizing<String>>), String>
 where
     F: FnMut(&[u8]),
 {
-    connect_fresh_with_options(config, None, agent_forward_gate, on_output).await
+    connect_fresh_with_options(config, None, agent_forward_gate, event_log, on_output).await
 }
 
 /// Establish a dedicated (non-pooled) SSH connection wired to accept `-R` remote port forwards
@@ -2047,7 +2127,7 @@ pub(crate) async fn connect_dedicated_for_remote_forward(
 ) -> Result<Handle<FjordClientHandler>, String> {
     let mut sink = |_bytes: &[u8]| {};
     let (handle, _, _) =
-        connect_fresh_with_options(config, Some(registry), None, &mut sink).await?;
+        connect_fresh_with_options(config, Some(registry), None, None, &mut sink).await?;
     Ok(handle)
 }
 
@@ -2055,6 +2135,7 @@ async fn connect_fresh_with_options<F>(
     config: &SshConfig,
     remote_forward: Option<Arc<RemoteForwardRegistry>>,
     agent_forward_gate: Option<AgentForwardGate>,
+    event_log: Option<Arc<Mutex<Vec<String>>>>,
     on_output: &mut F,
 ) -> Result<(Handle<FjordClientHandler>, bool, Option<Zeroizing<String>>), String>
 where
@@ -2114,6 +2195,7 @@ where
                     port: hop.port,
                     policy: hop.host_key_policy,
                     status_tx,
+                    event_log: event_log.clone(),
                     banner_count: 0,
                     agent_forward_gate: if is_final && hop.forward_agent {
                         agent_forward_gate.clone()
@@ -2156,6 +2238,11 @@ where
                         Err(_) => return Err("Connection timed out after 15 seconds.".to_string()),
                     }
                 };
+                if let Some(ref log) = event_log
+                    && let Ok(peer) = tcp.peer_addr()
+                {
+                    record_ssh_event(log, format!("TCP transport connected to peer {peer}"));
+                }
                 match tokio::time::timeout(SSH_HANDSHAKE_TIMEOUT, async {
                     client::connect_stream(client_cfg, tcp, handler)
                         .await
@@ -2186,6 +2273,7 @@ where
                             port: hop.port,
                             policy: hop.host_key_policy,
                             status_tx,
+                            event_log: event_log.clone(),
                             banner_count: 0,
                             agent_forward_gate: if is_final && hop.forward_agent {
                                 agent_forward_gate.clone()
@@ -2273,6 +2361,17 @@ pub(crate) async fn acquire_pooled_session<F>(
 where
     F: FnMut(&[u8]),
 {
+    acquire_pooled_session_with_log(config, None, on_output).await
+}
+
+async fn acquire_pooled_session_with_log<F>(
+    config: &SshConfig,
+    event_log: Option<Arc<Mutex<Vec<String>>>>,
+    on_output: &mut F,
+) -> Result<AcquiredSession, String>
+where
+    F: FnMut(&[u8]),
+{
     config.validate()?;
     let pool_key = pool_key_for(config);
     if let Some(ref key) = pool_key
@@ -2286,7 +2385,8 @@ where
     }
 
     let epoch = auth_cache_epoch();
-    let (handle, used_agent, _) = connect_fresh_and_authenticate(config, None, on_output).await?;
+    let (handle, used_agent, _) =
+        connect_fresh_and_authenticate(config, None, event_log, on_output).await?;
     let handle = Arc::new(handle);
     let pool_ref = if used_agent && auth_cache_epoch() == epoch {
         pool_key.map(|key| {
@@ -2309,13 +2409,14 @@ where
 pub(crate) async fn open_pooled_session_channel<F>(
     config: &SshConfig,
     agent_forward_gate: Option<AgentForwardGate>,
+    event_log: Option<Arc<Mutex<Vec<String>>>>,
     on_output: &mut F,
 ) -> Result<(AcquiredSession, Channel<client::Msg>), String>
 where
     F: FnMut(&[u8]),
 {
     let (acquired, channel, _) =
-        open_session_channel_inner(config, None, agent_forward_gate, on_output).await?;
+        open_session_channel_inner(config, None, agent_forward_gate, event_log, on_output).await?;
     Ok((acquired, channel))
 }
 
@@ -2334,13 +2435,14 @@ pub(crate) async fn open_sftp_session_channel<F>(
 where
     F: FnMut(&[u8]),
 {
-    open_session_channel_inner(config, shared_handle, None, on_output).await
+    open_session_channel_inner(config, shared_handle, None, None, on_output).await
 }
 
 async fn open_session_channel_inner<F>(
     config: &SshConfig,
     shared_handle: Option<&Arc<Handle<FjordClientHandler>>>,
     agent_forward_gate: Option<AgentForwardGate>,
+    event_log: Option<Arc<Mutex<Vec<String>>>>,
     on_output: &mut F,
 ) -> Result<(AcquiredSession, Channel<client::Msg>, Option<Zeroizing<String>>), String>
 where
@@ -2415,7 +2517,7 @@ where
 
     let epoch = auth_cache_epoch();
     let (handle, used_agent, captured_password) =
-        connect_fresh_and_authenticate(config, agent_forward_gate, on_output).await?;
+        connect_fresh_and_authenticate(config, agent_forward_gate, event_log, on_output).await?;
     let handle = Arc::new(handle);
     let channel = tokio::time::timeout(Duration::from_secs(15), handle.channel_open_session())
         .await
@@ -2494,16 +2596,20 @@ async fn run_ssh_session<F, C>(
     on_output: &mut F,
     on_connected: C,
     closed: &AtomicBool,
+    event_log: Arc<Mutex<Vec<String>>>,
 ) -> SessionExit
 where
     F: FnMut(&[u8]),
     C: FnOnce(),
 {
-    let mut log_lines: Vec<String> = Vec::with_capacity(16);
+    let push_event = |msg: String| {
+        record_ssh_event(&event_log, msg);
+    };
+    let snapshot_log = || -> Vec<String> { event_log.lock().clone() };
 
     if let Err(err) = config.validate() {
         let safe_err = sanitize_terminal_text(&err);
-        push_log(&mut log_lines, format!("Invalid SSH target: {safe_err}"));
+        push_event(format!("Invalid SSH target: {safe_err}"));
         if !quiet_connecting {
             emit_line(
                 on_output,
@@ -2513,20 +2619,19 @@ where
         return SessionExit::connection_failed(
             false,
             format!("Invalid SSH target: {safe_err}"),
-            log_lines,
+            snapshot_log(),
         );
     }
 
     let target = sanitize_terminal_text(&config.display_target());
-    push_log(
-        &mut log_lines,
-        format!(
-            "Starting SSH connection to {}:{} as {}",
-            sanitize_terminal_text(&config.host),
-            config.port,
-            sanitize_terminal_text(&config.username)
-        ),
-    );
+    push_event(format!(
+        "Starting SSH connection to {}:{} as {} (policy: {:?}, keepalive: {}s)",
+        sanitize_terminal_text(&config.host),
+        config.port,
+        sanitize_terminal_text(&config.username),
+        config.host_key_policy,
+        config.keepalive_interval_secs,
+    ));
     if !quiet_connecting {
         emit_line(
             on_output,
@@ -2538,8 +2643,9 @@ where
     let mut pending_writes: Vec<Vec<u8>> = Vec::new();
     let mut cancelled_while_connecting = false;
 
-    // Capture connection/auth status lines into `log_lines` (and forward to terminal output only
+    // Capture connection/auth status lines into `event_log` (and forward to terminal output only
     // when not in quiet background auto-reconnect mode).
+    let connect_log = Arc::clone(&event_log);
     let mut capture_connect_output = |chunk: &[u8]| {
         if !quiet_connecting {
             on_output(chunk);
@@ -2548,11 +2654,111 @@ where
             for raw_line in text.lines() {
                 let clean = strip_ansi_for_log(raw_line);
                 if !clean.is_empty() {
-                    push_log(&mut log_lines, clean);
+                    record_ssh_event(&connect_log, clean);
                 }
             }
         }
     };
+
+    // Tunnel-only mode (`-N`): establish and maintain the SSH transport without opening a remote shell.
+    if config.tunnel_only {
+        let open_res = {
+            let open_fut = acquire_pooled_session_with_log(
+                &config,
+                Some(Arc::clone(&event_log)),
+                &mut capture_connect_output,
+            );
+            tokio::pin!(open_fut);
+            loop {
+                tokio::select! {
+                    res = &mut open_fut => break Some(res),
+                    cmd = cmd_rx.recv() => match cmd {
+                        Some(SshCommand::Close) | None => {
+                            cancelled_while_connecting = true;
+                            break None;
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        };
+        drop(config);
+        if cancelled_while_connecting || closed.load(Ordering::Relaxed) {
+            return SessionExit::closed_by_user();
+        }
+        let acquired = match open_res.expect("tunnel-only connect future resolved") {
+            Ok(a) => a,
+            Err(err) => {
+                let safe_err = sanitize_terminal_text(&err);
+                push_event(safe_err.clone());
+                if !quiet_connecting {
+                    emit_line(on_output, &format!("\x1b[31m{safe_err}\x1b[0m\r\n"));
+                }
+                let retryable = !is_non_retryable_ssh_error(&safe_err);
+                return SessionExit::connection_failed(retryable, safe_err, snapshot_log());
+            }
+        };
+        push_event("Tunnel-only SSH session active (-N, no remote shell)".to_string());
+        if !quiet_connecting {
+            emit_line(
+                on_output,
+                &format!(
+                    "\x1b[32m[Fjord]\x1b[0m Connected to \x1b[1m{target}\x1b[0m (tunnel-only mode, no remote shell).\r\n\
+                     \x1b[2mKeep this pane open to maintain active port forwards. Press Ctrl+C or close pane to disconnect.\x1b[0m\r\n"
+                ),
+            );
+        }
+        on_connected();
+
+        let mut user_closed_cleanly = false;
+        let mut health_tick = tokio::time::interval(Duration::from_secs(1));
+        health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = health_tick.tick() => {
+                    if acquired.handle.is_closed() || closed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(SshCommand::Write(bytes)) if bytes.contains(&0x03) => {
+                        push_event("Tunnel-only session disconnected by Ctrl+C".to_string());
+                        user_closed_cleanly = true;
+                        break;
+                    }
+                    Some(SshCommand::Rekey) => {
+                        push_event("Requested SSH transport rekey".to_string());
+                        match tokio::time::timeout(
+                            SSH_AUTH_RPC_TIMEOUT,
+                            acquired.handle.rekey_soon(),
+                        ).await {
+                            Ok(Ok(())) => push_event("SSH transport rekey initiated".to_string()),
+                            Ok(Err(err)) => push_event(format!("SSH rekey failed: {err}")),
+                            Err(_) => push_event("SSH rekey request timed out".to_string()),
+                        }
+                    }
+                    Some(SshCommand::Close) | None => {
+                        user_closed_cleanly = true;
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        let transport_closed = acquired.handle.is_closed();
+        if transport_closed {
+            acquired.mark_broken();
+        }
+        acquired.release().await;
+        if user_closed_cleanly || closed.load(Ordering::Relaxed) {
+            return SessionExit::closed_by_user();
+        }
+        return SessionExit::disconnected(
+            None,
+            "SSH transport closed unexpectedly",
+            snapshot_log(),
+        );
+    }
 
     let agent_gate_pair = config
         .forward_agent
@@ -2563,8 +2769,12 @@ where
     // Race connection + authentication against `SshCommand::Close` so closing a tab that is
     // connecting to an unreachable host cancels immediately instead of hanging until timeout.
     let open_res = {
-        let open_fut =
-            open_pooled_session_channel(&config, agent_gate.clone(), &mut capture_connect_output);
+        let open_fut = open_pooled_session_channel(
+            &config,
+            agent_gate.clone(),
+            Some(Arc::clone(&event_log)),
+            &mut capture_connect_output,
+        );
         tokio::pin!(open_fut);
         loop {
             tokio::select! {
@@ -2576,7 +2786,7 @@ where
                             pending_writes.push(bytes);
                         }
                     }
-                    Some(SshCommand::Signal(_)) => {}
+                    Some(SshCommand::Signal(_)) | Some(SshCommand::Rekey) => {}
                     Some(SshCommand::Close) | None => {
                         cancelled_while_connecting = true;
                         break None;
@@ -2596,35 +2806,29 @@ where
         Ok(pair) => pair,
         Err(err) => {
             let safe_err = sanitize_terminal_text(&err);
-            push_log(&mut log_lines, safe_err.clone());
+            push_event(safe_err.clone());
             if !quiet_connecting {
                 emit_line(on_output, &format!("\x1b[31m{safe_err}\x1b[0m\r\n"));
             }
             let retryable = !is_non_retryable_ssh_error(&safe_err);
-            return SessionExit::connection_failed(retryable, safe_err, log_lines);
+            return SessionExit::connection_failed(retryable, safe_err, snapshot_log());
         }
     };
 
     if acquired.reused {
-        push_log(
-            &mut log_lines,
-            "Opened multiplexed channel on existing SSH transport".to_string(),
-        );
+        push_event("Opened multiplexed channel on existing SSH transport".to_string());
     } else {
-        push_log(
-            &mut log_lines,
-            format!(
-                "SSH transport established to {}:{}",
-                sanitize_terminal_text(&config.host),
-                config.port
-            ),
-        );
+        push_event(format!(
+            "SSH transport established to {}:{}",
+            sanitize_terminal_text(&config.host),
+            config.port
+        ));
     }
 
     info!(
         port = config.port,
         multiplexed = acquired.reused,
-        "SSH channel open; starting interactive shell"
+        "SSH channel open; starting remote session"
     );
 
     // Drain any queued resize/write/close that arrived right as the handshake finished.
@@ -2636,7 +2840,7 @@ where
                     pending_writes.push(bytes);
                 }
             }
-            SshCommand::Signal(_) => {}
+            SshCommand::Signal(_) | SshCommand::Rekey => {}
             SshCommand::Close => {
                 let _ = channel.close().await;
                 acquired.release().await;
@@ -2647,7 +2851,7 @@ where
 
     // Pipeline RFC 4254 §8 / RFC 8160 PTY allocation (`IUTF8 = 1` for multibyte UTF-8 erase)
     // and RFC 4254 §6.4 environment hints (`COLORTERM`, UTF-8 `LANG`) with `want_reply=false`
-    // before `request_shell(true)` so we add zero extra network RTTs.
+    // before `request_shell(true)` / `exec(true, ...)` so we add zero extra network RTTs.
     match tokio::time::timeout(
         SSH_AUTH_RPC_TIMEOUT,
         channel.request_pty(
@@ -2666,7 +2870,7 @@ where
         Ok(Err(err)) => {
             let safe_err = sanitize_terminal_text(&err.to_string());
             let summary = format!("Failed to allocate remote PTY: {safe_err}");
-            push_log(&mut log_lines, summary.clone());
+            push_event(summary.clone());
             if !quiet_connecting {
                 emit_line(
                     on_output,
@@ -2675,11 +2879,11 @@ where
             }
             acquired.mark_broken();
             acquired.release().await;
-            return SessionExit::connection_failed(true, summary, log_lines);
+            return SessionExit::connection_failed(true, summary, snapshot_log());
         }
         Err(_) => {
             let summary = "Timed out allocating remote PTY.".to_string();
-            push_log(&mut log_lines, summary.clone());
+            push_event(summary.clone());
             if !quiet_connecting {
                 emit_line(
                     on_output,
@@ -2688,7 +2892,7 @@ where
             }
             acquired.mark_broken();
             acquired.release().await;
-            return SessionExit::connection_failed(true, summary, log_lines);
+            return SessionExit::connection_failed(true, summary, snapshot_log());
         }
     }
 
@@ -2720,38 +2924,70 @@ where
         let _ = tokio::time::timeout(SSH_AUTH_RPC_TIMEOUT, channel.agent_forward(false)).await;
     }
 
-    match tokio::time::timeout(SSH_AUTH_RPC_TIMEOUT, channel.request_shell(true)).await {
+    let startup_cmd = config
+        .startup_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let start_result = if let Some(cmd) = startup_cmd {
+        tokio::time::timeout(SSH_AUTH_RPC_TIMEOUT, channel.exec(true, cmd.as_bytes())).await
+    } else {
+        tokio::time::timeout(SSH_AUTH_RPC_TIMEOUT, channel.request_shell(true)).await
+    };
+    match start_result {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
             let safe_err = sanitize_terminal_text(&err.to_string());
-            let summary = format!("Failed to start remote shell: {safe_err}");
-            push_log(&mut log_lines, summary.clone());
+            let what = if startup_cmd.is_some() {
+                "remote command"
+            } else {
+                "remote shell"
+            };
+            let summary = format!("Failed to start {what}: {safe_err}");
+            push_event(summary.clone());
             if !quiet_connecting {
                 emit_line(
                     on_output,
-                    &format!("\x1b[31mFailed to start remote shell:\x1b[0m {safe_err}\r\n"),
+                    &format!("\x1b[31mFailed to start {what}:\x1b[0m {safe_err}\r\n"),
                 );
             }
             acquired.mark_broken();
             acquired.release().await;
-            return SessionExit::connection_failed(true, summary, log_lines);
+            return SessionExit::connection_failed(true, summary, snapshot_log());
         }
         Err(_) => {
-            let summary = "Timed out starting remote shell.".to_string();
-            push_log(&mut log_lines, summary.clone());
+            let what = if startup_cmd.is_some() {
+                "remote command"
+            } else {
+                "remote shell"
+            };
+            let summary = format!("Timed out starting {what}.");
+            push_event(summary.clone());
             if !quiet_connecting {
                 emit_line(
                     on_output,
-                    "\x1b[31mTimed out starting remote shell.\x1b[0m\r\n",
+                    &format!("\x1b[31mTimed out starting {what}.\x1b[0m\r\n"),
                 );
             }
             acquired.mark_broken();
             acquired.release().await;
-            return SessionExit::connection_failed(true, summary, log_lines);
+            return SessionExit::connection_failed(true, summary, snapshot_log());
         }
     }
 
-    push_log(&mut log_lines, "Interactive shell started".to_string());
+    let mode_desc = if startup_cmd.is_some() {
+        "Started remote startup command (with PTY)"
+    } else {
+        "Interactive shell started"
+    };
+    push_event(format!(
+        "{mode_desc} (TERM={}, {}x{}, SetEnv={}, ForwardAgent={})",
+        sanitize_terminal_text(&config.term),
+        initial_size.cols.max(2),
+        initial_size.rows.max(1),
+        config.env_vars.len(),
+        if config.forward_agent { "on" } else { "off" },
+    ));
     on_connected();
 
     let mut write_timed_out = false;
@@ -2790,6 +3026,7 @@ where
                             on_output(data.as_ref());
                         }
                         Some(ChannelMsg::ExitStatus { exit_status }) => {
+                            push_event(format!("Remote process exited with status {exit_status}"));
                             exit_code = Some(exit_status);
                         }
                         Some(ChannelMsg::ExitSignal {
@@ -2802,15 +3039,11 @@ where
                             let dumped = if core_dumped { " (core dumped)" } else { "" };
                             let detail = sanitize_terminal_text(&error_message);
                             if detail.is_empty() {
-                                push_log(
-                                    &mut log_lines,
-                                    format!("Remote process terminated by SIG{sig}{dumped}"),
-                                );
+                                push_event(format!("Remote process terminated by SIG{sig}{dumped}"));
                             } else {
-                                push_log(
-                                    &mut log_lines,
-                                    format!("Remote process terminated by SIG{sig}{dumped}: {detail}"),
-                                );
+                                push_event(format!(
+                                    "Remote process terminated by SIG{sig}{dumped}: {detail}"
+                                ));
                             }
                             exit_signal = Some(sig);
                         }
@@ -2835,12 +3068,14 @@ where
                             // Coalesce any immediately queued writes (e.g. burst paste) into one SSH packet.
                             let mut deferred_resize: Option<SessionSize> = None;
                             let mut deferred_signals: Vec<SshSignal> = Vec::new();
+                            let mut deferred_rekey = false;
                             let mut should_close = false;
                             while bytes.len() < 32 * 1024 {
                                 match cmd_rx.try_recv() {
                                     Ok(SshCommand::Write(more)) => bytes.extend_from_slice(&more),
                                     Ok(SshCommand::Resize(sz)) => deferred_resize = Some(sz),
                                     Ok(SshCommand::Signal(sig)) => deferred_signals.push(sig),
+                                    Ok(SshCommand::Rekey) => deferred_rekey = true,
                                     Ok(SshCommand::Close) => {
                                         should_close = true;
                                         break;
@@ -2878,6 +3113,7 @@ where
                                 break;
                             }
                             for sig in deferred_signals {
+                                push_event(format!("Sent {} to remote SSH channel", sig.as_name()));
                                 if !matches!(
                                     tokio::time::timeout(
                                         SSH_DATA_WRITE_TIMEOUT,
@@ -2888,6 +3124,25 @@ where
                                 ) {
                                     write_timed_out = true;
                                     break;
+                                }
+                            }
+                            if deferred_rekey {
+                                push_event("Requested SSH transport rekey".to_string());
+                                match tokio::time::timeout(
+                                    SSH_AUTH_RPC_TIMEOUT,
+                                    acquired.handle.rekey_soon(),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => {
+                                        push_event("SSH transport rekey initiated".to_string());
+                                    }
+                                    Ok(Err(err)) => {
+                                        push_event(format!("SSH rekey failed: {err}"));
+                                    }
+                                    Err(_) => {
+                                        push_event("SSH rekey request timed out".to_string());
+                                    }
                                 }
                             }
                             if write_timed_out {
@@ -2926,6 +3181,7 @@ where
                             }
                         }
                         Some(SshCommand::Signal(sig)) => {
+                            push_event(format!("Sent {} to remote SSH channel", sig.as_name()));
                             if !matches!(
                                 tokio::time::timeout(
                                     SSH_DATA_WRITE_TIMEOUT,
@@ -2936,6 +3192,25 @@ where
                             ) {
                                 write_timed_out = true;
                                 break;
+                            }
+                        }
+                        Some(SshCommand::Rekey) => {
+                            push_event("Requested SSH transport rekey".to_string());
+                            match tokio::time::timeout(
+                                SSH_AUTH_RPC_TIMEOUT,
+                                acquired.handle.rekey_soon(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {
+                                    push_event("SSH transport rekey initiated".to_string());
+                                }
+                                Ok(Err(err)) => {
+                                    push_event(format!("SSH rekey failed: {err}"));
+                                }
+                                Err(_) => {
+                                    push_event("SSH rekey request timed out".to_string());
+                                }
                             }
                         }
                         Some(SshCommand::Close) | None => {
@@ -2981,7 +3256,7 @@ where
         exit_signal,
         write_timed_out,
         transport_closed,
-        log_lines,
+        snapshot_log(),
     )
 }
 
@@ -4273,5 +4548,36 @@ mod tests {
             agent_task.await.unwrap();
             relay_task.await.unwrap().unwrap();
         });
+    }
+
+    #[test]
+    fn validates_startup_command_and_bounds_ssh_event_log() {
+        let mut cfg = SshConfig::parse_target("alice@prod.example.com").unwrap();
+        cfg.startup_command = Some("tmux attach -d || tmux new".to_string());
+        cfg.tunnel_only = true;
+        assert!(cfg.validate().is_ok());
+
+        let stripped = cfg.without_password();
+        assert_eq!(
+            stripped.startup_command.as_deref(),
+            Some("tmux attach -d || tmux new")
+        );
+        assert!(stripped.tunnel_only);
+
+        cfg.startup_command = Some("bad\0cmd".to_string());
+        assert!(cfg.validate().is_err());
+
+        cfg.startup_command = Some("a".repeat(4097));
+        assert!(cfg.validate().is_err());
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        for i in 0..(MAX_SSH_EVENT_LOG_ENTRIES + 20) {
+            record_ssh_event(&log, format!("event-{i}\x1b[31m\u{202E}"));
+        }
+        let entries = log.lock();
+        assert_eq!(entries.len(), MAX_SSH_EVENT_LOG_ENTRIES);
+        assert!(entries.last().unwrap().contains("event-275"));
+        assert!(!entries.last().unwrap().contains('\x1b'));
+        assert!(!entries.last().unwrap().contains('\u{202E}'));
     }
 }
