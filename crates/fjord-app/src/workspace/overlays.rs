@@ -496,6 +496,12 @@ impl Workspace {
                     this.persist_update_channel(*channel);
                     this.start_update_install(window, cx);
                 }
+                SettingsEvent::CopyDebugInfo => {
+                    this.copy_debug_info_to_clipboard(window, cx);
+                }
+                SettingsEvent::ExportPerfReport => {
+                    this.export_perf_report(window, cx);
+                }
                 SettingsEvent::RestoreDeviceSession(device_id) => {
                     this.restore_device_session(*device_id, window, cx);
                 }
@@ -1029,6 +1035,16 @@ impl Workspace {
             PaletteCommand::CheckForUpdates => {
                 self.on_check_for_updates(&CheckForUpdates, window, cx);
             }
+            PaletteCommand::CopyDebugInfo => {
+                self.copy_debug_info_to_clipboard(window, cx);
+            }
+            PaletteCommand::OpenLogsFolder => {
+                crate::diagnostics::open_logs_dir_in_file_manager();
+                self.focus_active_terminal(window, cx);
+            }
+            PaletteCommand::ExportPerfReport => {
+                self.export_perf_report(window, cx);
+            }
             PaletteCommand::OpenSftp => self.open_sftp(window, cx),
             PaletteCommand::OpenSnippetsAndForwards => self.open_tools(window, cx),
             PaletteCommand::ImportSshConfig => self.import_ssh_config(window, cx),
@@ -1265,6 +1281,126 @@ impl Workspace {
             cfg.host_key_policy = HostKeyPolicy::Strict;
         }
         Ok(cfg)
+    }
+
+    pub(super) fn build_debug_info_markdown(&self, window: &Window, cx: &App) -> String {
+        let mut total_panes = 0usize;
+        let mut ssh_panes = 0usize;
+        let mut sftp_tabs = 0usize;
+        for tab in &self.tabs {
+            if tab.is_sftp() {
+                sftp_tabs += 1;
+            }
+            tab.for_each_view(&mut |view| {
+                total_panes += 1;
+                if view.read(cx).kind() == SessionKind::Ssh {
+                    ssh_panes += 1;
+                }
+            });
+        }
+        let vp = window.viewport_size();
+        let snap = crate::diagnostics::DebugInfoSnapshot {
+            version: crate::updater::current_version_label(),
+            build_profile: if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            },
+            os_summary: crate::diagnostics::os_version_summary().to_string(),
+            arch: std::env::consts::ARCH,
+            cpu_count: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+            viewport_width_px: f32::from(vp.width).round().max(0.0) as u32,
+            viewport_height_px: f32::from(vp.height).round().max(0.0) as u32,
+            scale_factor: window.scale_factor(),
+            ui_theme: self.config.ui_theme.clone(),
+            color_scheme: self.config.color_scheme.clone(),
+            font_family: self.mono_font_family.to_string(),
+            font_size: self.font_size,
+            line_height: self.config.line_height,
+            total_tabs: self.tabs.len(),
+            total_panes,
+            ssh_panes,
+            sftp_tabs,
+            vault_unlocked: self.sidebar.read(cx).is_unlocked(),
+            perf_enabled: crate::perf::is_enabled(),
+            perf_log_bytes: crate::perf::log_file_size_bytes().unwrap_or(0),
+            app_log_bytes: crate::diagnostics::app_log_size_bytes().unwrap_or(0),
+            crash_reports: crate::diagnostics::crash_report_count(),
+            logs_dir_display: crate::diagnostics::shorten_path_for_debug(
+                &crate::diagnostics::logs_dir(),
+            ),
+        };
+        crate::diagnostics::format_debug_info_markdown(&snap)
+    }
+
+    pub(super) fn copy_debug_info_to_clipboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let md = self.build_debug_info_markdown(window, cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(md));
+        if let Some(view) = self.active_pane_view() {
+            view.update(cx, |v, cx| {
+                v.show_toast("Debug info copied to clipboard", cx);
+            });
+        }
+        self.focus_active_terminal(window, cx);
+    }
+
+    pub(super) fn export_perf_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::perf::flush();
+        let debug_header = self.build_debug_info_markdown(window, cx);
+        let default_dir = dirs::desktop_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let unix_secs = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let (ts, _) = crate::diagnostics::utc_timestamp_strings(unix_secs);
+        let default_name = format!("fjord-perf-{ts}.md");
+        let receiver = cx.prompt_for_new_path(&default_dir, Some(&default_name));
+        let weak_view = self.active_pane_view().map(|v| v.downgrade());
+
+        let task = window.spawn(cx, async move |cx| {
+            let Ok(Ok(Some(dest_path))) = receiver.await else {
+                return;
+            };
+            // Brief settle wait so the background perf thread finishes flushing the pending summary.
+            cx.background_executor()
+                .timer(Duration::from_millis(75))
+                .await;
+            let dest_for_write = dest_path.clone();
+            let write_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let report = crate::perf::export_report_markdown(&debug_header);
+                    crate::diagnostics::write_private_report_file(&dest_for_write, &report)
+                })
+                .await;
+            let _ = cx.update(|_window, cx| match write_res {
+                Ok(()) => {
+                    info!(path = %dest_path.display(), "Exported performance report");
+                    if let Some(target) = weak_view.as_ref().and_then(gpui::WeakEntity::upgrade) {
+                        target.update(cx, |v, cx| {
+                            v.show_toast("Performance report exported", cx);
+                        });
+                    }
+                }
+                Err(err) => {
+                    warn!(path = %dest_path.display(), "Failed to export performance report: {err}");
+                    if let Some(target) = weak_view.as_ref().and_then(gpui::WeakEntity::upgrade) {
+                        target.update(cx, |v, cx| {
+                            v.show_toast(format!("Export failed: {err}"), cx);
+                        });
+                    }
+                }
+            });
+        });
+        self._export_task = Some(task);
     }
 
 }

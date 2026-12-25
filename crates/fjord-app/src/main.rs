@@ -6,6 +6,7 @@
 mod actions;
 mod command_palette;
 mod connection_manager;
+mod diagnostics;
 mod ipc;
 mod mfa_modal;
 mod native_menu;
@@ -37,7 +38,6 @@ use gpui::{
     WindowOptions, point, prelude::*, px, size,
 };
 use tracing::warn;
-use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
     CheckForUpdates, ClearTerminal, ClosePane, CloseTab, CloseWindow, Copy, EqualizeSplits,
@@ -61,11 +61,8 @@ fn target_workspace_window(cx: &App) -> Option<WindowHandle<Workspace>> {
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    diagnostics::init_logging();
+    diagnostics::install_panic_hook();
 
     perf::init();
     let startup_t0 = std::time::Instant::now();
@@ -144,6 +141,7 @@ fn main() {
             session_state::mark_app_quitting();
             security::set_secure_keyboard_entry(false);
             perf::flush();
+            diagnostics::flush_app_log();
             cx.quit();
         });
         cx.on_action(|_: &CloseWindow, cx| {
@@ -153,6 +151,7 @@ fn main() {
                 session_state::mark_app_quitting();
                 security::set_secure_keyboard_entry(false);
                 perf::flush();
+                diagnostics::flush_app_log();
                 cx.quit();
             }
         });

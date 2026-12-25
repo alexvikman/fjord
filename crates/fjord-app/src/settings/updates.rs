@@ -675,6 +675,30 @@ impl SettingsModal {
                                             .gap(px(6.0))
                                             .child(
                                                 div()
+                                                    .id("updates-perf-export-report")
+                                                    .px(px(9.0))
+                                                    .h(px(24.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.chrome_bg)
+                                                    .border_1()
+                                                    .border_color(theme.chrome_border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_primary)
+                                                    .cursor_pointer()
+                                                    .hover(|h| h.bg(theme.button_hover_bg))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|_, _, _, cx| {
+                                                            cx.emit(SettingsEvent::ExportPerfReport);
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child("Export Report…"),
+                                            )
+                                            .child(
+                                                div()
                                                     .id("updates-perf-reveal-log")
                                                     .px(px(9.0))
                                                     .h(px(24.0))
@@ -726,7 +750,95 @@ impl SettingsModal {
                                                     .child("Clear Log"),
                                             ),
                                     ),
-                            ),
+                            )
+                            .child({
+                                let app_log_sz = crate::diagnostics::app_log_size_bytes()
+                                    .map(fjord_ssh::sftp::format_bytes)
+                                    .unwrap_or_else(|| "0 B".to_string());
+                                let crash_count = crate::diagnostics::crash_report_count();
+                                let crash_note = if crash_count == 0 {
+                                    format!("Application log: {app_log_sz} · No crash reports")
+                                } else {
+                                    format!(
+                                        "Application log: {app_log_sz} · {crash_count} crash report{}",
+                                        if crash_count == 1 { "" } else { "s" }
+                                    )
+                                };
+                                div()
+                                    .pt(px(8.0))
+                                    .border_t_1()
+                                    .border_color(theme.chrome_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(crash_note),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id("updates-copy-debug-info")
+                                                    .px(px(9.0))
+                                                    .h(px(24.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.chrome_bg)
+                                                    .border_1()
+                                                    .border_color(theme.chrome_border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_primary)
+                                                    .cursor_pointer()
+                                                    .hover(|h| h.bg(theme.button_hover_bg))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|_, _, _, cx| {
+                                                            cx.emit(SettingsEvent::CopyDebugInfo);
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child("Copy Debug Info"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("updates-open-logs-folder")
+                                                    .px(px(9.0))
+                                                    .h(px(24.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.chrome_bg)
+                                                    .border_1()
+                                                    .border_color(theme.chrome_border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_primary)
+                                                    .cursor_pointer()
+                                                    .hover(|h| h.bg(theme.button_hover_bg))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|_, _, _, cx| {
+                                                            crate::diagnostics::open_logs_dir_in_file_manager();
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child("Open Logs Folder"),
+                                            ),
+                                    )
+                            }),
                     )
             })
             .into_any_element()

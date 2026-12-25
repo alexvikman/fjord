@@ -30,6 +30,9 @@ pub enum PaletteCommand {
     RenameTab,
     OpenSettings,
     CheckForUpdates,
+    CopyDebugInfo,
+    OpenLogsFolder,
+    ExportPerfReport,
     OpenSftp,
     OpenSnippetsAndForwards,
     ImportSshConfig,
@@ -259,6 +262,24 @@ impl CommandPalette {
             "Check for Updates",
             "Check GitHub Releases for a newer version of Fjord",
             PaletteCommand::CheckForUpdates,
+        ));
+        entries.push(PaletteEntry::new(
+            "DEBUG",
+            "Copy Debug Info",
+            "Copy privacy-safe version, OS, display, theme, and session diagnostics for bug reports",
+            PaletteCommand::CopyDebugInfo,
+        ));
+        entries.push(PaletteEntry::new(
+            "DEBUG",
+            "Open Logs Folder",
+            "Reveal fjord.log, crash reports, and perf.jsonl in Finder / Explorer",
+            PaletteCommand::OpenLogsFolder,
+        ));
+        entries.push(PaletteEntry::new(
+            "DEBUG",
+            "Export Performance Report…",
+            "Save a Markdown summary of recorded frame timings and spikes from perf.jsonl",
+            PaletteCommand::ExportPerfReport,
         ));
         entries.push(PaletteEntry::new(
             "VIEW",

@@ -60,6 +60,8 @@ pub enum SettingsEvent {
     ImportSshConfig,
     CheckUpdates(UpdateChannel),
     InstallUpdate(UpdateChannel),
+    CopyDebugInfo,
+    ExportPerfReport,
     RestoreDeviceSession(Uuid),
     DeleteDeviceBackup(Uuid),
     Close,

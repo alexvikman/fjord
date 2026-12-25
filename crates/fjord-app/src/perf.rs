@@ -61,22 +61,7 @@ pub fn log_file_size_bytes() -> Option<u64> {
 }
 
 fn default_log_path() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = dirs::home_dir() {
-            return home.join("Library/Logs/Fjord/perf.jsonl");
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(local) = dirs::data_local_dir() {
-            return local.join("Fjord").join("Logs").join("perf.jsonl");
-        }
-    }
-    if let Some(state) = dirs::state_dir().or_else(dirs::data_local_dir) {
-        return state.join("fjord").join("perf.jsonl");
-    }
-    std::env::temp_dir().join("fjord-perf.jsonl")
+    crate::diagnostics::logs_dir().join("perf.jsonl")
 }
 
 fn resolve_configured_path() -> Option<PathBuf> {
@@ -507,6 +492,150 @@ pub fn span_with_threshold(scope: &'static str, spike_threshold_us: u64) -> Scop
     ScopeGuard::with_threshold(scope, spike_threshold_us)
 }
 
+/// Build a Markdown performance report summarizing all recorded windows and slowest spikes
+/// in `perf.jsonl` (and `perf.prev.jsonl` if present).
+pub fn export_report_markdown(debug_header: &str) -> String {
+    let path = display_log_path();
+    let prev = path.with_extension("prev.jsonl");
+    let mut combined = String::new();
+    if let Ok(prev_text) = fs::read_to_string(&prev) {
+        combined.push_str(&prev_text);
+        if !combined.ends_with('\n') && !combined.is_empty() {
+            combined.push('\n');
+        }
+    }
+    if let Ok(cur_text) = fs::read_to_string(&path) {
+        combined.push_str(&cur_text);
+    }
+    summarize_perf_jsonl(&combined, debug_header)
+}
+
+#[derive(Default)]
+struct ScopeAggregate {
+    samples: u64,
+    max_p50_us: u64,
+    max_p95_us: u64,
+    max_p99_us: u64,
+    max_us: u64,
+    total_ms: f64,
+}
+
+fn summarize_perf_jsonl(raw_jsonl: &str, debug_header: &str) -> String {
+    let mut out = String::new();
+    out.push_str("# Fjord Performance Report\n\n");
+    if !debug_header.trim().is_empty() {
+        out.push_str(debug_header.trim());
+        out.push_str("\n\n");
+    }
+
+    let mut aggregates: BTreeMap<String, ScopeAggregate> = BTreeMap::new();
+    let mut spikes: Vec<(u64, String, Option<String>)> = Vec::new();
+    let mut summary_windows = 0u64;
+    let mut dropped_total = 0u64;
+
+    for line in raw_jsonl.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        match val.get("kind").and_then(|k| k.as_str()) {
+            Some("summary") => {
+                summary_windows += 1;
+                dropped_total += val.get("dropped").and_then(|v| v.as_u64()).unwrap_or(0);
+                if let Some(scopes) = val.get("scopes").and_then(|s| s.as_object()) {
+                    for (name, stats) in scopes {
+                        let agg = aggregates.entry(name.clone()).or_default();
+                        agg.samples += stats.get("n").and_then(|v| v.as_u64()).unwrap_or(0);
+                        agg.max_p50_us = agg
+                            .max_p50_us
+                            .max(stats.get("p50_us").and_then(|v| v.as_u64()).unwrap_or(0));
+                        agg.max_p95_us = agg
+                            .max_p95_us
+                            .max(stats.get("p95_us").and_then(|v| v.as_u64()).unwrap_or(0));
+                        agg.max_p99_us = agg
+                            .max_p99_us
+                            .max(stats.get("p99_us").and_then(|v| v.as_u64()).unwrap_or(0));
+                        agg.max_us = agg
+                            .max_us
+                            .max(stats.get("max_us").and_then(|v| v.as_u64()).unwrap_or(0));
+                        agg.total_ms += stats
+                            .get("total_ms")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0);
+                    }
+                }
+            }
+            Some("spike") => {
+                let us = val.get("us").and_then(|v| v.as_u64()).unwrap_or(0);
+                let scope = val
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let detail = val
+                    .get("detail")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                spikes.push((us, scope, detail));
+            }
+            _ => {}
+        }
+    }
+
+    if aggregates.is_empty() && spikes.is_empty() {
+        out.push_str(
+            "_No performance telemetry recorded yet. Enable **Performance profiler (`perf.jsonl`)** \
+             in Settings → Updates → Diagnostics, reproduce the slowdown, and export again._\n",
+        );
+        return out;
+    }
+
+    out.push_str(&format!(
+        "Recorded **{summary_windows}** summary windows, **{}** spikes, **{}** dropped samples.\n\n",
+        spikes.len(),
+        dropped_total
+    ));
+
+    if !aggregates.is_empty() {
+        out.push_str("## Scope Summary\n\n");
+        out.push_str("| Scope | Samples | Peak p50 | Peak p95 | Peak p99 | Max | Total |\n");
+        out.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+        for (scope, agg) in &aggregates {
+            out.push_str(&format!(
+                "| `{scope}` | {} | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.1} ms |\n",
+                agg.samples,
+                agg.max_p50_us as f64 / 1000.0,
+                agg.max_p95_us as f64 / 1000.0,
+                agg.max_p99_us as f64 / 1000.0,
+                agg.max_us as f64 / 1000.0,
+                agg.total_ms,
+            ));
+        }
+        out.push('\n');
+    }
+
+    if !spikes.is_empty() {
+        spikes.sort_by_key(|a| std::cmp::Reverse(a.0));
+        out.push_str("## Slowest Spikes (top 25)\n\n");
+        for (us, scope, detail) in spikes.into_iter().take(25) {
+            let ms = us as f64 / 1000.0;
+            match detail {
+                Some(d) if !d.is_empty() => {
+                    out.push_str(&format!("- **{ms:.2} ms** — `{scope}` ({d})\n"));
+                }
+                _ => {
+                    out.push_str(&format!("- **{ms:.2} ms** — `{scope}`\n"));
+                }
+            }
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,5 +647,23 @@ mod tests {
         let data = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
         assert_eq!(percentile(&data, 0.50), 60);
         assert_eq!(percentile(&data, 0.95), 100);
+    }
+
+    #[test]
+    fn summarizes_perf_jsonl_summaries_and_top_spikes() {
+        let sample = r#"
+{"ts_ms":1,"kind":"summary","window_s":5.0,"dropped":2,"scopes":{"terminal.paint":{"n":120,"p50_us":900,"p95_us":2400,"p99_us":4100,"max_us":9500,"total_ms":140.5}}}
+{"ts_ms":2,"kind":"spike","scope":"terminal.paint","us":9500,"ms":9.5,"detail":"rows=40"}
+{"ts_ms":3,"kind":"spike","scope":"sftp.list.paint","us":18200,"ms":18.2,"detail":"vis=32/5000"}
+"#;
+        let report = summarize_perf_jsonl(sample, "### Fjord Debug Info\n- **Version:** `0.4.0`");
+        assert!(report.contains("# Fjord Performance Report"));
+        assert!(report.contains("`terminal.paint`"));
+        assert!(report.contains("120"));
+        assert!(report.contains("**18.20 ms** — `sftp.list.paint`"));
+        assert!(report.contains("**2** dropped samples"));
+
+        let empty_report = summarize_perf_jsonl("", "");
+        assert!(empty_report.contains("No performance telemetry recorded yet"));
     }
 }
