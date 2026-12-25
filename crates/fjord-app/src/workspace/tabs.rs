@@ -1096,26 +1096,35 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn sync_window_title(&self, window: &mut Window, cx: &App) {
-        if let Some(tab) = self.tabs.get(self.active_tab) {
+    pub(super) fn apply_window_title(&mut self, window: &mut Window, title: &str) {
+        if self.last_window_title.as_deref() == Some(title) {
+            return;
+        }
+        self.last_window_title = Some(title.to_string());
+        window.set_window_title(title);
+    }
+
+    pub(super) fn sync_window_title(&mut self, window: &mut Window, cx: &App) {
+        let next_title = if let Some(tab) = self.tabs.get(self.active_tab) {
             if tab.is_settings() {
-                window.set_window_title("Settings — Fjord");
+                "Settings — Fjord".to_string()
             } else if tab.is_connections() {
-                window.set_window_title("Connection Manager — Fjord");
+                "Connection Manager — Fjord".to_string()
             } else if let Some(custom) = &tab.custom_title {
-                window.set_window_title(&format!("{custom} — Fjord"));
+                format!("{custom} — Fjord")
             } else if let Some(sftp) = &tab.sftp {
                 let host = sftp.view.read(cx).display_host().to_string();
-                window.set_window_title(&format!("SFTP · {host} — Fjord"));
+                format!("SFTP · {host} — Fjord")
             } else if let Some(view) = tab.active_view() {
                 let title = view.read(cx).default_tab_title();
-                window.set_window_title(&format!("{title} — Fjord"));
+                format!("{title} — Fjord")
             } else {
-                window.set_window_title("Fjord");
+                "Fjord".to_string()
             }
         } else {
-            window.set_window_title("Fjord");
-        }
+            "Fjord".to_string()
+        };
+        self.apply_window_title(window, &next_title);
     }
 
 

@@ -423,6 +423,7 @@ pub struct Workspace {
     _bounds_subscription: Subscription,
     last_valid_window_bounds: Option<WindowBounds>,
     last_display_uuid: Option<String>,
+    last_window_title: Option<String>,
     _save_state_task: Option<Task<()>>,
     last_device_backup_at: Option<Instant>,
 }
@@ -626,6 +627,7 @@ impl Workspace {
             _bounds_subscription: bounds_subscription,
             last_valid_window_bounds,
             last_display_uuid,
+            last_window_title: None,
             _save_state_task: None,
             last_device_backup_at: None,
         };

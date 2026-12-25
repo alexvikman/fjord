@@ -61,6 +61,12 @@ const MAX_KBD_INT_PROMPT_BYTES: usize = 512;
 const SSH_AUTH_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const SSH_AGENT_SIGN_TIMEOUT: Duration = Duration::from_secs(90);
 const SSH_DATA_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const SSH_CHANNEL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Grace window after `SSH_MSG_CHANNEL_EOF` to receive the trailing RFC 4254 §6.10
+/// `exit-status` / `exit-signal` and `SSH_MSG_CHANNEL_CLOSE` packets without hanging
+/// against servers that omit `CLOSE`.
+const SSH_EOF_CLOSE_GRACE: Duration = Duration::from_secs(2);
+const MAX_KBD_INT_ROUNDS: usize = 12;
 const AGENT_FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const AGENT_FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const AGENT_FORWARD_MAX_LIFETIME: Duration = Duration::from_secs(600);
@@ -1072,7 +1078,7 @@ impl Handler for FjordClientHandler {
 
             let connect_res = tokio::select! {
                 _ = crate::forward::wait_cancelled(&mut cancel_rx) => {
-                    let _ = channel.close().await;
+                    let _ = tokio::time::timeout(SSH_CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
                     return;
                 }
                 res = tokio::time::timeout(SSH_CONNECT_TIMEOUT, connect_fut) => res,
@@ -1094,11 +1100,11 @@ impl Handler for FjordClientHandler {
                 }
                 Ok(Err(err)) => {
                     debug!(?local_addrs, "remote forward local connect failed: {err}");
-                    let _ = channel.close().await;
+                    let _ = tokio::time::timeout(SSH_CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
                 }
                 Err(_) => {
                     debug!(?local_addrs, "remote forward local connect timed out");
-                    let _ = channel.close().await;
+                    let _ = tokio::time::timeout(SSH_CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
                 }
             }
         });
@@ -1142,12 +1148,12 @@ impl Handler for FjordClientHandler {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(err)) => {
                     debug!(%host, "local SSH agent unavailable for forwarding: {err}");
-                    let _ = channel.close().await;
+                    let _ = tokio::time::timeout(SSH_CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
                     return;
                 }
                 Err(_) => {
                     debug!(%host, "local SSH agent connect timed out for forwarding");
-                    let _ = channel.close().await;
+                    let _ = tokio::time::timeout(SSH_CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
                     return;
                 }
             };
@@ -1330,14 +1336,26 @@ where
                 msg_type,
                 "blocked disallowed forwarded SSH agent opcode (returning SSH_AGENT_FAILURE)"
             );
-            remote.write_all(&SSH_AGENT_FAILURE).await?;
-            remote.flush().await?;
+            tokio::time::timeout(AGENT_FORWARD_IDLE_TIMEOUT, async {
+                remote.write_all(&SSH_AGENT_FAILURE).await?;
+                remote.flush().await
+            })
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "agent write timed out")
+            })??;
             continue;
         }
 
-        local_agent.write_all(&len_buf).await?;
-        local_agent.write_all(&payload).await?;
-        local_agent.flush().await?;
+        tokio::time::timeout(AGENT_FORWARD_IDLE_TIMEOUT, async {
+            local_agent.write_all(&len_buf).await?;
+            local_agent.write_all(&payload).await?;
+            local_agent.flush().await
+        })
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "local agent write timed out")
+        })??;
 
         let mut resp_len_buf = [0u8; 4];
         tokio::time::timeout(
@@ -1361,9 +1379,15 @@ where
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "agent reply timed out"))??;
 
-        remote.write_all(&resp_len_buf).await?;
-        remote.write_all(&resp_payload).await?;
-        remote.flush().await?;
+        tokio::time::timeout(AGENT_FORWARD_IDLE_TIMEOUT, async {
+            remote.write_all(&resp_len_buf).await?;
+            remote.write_all(&resp_payload).await?;
+            remote.flush().await
+        })
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "agent reply write timed out")
+        })??;
     }
 }
 
@@ -1491,7 +1515,10 @@ fn build_client_config(
         None
     };
     let mut client_cfg = client::Config {
-        inactivity_timeout: Some(Duration::from_secs(60 * 60)),
+        // Leave inactivity_timeout unset so idle sessions and port forwards stay alive when
+        // keepalives are disabled (`keepalive_interval_secs == 0`); when enabled, keepalive
+        // probes (`keepalive_interval` * `keepalive_max`) detect dead links promptly.
+        inactivity_timeout: None,
         keepalive_interval,
         keepalive_max: 3,
         nodelay: true,
@@ -2003,6 +2030,12 @@ pub(crate) fn is_non_retryable_ssh_error(err: &str) -> bool {
         || lower.contains("key mismatch")
 }
 
+fn push_log(logs: &mut Vec<String>, line: String) {
+    if logs.len() < 64 && !line.is_empty() {
+        logs.push(line);
+    }
+}
+
 async fn run_ssh_session<F, C>(
     mut config: SshConfig,
     quiet_connecting: bool,
@@ -2016,11 +2049,6 @@ where
     C: FnOnce(),
 {
     let mut log_lines: Vec<String> = Vec::with_capacity(16);
-    let push_log = |logs: &mut Vec<String>, line: String| {
-        if logs.len() < 64 && !line.is_empty() {
-            logs.push(line);
-        }
-    };
 
     if let Err(err) = config.validate() {
         let safe_err = sanitize_terminal_text(&err);
@@ -2267,10 +2295,20 @@ where
 
     let mut exit_code: Option<u32> = None;
     let mut exit_signal: Option<String> = None;
+    let mut eof_deadline: Option<tokio::time::Instant> = None;
 
     if !write_timed_out {
         loop {
             tokio::select! {
+                () = async {
+                    match eof_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    // Server sent EOF without a subsequent CLOSE within the grace window.
+                    break;
+                }
                 msg = channel.wait() => {
                     match msg {
                         Some(ChannelMsg::Data { data }) => {
@@ -2304,7 +2342,16 @@ where
                             }
                             exit_signal = Some(sig);
                         }
-                        Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
+                        Some(ChannelMsg::Eof) => {
+                            // RFC 4254 §6.10: servers commonly send `SSH_MSG_CHANNEL_EOF`
+                            // before `exit-status` / `exit-signal` and `SSH_MSG_CHANNEL_CLOSE`.
+                            // Keep reading briefly so clean exits are not misclassified as drops.
+                            if eof_deadline.is_none() {
+                                eof_deadline =
+                                    Some(tokio::time::Instant::now() + SSH_EOF_CLOSE_GRACE);
+                            }
+                        }
+                        Some(ChannelMsg::Close) | None => {
                             break;
                         }
                         _ => {}
@@ -2338,35 +2385,67 @@ where
                                 write_timed_out = true;
                                 break;
                             }
-                            if let Some(sz) = deferred_resize {
-                                let _ = channel
-                                    .window_change(
-                                        sz.cols.max(2) as u32,
-                                        sz.rows.max(1) as u32,
-                                        sz.pixel_width as u32,
-                                        sz.pixel_height as u32,
+                            if let Some(sz) = deferred_resize
+                                && !matches!(
+                                    tokio::time::timeout(
+                                        SSH_DATA_WRITE_TIMEOUT,
+                                        channel.window_change(
+                                            sz.cols.max(2) as u32,
+                                            sz.rows.max(1) as u32,
+                                            sz.pixel_width as u32,
+                                            sz.pixel_height as u32,
+                                        ),
                                     )
-                                    .await;
+                                    .await,
+                                    Ok(Ok(()))
+                                )
+                            {
+                                write_timed_out = true;
+                                break;
                             }
                             if should_close {
-                                let _ = channel.eof().await;
-                                let _ = channel.close().await;
+                                let _ = tokio::time::timeout(
+                                    SSH_CHANNEL_CLOSE_TIMEOUT,
+                                    channel.eof(),
+                                )
+                                .await;
+                                let _ = tokio::time::timeout(
+                                    SSH_CHANNEL_CLOSE_TIMEOUT,
+                                    channel.close(),
+                                )
+                                .await;
                                 break;
                             }
                         }
                         Some(SshCommand::Resize(sz)) => {
-                            let _ = channel
-                                .window_change(
-                                    sz.cols.max(2) as u32,
-                                    sz.rows.max(1) as u32,
-                                    sz.pixel_width as u32,
-                                    sz.pixel_height as u32,
+                            if !matches!(
+                                tokio::time::timeout(
+                                    SSH_DATA_WRITE_TIMEOUT,
+                                    channel.window_change(
+                                        sz.cols.max(2) as u32,
+                                        sz.rows.max(1) as u32,
+                                        sz.pixel_width as u32,
+                                        sz.pixel_height as u32,
+                                    ),
                                 )
-                                .await;
+                                .await,
+                                Ok(Ok(()))
+                            ) {
+                                write_timed_out = true;
+                                break;
+                            }
                         }
                         Some(SshCommand::Close) | None => {
-                            let _ = channel.eof().await;
-                            let _ = channel.close().await;
+                            let _ = tokio::time::timeout(
+                                SSH_CHANNEL_CLOSE_TIMEOUT,
+                                channel.eof(),
+                            )
+                            .await;
+                            let _ = tokio::time::timeout(
+                                SSH_CHANNEL_CLOSE_TIMEOUT,
+                                channel.close(),
+                            )
+                            .await;
                             break;
                         }
                     }
@@ -2385,7 +2464,25 @@ where
     }
     acquired.release().await;
 
-    if closed.load(Ordering::Relaxed) {
+    classify_ssh_session_exit(
+        closed.load(Ordering::Relaxed),
+        exit_code,
+        exit_signal,
+        write_timed_out,
+        transport_closed,
+        log_lines,
+    )
+}
+
+fn classify_ssh_session_exit(
+    closed_by_user: bool,
+    exit_code: Option<u32>,
+    exit_signal: Option<String>,
+    write_timed_out: bool,
+    transport_closed: bool,
+    mut log_lines: Vec<String>,
+) -> SessionExit {
+    if closed_by_user {
         return SessionExit::closed_by_user();
     }
 
@@ -2733,8 +2830,8 @@ where
                     on_output,
                     "\x1b[2mPassword accepted; server requires additional authentication...\x1b[0m\r\n",
                 );
-                if remaining_methods.contains(&MethodKind::KeyboardInteractive)
-                    && let Some(captured) = try_keyboard_interactive(
+                if remaining_methods.contains(&MethodKind::KeyboardInteractive) {
+                    match try_keyboard_interactive(
                         session,
                         config,
                         None,
@@ -2743,18 +2840,21 @@ where
                         on_output,
                     )
                     .await
-                {
-                    return Ok((false, captured));
+                    {
+                        KbdIntOutcome::Success(captured) => return Ok((false, captured)),
+                        KbdIntOutcome::PartialSuccess { .. } | KbdIntOutcome::Failed => {}
+                    }
                 }
                 return Err("Server rejected second-factor authentication".to_string());
             }
             Ok(Ok(AuthResult::Failure {
+                remaining_methods,
                 partial_success: false,
-                ..
             })) => {
-                // Some servers (e.g. PAM-backed OpenSSH) require keyboard-interactive instead of password.
-                if allow_kbd_int
-                    && let Some(captured) = try_keyboard_interactive(
+                // Only fall back to keyboard-interactive when the server's latest USERAUTH_FAILURE
+                // explicitly advertises it (avoid burning MaxAuthTries on password-only servers).
+                if remaining_methods.contains(&MethodKind::KeyboardInteractive) {
+                    match try_keyboard_interactive(
                         session,
                         config,
                         Some(pwd),
@@ -2763,8 +2863,34 @@ where
                         on_output,
                     )
                     .await
-                {
-                    return Ok((false, captured));
+                    {
+                        KbdIntOutcome::Success(captured) => return Ok((false, captured)),
+                        KbdIntOutcome::PartialSuccess {
+                            remaining_methods: next_methods,
+                            captured_password,
+                        } => {
+                            emit_line(
+                                on_output,
+                                "\x1b[2mFirst factor accepted; server requires additional authentication...\x1b[0m\r\n",
+                            );
+                            if next_methods.contains(&MethodKind::KeyboardInteractive)
+                                && let KbdIntOutcome::Success(second_captured) =
+                                    try_keyboard_interactive(
+                                        session,
+                                        config,
+                                        None,
+                                        true,
+                                        status_rx,
+                                        on_output,
+                                    )
+                                    .await
+                            {
+                                return Ok((false, captured_password.or(second_captured)));
+                            }
+                            return Err("Server rejected second-factor authentication".to_string());
+                        }
+                        KbdIntOutcome::Failed => {}
+                    }
                 }
                 return Err("Server rejected password authentication".to_string());
             }
@@ -2773,10 +2899,13 @@ where
         }
     }
 
-    // Handle RFC 4256 keyboard-interactive MFA (either after publickey partial success or standalone
-    // when an interactive UI handler is registered).
-    if allow_kbd_int && (is_mfa_second_factor || has_ui_prompt) && !session.is_closed() {
-        if let Some(captured) = try_keyboard_interactive(
+    // Handle RFC 4256 keyboard-interactive (MFA after publickey partial success, saved password
+    // on PAM servers that disable plain `password` auth, or interactive UI challenges).
+    if allow_kbd_int
+        && (is_mfa_second_factor || has_ui_prompt || password.is_some())
+        && !session.is_closed()
+    {
+        match try_keyboard_interactive(
             session,
             config,
             password.filter(|_| !is_mfa_second_factor),
@@ -2786,10 +2915,41 @@ where
         )
         .await
         {
-            return Ok((false, captured));
-        }
-        if is_mfa_second_factor {
-            return Err("Additional authentication (keyboard-interactive / MFA) failed or was cancelled".to_string());
+            KbdIntOutcome::Success(captured) => return Ok((false, captured)),
+            KbdIntOutcome::PartialSuccess {
+                remaining_methods,
+                captured_password,
+            } => {
+                emit_line(
+                    on_output,
+                    "\x1b[2mFirst factor accepted; server requires additional authentication...\x1b[0m\r\n",
+                );
+                if remaining_methods.contains(&MethodKind::KeyboardInteractive)
+                    && let KbdIntOutcome::Success(second_captured) = try_keyboard_interactive(
+                        session,
+                        config,
+                        None,
+                        true,
+                        status_rx,
+                        on_output,
+                    )
+                    .await
+                {
+                    return Ok((false, captured_password.or(second_captured)));
+                }
+                return Err(
+                    "Additional authentication (keyboard-interactive / MFA) failed or was cancelled"
+                        .to_string(),
+                );
+            }
+            KbdIntOutcome::Failed => {
+                if is_mfa_second_factor {
+                    return Err("Additional authentication (keyboard-interactive / MFA) failed or was cancelled".to_string());
+                }
+                if password.is_some() {
+                    return Err("Server rejected password authentication".to_string());
+                }
+            }
         }
     }
 
@@ -2863,16 +3023,18 @@ where
                         "\x1b[2mPassword accepted; server requires additional authentication...\x1b[0m\r\n",
                     );
                     if remaining_methods.contains(&MethodKind::KeyboardInteractive)
-                        && try_keyboard_interactive(
-                            session,
-                            config,
-                            None,
-                            true,
-                            status_rx,
-                            on_output,
+                        && matches!(
+                            try_keyboard_interactive(
+                                session,
+                                config,
+                                None,
+                                true,
+                                status_rx,
+                                on_output,
+                            )
+                            .await,
+                            KbdIntOutcome::Success(_)
                         )
-                        .await
-                        .is_some()
                     {
                         return Ok((false, Some(entered_pwd)));
                     }
@@ -2937,6 +3099,15 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
+enum KbdIntOutcome {
+    Success(Option<Zeroizing<String>>),
+    PartialSuccess {
+        remaining_methods: MethodSet,
+        captured_password: Option<Zeroizing<String>>,
+    },
+    Failed,
+}
+
 async fn try_keyboard_interactive<F>(
     session: &mut Handle<FjordClientHandler>,
     config: &SshConfig,
@@ -2944,7 +3115,7 @@ async fn try_keyboard_interactive<F>(
     is_mfa_second_factor: bool,
     status_rx: &mut mpsc::Receiver<String>,
     on_output: &mut F,
-) -> Option<Option<Zeroizing<String>>>
+) -> KbdIntOutcome
 where
     F: FnMut(&[u8]),
 {
@@ -2955,13 +3126,13 @@ where
     .await
     {
         Ok(Ok(res)) => res,
-        _ => return None,
+        _ => return KbdIntOutcome::Failed,
     };
 
     let mut used_saved_password = false;
     let mut entered_password: Option<(Zeroizing<String>, bool)> = None;
 
-    for _ in 0..6 {
+    for _ in 0..MAX_KBD_INT_ROUNDS {
         while let Ok(msg) = status_rx.try_recv() {
             emit_line(on_output, &msg);
         }
@@ -2978,16 +3149,39 @@ where
                     }
                     pwd
                 });
-                return Some(captured);
+                return KbdIntOutcome::Success(captured);
             }
-            client::KeyboardInteractiveAuthResponse::Failure { .. } => return None,
+            client::KeyboardInteractiveAuthResponse::Failure {
+                remaining_methods,
+                partial_success: true,
+            } => {
+                let captured = entered_password.take().map(|(pwd, save)| {
+                    if save {
+                        notify_password_save(
+                            &config.host,
+                            config.port,
+                            &config.username,
+                            pwd.clone(),
+                        );
+                    }
+                    pwd
+                });
+                return KbdIntOutcome::PartialSuccess {
+                    remaining_methods,
+                    captured_password: captured,
+                };
+            }
+            client::KeyboardInteractiveAuthResponse::Failure {
+                partial_success: false,
+                ..
+            } => return KbdIntOutcome::Failed,
             client::KeyboardInteractiveAuthResponse::InfoRequest {
                 name,
                 instructions,
                 prompts,
             } => {
                 if prompts.len() > 8 {
-                    return None;
+                    return KbdIntOutcome::Failed;
                 }
                 let safe_name =
                     truncate_utf8_bytes(&sanitize_terminal_text(&name), MAX_KBD_INT_NAME_BYTES);
@@ -3011,7 +3205,7 @@ where
                             response = next;
                             continue;
                         }
-                        _ => return None,
+                        _ => return KbdIntOutcome::Failed,
                     }
                 }
 
@@ -3048,7 +3242,7 @@ where
                             "\x1b[2mAuthenticating via server challenge...\x1b[0m\r\n"
                         },
                     );
-                    let reply = prompt_keyboard_interactive_ui(
+                    let Some(reply) = prompt_keyboard_interactive_ui(
                         &config.host,
                         config.port,
                         &config.username,
@@ -3057,9 +3251,12 @@ where
                         fields,
                         is_password_prompt,
                     )
-                    .await?;
+                    .await
+                    else {
+                        return KbdIntOutcome::Failed;
+                    };
                     if reply.answers.len() != prompts.len() {
-                        return None;
+                        return KbdIntOutcome::Failed;
                     }
                     if is_password_prompt
                         && let Some(first) = reply.answers.first()
@@ -3077,13 +3274,13 @@ where
                 .await
                 {
                     Ok(Ok(next)) => response = next,
-                    _ => return None,
+                    _ => return KbdIntOutcome::Failed,
                 }
             }
         }
     }
 
-    None
+    KbdIntOutcome::Failed
 }
 
 fn emit_line<F: FnMut(&[u8])>(on_output: &mut F, text: &str) {
@@ -3287,5 +3484,101 @@ mod tests {
             strip_ansi_for_log("\x1b[36m[Fjord]\x1b[0m Connecting to \x1b[1mroot@10.0.0.23\x1b[0m...\r\n"),
             "[Fjord] Connecting to root@10.0.0.23..."
         );
+    }
+
+    #[test]
+    fn classifies_clean_exit_vs_signal_vs_unexpected_drop() {
+        let clean = classify_ssh_session_exit(false, Some(0), None, false, false, Vec::new());
+        assert_eq!(clean.kind, SessionExitKind::Clean);
+        assert_eq!(clean.code, Some(0));
+
+        let nonzero = classify_ssh_session_exit(false, Some(130), None, false, false, Vec::new());
+        assert_eq!(nonzero.kind, SessionExitKind::Clean);
+        assert_eq!(nonzero.code, Some(130));
+
+        let signaled = classify_ssh_session_exit(
+            false,
+            None,
+            Some("TERM".to_string()),
+            false,
+            false,
+            Vec::new(),
+        );
+        assert_eq!(signaled.kind, SessionExitKind::Disconnected);
+        assert_eq!(signaled.signal.as_deref(), Some("TERM"));
+
+        let timed_out = classify_ssh_session_exit(false, Some(0), None, true, false, Vec::new());
+        assert_eq!(timed_out.kind, SessionExitKind::Disconnected);
+        assert!(
+            timed_out
+                .error_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("timed out"))
+        );
+
+        let abrupt = classify_ssh_session_exit(false, None, None, false, false, Vec::new());
+        assert_eq!(abrupt.kind, SessionExitKind::Disconnected);
+
+        let user_closed = classify_ssh_session_exit(true, None, None, false, true, Vec::new());
+        assert_eq!(user_closed.kind, SessionExitKind::ClosedByUser);
+    }
+
+    #[test]
+    fn build_client_config_leaves_inactivity_timeout_unset() {
+        let disabled_ka = build_client_config(0, false, &[]);
+        assert_eq!(disabled_ka.inactivity_timeout, None);
+        assert_eq!(disabled_ka.keepalive_interval, None);
+
+        let enabled_ka = build_client_config(30, false, &[]);
+        assert_eq!(enabled_ka.inactivity_timeout, None);
+        assert_eq!(enabled_ka.keepalive_interval, Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn agent_relay_forwards_allowed_opcodes_and_rejects_mutating_opcodes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        runtime().block_on(async {
+            let (mut remote_client, remote_server) = tokio::io::duplex(4096);
+            let (local_client, mut local_agent) = tokio::io::duplex(4096);
+
+            let relay_task = tokio::spawn(relay_filtered_agent_channel(remote_server, local_client));
+            let agent_task = tokio::spawn(async move {
+                // Expect only the allowed SSH_AGENTC_REQUEST_IDENTITIES (11) message.
+                let mut hdr = [0u8; 4];
+                local_agent.read_exact(&mut hdr).await.unwrap();
+                let len = u32::from_be_bytes(hdr) as usize;
+                let mut body = vec![0u8; len];
+                local_agent.read_exact(&mut body).await.unwrap();
+                assert_eq!(body, vec![11u8]);
+                // Reply with SSH_AGENT_IDENTITIES_ANSWER (12) containing 0 keys.
+                let reply = [0u8, 0, 0, 5, 12, 0, 0, 0, 0];
+                local_agent.write_all(&reply).await.unwrap();
+                local_agent.flush().await.unwrap();
+            });
+
+            // 1. Send disallowed SSH_AGENTC_ADD_IDENTITY (17) -> must get SSH_AGENT_FAILURE (5)
+            // without touching local_agent.
+            remote_client
+                .write_all(&[0, 0, 0, 1, 17])
+                .await
+                .unwrap();
+            let mut fail_resp = [0u8; 5];
+            remote_client.read_exact(&mut fail_resp).await.unwrap();
+            assert_eq!(fail_resp, [0, 0, 0, 1, 5]);
+
+            // 2. Send allowed SSH_AGENTC_REQUEST_IDENTITIES (11) -> forwarded to local_agent.
+            remote_client
+                .write_all(&[0, 0, 0, 1, 11])
+                .await
+                .unwrap();
+            let mut ok_resp = [0u8; 9];
+            remote_client.read_exact(&mut ok_resp).await.unwrap();
+            assert_eq!(ok_resp, [0, 0, 0, 5, 12, 0, 0, 0, 0]);
+
+            drop(remote_client);
+            agent_task.await.unwrap();
+            relay_task.await.unwrap().unwrap();
+        });
     }
 }

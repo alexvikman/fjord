@@ -184,6 +184,9 @@ struct CachedFrame {
 /// comfortably covering typical Linux/cloud server reboots without looping forever.
 const AUTO_RECONNECT_BACKOFF_SECS: &[u8] = &[2, 4, 6, 10, 15];
 const MAX_SSH_LOG_LINES: usize = 80;
+/// Cap remote OSC title update emissions to 10 Hz so rapid `\x1b]0;...\x07` floods
+/// cannot freeze the window manager or starve the UI thread.
+const TITLE_UPDATE_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Automatic & manual reconnection lifecycle for an SSH terminal pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,6 +295,9 @@ pub struct TerminalView {
     last_output_at: Option<Instant>,
     last_redraw_at: Instant,
     last_activity_emit: Instant,
+    last_title_emit_at: Instant,
+    pending_title_emit: bool,
+    _title_flush_task: Option<Task<()>>,
     deferred_flush_deadline: Option<Instant>,
     deferred_flush_task: Option<Task<()>>,
     _menu_task: Option<Task<()>>,
@@ -444,13 +450,22 @@ impl EntityInputHandler for TerminalView {
 fn make_event_sink(
     tx: async_channel::Sender<TerminalEvent>,
 ) -> impl Fn(TerminalEvent) + Send + Sync + 'static {
+    // Reserve the top 25% of the 512-slot event queue exclusively for critical lifecycle
+    // events (`Exit`, `Connected`, `CommandFinished`, `Notification`, etc.) so a flood of
+    // wakeups or OSC window-title updates can never drop a session exit event.
+    const NON_CRITICAL_QUEUE_LIMIT: usize = 384;
     move |event| {
-        // Wakeup bursts can safely coalesce when the channel is already full.
-        if matches!(
+        let is_droppable = matches!(
             event,
-            TerminalEvent::Wakeup | TerminalEvent::DeferredWakeup(_)
-        ) {
-            let _ = tx.try_send(event);
+            TerminalEvent::Wakeup
+                | TerminalEvent::DeferredWakeup(_)
+                | TerminalEvent::Title(_)
+                | TerminalEvent::ResetTitle
+        );
+        if is_droppable {
+            if tx.len() < NON_CRITICAL_QUEUE_LIMIT {
+                let _ = tx.try_send(event);
+            }
         } else if tx.try_send(event).is_err() {
             warn!("terminal event channel saturated; dropping non-wakeup event");
         }
@@ -564,6 +579,8 @@ impl TerminalView {
                         let mut saw_wakeup = false;
                         let mut needs_chrome_redraw = false;
                         let mut saw_output = false;
+                        let mut title_changed = false;
+                        let mut urgent_title_change = false;
                         let mut deferred_delay: Option<Duration> = None;
                         for event in pending {
                             match event {
@@ -585,25 +602,25 @@ impl TerminalView {
                                         .take(128)
                                         .collect();
                                     let trimmed = sanitized.trim();
-                                    if !trimmed.is_empty() {
+                                    if !trimmed.is_empty() && this.title.as_ref() != trimmed {
                                         this.title = trimmed.to_string().into();
-                                        cx.emit(TerminalViewEvent::TitleChanged);
-                                        needs_chrome_redraw = true;
+                                        title_changed = true;
                                     }
                                 }
                                 TerminalEvent::ResetTitle => {
-                                    this.title =
-                                        sanitize_terminal_text(this.terminal.default_label()).into();
-                                    cx.emit(TerminalViewEvent::TitleChanged);
-                                    needs_chrome_redraw = true;
+                                    let reset =
+                                        sanitize_terminal_text(this.terminal.default_label());
+                                    if this.title.as_ref() != reset.as_str() {
+                                        this.title = reset.into();
+                                        title_changed = true;
+                                    }
                                 }
                                 TerminalEvent::CwdChanged(path) => {
                                     if this.kind == SessionKind::Local {
                                         let next = Some(shorten_home_path(&path.display().to_string()));
                                         if this.cached_cwd_display != next {
                                             this.cached_cwd_display = next;
-                                            cx.emit(TerminalViewEvent::TitleChanged);
-                                            needs_chrome_redraw = true;
+                                            urgent_title_change = true;
                                         }
                                     }
                                 }
@@ -642,8 +659,7 @@ impl TerminalView {
                                     this.exited = None;
                                     this.ssh_reconnect = SshReconnectState::Idle;
                                     this._reconnect_timer_task = None;
-                                    cx.emit(TerminalViewEvent::TitleChanged);
-                                    needs_chrome_redraw = true;
+                                    urgent_title_change = true;
                                 }
                                 TerminalEvent::Exit(exit) => {
                                     if this.kind == SessionKind::Ssh {
@@ -656,6 +672,25 @@ impl TerminalView {
                                         cx.emit(TerminalViewEvent::RequestClose);
                                     }
                                 }
+                            }
+                        }
+                        if urgent_title_change {
+                            this.last_title_emit_at = Instant::now();
+                            this.pending_title_emit = false;
+                            this._title_flush_task = None;
+                            cx.emit(TerminalViewEvent::TitleChanged);
+                            needs_chrome_redraw = true;
+                        } else if title_changed {
+                            let elapsed = this.last_title_emit_at.elapsed();
+                            if elapsed >= TITLE_UPDATE_MIN_INTERVAL {
+                                this.last_title_emit_at = Instant::now();
+                                this.pending_title_emit = false;
+                                this._title_flush_task = None;
+                                cx.emit(TerminalViewEvent::TitleChanged);
+                                needs_chrome_redraw = true;
+                            } else {
+                                this.pending_title_emit = true;
+                                this.schedule_title_flush(TITLE_UPDATE_MIN_INTERVAL - elapsed, cx);
                             }
                         }
                         if saw_output {
@@ -848,12 +883,38 @@ impl TerminalView {
             last_output_at: None,
             last_redraw_at: Instant::now() - Duration::from_secs(1),
             last_activity_emit: Instant::now() - Duration::from_secs(1),
+            last_title_emit_at: Instant::now() - Duration::from_secs(1),
+            pending_title_emit: false,
+            _title_flush_task: None,
             deferred_flush_deadline: None,
             deferred_flush_task: None,
             _menu_task: None,
             _event_task: event_task,
             _metadata_task: metadata_task,
         }
+    }
+
+    fn schedule_title_flush(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        if self._title_flush_task.is_some() {
+            return;
+        }
+        let task = cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(delay).await;
+            cx.update(|cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this._title_flush_task = None;
+                        if this.pending_title_emit {
+                            this.pending_title_emit = false;
+                            this.last_title_emit_at = Instant::now();
+                            cx.emit(TerminalViewEvent::TitleChanged);
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+        });
+        self._title_flush_task = Some(task);
     }
 
     fn schedule_deferred_flush(&mut self, delay: Duration, cx: &mut Context<Self>) {
@@ -2915,6 +2976,38 @@ impl TerminalView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::make_event_sink;
+    use fjord_ssh::SessionExit;
+    use fjord_term::TerminalEvent;
+
+    #[test]
+    fn event_sink_reserves_capacity_for_exit_under_title_flood() {
+        let (tx, rx) = async_channel::bounded::<TerminalEvent>(512);
+        let sink = make_event_sink(tx);
+
+        // Simulate a hostile or runaway remote program flooding OSC title updates.
+        for i in 0..600 {
+            sink(TerminalEvent::Title(format!("flood-{i}")));
+        }
+        // Critical lifecycle event must still be accepted without being dropped.
+        sink(TerminalEvent::Exit(SessionExit::from_code(Some(0))));
+
+        let mut saw_exit = false;
+        let mut title_count = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                TerminalEvent::Title(_) => title_count += 1,
+                TerminalEvent::Exit(exit) if exit.code == Some(0) => saw_exit = true,
+                _ => {}
+            }
+        }
+        assert!(title_count <= 384);
+        assert!(saw_exit, "TerminalEvent::Exit must not be starved by OSC title floods");
     }
 }
 

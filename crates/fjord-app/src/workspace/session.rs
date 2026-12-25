@@ -367,7 +367,7 @@ impl Workspace {
             },
         );
         self.setup_screen = Some(ActiveSetup { view, _sub: sub });
-        window.set_window_title("Welcome — Fjord");
+        self.apply_window_title(window, "Welcome — Fjord");
         self.sync_secure_keyboard_entry(window, cx);
         cx.notify();
     }

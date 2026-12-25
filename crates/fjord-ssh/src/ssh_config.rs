@@ -105,67 +105,96 @@ pub fn load_ssh_config_file(path: &Path) -> Result<Vec<ImportedSshHost>, String>
 
 #[derive(Default)]
 struct BlockState {
-    aliases: Vec<String>,
+    patterns: Vec<String>,
     hostname: Option<String>,
     user: Option<String>,
     port: Option<u16>,
+    /// Preserves explicit `ProxyJump none` so a later wildcard block cannot re-enable a jump host.
     proxy_jump: Option<String>,
     forward_agent: Option<bool>,
 }
 
-/// Parse OpenSSH config text into concrete (non-wildcard) host definitions.
-pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
-    let mut results = Vec::new();
-    let mut seen_aliases = HashSet::new();
-    let mut current: Option<BlockState> = None;
+fn is_concrete_host_alias(alias: &str) -> bool {
+    !alias.is_empty()
+        && !alias.contains('*')
+        && !alias.contains('?')
+        && !alias.starts_with('!')
+        && validate_ssh_host(alias).is_ok()
+}
 
-    let flush = |block: Option<BlockState>,
-                 results: &mut Vec<ImportedSshHost>,
-                 seen: &mut HashSet<String>| {
-        let Some(block) = block else {
-            return;
-        };
-        for alias in block.aliases {
-            if results.len() >= MAX_IMPORTED_HOSTS {
-                break;
-            }
-            if alias.contains('*')
-                || alias.contains('?')
-                || alias.starts_with('!')
-                || alias.is_empty()
-                || validate_ssh_host(&alias).is_err()
-            {
-                continue;
-            }
-            if !seen.insert(alias.to_lowercase()) {
-                continue;
-            }
-            let hostname = block.hostname.clone().unwrap_or_else(|| alias.clone());
-            if validate_ssh_host(&hostname).is_err() {
-                continue;
-            }
-            let port = block.port.unwrap_or(22);
-            if port == 0 {
-                continue;
-            }
-            let username = block
-                .user
-                .clone()
-                .filter(|u| validate_ssh_username(u).is_ok());
-            let proxy_jump = block
-                .proxy_jump
-                .clone()
-                .filter(|pj| !pj.eq_ignore_ascii_case("none") && !pj.trim().is_empty());
-            results.push(ImportedSshHost {
-                alias,
-                hostname,
-                port,
-                username,
-                proxy_jump,
-                forward_agent: block.forward_agent.unwrap_or(false),
-            });
+/// Match an OpenSSH `Host` pattern list (`*`, `?`, and `!negation`, case-insensitive).
+fn host_matches_block_patterns(alias: &str, patterns: &[String]) -> bool {
+    let target = alias.to_ascii_lowercase();
+    let mut matched = false;
+    for raw in patterns {
+        if raw.is_empty() {
+            continue;
         }
-    };
+        if let Some(neg) = raw.strip_prefix('!') {
+            if wildcard_match_ascii(&neg.to_ascii_lowercase(), &target) {
+                return false;
+            }
+        } else if wildcard_match_ascii(&raw.to_ascii_lowercase(), &target) {
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// Returns `true` when `patterns` explicitly names `alias` (no wildcards) and does not negate it.
+fn host_explicitly_named_in_block(alias: &str, patterns: &[String]) -> bool {
+    let target = alias.to_ascii_lowercase();
+    let mut exact = false;
+    for raw in patterns {
+        if let Some(neg) = raw.strip_prefix('!') {
+            if wildcard_match_ascii(&neg.to_ascii_lowercase(), &target) {
+                return false;
+            }
+        } else if !raw.contains('*') && !raw.contains('?') && raw.to_ascii_lowercase() == target {
+            exact = true;
+        }
+    }
+    exact
+}
+
+fn wildcard_match_ascii(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_idx = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Parse OpenSSH config text into concrete (non-wildcard) host definitions.
+///
+/// Follows OpenSSH first-match-wins semantics per parameter across duplicate `Host` blocks
+/// and matching wildcard blocks (`Host *.example.com`, `Host *`, `!negation`).
+/// Security boundary: `ForwardAgent` is only honored from explicit concrete `Host` blocks
+/// (never inherited from wildcard patterns such as `Host *`).
+pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
+    let mut blocks: Vec<BlockState> = Vec::new();
+    let mut current: Option<BlockState> = None;
 
     for raw_line in input.lines() {
         let line = strip_comment(raw_line).trim();
@@ -178,48 +207,54 @@ pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
         let key_lower = keyword.to_ascii_lowercase();
         match key_lower.as_str() {
             "host" => {
-                flush(current.take(), &mut results, &mut seen_aliases);
-                let aliases = value
+                if let Some(block) = current.take() {
+                    blocks.push(block);
+                }
+                let patterns = value
                     .split_whitespace()
                     .map(|s| s.trim_matches('"').to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
                 current = Some(BlockState {
-                    aliases,
+                    patterns,
                     ..Default::default()
                 });
             }
             "match" => {
-                flush(current.take(), &mut results, &mut seen_aliases);
+                if let Some(block) = current.take() {
+                    blocks.push(block);
+                }
             }
             "hostname" => {
                 if let Some(block) = current.as_mut()
-                    && block.hostname.is_none() {
-                        block.hostname = Some(value.trim_matches('"').to_string());
-                    }
+                    && block.hostname.is_none()
+                {
+                    block.hostname = Some(value.trim_matches('"').to_string());
+                }
             }
             "user" => {
                 if let Some(block) = current.as_mut()
-                    && block.user.is_none() {
-                        block.user = Some(value.trim_matches('"').to_string());
-                    }
+                    && block.user.is_none()
+                {
+                    block.user = Some(value.trim_matches('"').to_string());
+                }
             }
             "port" => {
                 if let Some(block) = current.as_mut()
                     && block.port.is_none()
-                        && let Ok(port) = value.trim_matches('"').parse::<u16>() {
-                            block.port = Some(port);
-                        }
+                    && let Ok(port) = value.trim_matches('"').parse::<u16>()
+                {
+                    block.port = Some(port);
+                }
             }
             "proxyjump" => {
                 if let Some(block) = current.as_mut()
                     && block.proxy_jump.is_none()
                 {
                     let trimmed = value.trim_matches('"').trim();
-                    if !trimmed.is_empty()
-                        && trimmed.len() <= 512
-                        && !trimmed.eq_ignore_ascii_case("none")
-                    {
+                    if trimmed.eq_ignore_ascii_case("none") {
+                        block.proxy_jump = Some("none".to_string());
+                    } else if !trimmed.is_empty() && trimmed.len() <= 512 {
                         let hops: Vec<&str> = trimmed.split(',').map(str::trim).collect();
                         if !hops.is_empty()
                             && hops.len() <= 4
@@ -248,7 +283,76 @@ pub fn parse_ssh_config_str(input: &str) -> Vec<ImportedSshHost> {
         }
     }
 
-    flush(current, &mut results, &mut seen_aliases);
+    if let Some(block) = current.take() {
+        blocks.push(block);
+    }
+
+    // Collect distinct concrete host aliases in declaration order.
+    let mut concrete_aliases: Vec<String> = Vec::new();
+    let mut seen_aliases = HashSet::new();
+    for block in &blocks {
+        for pat in &block.patterns {
+            if concrete_aliases.len() >= MAX_IMPORTED_HOSTS {
+                break;
+            }
+            if is_concrete_host_alias(pat) && seen_aliases.insert(pat.to_ascii_lowercase()) {
+                concrete_aliases.push(pat.clone());
+            }
+        }
+    }
+
+    let mut results = Vec::with_capacity(concrete_aliases.len());
+    for alias in concrete_aliases {
+        let mut hostname: Option<String> = None;
+        let mut user: Option<String> = None;
+        let mut port: Option<u16> = None;
+        let mut proxy_jump: Option<String> = None;
+        let mut forward_agent: Option<bool> = None;
+
+        for block in &blocks {
+            if !host_matches_block_patterns(&alias, &block.patterns) {
+                continue;
+            }
+            let explicit = host_explicitly_named_in_block(&alias, &block.patterns);
+            if hostname.is_none() && explicit && let Some(h) = &block.hostname {
+                hostname = Some(h.clone());
+            }
+            if user.is_none() && let Some(u) = &block.user {
+                user = Some(u.clone());
+            }
+            if port.is_none() && let Some(p) = block.port {
+                port = Some(p);
+            }
+            if proxy_jump.is_none() && let Some(pj) = &block.proxy_jump {
+                proxy_jump = Some(pj.clone());
+            }
+            if forward_agent.is_none() && explicit && let Some(fa) = block.forward_agent {
+                forward_agent = Some(fa);
+            }
+        }
+
+        let resolved_hostname = hostname.unwrap_or_else(|| alias.clone());
+        if validate_ssh_host(&resolved_hostname).is_err() {
+            continue;
+        }
+        let resolved_port = port.unwrap_or(22);
+        if resolved_port == 0 {
+            continue;
+        }
+        let resolved_username = user.filter(|u| validate_ssh_username(u).is_ok());
+        let resolved_proxy_jump =
+            proxy_jump.filter(|pj| !pj.eq_ignore_ascii_case("none") && !pj.trim().is_empty());
+
+        results.push(ImportedSshHost {
+            alias,
+            hostname: resolved_hostname,
+            port: resolved_port,
+            username: resolved_username,
+            proxy_jump: resolved_proxy_jump,
+            forward_agent: forward_agent.unwrap_or(false),
+        });
+    }
+
     results
 }
 
@@ -340,5 +444,69 @@ Host safe-host
         assert_eq!(hosts[0].port, 2200);
         // Invalid leading-dash username is stripped rather than imported.
         assert!(hosts[0].username.is_none());
+    }
+
+    #[test]
+    fn merges_duplicate_host_blocks_and_wildcard_defaults_first_match_wins() {
+        let cfg = r#"
+Host prod-api
+    HostName 10.0.1.50
+    User primary
+
+Host prod-api
+    User ignored-second-user
+    Port 2222
+    ForwardAgent yes
+
+Host direct.prod
+    HostName 10.0.1.60
+    ProxyJump none
+
+Host api.prod
+    HostName 10.0.1.70
+
+Host legacy.prod
+    HostName 10.0.1.80
+
+Host *.prod !legacy.prod
+    User ops
+    Port 2200
+    ProxyJump bastion.example.com
+    ForwardAgent yes
+
+Host *
+    User fallback
+    Port 2299
+"#;
+        let hosts = parse_ssh_config_str(cfg);
+        assert_eq!(hosts.len(), 4);
+
+        // Duplicate `Host prod-api` blocks merge unset fields (first-match-wins).
+        let prod = hosts.iter().find(|h| h.alias == "prod-api").unwrap();
+        assert_eq!(prod.hostname, "10.0.1.50");
+        assert_eq!(prod.username.as_deref(), Some("primary"));
+        assert_eq!(prod.port, 2222);
+        assert!(prod.forward_agent);
+
+        // Explicit `ProxyJump none` overrides later wildcard `ProxyJump`.
+        let direct = hosts.iter().find(|h| h.alias == "direct.prod").unwrap();
+        assert_eq!(direct.username.as_deref(), Some("ops"));
+        assert_eq!(direct.port, 2200);
+        assert_eq!(direct.proxy_jump, None);
+        assert!(!direct.forward_agent);
+
+        // Wildcard block supplies User/Port/ProxyJump, but never auto-enables ForwardAgent.
+        let api = hosts.iter().find(|h| h.alias == "api.prod").unwrap();
+        assert_eq!(api.username.as_deref(), Some("ops"));
+        assert_eq!(api.port, 2200);
+        assert_eq!(api.proxy_jump.as_deref(), Some("bastion.example.com"));
+        assert!(!api.forward_agent);
+
+        // Negated `!legacy.prod` skips `*.prod` block and falls through to `Host *`.
+        let legacy = hosts.iter().find(|h| h.alias == "legacy.prod").unwrap();
+        assert_eq!(legacy.username.as_deref(), Some("fallback"));
+        assert_eq!(legacy.port, 2299);
+        assert_eq!(legacy.proxy_jump, None);
+        assert!(!legacy.forward_agent);
     }
 }
