@@ -22,6 +22,9 @@
     <!-- Follow Windows Installer best practices: do not drop a Desktop shortcut by default
          or recreate one on updates. Users/admins can opt in via INSTALLDESKTOPSHORTCUT=1. -->
     <Property Id="INSTALLDESKTOPSHORTCUT" Value="0" Secure="yes" />
+    <!-- Register "Open in Fjord" in Windows File Explorer context menu by default;
+         admins or silent installs can opt out via INSTALLCONTEXTMENU=0. -->
+    <Property Id="INSTALLCONTEXTMENU" Value="1" Secure="yes" />
 
     <!-- Offer "Launch Fjord" checkbox on the installer Finish screen. -->
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Fjord" />
@@ -85,6 +88,31 @@
           </RegistryKey>
           <RegistryKey Key="shell\open\command">
             <RegistryValue Type="string" Value="&quot;[#FjordExe]&quot; &quot;%1&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+      </Component>
+      <Component Id="ExplorerContextMenuRegistration"
+                 Guid="80639145-FC63-4ED5-B2AA-6F72B1E05E66"
+                 Condition="INSTALLCONTEXTMENU = 1">
+        <RegistryKey Root="HKLM" Key="Software\Classes\Directory\Background\shell\Fjord">
+          <RegistryValue Type="string" Value="Open in Fjord" KeyPath="yes" />
+          <RegistryValue Type="string" Name="Icon" Value="&quot;[#FjordExe]&quot;,0" />
+          <RegistryKey Key="command">
+            <RegistryValue Type="string" Value="&quot;[#FjordExe]&quot; tab --cwd &quot;%V\.&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="Software\Classes\Directory\shell\Fjord">
+          <RegistryValue Type="string" Value="Open in Fjord" />
+          <RegistryValue Type="string" Name="Icon" Value="&quot;[#FjordExe]&quot;,0" />
+          <RegistryKey Key="command">
+            <RegistryValue Type="string" Value="&quot;[#FjordExe]&quot; tab --cwd &quot;%V\.&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="Software\Classes\Drive\shell\Fjord">
+          <RegistryValue Type="string" Value="Open in Fjord" />
+          <RegistryValue Type="string" Name="Icon" Value="&quot;[#FjordExe]&quot;,0" />
+          <RegistryKey Key="command">
+            <RegistryValue Type="string" Value="&quot;[#FjordExe]&quot; tab --cwd &quot;%V\.&quot;" />
           </RegistryKey>
         </RegistryKey>
       </Component>

@@ -5,11 +5,13 @@
 .EXAMPLE
     .\scripts\package-windows.ps1
     .\scripts\package-windows.ps1 -BuildMsi -MsiVersion 0.1.0 -MsiOut dist\Fjord-0.1.0-windows-x86_64.msi
-    .\scripts\package-windows.ps1 -RegisterUrlScheme
+    .\scripts\package-windows.ps1 -RegisterUrlScheme -RegisterContextMenu
 #>
 param(
     [switch]$DebugBuild,
     [switch]$RegisterUrlScheme,
+    [switch]$RegisterContextMenu,
+    [switch]$UnregisterContextMenu,
     [switch]$BuildMsi,
     [string]$MsiVersion = "",
     [string]$MsiOut = ""
@@ -93,4 +95,32 @@ if ($RegisterUrlScheme) {
     New-Item -Path $CmdKey -Force | Out-Null
     Set-ItemProperty -Path $CmdKey -Name "(Default)" -Value "`"$ExeDest`" `"%1`""
     Write-Host "==> Registered fjord:// -> $ExeDest"
+}
+
+$ContextMenuKeys = @(
+    "HKCU:\Software\Classes\Directory\Background\shell\Fjord",
+    "HKCU:\Software\Classes\Directory\shell\Fjord",
+    "HKCU:\Software\Classes\Drive\shell\Fjord"
+)
+
+if ($RegisterContextMenu) {
+    Write-Host "==> Registering per-user 'Open in Fjord' File Explorer context menu (HKCU)..."
+    foreach ($MenuKey in $ContextMenuKeys) {
+        New-Item -Path $MenuKey -Force | Out-Null
+        Remove-ItemProperty -Path $MenuKey -Name "LegacyDisable" -ErrorAction SilentlyContinue
+        Set-ItemProperty -Path $MenuKey -Name "(Default)" -Value "Open in Fjord"
+        Set-ItemProperty -Path $MenuKey -Name "Icon" -Value "`"$ExeDest`",0"
+        $CmdKey = Join-Path $MenuKey "command"
+        New-Item -Path $CmdKey -Force | Out-Null
+        Set-ItemProperty -Path $CmdKey -Name "(Default)" -Value "`"$ExeDest`" tab --cwd `"%V\.`""
+    }
+    Write-Host "==> Registered File Explorer context menu -> $ExeDest"
+}
+
+if ($UnregisterContextMenu) {
+    Write-Host "==> Removing per-user 'Open in Fjord' File Explorer context menu (HKCU)..."
+    foreach ($MenuKey in $ContextMenuKeys) {
+        Remove-Item -Path $MenuKey -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host "==> Removed per-user File Explorer context menu"
 }

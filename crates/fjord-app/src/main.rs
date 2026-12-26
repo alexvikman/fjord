@@ -25,6 +25,7 @@ mod text_input;
 mod theme;
 mod tools_modal;
 mod updater;
+mod windows_shell;
 mod workspace;
 
 use std::sync::Arc;

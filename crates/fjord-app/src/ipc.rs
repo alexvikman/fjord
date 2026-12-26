@@ -509,9 +509,55 @@ fn is_unc_or_device_path(raw: &str) -> bool {
     raw.starts_with("\\\\") || raw.starts_with("//") || raw.starts_with("/\\") || raw.starts_with("\\/")
 }
 
+/// Normalize Windows File Explorer shell `%V` / `%V\.` working directory arguments.
+///
+/// Handles both the recommended `"%V\."` form (`C:\\.` -> `C:\`, `C:\dir\.` -> `C:\dir`) and
+/// accidental `"%V"` drive-root quoting (`C:"` -> `C:\`).
+fn normalize_explorer_cwd(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    // Handle Windows `CommandLineToArgvW` eating the closing quote on `"C:\"` -> `C:"`.
+    if s.len() == 3
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':'
+        && s.as_bytes()[2] == b'"'
+    {
+        return format!("{}:\\", s.as_bytes()[0] as char);
+    }
+    if let Some(prefix) = s.strip_suffix(r"\.") {
+        if prefix.ends_with('\\') {
+            s = prefix.to_string();
+        } else if prefix.len() == 2
+            && prefix.as_bytes()[0].is_ascii_alphabetic()
+            && prefix.as_bytes()[1] == b':'
+        {
+            s = format!("{prefix}\\");
+        } else if !prefix.is_empty() {
+            s = prefix.to_string();
+        }
+    }
+    s
+}
+
+/// Strip Windows extended-length verbatim disk prefix (`\\?\C:\...` -> `C:\...`) so shells like
+/// `cmd.exe` and PowerShell receive a clean standard working directory.
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_disk_prefix(path: &Path) -> PathBuf {
+    if let Some(s) = path.to_str()
+        && let Some(rest) = s.strip_prefix(r"\\?\")
+        && rest.len() >= 3
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest.as_bytes()[1] == b':'
+        && (rest.as_bytes()[2] == b'\\' || rest.as_bytes()[2] == b'/')
+    {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
 /// Validate a working directory string (non-empty, bounded, no control chars or UNC/device paths).
 pub fn validate_cwd_string(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
+    let normalized = normalize_explorer_cwd(raw);
+    let trimmed = normalized.trim();
     if trimmed.is_empty() {
         return Err("Working directory must not be empty".to_string());
     }
@@ -557,7 +603,14 @@ pub fn resolve_existing_cwd(raw: &str) -> Option<PathBuf> {
         }
     }
     if canonical.is_dir() {
-        Some(canonical)
+        #[cfg(windows)]
+        {
+            Some(strip_windows_verbatim_disk_prefix(&canonical))
+        }
+        #[cfg(not(windows))]
+        {
+            Some(canonical)
+        }
     } else {
         None
     }
@@ -922,7 +975,7 @@ mod platform {
         if n == 0 {
             return Err("IPC peer closed connection during handshake".to_string());
         }
-        let mut parts = line.trim().split_whitespace();
+        let mut parts = line.split_whitespace();
         if parts.next() != Some("AUTH") {
             return Err("IPC peer failed mutual authentication banner".to_string());
         }
@@ -991,10 +1044,10 @@ mod platform {
                     && writeln!(probe, "PROBE {nonce}").is_ok()
                     && probe.flush().is_ok()
                 {
-                    let mut reader = BufReader::new(&probe);
+                    let reader = BufReader::new(&probe);
                     let mut line = String::new();
                     if reader.take(512).read_line(&mut line).is_ok() {
-                        let mut parts = line.trim().split_whitespace();
+                        let mut parts = line.split_whitespace();
                         if parts.next() == Some("AUTH")
                             && let (Some(sn), Some(mac)) = (parts.next(), parts.next())
                             && sn.len() >= 32
@@ -1377,6 +1430,20 @@ mod tests {
         assert!(parse_fjord_url("fjord://ssh/").is_err());
         assert!(parse_fjord_url("fjord://tab?cwd=%5C%5Cattacker.example%5Cshare").is_err());
         assert!(validate_cwd_string("//attacker.example/share").is_err());
+        assert_eq!(validate_cwd_string(r"C:\\.").unwrap(), r"C:\");
+        assert_eq!(
+            validate_cwd_string(r"C:\Users\Alex\My Projects\.").unwrap(),
+            r"C:\Users\Alex\My Projects"
+        );
+        assert_eq!(validate_cwd_string("C:\"").unwrap(), r"C:\");
+        assert_eq!(
+            strip_windows_verbatim_disk_prefix(Path::new(r"\\?\C:\Users\Alex")),
+            PathBuf::from(r"C:\Users\Alex")
+        );
+        assert_eq!(
+            strip_windows_verbatim_disk_prefix(Path::new(r"\\?\UNC\server\share")),
+            PathBuf::from(r"\\?\UNC\server\share")
+        );
     }
 
     #[test]

@@ -1944,6 +1944,87 @@ impl SettingsModal {
             })
             // Output Triggers (Regex Watchers)
             .child(self.render_triggers_card(cx))
+            // Windows File Explorer context menu ("Open in Fjord")
+            .when(cfg!(target_os = "windows"), |el| {
+                let ctx_menu_on = self.windows_context_menu_enabled;
+                el.child(
+                    div()
+                        .id("settings-win-context-menu-toggle")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(theme.chrome_bg)
+                        .border_1()
+                        .border_color(theme.chrome_border)
+                        .cursor_pointer()
+                        .hover(|h| h.border_color(theme.accent))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                let target = !this.windows_context_menu_enabled;
+                                match crate::windows_shell::set_explorer_context_menu_enabled(target) {
+                                    Ok(()) => {
+                                        this.windows_context_menu_enabled =
+                                            crate::windows_shell::explorer_context_menu_enabled();
+                                        this.status_note = Some(if this.windows_context_menu_enabled {
+                                            "Enabled 'Open in Fjord' in File Explorer context menu"
+                                                .to_string()
+                                        } else {
+                                            "Disabled 'Open in Fjord' in File Explorer context menu"
+                                                .to_string()
+                                        });
+                                    }
+                                    Err(err) => {
+                                        this.status_note = Some(format!(
+                                            "Failed to update File Explorer context menu: {err}"
+                                        ));
+                                    }
+                                }
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_primary)
+                                        .child("Show 'Open in Fjord' in File Explorer"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_muted)
+                                        .child("Right-click folders, drives, or folder backgrounds to open a new Fjord tab there (no admin prompt required)"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(if ctx_menu_on {
+                                    theme.accent
+                                } else {
+                                    theme.tab_hover_bg
+                                })
+                                .text_size(px(11.0))
+                                .text_color(if ctx_menu_on {
+                                    theme.accent_fg
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .child(if ctx_menu_on { "On" } else { "Off" }),
+                        ),
+                )
+            })
             // macOS Secure Keyboard Entry
             .when(cfg!(target_os = "macos"), |el| {
                 let secure_kb = self.draft.secure_keyboard_entry;

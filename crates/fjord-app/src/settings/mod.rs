@@ -120,6 +120,7 @@ pub struct SettingsModal {
     sidebar: Entity<VaultSidebar>,
     _sidebar_sub: Subscription,
     vault_unlocked: bool,
+    windows_context_menu_enabled: bool,
 
     custom_font_buf: TextFieldState,
     startup_dir_buf: TextFieldState,
@@ -223,6 +224,7 @@ impl SettingsModal {
             sidebar,
             _sidebar_sub: sidebar_sub,
             vault_unlocked,
+            windows_context_menu_enabled: crate::windows_shell::explorer_context_menu_enabled(),
             custom_font_buf,
             startup_dir_buf,
             trigger_name_buf: TextFieldState::new(),

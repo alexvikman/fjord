@@ -41,6 +41,7 @@ raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", default-features = false, features = ["Foundation", "Security_Credentials_UI"] }
+winreg = "0.56"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
