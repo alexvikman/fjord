@@ -1,8 +1,18 @@
-# Fjord
+<p align="center">
+  <img src="assets/icon.png" alt="Fjord icon" width="128" height="128" />
+</p>
 
-Fjord is a fast, 100% native GPU-rendered terminal emulator and SSH client for **macOS** and **Windows**, built in Rust with **GPUI** (Metal + CoreText on macOS, Direct3D 11 + DirectWrite on Windows).
+<h1 align="center">Fjord</h1>
 
-[![CI](https://github.com/alexvikman/fjord/actions/workflows/ci.yml/badge.svg)](https://github.com/alexvikman/fjord/actions/workflows/ci.yml)
+<p align="center">
+  Fast, 100% native GPU-rendered terminal emulator and SSH client for <strong>macOS</strong> and <strong>Windows</strong>, built in Rust with <strong>GPUI</strong> (Metal + CoreText on macOS, Direct3D 11 + DirectWrite on Windows).
+</p>
+
+<p align="center">
+  <a href="https://github.com/alexvikman/fjord/actions/workflows/ci.yml">
+    <img src="https://github.com/alexvikman/fjord/actions/workflows/ci.yml/badge.svg" alt="CI" />
+  </a>
+</p>
 
 ## Installation
 
