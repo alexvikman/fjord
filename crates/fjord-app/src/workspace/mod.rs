@@ -795,10 +795,13 @@ impl Render for Workspace {
             .tabs
             .get(self.active_tab)
             .is_some_and(Tab::is_special);
-        let canvas_inset = if is_settings_active {
-            0.0
-        } else {
+        let is_multi_pane = self.tabs.get(self.active_tab).is_some_and(|t| {
+            !t.is_special() && t.pane_count() > 1 && t.zoomed_pane.is_none()
+        });
+        let canvas_inset = if is_multi_pane {
             PANE_CANVAS_PAD_PX * 2.0
+        } else {
+            0.0
         };
         let pane_avail_w =
             (f32::from(viewport.width) - sidebar_w - border_inset - canvas_inset).max(200.0);
@@ -1094,8 +1097,11 @@ impl Render for Workspace {
                             .min_w_0()
                             .h_full()
                             .overflow_hidden()
-                            .when(!is_settings_active, |el| {
+                            .when(is_multi_pane, |el| {
                                 el.bg(self.theme.pane_canvas_bg()).p(px(PANE_CANVAS_PAD_PX))
+                            })
+                            .when(!is_multi_pane && !is_settings_active, |el| {
+                                el.bg(self.theme.terminal_bg)
                             })
                             .when_some(active_pane_tree, |container, tree| container.child(tree)),
                     ),

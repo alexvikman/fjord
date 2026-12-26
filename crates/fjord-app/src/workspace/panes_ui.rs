@@ -38,6 +38,52 @@ impl Workspace {
         };
 
         let host_accent: Option<gpui::Hsla> = host_color_rgb.map(|hex| rgb(hex).into());
+        let pane_bounds_ref = Rc::clone(&self.pane_bounds);
+
+        // Single-pane tabs render full-bleed directly under the tab bar without an extra card
+        // border or redundant pane header; splitting (or right-clicking to split) introduces
+        // rounded pane cards and headers only when multiple panes are visible.
+        if !multi_pane {
+            let top_accent: Option<gpui::Hsla> = if bell_flash {
+                Some(theme.accent)
+            } else if broadcast_active {
+                Some(rgb(0xf0a040).into())
+            } else {
+                host_accent.map(|c| c.opacity(0.85))
+            };
+            return div()
+                .id(("pane-leaf", pane_id.as_u128() as usize))
+                .relative()
+                .flex()
+                .flex_col()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .bg(theme.terminal_bg)
+                .when_some(top_accent, |el, accent| el.border_t_2().border_color(accent))
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            pane_bounds_ref.borrow_mut().insert(pane_id, bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(entry.view.clone()),
+                )
+                .into_any_element();
+        }
+
         let border_color = if bell_flash {
             theme.accent
         } else if broadcast_active {
@@ -80,7 +126,6 @@ impl Workspace {
                     } if src_pane == pane_id
                 )
         });
-        let pane_bounds_ref = Rc::clone(&self.pane_bounds);
         let drag_pane_label: SharedString = match &header_info.subtitle {
             Some(sub) if !sub.is_empty() => format!("{} · {}", header_info.app_name, sub).into(),
             _ => header_info.app_name.clone(),
