@@ -1157,53 +1157,55 @@ impl Workspace {
                         }),
                 )
             })
-            .child(
-                div()
-                    .id("toggle-hosts-button")
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .h(px(24.0))
-                    .px(px(9.0))
-                    .mr(px(8.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .cursor_pointer()
-                    .text_size(px(11.5))
-                    .when(sidebar_open, |b| {
-                        b.bg(theme.pill_tab_active_bg())
-                            .border_color(theme.pill_tab_active_border())
-                            .text_color(theme.text_primary)
-                    })
-                    .when(!sidebar_open, |b| {
-                        b.bg(theme.chrome_bg)
-                            .border_color(theme.tab_border)
-                            .text_color(theme.text_secondary)
-                            .hover(|h| {
-                                h.bg(theme.button_hover_bg)
-                                    .text_color(theme.text_primary)
-                            })
-                    })
-                    .tooltip(action_tooltip(
-                        "Toggle Hosts Sidebar",
-                        Some(if cfg!(target_os = "macos") {
-                            "⌘B"
-                        } else {
-                            "Ctrl+Shift+B"
-                        }),
-                        theme.clone(),
-                        self.ui_font_family.clone(),
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.on_toggle_sidebar(&ToggleSidebar, window, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child("Hosts"),
-            );
+            .when(self.config.ui_layout.show_sidebar_button, |tb| {
+                tb.child(
+                    div()
+                        .id("toggle-hosts-button")
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(24.0))
+                        .px(px(9.0))
+                        .mr(px(8.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .when(sidebar_open, |b| {
+                            b.bg(theme.pill_tab_active_bg())
+                                .border_color(theme.pill_tab_active_border())
+                                .text_color(theme.text_primary)
+                        })
+                        .when(!sidebar_open, |b| {
+                            b.bg(theme.chrome_bg)
+                                .border_color(theme.tab_border)
+                                .text_color(theme.text_secondary)
+                                .hover(|h| {
+                                    h.bg(theme.button_hover_bg)
+                                        .text_color(theme.text_primary)
+                                })
+                        })
+                        .tooltip(action_tooltip(
+                            "Toggle Hosts Sidebar",
+                            Some(if cfg!(target_os = "macos") {
+                                "⌘B"
+                            } else {
+                                "Ctrl+Shift+B"
+                            }),
+                            theme.clone(),
+                            self.ui_font_family.clone(),
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.on_toggle_sidebar(&ToggleSidebar, window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child("Hosts"),
+                )
+            });
 
         #[cfg(target_os = "windows")]
         let titlebar = titlebar.child(self.render_windows_controls(window));
@@ -1213,4 +1215,290 @@ impl Workspace {
         titlebar
     }
 
+    /// Render a vertical tab rail on the left or right edge of the window when
+    /// `ui_layout.tab_bar_position` is `"left"` or `"right"`.
+    pub(super) fn render_vertical_tab_bar(
+        &self,
+        is_left: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.render_vertical_tab_bar_custom(is_left, None, None, None, window, cx)
+    }
+
+    pub(super) fn render_vertical_tab_bar_custom(
+        &self,
+        is_left: bool,
+        width_override: Option<f32>,
+        tab_height_override: Option<f32>,
+        show_sidebar_override: Option<bool>,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let active_idx = self.active_tab;
+        let sidebar_open = self.sidebar_open;
+        let base_rail_w = width_override.unwrap_or(self.config.ui_layout.tab_rail_width_px);
+        let rail_w = if self.config.ui_layout.compact_mode {
+            (base_rail_w - 24.0).max(140.0)
+        } else {
+            base_rail_w
+        };
+        let row_height = tab_height_override
+            .unwrap_or(self.config.ui_layout.tab_height_px)
+            .clamp(22.0, 56.0);
+        let effective_row_height = if self.config.ui_layout.compact_mode {
+            (row_height - 4.0).max(22.0)
+        } else {
+            row_height
+        };
+        let show_sidebar_btn =
+            show_sidebar_override.unwrap_or(self.config.ui_layout.show_sidebar_button);
+        let top_pad = if cfg!(target_os = "macos") && is_left {
+            38.0
+        } else {
+            10.0
+        };
+
+        let tab_rows: Vec<AnyElement> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, tab)| {
+                let is_active = idx == active_idx;
+                let is_settings = tab.is_settings();
+                let is_sftp = tab.is_sftp();
+                let is_connections = tab.is_connections();
+                let (auto_title, is_exited, kind) = if is_settings {
+                    ("Settings".into(), false, SessionKind::Local)
+                } else if is_connections {
+                    ("Connections".into(), false, SessionKind::Local)
+                } else if let Some(sftp) = &tab.sftp {
+                    let s = sftp.view.read(cx);
+                    (
+                        SharedString::from(format!("SFTP · {}", s.display_host())),
+                        s.has_error(),
+                        SessionKind::Ssh,
+                    )
+                } else if let Some(view_entity) = tab.active_view() {
+                    let v = view_entity.read(cx);
+                    (v.default_tab_title(), v.is_exited(), v.kind())
+                } else {
+                    ("Terminal".into(), false, SessionKind::Local)
+                };
+                let title: SharedString = tab
+                    .custom_title
+                    .clone()
+                    .map(SharedString::from)
+                    .unwrap_or(auto_title);
+                let tab_id = tab.id;
+                let dot_color = if is_settings || is_connections || is_sftp {
+                    theme.accent
+                } else if is_exited {
+                    theme.status_exited
+                } else if let Some(hex) = host_color_hex(tab.color_tag.as_deref()) {
+                    rgb(hex).into()
+                } else {
+                    match kind {
+                        SessionKind::Local => theme.status_active,
+                        SessionKind::Ssh => theme.accent,
+                    }
+                };
+                let row_theme = theme.clone();
+                div()
+                    .id(("vtab", tab_id.as_u128() as usize))
+                    .group("vtab-row")
+                    .w_full()
+                    .h(px(effective_row_height))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .cursor_pointer()
+                    .border_1()
+                    .when(is_active, |el| {
+                        el.bg(row_theme.pill_tab_active_bg())
+                            .border_color(row_theme.pill_tab_active_border())
+                            .text_color(row_theme.text_primary)
+                    })
+                    .when(!is_active, |el| {
+                        el.bg(gpui::transparent_black())
+                            .border_color(gpui::transparent_black())
+                            .text_color(row_theme.text_secondary)
+                            .hover(|h| {
+                                h.bg(row_theme.tab_hover_bg)
+                                    .text_color(row_theme.text_primary)
+                            })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.select_tab(idx, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            this.open_tab_context_menu(tab_id, event.position, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(dot_color),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.0))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .id(("vtab-close", tab_id.as_u128() as usize))
+                            .flex_none()
+                            .px(px(4.0))
+                            .rounded(px(4.0))
+                            .text_size(px(12.0))
+                            .text_color(row_theme.text_muted)
+                            .when(!is_active, |d| {
+                                d.opacity(0.0).group_hover("vtab-row", |g| g.opacity(1.0))
+                            })
+                            .hover(|h| {
+                                h.bg(row_theme.button_hover_bg)
+                                    .text_color(row_theme.text_primary)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.close_tab_by_id(tab_id, window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("×"),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("vertical-tab-bar")
+            .flex_none()
+            .w(px(rail_w))
+            .h_full()
+            .bg(theme.chrome_bg)
+            .when(is_left, |d| d.border_r_1().border_color(theme.chrome_border))
+            .when(!is_left, |d| {
+                d.border_l_1().border_color(theme.chrome_border)
+            })
+            .font_family(self.ui_font_family.clone())
+            .flex()
+            .flex_col()
+            .child(
+                // Top drag region + quick header row (leaves room for macOS traffic lights when on left)
+                div()
+                    .w_full()
+                    .pt(px(top_pad))
+                    .pb(px(8.0))
+                    .px(px(10.0))
+                    .window_control_area(WindowControlArea::Drag)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .child("TABS"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("vtab-new-btn")
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|h| {
+                                        h.bg(theme.button_hover_bg)
+                                            .text_color(theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.add_local_tab(window, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("+"),
+                            )
+                            .when(show_sidebar_btn, |row| {
+                                row.child(
+                                    div()
+                                        .id("vtab-hosts-btn")
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .text_size(px(11.0))
+                                        .cursor_pointer()
+                                        .when(sidebar_open, |b| {
+                                            b.bg(theme.pill_tab_active_bg())
+                                                .border_color(theme.pill_tab_active_border())
+                                                .text_color(theme.text_primary)
+                                        })
+                                        .when(!sidebar_open, |b| {
+                                            b.bg(theme.chrome_bg)
+                                                .border_color(theme.tab_border)
+                                                .text_color(theme.text_secondary)
+                                                .hover(|h| {
+                                                    h.bg(theme.button_hover_bg)
+                                                        .text_color(theme.text_primary)
+                                                })
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.on_toggle_sidebar(&ToggleSidebar, window, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Hosts"),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("vertical-tab-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .px(px(8.0))
+                    .pb(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .children(tab_rows),
+            )
+            .into_any_element()
+    }
 }

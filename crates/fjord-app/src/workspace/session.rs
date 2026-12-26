@@ -494,8 +494,10 @@ impl Workspace {
                         Theme::compose(&self.config.ui_theme, scheme_name, &self.schemes)
                     })
                     .unwrap_or_else(|| new_theme.clone());
+                let bg_opacity = self.config.ui_layout.terminal_bg_opacity;
                 view_entity.update(cx, |view, cx| {
                     view.set_theme(effective_theme, cx);
+                    view.set_bg_opacity(bg_opacity, cx);
                     view.set_font_config(new_font_cfg.clone(), cx);
                     view.set_scrollback_lines(scrollback_lines);
                     view.set_cursor_style(&cursor_style, cx);

@@ -228,12 +228,223 @@ pub struct LocalAppConfig {
     /// Enable local non-blocking performance profiler logging (`perf.jsonl`, per-device only).
     #[serde(default)]
     pub perf_profiler_enabled: bool,
+    /// Opt-in flag enabling programmatic pane/session control over local MCP (machine-local only;
+    /// never synced via plaintext dotfiles; pre-existing panes still require per-session approval).
+    #[serde(default)]
+    pub mcp_session_control_enabled: bool,
     /// Stable per-machine UUID identifying this computer's encrypted backup in `devices/<id>.fjord`.
     #[serde(default = "Uuid::new_v4")]
     pub device_id: Uuid,
     /// Human-readable label for this machine shown in Settings → Vault & Sync → Synced Devices.
     #[serde(default = "default_device_name")]
     pub device_name: String,
+    /// Declarative UI chrome and pane-header layout customization.
+    #[serde(default)]
+    pub ui_layout: UiLayoutConfig,
+}
+
+/// Allowlisted declarative widget slot rendered in a terminal pane header bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneHeaderWidget {
+    AppIcon,
+    Title,
+    SessionKindBadge,
+    EnvBadge,
+    LoggingIndicator,
+    Subtitle,
+    SessionTimer,
+    SshConnectButton,
+    SplitButtons,
+    CloseButton,
+    StatusDot,
+}
+
+impl PaneHeaderWidget {
+    pub const ALL: &'static [&'static str] = &[
+        "app_icon",
+        "title",
+        "session_kind_badge",
+        "env_badge",
+        "logging_indicator",
+        "subtitle",
+        "session_timer",
+        "ssh_connect_button",
+        "split_buttons",
+        "close_button",
+        "status_dot",
+    ];
+}
+
+fn default_tab_bar_position() -> String {
+    "top".to_string()
+}
+
+fn default_pane_header_mode() -> String {
+    "always".to_string()
+}
+
+fn default_pane_header_left() -> Vec<PaneHeaderWidget> {
+    vec![
+        PaneHeaderWidget::AppIcon,
+        PaneHeaderWidget::Title,
+        PaneHeaderWidget::EnvBadge,
+        PaneHeaderWidget::LoggingIndicator,
+        PaneHeaderWidget::Subtitle,
+    ]
+}
+
+fn default_pane_header_right() -> Vec<PaneHeaderWidget> {
+    vec![
+        PaneHeaderWidget::SshConnectButton,
+        PaneHeaderWidget::SplitButtons,
+        PaneHeaderWidget::CloseButton,
+        PaneHeaderWidget::StatusDot,
+    ]
+}
+
+fn default_pane_padding_px() -> f32 {
+    9.0
+}
+
+fn default_pane_corner_radius_px() -> f32 {
+    10.0
+}
+
+fn default_pane_header_height_px() -> f32 {
+    33.0
+}
+
+fn default_tab_height_px() -> f32 {
+    30.0
+}
+
+fn default_tab_rail_width_px() -> f32 {
+    204.0
+}
+
+fn default_terminal_bg_opacity() -> f32 {
+    1.0
+}
+
+/// Declarative, schema-validated UI chrome & pane-header layout configuration.
+///
+/// Rendered directly as native GPUI elements with live hot-reload support.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiLayoutConfig {
+    /// Tab bar placement (`"top"`, `"bottom"`, `"left"`, or `"right"`).
+    #[serde(default = "default_tab_bar_position")]
+    pub tab_bar_position: String,
+    /// When to show pane header bars (`"always"`, `"splits_only"`, or `"never"`).
+    #[serde(default = "default_pane_header_mode")]
+    pub pane_header_mode: String,
+    /// Ordered widgets rendered on the left side of each pane header.
+    #[serde(default = "default_pane_header_left")]
+    pub pane_header_left: Vec<PaneHeaderWidget>,
+    /// Ordered widgets rendered on the right side of each pane header.
+    #[serde(default = "default_pane_header_right")]
+    pub pane_header_right: Vec<PaneHeaderWidget>,
+    /// Outer canvas padding around terminal panes in pixels (`0.0..=24.0`).
+    #[serde(default = "default_pane_padding_px")]
+    pub pane_padding_px: f32,
+    /// Corner radius of terminal pane cards in pixels (`0.0..=20.0`).
+    #[serde(default = "default_pane_corner_radius_px")]
+    pub pane_corner_radius_px: f32,
+    /// Height of pane header bars in pixels (`24.0..=48.0`).
+    #[serde(default = "default_pane_header_height_px")]
+    pub pane_header_height_px: f32,
+    /// Height of individual tab pills/rows in pixels (`22.0..=56.0`).
+    #[serde(default = "default_tab_height_px")]
+    pub tab_height_px: f32,
+    /// Width of vertical left/right tab rails in pixels (`140.0..=360.0`).
+    #[serde(default = "default_tab_rail_width_px")]
+    pub tab_rail_width_px: f32,
+    /// Terminal pane background opacity (`0.25..=1.0`), allowing background canvas mods to show through.
+    #[serde(default = "default_terminal_bg_opacity")]
+    pub terminal_bg_opacity: f32,
+    /// Show the Hosts sidebar toggle button in the title bar.
+    #[serde(default = "default_true")]
+    pub show_sidebar_button: bool,
+    /// Compact chrome density (tighter spacing and padding).
+    #[serde(default)]
+    pub compact_mode: bool,
+}
+
+impl Default for UiLayoutConfig {
+    fn default() -> Self {
+        Self {
+            tab_bar_position: default_tab_bar_position(),
+            pane_header_mode: default_pane_header_mode(),
+            pane_header_left: default_pane_header_left(),
+            pane_header_right: default_pane_header_right(),
+            pane_padding_px: default_pane_padding_px(),
+            pane_corner_radius_px: default_pane_corner_radius_px(),
+            pane_header_height_px: default_pane_header_height_px(),
+            tab_height_px: default_tab_height_px(),
+            tab_rail_width_px: default_tab_rail_width_px(),
+            terminal_bg_opacity: default_terminal_bg_opacity(),
+            show_sidebar_button: true,
+            compact_mode: false,
+        }
+    }
+}
+
+impl UiLayoutConfig {
+    pub fn sanitize(&mut self) {
+        let pos = self.tab_bar_position.trim().to_ascii_lowercase();
+        self.tab_bar_position = match pos.as_str() {
+            "bottom" | "left" | "right" => pos,
+            _ => "top".to_string(),
+        };
+        let mode = self.pane_header_mode.trim().to_ascii_lowercase();
+        self.pane_header_mode = match mode.as_str() {
+            "splits_only" | "never" => mode,
+            _ => "always".to_string(),
+        };
+        let dedup_cap = |list: &mut Vec<PaneHeaderWidget>| {
+            let mut seen = Vec::with_capacity(list.len().min(8));
+            list.retain(|w| {
+                if seen.len() >= 8 || seen.contains(w) {
+                    false
+                } else {
+                    seen.push(*w);
+                    true
+                }
+            });
+        };
+        dedup_cap(&mut self.pane_header_left);
+        dedup_cap(&mut self.pane_header_right);
+        self.pane_padding_px = if self.pane_padding_px.is_finite() {
+            self.pane_padding_px.clamp(0.0, 24.0)
+        } else {
+            default_pane_padding_px()
+        };
+        self.pane_corner_radius_px = if self.pane_corner_radius_px.is_finite() {
+            self.pane_corner_radius_px.clamp(0.0, 20.0)
+        } else {
+            default_pane_corner_radius_px()
+        };
+        self.pane_header_height_px = if self.pane_header_height_px.is_finite() {
+            self.pane_header_height_px.clamp(24.0, 48.0)
+        } else {
+            default_pane_header_height_px()
+        };
+        self.tab_height_px = if self.tab_height_px.is_finite() {
+            self.tab_height_px.clamp(22.0, 56.0)
+        } else {
+            default_tab_height_px()
+        };
+        self.tab_rail_width_px = if self.tab_rail_width_px.is_finite() {
+            self.tab_rail_width_px.clamp(140.0, 360.0)
+        } else {
+            default_tab_rail_width_px()
+        };
+        self.terminal_bg_opacity = if self.terminal_bg_opacity.is_finite() {
+            self.terminal_bg_opacity.clamp(0.25, 1.0)
+        } else {
+            default_terminal_bg_opacity()
+        };
+    }
 }
 
 /// Cross-platform settings stored in plaintext `<vault_dir>/settings.json` (single source of truth).
@@ -305,6 +516,8 @@ pub struct SyncedGlobalSettings {
     pub copy_on_select: bool,
     #[serde(default = "default_ssh_keepalive_secs")]
     pub ssh_keepalive_secs: u16,
+    #[serde(default)]
+    pub ui_layout: UiLayoutConfig,
 }
 
 /// Per-OS settings stored in plaintext `<vault_dir>/os/<os>.json` (e.g. `os/macos.json`, `os/windows.json`).
@@ -343,6 +556,7 @@ struct LocalMachineFile<'a> {
     update_channel: &'a str,
     auto_check_updates: bool,
     perf_profiler_enabled: bool,
+    mcp_session_control_enabled: bool,
     startup_directory: Option<&'a str>,
     onboarding_completed: bool,
     device_id: Uuid,
@@ -555,8 +769,10 @@ impl Default for LocalAppConfig {
             update_channel: default_update_channel(),
             auto_check_updates: true,
             perf_profiler_enabled: false,
+            mcp_session_control_enabled: false,
             device_id: Uuid::new_v4(),
             device_name: default_device_name(),
+            ui_layout: UiLayoutConfig::default(),
         }
     }
 }
@@ -625,6 +841,7 @@ impl LocalAppConfig {
             confirm_quit_always: self.confirm_quit_always,
             copy_on_select: self.copy_on_select,
             ssh_keepalive_secs: self.ssh_keepalive_secs,
+            ui_layout: self.ui_layout.clone(),
         }
     }
 
@@ -663,6 +880,7 @@ impl LocalAppConfig {
         self.confirm_quit_always = gs.confirm_quit_always;
         self.copy_on_select = gs.copy_on_select;
         self.ssh_keepalive_secs = gs.ssh_keepalive_secs;
+        self.ui_layout = gs.ui_layout;
     }
 
     /// Extract the per-OS preferences stored in `<vault_dir>/os/<os>.json`.
@@ -720,6 +938,7 @@ impl LocalAppConfig {
         self.update_channel = other.update_channel.clone();
         self.auto_check_updates = other.auto_check_updates;
         self.perf_profiler_enabled = other.perf_profiler_enabled;
+        self.mcp_session_control_enabled = other.mcp_session_control_enabled;
         self.startup_directory = other.startup_directory.clone();
         self.device_name = other.device_name.clone();
     }
@@ -734,6 +953,21 @@ impl LocalAppConfig {
         self.vault_dir
             .join(OS_SETTINGS_DIR)
             .join(format!("{}.json", current_os_id()))
+    }
+
+    /// Directory containing synced custom JSON terminal color schemes (`<vault_dir>/themes/`).
+    pub fn themes_dir(&self) -> PathBuf {
+        custom_themes_dir_for(&self.vault_dir)
+    }
+
+    /// Optional synced declarative GPUI layout tree file (`<vault_dir>/layout.json`).
+    pub fn layout_file_path(&self) -> PathBuf {
+        custom_layout_file_path_for(&self.vault_dir)
+    }
+
+    /// Directory containing synced sandboxed live UI & canvas mods (`<vault_dir>/mods/`).
+    pub fn mods_dir(&self) -> PathBuf {
+        custom_mods_dir_for(&self.vault_dir)
     }
 
     /// Load `<vault_dir>/settings.json` and `<vault_dir>/os/<os>.json` directly from the sync folder.
@@ -892,6 +1126,7 @@ impl LocalAppConfig {
         };
         self.notify_command_min_secs = self.notify_command_min_secs.min(3600);
         self.vault_auto_lock_mins = self.vault_auto_lock_mins.min(1440);
+        self.ui_layout.sanitize();
         self.output_triggers.truncate(64);
         self.output_triggers.retain_mut(|t| {
             t.name = t
@@ -1037,7 +1272,9 @@ impl LocalAppConfig {
     /// Load local config from disk along with any migration or recovery notice.
     pub fn load_with_report() -> ConfigLoadResult {
         let path = config_file_path();
-        Self::load_from_path_with_report(&path)
+        let res = Self::load_from_path_with_report(&path);
+        migrate_local_customization_to_vault(&res.config.vault_dir);
+        res
     }
 
     /// Load local config from an explicit path, running schema migrations and preserving a
@@ -1256,6 +1493,7 @@ impl LocalAppConfig {
             update_channel: &self.update_channel,
             auto_check_updates: self.auto_check_updates,
             perf_profiler_enabled: self.perf_profiler_enabled,
+            mcp_session_control_enabled: self.mcp_session_control_enabled,
             startup_directory: self.startup_directory.as_deref(),
             onboarding_completed: self.onboarding_completed,
             device_id: self.device_id,
@@ -1562,13 +1800,134 @@ pub fn write_private_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), VaultE
     atomic_write_private(dest, bytes)
 }
 
-/// Directory where users can drop custom JSON terminal color scheme files (`*.json`).
-pub fn custom_themes_dir() -> PathBuf {
+/// Machine-local Fjord config root directory (`<config_dir>/Fjord`).
+fn local_config_root_dir() -> PathBuf {
     dirs::config_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Fjord")
-        .join("themes")
+}
+
+/// Read the active `vault_dir` from machine-local `config.json`, falling back to `default_vault_dir()`.
+fn active_vault_dir() -> PathBuf {
+    #[derive(Deserialize)]
+    struct VaultDirOnly {
+        vault_dir: Option<PathBuf>,
+    }
+
+    let path = config_file_path();
+    if let Ok(bytes) = read_bounded_regular_file(&path, MAX_CONFIG_BYTES)
+        && let Ok(parsed) = serde_json::from_slice::<VaultDirOnly>(&bytes)
+        && let Some(dir) = parsed.vault_dir
+        && !dir.as_os_str().is_empty()
+    {
+        return dir;
+    }
+    default_vault_dir()
+}
+
+/// Synced directory for custom JSON terminal color schemes (`<vault_dir>/themes/`).
+pub fn custom_themes_dir_for(vault_dir: &Path) -> PathBuf {
+    vault_dir.join("themes")
+}
+
+/// Synced declarative GPUI window layout file (`<vault_dir>/layout.json`).
+pub fn custom_layout_file_path_for(vault_dir: &Path) -> PathBuf {
+    vault_dir.join("layout.json")
+}
+
+/// Synced directory for sandboxed live UI & canvas script mods (`<vault_dir>/mods/`).
+pub fn custom_mods_dir_for(vault_dir: &Path) -> PathBuf {
+    vault_dir.join("mods")
+}
+
+/// Directory where custom JSON terminal color scheme files (`*.json`) are stored inside the active `vault_dir`.
+pub fn custom_themes_dir() -> PathBuf {
+    custom_themes_dir_for(&active_vault_dir())
+}
+
+/// Optional user-defined declarative GPUI window layout file inside the active `vault_dir`.
+pub fn custom_layout_file_path() -> PathBuf {
+    custom_layout_file_path_for(&active_vault_dir())
+}
+
+/// Directory containing sandboxed live UI & canvas script mods inside the active `vault_dir`.
+pub fn custom_mods_dir() -> PathBuf {
+    custom_mods_dir_for(&active_vault_dir())
+}
+
+/// One-time, symlink-safe migration moving legacy local `<config_dir>/Fjord/{themes,mods,layout.json}`
+/// into `<vault_dir>/{themes,mods,layout.json}` so customizations sync alongside `settings.json`.
+pub fn migrate_local_customization_to_vault(vault_dir: &Path) {
+    let legacy_root = local_config_root_dir();
+    migrate_customization_files(&legacy_root, vault_dir);
+}
+
+fn migrate_customization_files(legacy_root: &Path, vault_dir: &Path) {
+    if legacy_root == vault_dir || !is_real_dir(vault_dir) || !is_real_dir(legacy_root) {
+        return;
+    }
+
+    migrate_customization_dir(
+        &legacy_root.join("themes"),
+        &custom_themes_dir_for(vault_dir),
+        &["json"],
+    );
+    migrate_customization_dir(
+        &legacy_root.join("mods"),
+        &custom_mods_dir_for(vault_dir),
+        &["json", "rhai"],
+    );
+
+    let legacy_layout = legacy_root.join("layout.json");
+    let dest_layout = custom_layout_file_path_for(vault_dir);
+    if fs::symlink_metadata(&dest_layout).is_err()
+        && let Ok(bytes) = read_bounded_regular_file(&legacy_layout, 128 * 1024)
+        && atomic_write_private(&dest_layout, &bytes).is_ok()
+    {
+        let _ = fs::remove_file(&legacy_layout);
+    }
+}
+
+fn migrate_customization_dir(src_dir: &Path, dest_dir: &Path, allowed_exts: &[&str]) {
+    if !is_real_dir(src_dir) {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(dest_dir)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+    {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(src_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        let Some(ext) = src_path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !allowed_exts
+            .iter()
+            .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        {
+            continue;
+        }
+        let Some(file_name) = src_path.file_name() else {
+            continue;
+        };
+        let dest_path = dest_dir.join(file_name);
+        if fs::symlink_metadata(&dest_path).is_ok() {
+            // Preserve existing file already in the synced vault directory.
+            continue;
+        }
+        if let Ok(bytes) = read_bounded_regular_file(&src_path, 128 * 1024)
+            && atomic_write_private(&dest_path, &bytes).is_ok()
+        {
+            let _ = fs::remove_file(&src_path);
+        }
+    }
+    // Remove the legacy directory if all files were migrated out of it.
+    let _ = fs::remove_dir(src_dir);
 }
 
 /// Expand leading `~` to the user's home directory for convenient sync-folder entry.
@@ -1964,6 +2323,7 @@ mod tests {
         assert_eq!(loaded.update_channel, "stable");
         assert!(loaded.auto_check_updates);
         assert!(!loaded.perf_profiler_enabled);
+        assert!(!loaded.mcp_session_control_enabled);
         // Arbitrary shell path is rejected:
         assert_eq!(loaded.default_shell, None);
 
@@ -2062,6 +2422,39 @@ mod tests {
         assert!(!loaded.keybindings.contains_key("paste"));
         assert!(!loaded.keybindings.contains_key("new_tab"));
         assert_eq!(loaded.keybindings.get("copy").map(String::as_str), Some("cmd-c"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrates_legacy_themes_mods_and_layout_into_vault_without_overwriting() {
+        let root = std::env::temp_dir().join(format!("fjord-cust-mig-{}", Uuid::new_v4()));
+        let legacy = root.join("local");
+        let vault = root.join("vault");
+        fs::create_dir_all(legacy.join("themes")).unwrap();
+        fs::create_dir_all(legacy.join("mods")).unwrap();
+        fs::create_dir_all(vault.join("themes")).unwrap();
+
+        fs::write(legacy.join("themes").join("matrix.json"), r#"{"name":"Matrix"}"#).unwrap();
+        fs::write(legacy.join("themes").join("shared.json"), r#"{"name":"Old"}"#).unwrap();
+        fs::write(vault.join("themes").join("shared.json"), r#"{"name":"NewerSynced"}"#).unwrap();
+        fs::write(legacy.join("mods").join("rain.json"), r#"{"id":"rain"}"#).unwrap();
+        fs::write(legacy.join("mods").join("rain.rhai"), "fn render(ctx) { #{ type: \"spacer\" } }").unwrap();
+        fs::write(legacy.join("layout.json"), r#"{"version":1,"root":{"type":"terminal_canvas"}}"#).unwrap();
+
+        migrate_customization_files(&legacy, &vault);
+
+        assert!(vault.join("themes").join("matrix.json").is_file());
+        assert!(!legacy.join("themes").join("matrix.json").exists());
+        assert_eq!(
+            fs::read_to_string(vault.join("themes").join("shared.json")).unwrap(),
+            r#"{"name":"NewerSynced"}"#
+        );
+        assert!(vault.join("mods").join("rain.json").is_file());
+        assert!(vault.join("mods").join("rain.rhai").is_file());
+        assert!(!legacy.join("mods").exists());
+        assert!(vault.join("layout.json").is_file());
+        assert!(!legacy.join("layout.json").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

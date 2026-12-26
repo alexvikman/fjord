@@ -3,6 +3,7 @@
 
 mod actions_ipc;
 mod chrome;
+mod mods_ui;
 mod overlays;
 mod panes_ui;
 mod session;
@@ -69,7 +70,7 @@ use crate::terminal_view::{SessionKind, TerminalFontConfig, TerminalView, Termin
 use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::{
     ColorScheme, Theme, all_installed_fonts, available_mono_fonts, host_color_hex,
-    load_all_color_schemes, resolve_mono_font_family, resolve_startup_mono_font_family,
+    load_all_color_schemes_for, resolve_mono_font_family, resolve_startup_mono_font_family,
     resolve_ui_font_family, sync_native_window_appearance,
 };
 use crate::tools_modal::{ToolsModal, ToolsModalEvent};
@@ -83,8 +84,6 @@ const MIN_FONT_SIZE: f32 = 8.0;
 const MAX_FONT_SIZE: f32 = 32.0;
 const SIDEBAR_WIDTH_PX: f32 = 260.0;
 const SPLITTER_THICKNESS_PX: f32 = 9.0;
-const PANE_CANVAS_PAD_PX: f32 = 9.0;
-const PANE_HEADER_HEIGHT_PX: f32 = 33.0;
 
 struct PaneEntry {
     view: Entity<TerminalView>,
@@ -435,6 +434,22 @@ pub struct Workspace {
     last_window_title: Option<String>,
     _save_state_task: Option<Task<()>>,
     last_device_backup_at: Option<Instant>,
+    mod_registry: crate::ui_mods::ModRegistry,
+    mods_safe_mode: bool,
+    mcp_approved_panes: std::collections::HashSet<Uuid>,
+    pending_mcp_approval: Option<PendingMcpApproval>,
+    started_at: Instant,
+    _mod_anim_task: Option<Task<()>>,
+    _customization_watcher: Option<fjord_vault::VaultWatcher>,
+    _customization_watch_task: Option<Task<()>>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingMcpApproval {
+    pub pane_id: Uuid,
+    pub pane_title: String,
+    pub pane_kind: String,
+    pub requested_action: String,
 }
 
 impl Drop for Workspace {
@@ -461,7 +476,8 @@ impl Workspace {
             Some(ConfigLoadNotice::Migrated { .. }) => None,
             other => other,
         };
-        let schemes = load_all_color_schemes();
+        let schemes = load_all_color_schemes_for(&config.vault_dir);
+        let mod_registry = crate::ui_mods::ModRegistry::load_for_vault(&config.vault_dir);
         let theme = Theme::compose(&config.ui_theme, &config.color_scheme, &schemes);
         // Avoid enumerating all ~500 OS fonts at startup; Settings scans installed fonts lazily.
         let mono_font_family: SharedString =
@@ -648,6 +664,14 @@ impl Workspace {
             last_window_title: None,
             _save_state_task: None,
             last_device_backup_at: None,
+            mod_registry,
+            mods_safe_mode: crate::ui_mods::is_boot_safe_mode(),
+            mcp_approved_panes: std::collections::HashSet::new(),
+            pending_mcp_approval: None,
+            started_at: Instant::now(),
+            _mod_anim_task: None,
+            _customization_watcher: None,
+            _customization_watch_task: None,
         };
 
         let weak_self = cx.entity().downgrade();
@@ -662,6 +686,8 @@ impl Workspace {
         workspace.record_activity();
         workspace.sync_secure_keyboard_entry(window, cx);
         workspace.ensure_device_backup_registered(cx);
+        workspace.sync_mod_animation_loop(window, cx);
+        workspace.arm_customization_watcher(window, cx);
 
         if needs_setup {
             workspace.show_setup_screen(window, cx);
@@ -795,18 +821,76 @@ impl Render for Workspace {
             .tabs
             .get(self.active_tab)
             .is_some_and(Tab::is_special);
+        let pane_canvas_pad = if self.config.ui_layout.compact_mode {
+            (self.config.ui_layout.pane_padding_px * 0.5).max(0.0)
+        } else {
+            self.config.ui_layout.pane_padding_px
+        };
         let canvas_inset = if is_settings_active {
             0.0
         } else {
-            PANE_CANVAS_PAD_PX * 2.0
+            pane_canvas_pad * 2.0
         };
-        let pane_avail_w =
-            (f32::from(viewport.width) - sidebar_w - border_inset - canvas_inset).max(200.0);
-        let pane_avail_h = (f32::from(viewport.height)
-            - self.theme.titlebar_height
+        let tab_pos = self.config.ui_layout.tab_bar_position.as_str();
+        let tab_bar_top = tab_pos == "top";
+        let tab_bar_bottom = tab_pos == "bottom";
+        let tab_bar_left = tab_pos == "left";
+        let tab_bar_right = tab_pos == "right";
+        let vertical_tab_w = if tab_bar_left || tab_bar_right {
+            if self.config.ui_layout.compact_mode {
+                (self.config.ui_layout.tab_rail_width_px - 28.0).max(140.0)
+            } else {
+                self.config.ui_layout.tab_rail_width_px
+            }
+        } else {
+            0.0
+        };
+        let pane_avail_w = (f32::from(viewport.width)
+            - sidebar_w
+            - vertical_tab_w
             - border_inset
             - canvas_inset)
-            .max(120.0);
+            .max(200.0);
+        let horiz_tab_h = if tab_bar_top || tab_bar_bottom {
+            self.theme.titlebar_height
+        } else {
+            0.0
+        };
+        let pane_avail_h =
+            (f32::from(viewport.height) - horiz_tab_h - border_inset - canvas_inset).max(120.0);
+
+        let mod_ctx = self.build_mod_render_context(window, cx);
+        let bg_mods = self.render_mounted_mods(
+            crate::ui_mods::ModMount::Background,
+            &mod_ctx,
+            window,
+            cx,
+        );
+        let has_bg_mods = !bg_mods.is_empty();
+        let top_bar_mods = self.render_mounted_mods(
+            crate::ui_mods::ModMount::TopBar,
+            &mod_ctx,
+            window,
+            cx,
+        );
+        let bottom_bar_mods = self.render_mounted_mods(
+            crate::ui_mods::ModMount::BottomBar,
+            &mod_ctx,
+            window,
+            cx,
+        );
+        let left_panel_mods = self.render_mounted_mods(
+            crate::ui_mods::ModMount::LeftPanel,
+            &mod_ctx,
+            window,
+            cx,
+        );
+        let right_panel_mods = self.render_mounted_mods(
+            crate::ui_mods::ModMount::RightPanel,
+            &mod_ctx,
+            window,
+            cx,
+        );
 
         let active_pane_tree = self.tabs.get(self.active_tab).and_then(|tab| {
             if let Some(settings) = &tab.settings {
@@ -829,6 +913,7 @@ impl Render for Workspace {
                         true,
                         false,
                         tab.broadcast_input,
+                        Some(&mod_ctx),
                         cx,
                     );
                 }
@@ -840,18 +925,69 @@ impl Render for Workspace {
                     tab.broadcast_input,
                     pane_avail_w,
                     pane_avail_h,
+                    Some(&mod_ctx),
                     cx,
                 )
             })
         });
         let overlay = self.render_overlay();
 
+        let mut terminal_slot = Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .when(!is_settings_active, |el| {
+                    let canvas_bg = if has_bg_mods {
+                        self.theme
+                            .pane_canvas_bg()
+                            .opacity(self.config.ui_layout.terminal_bg_opacity * 0.65)
+                    } else {
+                        self.theme.pane_canvas_bg()
+                    };
+                    el.bg(canvas_bg).p(px(pane_canvas_pad))
+                })
+                .when_some(active_pane_tree, |container, tree| container.child(tree))
+                .into_any_element(),
+        );
+
+        let use_custom_layout = !self.mods_safe_mode && self.mod_registry.custom_layout.is_some();
+        let custom_root_el = if use_custom_layout {
+            self.mod_registry.custom_layout.as_ref().map(|custom| {
+                self.render_ui_node(
+                    &custom.root,
+                    &mod_ctx,
+                    &mut terminal_slot,
+                    0x9e37_79b9_7f4a_7c15,
+                    Some(window),
+                    cx,
+                )
+            })
+        } else {
+            None
+        };
+
         div()
             .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(self.theme.pane_canvas_bg())
+            .bg(if has_bg_mods {
+                self.theme.terminal_bg
+            } else {
+                self.theme.pane_canvas_bg()
+            })
+            .when(has_bg_mods, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .overflow_hidden()
+                        .children(bg_mods),
+                )
+            })
             .when(draw_manual_border, |el| {
                 el.border_1().border_color(window_border).overflow_hidden()
             })
@@ -992,7 +1128,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))
-            .child(self.render_tab_bar(window, cx))
+            .when(custom_root_el.is_none() && tab_bar_top, |root| {
+                root.child(self.render_tab_bar(window, cx))
+            })
+            .children(top_bar_mods)
             .when_some(self.config_notice.clone(), |root, notice| {
                 let msg = match notice {
                     ConfigLoadNotice::NewerVersion {
@@ -1079,7 +1218,128 @@ impl Render for Workspace {
                         ),
                 )
             })
-            .child(
+            .when_some(self.pending_mcp_approval.clone(), |root, req| {
+                let approve_id = req.pane_id;
+                let msg = format!(
+                    "MCP agent requested {} on {} pane `{}` — approve access for this session?",
+                    req.requested_action, req.pane_kind, req.pane_title
+                );
+                root.child(
+                    div()
+                        .id("mcp-approval-banner")
+                        .flex_none()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .bg(rgba(0x38bdf824))
+                        .border_b_1()
+                        .border_color(rgba(0x38bdf877))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .font_family(self.ui_font_family.clone())
+                        .text_size(px(11.5))
+                        .text_color(self.theme.text_primary)
+                        .child(msg)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("mcp-approve-session-btn")
+                                        .px(px(9.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(self.theme.accent)
+                                        .text_color(self.theme.accent_fg)
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.mcp_approved_panes.insert(approve_id);
+                                                this.pending_mcp_approval = None;
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Approve Session"),
+                                )
+                                .child(
+                                    div()
+                                        .id("mcp-deny-session-btn")
+                                        .px(px(9.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(self.theme.tab_active_bg)
+                                        .border_1()
+                                        .border_color(self.theme.chrome_border)
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.pending_mcp_approval = None;
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Deny"),
+                                ),
+                        ),
+                )
+            })
+            .when(self.mods_safe_mode, |root| {
+                root.child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .bg(rgba(0xf59e0b22))
+                        .border_b_1()
+                        .border_color(rgba(0xf59e0b66))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .font_family(self.ui_font_family.clone())
+                        .text_size(px(11.5))
+                        .text_color(self.theme.text_primary)
+                        .child("Safe Mode: live script mods and custom layout.json are paused.")
+                        .child(
+                            div()
+                                .id("exit-mods-safe-mode-btn")
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(self.theme.tab_active_bg)
+                                .border_1()
+                                .border_color(self.theme.chrome_border)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.mods_safe_mode = false;
+                                        this.sync_mod_animation_loop(window, cx);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Resume Mods"),
+                        ),
+                )
+            })
+            .child(if let Some(custom_el) = custom_root_el {
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(custom_el)
+            } else {
                 div()
                     .flex_1()
                     .w_full()
@@ -1087,19 +1347,21 @@ impl Render for Workspace {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
+                    .when(tab_bar_left, |row| {
+                        row.child(self.render_vertical_tab_bar(true, window, cx))
+                    })
+                    .children(left_panel_mods)
                     .when(self.sidebar_open, |row| row.child(self.sidebar.clone()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .overflow_hidden()
-                            .when(!is_settings_active, |el| {
-                                el.bg(self.theme.pane_canvas_bg()).p(px(PANE_CANVAS_PAD_PX))
-                            })
-                            .when_some(active_pane_tree, |container, tree| container.child(tree)),
-                    ),
-            )
+                    .when_some(terminal_slot.take(), |row, canvas_el| row.child(canvas_el))
+                    .children(right_panel_mods)
+                    .when(tab_bar_right, |row| {
+                        row.child(self.render_vertical_tab_bar(false, window, cx))
+                    })
+            })
+            .children(bottom_bar_mods)
+            .when(!use_custom_layout && tab_bar_bottom, |root| {
+                root.child(self.render_tab_bar(window, cx))
+            })
             .when_some(overlay, |root, ov| root.child(ov))
             .when_some(
                 self.mfa_modal.as_ref().map(|m| m.view.clone()),

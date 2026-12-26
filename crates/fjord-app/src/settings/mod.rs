@@ -12,8 +12,8 @@ use std::path::PathBuf;
 
 use fjord_ssh::agent::{AgentStatus, detect_agent_status};
 use fjord_vault::{
-    LocalAppConfig, OutputTriggerConfig, VaultStore, current_os_id, custom_themes_dir,
-    expand_user_path, validate_vault_dir,
+    LocalAppConfig, OutputTriggerConfig, VaultStore, current_os_id, expand_user_path,
+    validate_vault_dir,
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -30,7 +30,7 @@ use crate::sidebar::{SidebarEvent, VaultSidebar};
 use crate::terminal_view::parse_font_weight;
 use crate::text_input::{TextFieldState, TextFieldStyle, render_text_field};
 use crate::theme::{
-    ColorScheme, HOST_COLOR_PRESETS, Theme, UI_THEMES, host_color_hex, load_all_color_schemes,
+    ColorScheme, HOST_COLOR_PRESETS, Theme, UI_THEMES, host_color_hex, load_all_color_schemes_for,
     resolve_startup_mono_font_family,
 };
 use crate::updater::{
@@ -57,6 +57,7 @@ pub enum SettingsEvent {
     /// User unlocked or initialized a vault directly from Vault & Sync settings.
     VaultDirUpdated(Box<LocalAppConfig>),
     SchemesReloaded(Vec<ColorScheme>),
+    ModsUpdated,
     ImportSshConfig,
     CheckUpdates(UpdateChannel),
     InstallUpdate(UpdateChannel),
@@ -113,6 +114,9 @@ pub struct SettingsModal {
     draft: LocalAppConfig,
     dirty: bool,
     schemes: Vec<ColorScheme>,
+    installed_mods: Vec<(crate::ui_mods::ModManifest, Option<String>)>,
+    has_custom_layout: bool,
+    snapshot_count: usize,
     mono_fonts: Vec<String>,
     all_fonts: Vec<String>,
     available_shells: Vec<(String, String)>,
@@ -202,6 +206,17 @@ impl SettingsModal {
             TextFieldState::with_text(config.default_ssh_user.clone().unwrap_or_default());
         let available_shells = fjord_ssh::pty::detect_available_shells();
         let agent_status = detect_agent_status();
+        let initial_mod_reg = crate::ui_mods::ModRegistry::load_for_vault(&config.vault_dir);
+        let has_custom_layout = initial_mod_reg.custom_layout.is_some();
+        let snapshot_count = crate::mcp::snapshot_count_for_vault(&config.vault_dir);
+        let installed_mods = initial_mod_reg
+            .mods
+            .into_iter()
+            .map(|m| {
+                let err = m.effective_error();
+                (m.manifest, err)
+            })
+            .collect();
 
         Self {
             theme,
@@ -217,6 +232,9 @@ impl SettingsModal {
             draft: config,
             dirty: false,
             schemes,
+            installed_mods,
+            has_custom_layout,
+            snapshot_count,
             mono_fonts,
             all_fonts,
             available_shells,
@@ -256,6 +274,20 @@ impl SettingsModal {
 
     pub fn is_entering_secret(&self) -> bool {
         self.active_field == ActiveField::VaultPassphrase
+    }
+
+    fn refresh_installed_mods(&mut self) {
+        let reg = crate::ui_mods::ModRegistry::load_for_vault(&self.draft.vault_dir);
+        self.has_custom_layout = reg.custom_layout.is_some();
+        self.snapshot_count = crate::mcp::snapshot_count_for_vault(&self.draft.vault_dir);
+        self.installed_mods = reg
+            .mods
+            .into_iter()
+            .map(|m| {
+                let err = m.effective_error();
+                (m.manifest, err)
+            })
+            .collect();
     }
 
     fn mark_dirty(&mut self, cx: &mut Context<Self>) {

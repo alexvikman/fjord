@@ -3,12 +3,289 @@
 use super::*;
 
 impl Workspace {
+    pub(crate) fn handle_ipc_envelope(
+        &mut self,
+        envelope: crate::ipc::IpcEnvelope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(reply) = envelope.reply {
+            let result = self.handle_mcp_session_ipc(envelope.dispatched, window, cx);
+            let _ = reply.send(result);
+            return;
+        }
+        self.handle_ipc_command(envelope.dispatched, window, cx);
+    }
+
+    fn handle_mcp_session_ipc(
+        &mut self,
+        dispatched: DispatchedCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        if dispatched.origin != CommandOrigin::Cli {
+            return Err("MCP session control is restricted to local CLI/MCP origin".to_string());
+        }
+        if !self.config.mcp_session_control_enabled {
+            return Err(
+                "MCP terminal & pane control is disabled. Enable it in Settings → Appearance → MCP Live Customization Server."
+                    .to_string(),
+            );
+        }
+        if self.has_blocking_modal() {
+            return Err(
+                "Cannot access terminal sessions while a setup or authentication modal is active."
+                    .to_string(),
+            );
+        }
+
+        match dispatched.command {
+            IpcCommand::McpListWorkspace => {
+                let mut tabs_json = Vec::with_capacity(self.tabs.len());
+                for (idx, tab) in self.tabs.iter().enumerate() {
+                    let mut panes_json = Vec::new();
+                    if let Some(root) = &tab.root {
+                        root.for_each_leaf(&mut |pane_id, entry| {
+                            let v = entry.view.read(cx);
+                            let kind = match v.kind() {
+                                SessionKind::Ssh => "ssh",
+                                SessionKind::Local => "local",
+                            };
+                            let cwd = v
+                                .current_working_dir()
+                                .map(|p| crate::diagnostics::shorten_path_for_debug(&p));
+                            panes_json.push(serde_json::json!({
+                                "pane_id": pane_id.to_string(),
+                                "title": v.default_tab_title(),
+                                "kind": kind,
+                                "is_active": idx == self.active_tab && tab.active_pane == pane_id,
+                                "is_busy": v.is_busy(),
+                                "is_exited": v.is_exited(),
+                                "uptime_secs": v.session_elapsed().as_secs(),
+                                "cwd": cwd,
+                                "mcp_approved": self.mcp_approved_panes.contains(&pane_id),
+                            }));
+                        });
+                    }
+                    tabs_json.push(serde_json::json!({
+                        "tab_id": tab.id.to_string(),
+                        "index": idx,
+                        "is_active": idx == self.active_tab,
+                        "custom_title": tab.custom_title,
+                        "panes": panes_json,
+                    }));
+                }
+                Ok(serde_json::json!({
+                    "active_tab": self.active_tab,
+                    "tabs": tabs_json,
+                }))
+            }
+            IpcCommand::McpCreateTab { cwd } => {
+                self.overlay = None;
+                let dir = cwd.as_deref().and_then(resolve_existing_cwd);
+                self.add_local_tab_in(dir, window, cx);
+                let tab = self
+                    .tabs
+                    .get(self.active_tab)
+                    .ok_or_else(|| "Failed to create terminal tab".to_string())?;
+                let pane_id = tab.active_pane;
+                self.mcp_approved_panes.insert(pane_id);
+                cx.notify();
+                Ok(serde_json::json!({
+                    "tab_id": tab.id.to_string(),
+                    "tab_index": self.active_tab,
+                    "pane_id": pane_id.to_string(),
+                    "mcp_approved": true,
+                }))
+            }
+            IpcCommand::McpSplitPane { direction, cwd } => {
+                self.overlay = None;
+                let axis = match direction {
+                    SplitDirection::Right => SplitAxis::Vertical,
+                    SplitDirection::Down => SplitAxis::Horizontal,
+                };
+                let dir = cwd.as_deref().and_then(resolve_existing_cwd);
+                self.split_active_pane_local_in(axis, dir, window, cx);
+                let tab = self
+                    .tabs
+                    .get(self.active_tab)
+                    .ok_or_else(|| "No active tab to split".to_string())?;
+                let pane_id = tab.active_pane;
+                self.mcp_approved_panes.insert(pane_id);
+                cx.notify();
+                Ok(serde_json::json!({
+                    "tab_id": tab.id.to_string(),
+                    "tab_index": self.active_tab,
+                    "pane_id": pane_id.to_string(),
+                    "mcp_approved": true,
+                }))
+            }
+            IpcCommand::McpFocusPane { pane_id } => {
+                let target = Uuid::parse_str(pane_id.trim())
+                    .map_err(|_| "Invalid `pane_id` UUID".to_string())?;
+                let found = self.tabs.iter().find_map(|tab| {
+                    tab.root
+                        .as_ref()
+                        .and_then(|r| r.find(target))
+                        .map(|_| tab.id)
+                });
+                let Some(tab_id) = found else {
+                    return Err(format!("Pane `{pane_id}` not found"));
+                };
+                self.focus_pane_by_id(tab_id, target, window, cx);
+                self.focus_active_terminal(window, cx);
+                Ok(serde_json::json!({
+                    "focused": true,
+                    "tab_id": tab_id.to_string(),
+                    "pane_id": target.to_string(),
+                }))
+            }
+            IpcCommand::McpReadPane { pane_id, max_lines } => {
+                let (target_id, view) = self.resolve_mcp_target_pane(pane_id.as_deref())?;
+                let (title, kind, is_exited) = {
+                    let v = view.read(cx);
+                    (
+                        v.default_tab_title().to_string(),
+                        match v.kind() {
+                            SessionKind::Ssh => "ssh".to_string(),
+                            SessionKind::Local => "local".to_string(),
+                        },
+                        v.is_exited(),
+                    )
+                };
+                if !self.mcp_approved_panes.contains(&target_id) {
+                    self.pending_mcp_approval = Some(PendingMcpApproval {
+                        pane_id: target_id,
+                        pane_title: title.clone(),
+                        pane_kind: kind.clone(),
+                        requested_action: "read terminal output".to_string(),
+                    });
+                    cx.notify();
+                    return Ok(serde_json::json!({
+                        "status": "approval_required",
+                        "pane_id": target_id.to_string(),
+                        "title": title,
+                        "kind": kind,
+                        "message": "Per-session approval banner shown in Fjord. Ask the user to click 'Approve Session' and retry.",
+                    }));
+                }
+                let limit = usize::from(max_lines.unwrap_or(100).clamp(1, 500));
+                let full_text = view.read(cx).export_scrollback_text();
+                let all_lines: Vec<&str> = full_text.lines().collect();
+                let start = all_lines.len().saturating_sub(limit);
+                let tail: Vec<String> = all_lines[start..]
+                    .iter()
+                    .map(|l| fjord_ssh::sanitize_terminal_text(l))
+                    .collect();
+                Ok(serde_json::json!({
+                    "status": "ok",
+                    "pane_id": target_id.to_string(),
+                    "title": title,
+                    "kind": kind,
+                    "is_exited": is_exited,
+                    "line_count": tail.len(),
+                    "lines": tail,
+                }))
+            }
+            IpcCommand::McpSendInput {
+                pane_id,
+                text,
+                press_enter,
+            } => {
+                let (target_id, view) = self.resolve_mcp_target_pane(pane_id.as_deref())?;
+                let (title, kind, is_exited) = {
+                    let v = view.read(cx);
+                    (
+                        v.default_tab_title().to_string(),
+                        match v.kind() {
+                            SessionKind::Ssh => "ssh".to_string(),
+                            SessionKind::Local => "local".to_string(),
+                        },
+                        v.is_exited(),
+                    )
+                };
+                if !self.mcp_approved_panes.contains(&target_id) {
+                    self.pending_mcp_approval = Some(PendingMcpApproval {
+                        pane_id: target_id,
+                        pane_title: title.clone(),
+                        pane_kind: kind.clone(),
+                        requested_action: "send terminal input".to_string(),
+                    });
+                    cx.notify();
+                    return Ok(serde_json::json!({
+                        "status": "approval_required",
+                        "pane_id": target_id.to_string(),
+                        "title": title,
+                        "kind": kind,
+                        "message": "Per-session approval banner shown in Fjord. Ask the user to click 'Approve Session' and retry.",
+                    }));
+                }
+                if is_exited {
+                    return Err("Target terminal session has exited".to_string());
+                }
+                let mut payload = text.into_bytes();
+                if press_enter {
+                    payload.push(b'\r');
+                }
+                let byte_len = payload.len();
+                view.read(cx).write_broadcast_bytes(&payload);
+                Ok(serde_json::json!({
+                    "status": "sent",
+                    "pane_id": target_id.to_string(),
+                    "bytes": byte_len,
+                }))
+            }
+            _ => Err("Unsupported query command".to_string()),
+        }
+    }
+
+    fn resolve_mcp_target_pane(
+        &self,
+        pane_id: Option<&str>,
+    ) -> Result<(Uuid, Entity<TerminalView>), String> {
+        if let Some(raw) = pane_id {
+            let target = Uuid::parse_str(raw.trim())
+                .map_err(|_| "Invalid `pane_id` UUID".to_string())?;
+            for tab in &self.tabs {
+                if let Some(root) = &tab.root
+                    && let Some(entry) = root.find(target)
+                {
+                    return Ok((target, entry.view.clone()));
+                }
+            }
+            return Err(format!("Pane `{raw}` not found"));
+        }
+        let tab = self
+            .tabs
+            .get(self.active_tab)
+            .ok_or_else(|| "No active tab".to_string())?;
+        let root = tab
+            .root
+            .as_ref()
+            .ok_or_else(|| "Active tab is not a terminal tab".to_string())?;
+        let entry = root
+            .find(tab.active_pane)
+            .ok_or_else(|| "Active pane not found".to_string())?;
+        Ok((tab.active_pane, entry.view.clone()))
+    }
+
     pub(crate) fn handle_ipc_command(
         &mut self,
         dispatched: DispatchedCommand,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Local hot-reload updates all open windows in place without stealing focus from an
+        // external chat/editor window, and is never accepted from untrusted `fjord://` URLs.
+        if dispatched.command == IpcCommand::ReloadConfig {
+            if dispatched.origin != CommandOrigin::Cli {
+                warn!("Rejected ReloadConfig request from non-CLI origin");
+                return;
+            }
+            self.reload_config_and_themes_all_windows(window, cx);
+            return;
+        }
+
         cx.activate(true);
         window.activate_window();
 
@@ -65,7 +342,14 @@ impl Workspace {
                 IpcCommand::NewTab { cwd: None } | IpcCommand::Split { cwd: None, .. } => Some(
                     "An external link requested opening a new local terminal shell.".to_string(),
                 ),
-                IpcCommand::Focus => None,
+                IpcCommand::Focus
+                | IpcCommand::ReloadConfig
+                | IpcCommand::McpListWorkspace
+                | IpcCommand::McpCreateTab { .. }
+                | IpcCommand::McpSplitPane { .. }
+                | IpcCommand::McpFocusPane { .. }
+                | IpcCommand::McpReadPane { .. }
+                | IpcCommand::McpSendInput { .. } => None,
             };
 
             if let Some(detail) = confirmation_detail {
@@ -101,7 +385,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match cmd {
-            IpcCommand::Focus => {}
+            IpcCommand::Focus
+            | IpcCommand::ReloadConfig
+            | IpcCommand::McpListWorkspace
+            | IpcCommand::McpCreateTab { .. }
+            | IpcCommand::McpSplitPane { .. }
+            | IpcCommand::McpFocusPane { .. }
+            | IpcCommand::McpReadPane { .. }
+            | IpcCommand::McpSendInput { .. } => {}
             IpcCommand::NewTab { cwd } => {
                 self.overlay = None;
                 let dir = cwd.as_deref().and_then(resolve_existing_cwd);
@@ -146,6 +437,43 @@ impl Workspace {
                 }
             },
         }
+    }
+
+    /// Live-reload config, custom color schemes, keybindings, and declarative UI layout across
+    /// every open Fjord window (used by `fjord reload` and `fjord mcp`).
+    pub(crate) fn reload_config_and_themes_all_windows(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fresh_config = LocalAppConfig::load();
+        let fresh_schemes = load_all_color_schemes_for(&fresh_config.vault_dir);
+        let fresh_mods = crate::ui_mods::ModRegistry::load_for_vault(&fresh_config.vault_dir);
+        crate::actions::bind_keys_with_overrides(cx, &fresh_config.keybindings);
+
+        self.config = fresh_config.clone();
+        self.schemes = fresh_schemes.clone();
+        self.mod_registry = fresh_mods;
+        self.apply_config_to_views(window, cx);
+        self.sync_mod_animation_loop(window, cx);
+
+        let origin_window_id = self.window_id;
+        cx.defer(move |cx| {
+            for handle in cx.windows() {
+                if let Some(ws_handle) = handle.downcast::<Workspace>() {
+                    let _ = ws_handle.update(cx, |ws, win, cx| {
+                        if ws.window_id != origin_window_id {
+                            ws.config = fresh_config.clone();
+                            ws.schemes = fresh_schemes.clone();
+                            ws.mod_registry =
+                                crate::ui_mods::ModRegistry::load_for_vault(&fresh_config.vault_dir);
+                            ws.apply_config_to_views(win, cx);
+                            ws.sync_mod_animation_loop(win, cx);
+                        }
+                    });
+                }
+            }
+        });
     }
 
     /// True while a high-priority modal (first-run setup, MFA challenge, or tab rename) owns

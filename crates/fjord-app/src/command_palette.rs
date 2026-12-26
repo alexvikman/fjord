@@ -30,6 +30,8 @@ pub enum PaletteCommand {
     ClosePane,
     RenameTab,
     OpenSettings,
+    ToggleModsSafeMode,
+    ResetUiLayout,
     CheckForUpdates,
     CopyDebugInfo,
     OpenLogsFolder,
@@ -247,6 +249,18 @@ impl CommandPalette {
             "Restart Active Session",
             "Reconnect SSH or spawn a fresh local shell in the active pane",
             PaletteCommand::RestartSession,
+        ));
+        entries.push(PaletteEntry::new(
+            "CUSTOMIZE",
+            "Toggle Mods Safe Mode",
+            "Temporarily pause or resume live script mods and custom layout trees",
+            PaletteCommand::ToggleModsSafeMode,
+        ));
+        entries.push(PaletteEntry::new(
+            "CUSTOMIZE",
+            "Reset UI Layout to Defaults",
+            "Restore default tab bar, pane headers, and remove custom layout.json",
+            PaletteCommand::ResetUiLayout,
         ));
         if has_active_ssh {
             entries.push(PaletteEntry::new(

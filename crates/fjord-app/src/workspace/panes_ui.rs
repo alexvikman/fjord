@@ -12,11 +12,13 @@ impl Workspace {
         is_active: bool,
         multi_pane: bool,
         broadcast_active: bool,
+        mod_ctx: Option<&crate::ui_mods::ModRenderContext>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = &self.theme;
+        let layout = &self.config.ui_layout;
         let active_chrome = !multi_pane || is_active;
-        let (header_info, bell_flash, is_logging, host_color_rgb, env_badge) = {
+        let (header_info, bell_flash, is_logging, host_color_rgb, env_badge, session_kind, elapsed) = {
             let v = entry.view.read(cx);
             let hc = if self.config.highlight_colored_ssh_panes {
                 host_color_hex(v.host_color())
@@ -34,7 +36,20 @@ impl Workspace {
                 v.is_logging(),
                 hc,
                 badge,
+                v.kind(),
+                v.session_elapsed(),
             )
+        };
+        let show_header = match layout.pane_header_mode.as_str() {
+            "never" => false,
+            "splits_only" => multi_pane,
+            _ => true,
+        };
+        let corner_radius = layout.pane_corner_radius_px;
+        let header_height = if layout.compact_mode {
+            (layout.pane_header_height_px - 5.0).max(24.0)
+        } else {
+            layout.pane_header_height_px
         };
 
         let host_accent: Option<gpui::Hsla> = host_color_rgb.map(|hex| rgb(hex).into());
@@ -86,6 +101,421 @@ impl Workspace {
             _ => header_info.app_name.clone(),
         };
 
+        let render_widget = |widget: fjord_vault::PaneHeaderWidget,
+                             cx: &mut Context<Self>|
+         -> Option<AnyElement> {
+            use fjord_vault::PaneHeaderWidget;
+            match widget {
+                PaneHeaderWidget::AppIcon => Some(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(17.0))
+                        .h(px(17.0))
+                        .rounded(px(4.0))
+                        .bg(theme.pane_icon_bg())
+                        .border_1()
+                        .border_color(theme.pane_icon_border())
+                        .font_family(self.mono_font_family.clone())
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(title_color)
+                        .when(!active_chrome, |d| d.opacity(0.65))
+                        .child(header_info.app_icon)
+                        .into_any_element(),
+                ),
+                PaneHeaderWidget::Title => Some(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(title_color)
+                        .child(header_info.app_name.clone())
+                        .into_any_element(),
+                ),
+                PaneHeaderWidget::SessionKindBadge => {
+                    let (label, accent) = match session_kind {
+                        SessionKind::Ssh => ("SSH", theme.accent),
+                        SessionKind::Local => ("LOCAL", theme.text_muted),
+                    };
+                    Some(
+                        div()
+                            .flex_none()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(accent.opacity(0.16))
+                            .border_1()
+                            .border_color(accent.opacity(0.45))
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(accent)
+                            .child(label)
+                            .into_any_element(),
+                    )
+                }
+                PaneHeaderWidget::EnvBadge => env_badge.clone().map(|badge| {
+                    let badge_accent = host_accent.unwrap_or(theme.accent);
+                    div()
+                        .flex_none()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(badge_accent.opacity(0.20))
+                        .border_1()
+                        .border_color(badge_accent.opacity(0.55))
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(badge_accent)
+                        .child(badge)
+                        .into_any_element()
+                }),
+                PaneHeaderWidget::LoggingIndicator => is_logging.then(|| {
+                    let rec_color: gpui::Hsla = rgb(0xe06c75).into();
+                    div()
+                        .id(("pane-logging-pill", pane_id.as_u128() as usize))
+                        .flex_none()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(rec_color.opacity(0.20))
+                        .border_1()
+                        .border_color(rec_color.opacity(0.55))
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rec_color)
+                        .cursor_pointer()
+                        .tooltip(action_tooltip(
+                            "Session logging active · Click to stop",
+                            None::<&'static str>,
+                            theme.clone(),
+                            self.ui_font_family.clone(),
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                                this.toggle_active_session_logging(window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child("● LOG")
+                        .into_any_element()
+                }),
+                PaneHeaderWidget::Subtitle => header_info.subtitle.clone().map(|sub| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .font_family(self.mono_font_family.clone())
+                        .text_size(px(11.5))
+                        .text_color(subtitle_color)
+                        .when(!active_chrome, |d| d.opacity(0.7))
+                        .child(sub)
+                        .into_any_element()
+                }),
+                PaneHeaderWidget::SessionTimer => {
+                    let secs = elapsed.as_secs();
+                    let formatted = if secs < 60 {
+                        format!("{secs}s")
+                    } else if secs < 3600 {
+                        format!("{}m", secs / 60)
+                    } else {
+                        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+                    };
+                    Some(
+                        div()
+                            .flex_none()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(theme.pane_icon_bg())
+                            .font_family(self.mono_font_family.clone())
+                            .text_size(px(10.0))
+                            .text_color(theme.text_muted)
+                            .child(formatted)
+                            .into_any_element(),
+                    )
+                }
+                PaneHeaderWidget::SshConnectButton => Some(
+                    div()
+                        .id(("pane-connect-ssh", pane_id.as_u128() as usize))
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .when(!show_pane_tools, |d| {
+                            d.opacity(0.0).group_hover("pane-card", |g| g.opacity(1.0))
+                        })
+                        .hover(|h| {
+                            h.bg(theme.button_hover_bg)
+                                .text_color(theme.text_primary)
+                        })
+                        .tooltip(action_tooltip(
+                            "Connect SSH in This Pane…",
+                            None::<&'static str>,
+                            theme.clone(),
+                            self.ui_font_family.clone(),
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                                this.open_connection_manager_for_pane(
+                                    Some((tab_id, pane_id)),
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child("⇄")
+                        .into_any_element(),
+                ),
+                PaneHeaderWidget::SplitButtons => Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .when(!show_pane_tools, |d| {
+                            d.opacity(0.0).group_hover("pane-card", |g| g.opacity(1.0))
+                        })
+                        .child(
+                            div()
+                                .id(("pane-split-right", pane_id.as_u128() as usize))
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .hover(|h| {
+                                    h.bg(theme.button_hover_bg)
+                                        .text_color(theme.text_primary)
+                                })
+                                .tooltip(action_tooltip(
+                                    "Split Right",
+                                    Some(if cfg!(target_os = "macos") {
+                                        "⌘D"
+                                    } else {
+                                        "Ctrl+Shift+D"
+                                    }),
+                                    theme.clone(),
+                                    self.ui_font_family.clone(),
+                                ))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                                        this.split_active_pane_local(
+                                            SplitAxis::Vertical,
+                                            window,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("◫"),
+                        )
+                        .child(
+                            div()
+                                .id(("pane-split-down", pane_id.as_u128() as usize))
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .hover(|h| {
+                                    h.bg(theme.button_hover_bg)
+                                        .text_color(theme.text_primary)
+                                })
+                                .tooltip(action_tooltip(
+                                    "Split Down",
+                                    Some(if cfg!(target_os = "macos") {
+                                        "⌘⇧D"
+                                    } else {
+                                        "Ctrl+Shift+E"
+                                    }),
+                                    theme.clone(),
+                                    self.ui_font_family.clone(),
+                                ))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                                        this.split_active_pane_local(
+                                            SplitAxis::Horizontal,
+                                            window,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("⬓"),
+                        )
+                        .into_any_element(),
+                ),
+                PaneHeaderWidget::CloseButton => multi_pane.then(|| {
+                    div()
+                        .id(("pane-close-btn", pane_id.as_u128() as usize))
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .when(!show_pane_tools, |d| {
+                            d.opacity(0.0).group_hover("pane-card", |g| g.opacity(1.0))
+                        })
+                        .hover(|h| {
+                            h.bg(theme.button_hover_bg)
+                                .text_color(theme.text_primary)
+                        })
+                        .tooltip(action_tooltip(
+                            "Close Pane",
+                            None::<&'static str>,
+                            theme.clone(),
+                            self.ui_font_family.clone(),
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.close_pane_by_id(tab_id, pane_id, window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child("×")
+                        .into_any_element()
+                }),
+                PaneHeaderWidget::StatusDot => Some(
+                    div()
+                        .id(("pane-status-dot", pane_id.as_u128() as usize))
+                        .flex_none()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(action_tooltip(
+                            if header_info.is_exited {
+                                "Session Exited"
+                            } else if header_info.is_busy {
+                                "Command Running"
+                            } else {
+                                "Ready (Idle)"
+                            },
+                            None::<&'static str>,
+                            theme.clone(),
+                            self.ui_font_family.clone(),
+                        ))
+                        .child(if header_info.is_exited {
+                            div()
+                                .flex_none()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded_full()
+                                .bg(theme.status_exited)
+                                .into_any_element()
+                        } else if header_info.is_busy {
+                            div()
+                                .flex_none()
+                                .w(px(10.0))
+                                .h(px(10.0))
+                                .rounded_full()
+                                .border_2()
+                                .border_color(rgb(0x60a5fa))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_none()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded_full()
+                                .bg(theme.status_active)
+                                .when(!active_chrome, |d| d.opacity(0.6))
+                                .into_any_element()
+                        })
+                        .into_any_element(),
+                ),
+            }
+        };
+
+        let pane_salt = pane_id.as_u128() as u64;
+        let mut left_widgets: Vec<AnyElement> = if show_header {
+            layout
+                .pane_header_left
+                .iter()
+                .filter_map(|w| render_widget(*w, cx))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if show_header && let Some(mctx) = mod_ctx {
+            left_widgets.extend(self.render_mounted_mods_inline(
+                crate::ui_mods::ModMount::PaneHeaderLeft,
+                pane_salt,
+                mctx,
+                cx,
+            ));
+        }
+        let mut right_widgets: Vec<AnyElement> = if show_header {
+            layout
+                .pane_header_right
+                .iter()
+                .filter_map(|w| render_widget(*w, cx))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if show_header && let Some(mctx) = mod_ctx {
+            right_widgets.extend(self.render_mounted_mods_inline(
+                crate::ui_mods::ModMount::PaneHeaderRight,
+                pane_salt,
+                mctx,
+                cx,
+            ));
+        }
+        if show_header && self.mcp_approved_panes.contains(&pane_id) {
+            right_widgets.push(
+                div()
+                    .id(("pane-mcp-badge", pane_id.as_u128() as usize))
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(theme.accent.opacity(0.18))
+                    .border_1()
+                    .border_color(theme.accent.opacity(0.6))
+                    .text_size(px(9.5))
+                    .text_color(theme.accent)
+                    .cursor_pointer()
+                    .tooltip(action_tooltip(
+                        "MCP Session Access Approved (Click to Revoke)",
+                        None::<&'static str>,
+                        theme.clone(),
+                        self.ui_font_family.clone(),
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.mcp_approved_panes.remove(&pane_id);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("MCP ×")
+                    .into_any_element(),
+            );
+        }
+        let header_radius = (corner_radius - 1.0).max(0.0);
+
         div()
             .id(("pane-leaf", pane_id.as_u128() as usize))
             .group("pane-card")
@@ -95,9 +525,9 @@ impl Workspace {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .rounded(px(10.0))
+            .rounded(px(corner_radius))
             .overflow_hidden()
-            .bg(theme.terminal_bg)
+            .bg(theme.terminal_bg.opacity(layout.terminal_bg_opacity))
             .border_1()
             .border_color(border_color)
             .when(is_being_dragged, |d| d.opacity(0.55))
@@ -113,353 +543,62 @@ impl Workspace {
                 .inset_0()
                 .size_full(),
             )
-            .child(
-                div()
-                    .id(("pane-header", pane_id.as_u128() as usize))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .h(px(PANE_HEADER_HEIGHT_PX))
-                    .px(px(11.0))
-                    .rounded_t(px(9.0))
-                    .bg(header_bg)
-                    .border_b_1()
-                    .border_color(header_border)
-                    .font_family(self.ui_font_family.clone())
-                    .cursor(CursorStyle::OpenHand)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                            this.focus_pane_by_id(tab_id, pane_id, window, cx);
-                            this.focus_active_terminal(window, cx);
-                            this.dock_drag = Some(DockDragState {
-                                source: DockDragSource::Pane {
-                                    tab_id,
-                                    pane_id,
-                                    label: drag_pane_label.clone(),
-                                },
-                                start_pos: event.position,
-                                current_pos: event.position,
-                                active: false,
-                                target: None,
-                            });
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(17.0))
-                                    .h(px(17.0))
-                                    .rounded(px(4.0))
-                                    .bg(theme.pane_icon_bg())
-                                    .border_1()
-                                    .border_color(theme.pane_icon_border())
-                                    .font_family(self.mono_font_family.clone())
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(title_color)
-                                    .when(!active_chrome, |d| d.opacity(0.65))
-                                    .child(header_info.app_icon),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(title_color)
-                                    .child(header_info.app_name),
-                            )
-                            .when_some(env_badge, |row, badge| {
-                                let badge_accent = host_accent.unwrap_or(theme.accent);
-                                row.child(
-                                    div()
-                                        .flex_none()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(badge_accent.opacity(0.20))
-                                        .border_1()
-                                        .border_color(badge_accent.opacity(0.55))
-                                        .text_size(px(9.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(badge_accent)
-                                        .child(badge),
-                                )
-                            })
-                            .when(is_logging, |row| {
-                                let rec_color: gpui::Hsla = rgb(0xe06c75).into();
-                                row.child(
-                                    div()
-                                        .id(("pane-logging-pill", pane_id.as_u128() as usize))
-                                        .flex_none()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(rec_color.opacity(0.20))
-                                        .border_1()
-                                        .border_color(rec_color.opacity(0.55))
-                                        .text_size(px(9.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rec_color)
-                                        .cursor_pointer()
-                                        .tooltip(action_tooltip(
-                                            "Session logging active · Click to stop",
-                                            None::<&'static str>,
-                                            theme.clone(),
-                                            self.ui_font_family.clone(),
-                                        ))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.focus_pane_by_id(tab_id, pane_id, window, cx);
-                                                this.toggle_active_session_logging(window, cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .child("● LOG"),
-                                )
-                            })
-                            .when_some(header_info.subtitle, |row, sub| {
-                                row.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .font_family(self.mono_font_family.clone())
-                                        .text_size(px(11.5))
-                                        .text_color(subtitle_color)
-                                        .when(!active_chrome, |d| d.opacity(0.7))
-                                        .child(sub),
-                                )
+            .when(show_header, |card| {
+                card.child(
+                    div()
+                        .id(("pane-header", pane_id.as_u128() as usize))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .h(px(header_height))
+                        .px(px(if layout.compact_mode { 8.0 } else { 11.0 }))
+                        .rounded_t(px(header_radius))
+                        .bg(header_bg)
+                        .border_b_1()
+                        .border_color(header_border)
+                        .font_family(self.ui_font_family.clone())
+                        .cursor(CursorStyle::OpenHand)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                                this.focus_active_terminal(window, cx);
+                                this.dock_drag = Some(DockDragState {
+                                    source: DockDragSource::Pane {
+                                        tab_id,
+                                        pane_id,
+                                        label: drag_pane_label.clone(),
+                                    },
+                                    start_pos: event.position,
+                                    current_pos: event.position,
+                                    active: false,
+                                    target: None,
+                                });
+                                cx.stop_propagation();
                             }),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.0))
-                                    .when(!show_pane_tools, |d| {
-                                        d.opacity(0.0).group_hover("pane-card", |g| g.opacity(1.0))
-                                    })
-                                    .child(
-                                        div()
-                                            .id(("pane-connect-ssh", pane_id.as_u128() as usize))
-                                            .px(px(5.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .cursor_pointer()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_muted)
-                                            .hover(|h| {
-                                                h.bg(theme.button_hover_bg)
-                                                    .text_color(theme.text_primary)
-                                            })
-                                            .tooltip(action_tooltip(
-                                                "Connect SSH in This Pane…",
-                                                None::<&'static str>,
-                                                theme.clone(),
-                                                self.ui_font_family.clone(),
-                                            ))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.focus_pane_by_id(
-                                                        tab_id, pane_id, window, cx,
-                                                    );
-                                                    this.open_connection_manager_for_pane(
-                                                        Some((tab_id, pane_id)),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    cx.stop_propagation();
-                                                }),
-                                            )
-                                            .child("⇄"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("pane-split-right", pane_id.as_u128() as usize))
-                                            .px(px(5.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .cursor_pointer()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_muted)
-                                            .hover(|h| {
-                                                h.bg(theme.button_hover_bg)
-                                                    .text_color(theme.text_primary)
-                                            })
-                                            .tooltip(action_tooltip(
-                                                "Split Right",
-                                                Some(if cfg!(target_os = "macos") {
-                                                    "⌘D"
-                                                } else {
-                                                    "Ctrl+Shift+D"
-                                                }),
-                                                theme.clone(),
-                                                self.ui_font_family.clone(),
-                                            ))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.focus_pane_by_id(
-                                                        tab_id, pane_id, window, cx,
-                                                    );
-                                                    this.split_active_pane_local(
-                                                        SplitAxis::Vertical,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    cx.stop_propagation();
-                                                }),
-                                            )
-                                            .child("◫"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("pane-split-down", pane_id.as_u128() as usize))
-                                            .px(px(5.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .cursor_pointer()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_muted)
-                                            .hover(|h| {
-                                                h.bg(theme.button_hover_bg)
-                                                    .text_color(theme.text_primary)
-                                            })
-                                            .tooltip(action_tooltip(
-                                                "Split Down",
-                                                Some(if cfg!(target_os = "macos") {
-                                                    "⌘⇧D"
-                                                } else {
-                                                    "Ctrl+Shift+E"
-                                                }),
-                                                theme.clone(),
-                                                self.ui_font_family.clone(),
-                                            ))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.focus_pane_by_id(
-                                                        tab_id, pane_id, window, cx,
-                                                    );
-                                                    this.split_active_pane_local(
-                                                        SplitAxis::Horizontal,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    cx.stop_propagation();
-                                                }),
-                                            )
-                                            .child("⬓"),
-                                    )
-                                    .when(multi_pane, |tools| {
-                                        tools.child(
-                                            div()
-                                                .id(("pane-close-btn", pane_id.as_u128() as usize))
-                                                .px(px(5.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .cursor_pointer()
-                                                .text_size(px(12.0))
-                                                .text_color(theme.text_muted)
-                                                .hover(|h| {
-                                                    h.bg(theme.button_hover_bg)
-                                                        .text_color(theme.text_primary)
-                                                })
-                                                .tooltip(action_tooltip(
-                                                    "Close Pane",
-                                                    None::<&'static str>,
-                                                    theme.clone(),
-                                                    self.ui_font_family.clone(),
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        this.close_pane_by_id(
-                                                            tab_id, pane_id, window, cx,
-                                                        );
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )
-                                                .child("×"),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id(("pane-status-dot", pane_id.as_u128() as usize))
-                                    .flex_none()
-                                    .w(px(16.0))
-                                    .h(px(16.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .tooltip(action_tooltip(
-                                        if header_info.is_exited {
-                                            "Session Exited"
-                                        } else if header_info.is_busy {
-                                            "Command Running"
-                                        } else {
-                                            "Ready (Idle)"
-                                        },
-                                        None::<&'static str>,
-                                        theme.clone(),
-                                        self.ui_font_family.clone(),
-                                    ))
-                                    .child(if header_info.is_exited {
-                                        div()
-                                            .flex_none()
-                                            .w(px(7.0))
-                                            .h(px(7.0))
-                                            .rounded_full()
-                                            .bg(theme.status_exited)
-                                            .into_any_element()
-                                    } else if header_info.is_busy {
-                                        div()
-                                            .flex_none()
-                                            .w(px(10.0))
-                                            .h(px(10.0))
-                                            .rounded_full()
-                                            .border_2()
-                                            .border_color(rgb(0x60a5fa))
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .flex_none()
-                                            .w(px(7.0))
-                                            .h(px(7.0))
-                                            .rounded_full()
-                                            .bg(theme.status_active)
-                                            .when(!active_chrome, |d| d.opacity(0.6))
-                                            .into_any_element()
-                                    }),
-                            ),
-                    ),
-            )
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(if layout.compact_mode { 6.0 } else { 8.0 }))
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .children(left_widgets),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .children(right_widgets),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -631,6 +770,7 @@ impl Workspace {
         broadcast_active: bool,
         avail_w: f32,
         avail_h: f32,
+        mod_ctx: Option<&crate::ui_mods::ModRenderContext>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
@@ -641,6 +781,7 @@ impl Workspace {
                 *id == active_pane,
                 multi_pane,
                 broadcast_active,
+                mod_ctx,
                 cx,
             ),
             PaneNode::Split {
@@ -676,6 +817,7 @@ impl Workspace {
                             broadcast_active,
                             first_w,
                             avail_h,
+                            mod_ctx,
                             cx,
                         );
                         let second_el = self.render_pane_node(
@@ -686,6 +828,7 @@ impl Workspace {
                             broadcast_active,
                             second_w,
                             avail_h,
+                            mod_ctx,
                             cx,
                         );
 
@@ -765,6 +908,7 @@ impl Workspace {
                             broadcast_active,
                             avail_w,
                             first_h,
+                            mod_ctx,
                             cx,
                         );
                         let second_el = self.render_pane_node(
@@ -775,6 +919,7 @@ impl Workspace {
                             broadcast_active,
                             avail_w,
                             second_h,
+                            mod_ctx,
                             cx,
                         );
 

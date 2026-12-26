@@ -536,15 +536,26 @@ impl Workspace {
                     this.config.remember_in_keychain = cfg.remember_in_keychain;
                     this.config.require_biometric_unlock = cfg.require_biometric_unlock;
                     let _ = this.config.save_local();
-                    if dir_changed && this.config.reload_synced_dotfiles() {
-                        bind_keys_with_overrides(cx, &this.config.keybindings);
+                    if dir_changed {
+                        let reloaded = this.config.reload_synced_dotfiles();
+                        this.schemes = load_all_color_schemes_for(&this.config.vault_dir);
+                        this.mod_registry =
+                            crate::ui_mods::ModRegistry::load_for_vault(&this.config.vault_dir);
+                        if reloaded {
+                            bind_keys_with_overrides(cx, &this.config.keybindings);
+                        }
                         this.apply_config_to_views(window, cx);
+                        this.sync_mod_animation_loop(window, cx);
+                        this.arm_customization_watcher(window, cx);
                     }
                     cx.notify();
                 }
                 SettingsEvent::SchemesReloaded(new_schemes) => {
                     this.schemes = new_schemes.clone();
                     cx.notify();
+                }
+                SettingsEvent::ModsUpdated => {
+                    this.reload_config_and_themes_all_windows(window, cx);
                 }
                 SettingsEvent::ImportSshConfig => {
                     this.import_ssh_config(window, cx);
@@ -1098,6 +1109,23 @@ impl Workspace {
             PaletteCommand::ClosePane => self.close_active_pane(window, cx),
             PaletteCommand::RenameTab => self.start_rename_active_tab(window, cx),
             PaletteCommand::OpenSettings => self.open_settings(window, cx),
+            PaletteCommand::ToggleModsSafeMode => {
+                self.mods_safe_mode = !self.mods_safe_mode;
+                self.sync_mod_animation_loop(window, cx);
+                cx.notify();
+            }
+            PaletteCommand::ResetUiLayout => {
+                self.config.ui_layout = fjord_vault::UiLayoutConfig::default();
+                let _ = self.config.save();
+                let _ = crate::ui_mods::delete_custom_layout_at_path(
+                    &self.config.layout_file_path(),
+                );
+                self.mod_registry =
+                    crate::ui_mods::ModRegistry::load_for_vault(&self.config.vault_dir);
+                self.apply_config_to_views(window, cx);
+                self.sync_mod_animation_loop(window, cx);
+                cx.notify();
+            }
             PaletteCommand::CheckForUpdates => {
                 self.on_check_for_updates(&CheckForUpdates, window, cx);
             }

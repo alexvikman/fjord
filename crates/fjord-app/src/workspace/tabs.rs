@@ -399,7 +399,9 @@ impl Workspace {
         let word_mode = self.config.word_selection_mode.clone();
         let cursor_blink = self.config.cursor_blink;
         let triggers = self.compiled_trigger_specs();
+        let bg_opacity = self.config.ui_layout.terminal_bg_opacity;
         view.update(cx, |v, cx| {
+            v.set_bg_opacity(bg_opacity, cx);
             v.set_confirm_multiline_paste(confirm_paste);
             v.set_copy_on_select(copy_on_select);
             v.set_option_as_alt(option_as_alt);

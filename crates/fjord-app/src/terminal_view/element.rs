@@ -545,6 +545,7 @@ impl Element for TerminalElement {
             ime_font_size,
             scrollbar_hovered,
             scrollbar_dragging,
+            bg_opacity,
         ) = {
             let view = self.view.read(cx);
             let cursor_color = rgb_to_hsla(view.theme.terminal_palette.cursor);
@@ -559,6 +560,7 @@ impl Element for TerminalElement {
             let ime_font_size = px(view.font_config.size);
             let scrollbar_hovered = view.scrollbar_hovered;
             let scrollbar_dragging = view.scrollbar_dragging.is_some();
+            let bg_opacity = view.bg_opacity;
             let highlights = if view.search_open && !view.search_matches.is_empty() {
                 let offset = prepaint.snapshot.display_offset as i32;
                 let rows = prepaint.snapshot.rows as i32;
@@ -593,6 +595,7 @@ impl Element for TerminalElement {
                 ime_font_size,
                 scrollbar_hovered,
                 scrollbar_dragging,
+                bg_opacity,
             )
         };
 
@@ -615,8 +618,11 @@ impl Element for TerminalElement {
         )
         .intersect(&bounds);
 
-        // Paint base terminal background.
-        window.paint_quad(fill(bounds, rgb_to_hsla(prepaint.snapshot.background)));
+        // Paint base terminal background (with optional translucency for live background mods).
+        window.paint_quad(fill(
+            bounds,
+            rgb_to_hsla(prepaint.snapshot.background).opacity(bg_opacity),
+        ));
 
         // Paint coalesced cell background rectangles (ANSI backgrounds & selection).
         let grid_right = origin.x + cell_w * prepaint.snapshot.cols as f32;

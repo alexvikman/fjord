@@ -572,6 +572,81 @@ fn is_relevant_vault_event_path(
     }
 }
 
+/// Watch `<vault_dir>` for changes to synced customization dotfiles (`settings.json`,
+/// `os/*.json`, `layout.json`, `themes/*.json`, and `mods/*.{json,rhai}`) so manual edits
+/// or cloud-sync updates hot-reload Fjord automatically.
+pub fn watch_customization_dir<F>(vault_dir: &Path, on_change: F) -> Result<RecommendedWatcher, VaultError>
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    if !vault_dir.is_dir() {
+        return Err(VaultError::Watch(format!(
+            "customization watch directory does not exist: {}",
+            vault_dir.display()
+        )));
+    }
+    let callback = Arc::new(on_change);
+    let root_for_watch = vault_dir.to_path_buf();
+    let canonical_root = fs::canonicalize(vault_dir).unwrap_or_else(|_| vault_dir.to_path_buf());
+    let watch_target = canonical_root.clone();
+    let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+        if let Ok(event) = res {
+            let is_relevant = event.paths.iter().any(|p| {
+                is_relevant_customization_event_path(p, &canonical_root, &root_for_watch)
+            });
+            if is_relevant {
+                debug!(kind = ?event.kind, "customization file change detected");
+                callback();
+            }
+        }
+    })
+    .map_err(|err| VaultError::Watch(err.to_string()))?;
+
+    watcher
+        .watch(&watch_target, RecursiveMode::Recursive)
+        .map_err(|err| VaultError::Watch(err.to_string()))?;
+    Ok(watcher)
+}
+
+fn is_relevant_customization_event_path(
+    event_path: &Path,
+    canonical_root: &Path,
+    configured_root: &Path,
+) -> bool {
+    let rel = event_path
+        .strip_prefix(canonical_root)
+        .or_else(|_| event_path.strip_prefix(configured_root));
+    let Ok(rel) = rel else {
+        return false;
+    };
+    let mut comps = rel.components();
+    let Some(first) = comps.next().and_then(|c| c.as_os_str().to_str()) else {
+        return false;
+    };
+    match (first, comps.next(), comps.next()) {
+        ("settings.json" | "layout.json", None, None) => true,
+        ("os" | "themes", Some(file_comp), None) => {
+            let name = file_comp.as_os_str().to_string_lossy();
+            !name.starts_with('.')
+                && Path::new(file_comp.as_os_str())
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    == Some("json")
+        }
+        ("mods", Some(file_comp), None) => {
+            let name = file_comp.as_os_str().to_string_lossy();
+            !name.starts_with('.')
+                && matches!(
+                    Path::new(file_comp.as_os_str())
+                        .extension()
+                        .and_then(|e| e.to_str()),
+                    Some("json" | "rhai")
+                )
+        }
+        _ => false,
+    }
+}
+
 fn upsert_sorted<T, FId, FName>(items: &mut Vec<T>, item: T, id_fn: FId, name_fn: FName)
 where
     FId: Fn(&T) -> Uuid,
@@ -1281,5 +1356,46 @@ mod tests {
         assert!(!tomb.tunnel_only);
         assert!(tomb.color_scheme.is_none());
         assert!(!tomb.auto_log_session);
+    }
+
+    #[test]
+    fn customization_watcher_matches_dotfiles_themes_mods_and_ignores_temp_and_history() {
+        let root = Path::new("/sync/Fjord");
+        let canon = Path::new("/private/sync/Fjord");
+        assert!(is_relevant_customization_event_path(
+            &canon.join("settings.json"),
+            canon,
+            root
+        ));
+        assert!(is_relevant_customization_event_path(
+            &root.join("layout.json"),
+            canon,
+            root
+        ));
+        assert!(is_relevant_customization_event_path(
+            &canon.join("themes").join("matrix.json"),
+            canon,
+            root
+        ));
+        assert!(is_relevant_customization_event_path(
+            &canon.join("mods").join("matrix-rain.rhai"),
+            canon,
+            root
+        ));
+        assert!(!is_relevant_customization_event_path(
+            &canon.join("mods").join(".matrix-rain.tmp"),
+            canon,
+            root
+        ));
+        assert!(!is_relevant_customization_event_path(
+            &canon.join(".customization-history").join("snap-1.json"),
+            canon,
+            root
+        ));
+        assert!(!is_relevant_customization_event_path(
+            &canon.join("hosts").join("abc.fjord"),
+            canon,
+            root
+        ));
     }
 }

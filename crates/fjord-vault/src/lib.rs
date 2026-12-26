@@ -17,9 +17,12 @@ use thiserror::Error;
 
 pub use config::{
     CURRENT_CONFIG_VERSION, ConfigLoadNotice, ConfigLoadResult, LocalAppConfig,
-    OutputTriggerConfig, SftpViewPrefs, SyncedGlobalSettings, SyncedOsSettings, custom_themes_dir,
-    default_vault_dir, expand_user_path, is_allowed_shell_id, read_bounded_regular_file,
-    validate_vault_dir, window_state_file_path, write_private_file_atomic,
+    OutputTriggerConfig, PaneHeaderWidget, SftpViewPrefs, SyncedGlobalSettings, SyncedOsSettings,
+    UiLayoutConfig, custom_layout_file_path, custom_layout_file_path_for, custom_mods_dir,
+    custom_mods_dir_for, custom_themes_dir, custom_themes_dir_for, default_vault_dir,
+    expand_user_path, is_allowed_shell_id, migrate_local_customization_to_vault,
+    read_bounded_regular_file, validate_vault_dir, window_state_file_path,
+    write_private_file_atomic,
 };
 pub use crypto::KdfParams;
 pub use model::{
@@ -27,7 +30,7 @@ pub use model::{
     Snippet, VaultSnapshot, current_os_id, format_host_port_forwards, parse_host_port_forwards,
 };
 pub use notify::RecommendedWatcher as VaultWatcher;
-pub use store::VaultStore;
+pub use store::{VaultStore, watch_customization_dir};
 
 /// Errors returned by vault operations.
 #[derive(Debug, Error)]
