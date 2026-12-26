@@ -1,0 +1,319 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Outer macOS HIG drop shadow -->
+    <filter id="icon-shadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000000" flood-opacity="0.30" />
+    </filter>
+
+    <!-- Soft halo behind the crisp >_ prompt -->
+    <filter id="prompt-halo" filterUnits="userSpaceOnUse" x="400" y="640" width="224" height="180">
+      <feGaussianBlur stdDeviation="9" />
+    </filter>
+
+    <!-- Tighter secondary glow around >_ -->
+    <filter id="prompt-halo-tight" filterUnits="userSpaceOnUse" x="420" y="660" width="184" height="140">
+      <feGaussianBlur stdDeviation="3.2" />
+    </filter>
+
+    <!-- Soft water blur for prompt reflection -->
+    <filter id="reflect-blur" filterUnits="userSpaceOnUse" x="430" y="750" width="164" height="100">
+      <feGaussianBlur stdDeviation="2.2" />
+    </filter>
+
+    <!-- Inner glass artwork clip (inside the anodized dark bezel) -->
+    <clipPath id="inner-squircle">
+      <rect x="128" y="128" width="768" height="768" rx="163" ry="163" />
+    </clipPath>
+
+    <!-- Water surface clip below the fjord shoreline (y=568..896) -->
+    <clipPath id="below-water">
+      <rect x="128" y="568" width="768" height="328" />
+    </clipPath>
+
+    <!-- Foreground shoreline clip (y=582..896) for foreground cliffs reflection -->
+    <clipPath id="below-shore">
+      <rect x="128" y="582" width="768" height="314" />
+    </clipPath>
+
+    <!-- Metallic anodized bezel gradients -->
+    <linearGradient id="bezel-outer" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#7c8087" />
+      <stop offset="10%" stop-color="#53575f" />
+      <stop offset="48%" stop-color="#31343b" />
+      <stop offset="88%" stop-color="#3a3d45" />
+      <stop offset="100%" stop-color="#50535a" />
+    </linearGradient>
+
+    <linearGradient id="bezel-mid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#191d25" />
+      <stop offset="50%" stop-color="#0f131a" />
+      <stop offset="100%" stop-color="#14171f" />
+    </linearGradient>
+
+    <linearGradient id="bezel-rim-sheen" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#d8e0e8" stop-opacity="0.72" />
+      <stop offset="22%" stop-color="#7c8794" stop-opacity="0.28" />
+      <stop offset="72%" stop-color="#3d434d" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#9ca6b2" stop-opacity="0.48" />
+    </linearGradient>
+
+    <!-- Deep Nordic twilight sky base -->
+    <linearGradient id="sky-bg" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#343b54" />
+      <stop offset="28%" stop-color="#2c385a" />
+      <stop offset="62%" stop-color="#1d445d" />
+      <stop offset="100%" stop-color="#246275" />
+    </linearGradient>
+
+    <!-- Upper-left dusty indigo sky atmosphere -->
+    <radialGradient id="sky-indigo" gradientUnits="userSpaceOnUse" cx="380" cy="240" r="320">
+      <stop offset="0%" stop-color="#4d577d" stop-opacity="0.52" />
+      <stop offset="55%" stop-color="#354064" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#23304d" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Sweeping emerald-teal northern lights glow (upper-right arching down into center pass) -->
+    <radialGradient id="aurora-arch" gradientUnits="userSpaceOnUse" cx="655" cy="365" r="275">
+      <stop offset="0%" stop-color="#47c2b6" stop-opacity="0.72" />
+      <stop offset="38%" stop-color="#31939e" stop-opacity="0.46" />
+      <stop offset="72%" stop-color="#1e566f" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#1a3450" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Luminous central cyan glacier pass radiance nestled right inside the valley -->
+    <radialGradient id="aurora-valley" gradientUnits="userSpaceOnUse" cx="504" cy="512" r="235">
+      <stop offset="0%" stop-color="#a8fbf7" stop-opacity="0.96" />
+      <stop offset="28%" stop-color="#76e4e8" stop-opacity="0.80" />
+      <stop offset="58%" stop-color="#3ca4b8" stop-opacity="0.38" />
+      <stop offset="86%" stop-color="#205772" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#1a3450" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Distant central pass ridge -->
+    <linearGradient id="mtn-far" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#589db0" stop-opacity="0.88" />
+      <stop offset="100%" stop-color="#437d92" stop-opacity="0.94" />
+    </linearGradient>
+
+    <!-- Mid-layer faceted cliffs -->
+    <linearGradient id="mtn-mid-left" x1="0" y1="0" x2="1" y2="0.9">
+      <stop offset="0%" stop-color="#2d3c4c" />
+      <stop offset="55%" stop-color="#364e62" />
+      <stop offset="100%" stop-color="#476e83" />
+    </linearGradient>
+
+    <linearGradient id="mtn-mid-right" x1="1" y1="0" x2="0" y2="0.9">
+      <stop offset="0%" stop-color="#21384a" />
+      <stop offset="55%" stop-color="#31576e" />
+      <stop offset="100%" stop-color="#46768c" />
+    </linearGradient>
+
+    <!-- Main silhouette cliffs -->
+    <linearGradient id="mtn-front-left" x1="0" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#222c3a" />
+      <stop offset="100%" stop-color="#141e29" />
+    </linearGradient>
+
+    <linearGradient id="mtn-front-right" x1="1" y1="0" x2="0.1" y2="1">
+      <stop offset="0%" stop-color="#182736" />
+      <stop offset="100%" stop-color="#0d1722" />
+    </linearGradient>
+
+    <!-- Nearest dark basalt foreground promontories -->
+    <linearGradient id="mtn-near-left" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#151e28" />
+      <stop offset="100%" stop-color="#0a1119" />
+    </linearGradient>
+
+    <linearGradient id="mtn-near-right" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0e1824" />
+      <stop offset="100%" stop-color="#070e17" />
+    </linearGradient>
+
+    <!-- Water surface base gradient (luminous central fjord reflection fading to rich midnight blue) -->
+    <linearGradient id="water-base" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#69bac6" />
+      <stop offset="22%" stop-color="#438398" />
+      <stop offset="58%" stop-color="#1f465e" />
+      <stop offset="100%" stop-color="#122336" />
+    </linearGradient>
+
+    <!-- Radial luminous cyan shimmer in the upper-center water channel -->
+    <radialGradient id="water-channel-glow" gradientUnits="userSpaceOnUse" cx="512" cy="596" r="245">
+      <stop offset="0%" stop-color="#8ae5ee" stop-opacity="0.82" />
+      <stop offset="36%" stop-color="#4fa3b6" stop-opacity="0.44" />
+      <stop offset="74%" stop-color="#1c4158" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#102032" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Glassy depth overlay on mirrored mountains -->
+    <linearGradient id="water-depth-overlay" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#132e40" stop-opacity="0.08" />
+      <stop offset="35%" stop-color="#0f2537" stop-opacity="0.28" />
+      <stop offset="76%" stop-color="#0c1b2c" stop-opacity="0.62" />
+      <stop offset="100%" stop-color="#0b1625" stop-opacity="0.78" />
+    </linearGradient>
+
+    <!-- Subtle top-left glass glint & edge vignette -->
+    <linearGradient id="glass-vignette" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.11" />
+      <stop offset="14%" stop-color="#ffffff" stop-opacity="0.02" />
+      <stop offset="80%" stop-color="#000000" stop-opacity="0.04" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.22" />
+    </linearGradient>
+
+    <!-- Prompt reflection fade -->
+    <linearGradient id="prompt-reflect-fade" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#9cf2fa" stop-opacity="0.48" />
+      <stop offset="50%" stop-color="#5ec2d4" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#3c8ea0" stop-opacity="0" />
+    </linearGradient>
+
+    <!-- Mid + distant mountains (waterline at y=568) -->
+    <g id="fjord-mid-mountains">
+      <!-- Distant misty ridge in the center pass -->
+      <polygon points="434,540 478,523 514,512 552,486 588,476 620,488 620,568 434,568" fill="url(#mtn-far)" />
+      <polygon points="552,486 588,476 572,516 520,536" fill="#70bdcc" opacity="0.48" />
+
+      <!-- Mid-back left mountain range -->
+      <polygon points="270,398 318,418 352,415 398,444 432,508 482,568 365,568 270,485" fill="url(#mtn-mid-left)" />
+      <polygon points="352,415 376,470 418,532 482,568 432,508 398,444" fill="#273e52" opacity="0.52" />
+      <polygon points="318,418 352,415 362,462 314,472" fill="#436076" opacity="0.42" />
+
+      <!-- Mid-back right mountain range -->
+      <polygon points="738,412 692,442 654,430 612,446 588,488 544,568 650,568 738,488" fill="url(#mtn-mid-right)" />
+      <polygon points="654,430 632,482 592,534 544,568 588,488 612,446" fill="#356178" opacity="0.50" />
+      <polygon points="692,442 654,430 644,480 688,486" fill="#213c4f" opacity="0.48" />
+
+      <!-- Main left cliff massif -->
+      <polygon points="120,276 232,324 274,388 318,454 358,482 408,568 120,568" fill="url(#mtn-front-left)" />
+      <polygon points="232,324 274,388 262,438 226,392" fill="#2f3d4f" opacity="0.65" />
+      <polygon points="274,388 318,454 358,482 320,504 262,438" fill="#1e2b3a" opacity="0.72" />
+      <polygon points="120,276 232,324 226,392 120,368" fill="#2a3647" opacity="0.55" />
+
+      <!-- Main right cliff massif -->
+      <polygon points="904,282 770,348 726,422 686,464 606,506 544,568 904,568" fill="url(#mtn-front-right)" />
+      <polygon points="770,348 790,398 732,456 726,422" fill="#273c4f" opacity="0.68" />
+      <polygon points="770,348 904,282 904,358 790,398" fill="#203446" opacity="0.52" />
+      <polygon points="726,422 732,456 648,504 686,464" fill="#192d3e" opacity="0.65" />
+    </g>
+
+    <!-- Nearest dark basalt foreground promontories (shoreline at y=582) -->
+    <g id="fjord-near-cliffs">
+      <polygon points="120,434 224,476 266,518 338,534 405,582 120,582" fill="url(#mtn-near-left)" />
+      <polygon points="120,434 224,476 212,512 120,492" fill="#202b38" opacity="0.45" />
+
+      <polygon points="904,438 798,478 754,518 682,534 605,582 904,582" fill="url(#mtn-near-right)" />
+      <polygon points="904,438 798,478 812,512 904,494" fill="#172635" opacity="0.48" />
+    </g>
+  </defs>
+
+  <!-- Outer sculpted dark titanium/obsidian squircle frame -->
+  <g filter="url(#icon-shadow)">
+    <rect x="100" y="100" width="824" height="824" rx="183" ry="183" fill="url(#bezel-outer)" />
+    <rect x="108" y="108" width="808" height="808" rx="176" ry="176" fill="url(#bezel-mid)" />
+    <!-- Outer specular metallic bezel highlight -->
+    <rect x="101.5" y="101.5" width="821" height="821" rx="181.5" ry="181.5" fill="none" stroke="url(#bezel-rim-sheen)" stroke-width="2.5" />
+    <!-- Crisp inner dark bevel ring -->
+    <rect x="125" y="125" width="774" height="774" rx="166" ry="166" fill="none" stroke="#5b6573" stroke-opacity="0.48" stroke-width="2.2" />
+  </g>
+
+  <!-- Main artwork clipped inside inner glass squircle -->
+  <g clip-path="url(#inner-squircle)">
+    <!-- Twilight sky + smooth multi-layer radial aurora (zero filter clipping) -->
+    <rect x="128" y="128" width="768" height="444" fill="url(#sky-bg)" />
+    <rect x="128" y="128" width="768" height="444" fill="url(#sky-indigo)" />
+    <rect x="128" y="128" width="768" height="444" fill="url(#aurora-arch)" />
+    <rect x="128" y="128" width="768" height="444" fill="url(#aurora-valley)" />
+
+    <!-- Distant & mid-layer fjord cliffs (meeting water at y=568) -->
+    <use href="#fjord-mid-mountains" />
+
+    <!-- Water surface & mirrored reflections starting smoothly at y=568 -->
+    <g clip-path="url(#below-water)">
+      <!-- Luminous reflected fjord water base -->
+      <rect x="128" y="568" width="768" height="328" fill="url(#water-base)" />
+      <rect x="128" y="568" width="768" height="328" fill="url(#water-channel-glow)" />
+
+      <!-- Subtle distant horizon water shimmer right in the pass -->
+      <rect x="478" y="568" width="68" height="10" fill="#99ecf2" opacity="0.45" />
+
+      <!-- Reflected mid & main mountains mirrored across y=568 -->
+      <g transform="translate(0, 1136) scale(1, -1)" opacity="0.58">
+        <use href="#fjord-mid-mountains" />
+      </g>
+
+      <!-- Reflected nearest dark cliffs mirrored across y=582 -->
+      <g clip-path="url(#below-shore)">
+        <g transform="translate(0, 1164) scale(1, -1)" opacity="0.72">
+          <use href="#fjord-near-cliffs" />
+        </g>
+      </g>
+
+      <!-- Deep glassy midnight water darkening overlay -->
+      <rect x="128" y="568" width="768" height="328" fill="url(#water-depth-overlay)" />
+
+      <!-- Delicate calm water shoreline glints -->
+      <line x1="128" y1="582.5" x2="405" y2="582.5" stroke="#538fa0" stroke-opacity="0.22" stroke-width="1.2" />
+      <line x1="605" y1="582.5" x2="896" y2="582.5" stroke="#538fa0" stroke-opacity="0.22" stroke-width="1.2" />
+    </g>
+
+    <!-- Nearest dark basalt foreground promontories above the y=582 shoreline -->
+    <use href="#fjord-near-cliffs" />
+
+    <!-- Subtle water reflection of >_ prompt right underneath -->
+    <g opacity="0.52" filter="url(#reflect-blur)">
+      <path d="M 465 782 L 494 806 L 465 828"
+            fill="none"
+            stroke="url(#prompt-reflect-fade)"
+            stroke-width="10"
+            stroke-linecap="round"
+            stroke-linejoin="round" />
+      <line x1="511" y1="774" x2="555" y2="774"
+            stroke="url(#prompt-reflect-fade)"
+            stroke-width="10"
+            stroke-linecap="round" />
+    </g>
+
+    <!-- Glowing >_ terminal prompt: soft blurred halo layers behind + razor-sharp unblurred core on top -->
+    <g filter="url(#prompt-halo)" opacity="0.65">
+      <path d="M 465 700 L 494 729 L 465 758"
+            fill="none"
+            stroke="#58dcf0"
+            stroke-width="15"
+            stroke-linecap="round"
+            stroke-linejoin="round" />
+      <line x1="511" y1="758" x2="555" y2="758"
+            stroke="#58dcf0"
+            stroke-width="15"
+            stroke-linecap="round" />
+    </g>
+    <g filter="url(#prompt-halo-tight)" opacity="0.75">
+      <path d="M 465 700 L 494 729 L 465 758"
+            fill="none"
+            stroke="#94f3ff"
+            stroke-width="12"
+            stroke-linecap="round"
+            stroke-linejoin="round" />
+      <line x1="511" y1="758" x2="555" y2="758"
+            stroke="#94f3ff"
+            stroke-width="12"
+            stroke-linecap="round" />
+    </g>
+    <!-- Razor-sharp ice-white prompt core (no blur) -->
+    <path d="M 465 700 L 494 729 L 465 758"
+          fill="none"
+          stroke="#e8fdff"
+          stroke-width="10"
+          stroke-linecap="round"
+          stroke-linejoin="round" />
+    <line x1="511" y1="758" x2="555" y2="758"
+          stroke="#e8fdff"
+          stroke-width="10"
+          stroke-linecap="round" />
+
+    <!-- Subtle inner glass sheen & top lens rim -->
+    <rect x="128" y="128" width="768" height="768" fill="url(#glass-vignette)" />
+    <rect x="129.5" y="129.5" width="765" height="765" rx="161.5" ry="161.5" fill="none" stroke="#a6cce0" stroke-opacity="0.18" stroke-width="2" />
+  </g>
+</svg>
