@@ -12,7 +12,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -20,7 +20,7 @@ use parking_lot::Mutex;
 use russh::keys::ssh_key::certificate::{self, CertType};
 use russh::keys::{Certificate, PrivateKey, PublicKey};
 use russh::server::{self, Auth, ChannelOpenHandle, Handler, Msg, Response, RunningServerHandle, Server, Session};
-use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Pty, Sig};
+use russh::{Channel, ChannelId, ChannelOpenFailure, Disconnect, MethodKind, MethodSet, Preferred, Pty, Sig, cipher, kex, mac};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -93,6 +93,19 @@ pub struct LoopbackSshOptions {
     /// rejects them fail-closed.
     pub probe_unsolicited_channels: bool,
     pub banner: Option<String>,
+    /// Optional custom SSH `Preferred` algorithm suite (e.g. legacy SHA-1/CBC to verify
+    /// Fjord's hardened allowlist rejects weak cryptography).
+    pub preferred_override: Option<Preferred>,
+    /// Optional cap on bytes returned per `SSH_FXP_READ` response to exercise short-read handling.
+    pub sftp_max_read_chunk: Option<usize>,
+    /// Whether SFTP `SSH_FXP_VERSION` advertises `posix-rename@openssh.com` (default `true`).
+    pub sftp_advertise_posix_rename: bool,
+    /// One-shot fault injection: abruptly disconnect the SSH session after N `SSH_FXP_READ`
+    /// packets on the first connection to test automatic SFTP reconnect + resume.
+    pub sftp_drop_once_after_reads: Option<u64>,
+    /// One-shot fault injection: abruptly disconnect the SSH session after N `SSH_FXP_WRITE`
+    /// packets on the first connection to test automatic SFTP reconnect + resume.
+    pub sftp_drop_once_after_writes: Option<u64>,
 }
 
 impl Default for LoopbackSshOptions {
@@ -108,6 +121,40 @@ impl Default for LoopbackSshOptions {
             allow_tcpip_forward: true,
             probe_unsolicited_channels: false,
             banner: None,
+            preferred_override: None,
+            sftp_max_read_chunk: None,
+            sftp_advertise_posix_rename: true,
+            sftp_drop_once_after_reads: None,
+            sftp_drop_once_after_writes: None,
+        }
+    }
+}
+
+impl LoopbackSshOptions {
+    /// Build options for a server offering ONLY legacy weak KEX (`diffie-hellman-group14-sha1`)
+    /// and weak MAC (`hmac-sha1`) so tests can verify Fjord refuses insecure handshakes.
+    pub fn weak_legacy_kex() -> Self {
+        let pref = Preferred {
+            kex: Cow::Borrowed(&[kex::DH_G14_SHA1]),
+            mac: Cow::Borrowed(&[mac::HMAC_SHA1]),
+            ..Default::default()
+        };
+        Self {
+            preferred_override: Some(pref),
+            ..Default::default()
+        }
+    }
+
+    /// Build options for a server offering ONLY legacy CBC cipher (`aes256-cbc`) so tests can
+    /// verify Fjord's cipher allowlist refuses non-AEAD/non-CTR CBC ciphers.
+    pub fn weak_legacy_cbc_cipher() -> Self {
+        let pref = Preferred {
+            cipher: Cow::Borrowed(&[cipher::AES_256_CBC]),
+            ..Default::default()
+        };
+        Self {
+            preferred_override: Some(pref),
+            ..Default::default()
         }
     }
 }
@@ -177,6 +224,9 @@ impl LoopbackSshServer {
             nodelay: true,
             ..Default::default()
         };
+        if let Some(pref) = opts.preferred_override {
+            cfg.preferred = pref;
+        }
         cfg.keys.push(host_key);
         if let Some(cert) = opts.host_certificate {
             cfg.certificates.push(cert);
@@ -199,6 +249,12 @@ impl LoopbackSshServer {
             allow_tcpip_forward: opts.allow_tcpip_forward,
             probe_unsolicited_channels: opts.probe_unsolicited_channels,
             banner: opts.banner,
+            sftp_max_read_chunk: opts.sftp_max_read_chunk,
+            sftp_advertise_posix_rename: opts.sftp_advertise_posix_rename,
+            sftp_drop_once_after_reads: opts.sftp_drop_once_after_reads,
+            sftp_drop_once_after_writes: opts.sftp_drop_once_after_writes,
+            sftp_read_drop_fired: AtomicBool::new(false),
+            sftp_write_drop_fired: AtomicBool::new(false),
             telemetry: Arc::clone(&telemetry),
         });
 
@@ -318,6 +374,12 @@ struct SharedServerState {
     allow_tcpip_forward: bool,
     probe_unsolicited_channels: bool,
     banner: Option<String>,
+    sftp_max_read_chunk: Option<usize>,
+    sftp_advertise_posix_rename: bool,
+    sftp_drop_once_after_reads: Option<u64>,
+    sftp_drop_once_after_writes: Option<u64>,
+    sftp_read_drop_fired: AtomicBool,
+    sftp_write_drop_fired: AtomicBool,
     telemetry: Arc<Mutex<LoopbackServerTelemetry>>,
 }
 
@@ -600,7 +662,11 @@ impl Handler for LoopbackClientHandler {
         }
         self.sftp_channels.insert(
             channel,
-            SftpConnectionState::new(self.shared.sftp_root.clone()),
+            SftpConnectionState::new(
+                self.shared.sftp_root.clone(),
+                self.shared.sftp_max_read_chunk,
+                self.shared.sftp_advertise_posix_rename,
+            ),
         );
         session.channel_success(channel)?;
         Ok(())
@@ -616,6 +682,7 @@ impl Handler for LoopbackClientHandler {
             sftp.rx_buf.extend_from_slice(data);
             let mut responses = Vec::new();
             let mut processed = 0u64;
+            let mut trigger_drop = false;
             while sftp.rx_buf.len() >= 4 {
                 let pkt_len = u32::from_be_bytes([
                     sftp.rx_buf[0],
@@ -631,6 +698,28 @@ impl Handler for LoopbackClientHandler {
                 if let Some(resp) = sftp.handle_packet(&packet) {
                     responses.push(resp);
                 }
+                if let Some(limit) = self.shared.sftp_drop_once_after_reads
+                    && sftp.read_ops >= limit
+                    && self
+                        .shared
+                        .sftp_read_drop_fired
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    trigger_drop = true;
+                    break;
+                }
+                if let Some(limit) = self.shared.sftp_drop_once_after_writes
+                    && sftp.write_ops >= limit
+                    && self
+                        .shared
+                        .sftp_write_drop_fired
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    trigger_drop = true;
+                    break;
+                }
             }
             if processed > 0 {
                 self.shared.telemetry.lock().sftp_requests += processed;
@@ -640,6 +729,13 @@ impl Handler for LoopbackClientHandler {
                 framed.extend_from_slice(&(resp.len() as u32).to_be_bytes());
                 framed.extend_from_slice(&resp);
                 session.data(channel, framed)?;
+            }
+            if trigger_drop {
+                let _ = session.disconnect(
+                    Disconnect::ConnectionLost,
+                    "injected mid-transfer SFTP drop",
+                    "en",
+                );
             }
             return Ok(());
         }
@@ -662,6 +758,18 @@ impl Handler for LoopbackClientHandler {
                 if let Some(rest) = line.strip_prefix("exit") {
                     let code = rest.trim().parse::<u32>().unwrap_or(0);
                     session.exit_status_request(channel, code)?;
+                    session.eof(channel)?;
+                    session.close(channel)?;
+                    return Ok(());
+                }
+                if line == "kill-term" {
+                    session.exit_signal_request(
+                        channel,
+                        Sig::TERM,
+                        false,
+                        "terminated by loopback test",
+                        "en",
+                    )?;
                     session.eof(channel)?;
                     session.close(channel)?;
                     return Ok(());
@@ -852,15 +960,23 @@ enum SftpHandle {
 
 struct SftpConnectionState {
     root: PathBuf,
+    max_read_chunk: Option<usize>,
+    advertise_posix_rename: bool,
+    read_ops: u64,
+    write_ops: u64,
     rx_buf: Vec<u8>,
     next_handle: u64,
     handles: HashMap<String, SftpHandle>,
 }
 
 impl SftpConnectionState {
-    fn new(root: PathBuf) -> Self {
+    fn new(root: PathBuf, max_read_chunk: Option<usize>, advertise_posix_rename: bool) -> Self {
         Self {
             root,
+            max_read_chunk,
+            advertise_posix_rename,
+            read_ops: 0,
+            write_ops: 0,
             rx_buf: Vec::new(),
             next_handle: 1,
             handles: HashMap::new(),
@@ -905,8 +1021,10 @@ impl SftpConnectionState {
         if op == SSH_FXP_INIT {
             let mut w = PacketWriter::new(SSH_FXP_VERSION);
             w.write_u32(3);
-            w.write_str("posix-rename@openssh.com");
-            w.write_str("1");
+            if self.advertise_posix_rename {
+                w.write_str("posix-rename@openssh.com");
+                w.write_str("1");
+            }
             return Some(w.into_bytes());
         }
         let id = r.read_u32()?;
@@ -1027,9 +1145,13 @@ impl SftpConnectionState {
                 }
             }
             SSH_FXP_READ => {
+                self.read_ops += 1;
                 let hid = r.read_string().unwrap_or_default();
                 let offset = r.read_u64().unwrap_or(0);
-                let len = r.read_u32().unwrap_or(0).min(256 * 1024) as usize;
+                let mut len = r.read_u32().unwrap_or(0).min(256 * 1024) as usize;
+                if let Some(cap) = self.max_read_chunk {
+                    len = len.min(cap.max(1));
+                }
                 let Some(SftpHandle::File(file)) = self.handles.get_mut(&hid) else {
                     return Some(status_packet(id, SSH_FX_FAILURE, "bad file handle"));
                 };
@@ -1049,6 +1171,7 @@ impl SftpConnectionState {
                 }
             }
             SSH_FXP_WRITE => {
+                self.write_ops += 1;
                 let hid = r.read_string().unwrap_or_default();
                 let offset = r.read_u64().unwrap_or(0);
                 let data = r.read_bytes().unwrap_or_default();
@@ -1117,7 +1240,7 @@ impl SftpConnectionState {
             }
             SSH_FXP_EXTENDED => {
                 let ext = r.read_string().unwrap_or_default();
-                if ext == "posix-rename@openssh.com" {
+                if ext == "posix-rename@openssh.com" && self.advertise_posix_rename {
                     let old_raw = r.read_string().unwrap_or_default();
                     let new_raw = r.read_string().unwrap_or_default();
                     let (Ok((_, old_real)), Ok((_, new_real))) =

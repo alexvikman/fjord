@@ -1511,7 +1511,7 @@ impl IoPipelineState {
             }
 
             if scrolled_lines > 0 {
-                grapheme_state.on_scroll(scrolled_lines, min_history_line);
+                grapheme_state.prune_history(min_history_line);
                 reader_graphics
                     .lock()
                     .on_scroll(scrolled_lines, min_history_line, false);
@@ -1590,7 +1590,7 @@ impl IoPipelineState {
                                 extra_primary_scroll = extra_primary_scroll.saturating_add(extra_scroll);
                                 min_history_line = next_min;
                             }
-                            grapheme_state.on_scroll(extra_scroll, next_min);
+                            grapheme_state.prune_history(next_min);
                             reader_graphics
                                 .lock()
                                 .on_scroll(extra_scroll, next_min, is_alt);
@@ -1639,7 +1639,7 @@ impl IoPipelineState {
                                 extra_primary_scroll = extra_primary_scroll.saturating_add(extra_scroll);
                                 min_history_line = next_min;
                             }
-                            grapheme_state.on_scroll(extra_scroll, next_min);
+                            grapheme_state.prune_history(next_min);
                             reader_graphics
                                 .lock()
                                 .on_scroll(extra_scroll, next_min, is_alt);
@@ -1708,7 +1708,7 @@ impl IoPipelineState {
                                         extra_primary_scroll.saturating_add(extra_scroll);
                                     min_history_line = next_min;
                                 }
-                                grapheme_state.on_scroll(extra_scroll, next_min);
+                                grapheme_state.prune_history(next_min);
                                 reader_graphics
                                     .lock()
                                     .on_scroll(extra_scroll, next_min, is_alt);
@@ -1744,7 +1744,7 @@ impl IoPipelineState {
                                         extra_primary_scroll.saturating_add(extra_scroll);
                                     min_history_line = next_min;
                                 }
-                                grapheme_state.on_scroll(extra_scroll, next_min);
+                                grapheme_state.prune_history(next_min);
                                 reader_graphics
                                     .lock()
                                     .on_scroll(extra_scroll, next_min, is_alt);

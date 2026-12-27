@@ -129,6 +129,35 @@ impl GraphemeState {
         } else {
             self.primary_scrolled = self.primary_scrolled.saturating_add(count);
         }
+        // Shift protected cells and VT100 line attributes immediately in exact byte-stream order
+        // so sequences arriving later in the same chunk (e.g. `CSI 2 J CSI H ESC # 3`) are never
+        // retroactively shifted by an earlier scroll.
+        if !self.protected_cells.is_empty() {
+            let shifted: HashSet<(i32, usize)> = self
+                .protected_cells
+                .drain()
+                .filter_map(|(l, c)| {
+                    let nl = l - count;
+                    (nl >= 0).then_some((nl, c))
+                })
+                .collect();
+            self.protected_cells = shifted;
+        }
+        if !self.line_attrs.is_empty() {
+            let shifted: HashMap<i32, LineWidthAttr> = self
+                .line_attrs
+                .drain()
+                .filter_map(|(l, a)| {
+                    let nl = l - count;
+                    if on_alt_screen && nl < 0 {
+                        None
+                    } else {
+                        Some((nl, a))
+                    }
+                })
+                .collect();
+            self.line_attrs = shifted;
+        }
     }
 
     fn on_screen_swap(&mut self, entered_alt: bool) {
@@ -297,31 +326,9 @@ impl GraphemeState {
         &self.line_attrs
     }
 
-    pub(crate) fn on_scroll(&mut self, scrolled_lines: i32, min_history_line: i32) {
-        if scrolled_lines <= 0 {
-            return;
-        }
-        if !self.protected_cells.is_empty() {
-            let shifted: HashSet<(i32, usize)> = self
-                .protected_cells
-                .drain()
-                .filter_map(|(l, c)| {
-                    let nl = l - scrolled_lines;
-                    (nl >= 0).then_some((nl, c))
-                })
-                .collect();
-            self.protected_cells = shifted;
-        }
+    pub(crate) fn prune_history(&mut self, min_history_line: i32) {
         if !self.line_attrs.is_empty() {
-            let shifted: HashMap<i32, LineWidthAttr> = self
-                .line_attrs
-                .drain()
-                .filter_map(|(l, a)| {
-                    let nl = l - scrolled_lines;
-                    (nl >= min_history_line).then_some((nl, a))
-                })
-                .collect();
-            self.line_attrs = shifted;
+            self.line_attrs.retain(|&l, _| l >= min_history_line);
         }
     }
 

@@ -828,3 +828,351 @@ fn loopback_ssh_rejects_unsolicited_server_channels() {
         "expected x11, direct-tcpip, and forwarded-streamlocal to be rejected"
     );
 }
+
+#[test]
+fn loopback_ssh_rejects_weak_sha1_kex_and_cbc_ciphers() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("weakcrypto");
+
+    // 1. Server offering ONLY legacy SHA-1 KEX + HMAC-SHA1 must be refused by hardened client.
+    {
+        let kh = work.path().join("kh_sha1");
+        let srv = rt
+            .block_on(LoopbackSshServer::start(LoopbackSshOptions::weak_legacy_kex()))
+            .expect("start weak SHA-1 KEX server");
+        srv.write_known_hosts_entry(&kh).unwrap();
+
+        let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+        let exit_cb = Arc::clone(&exit_slot);
+        let _s = SshSession::spawn_with_hooks(srv.ssh_config(kh), true, |_| {}, || {}, move |e| {
+            *exit_cb.lock() = Some(e);
+        })
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || exit_slot.lock().is_some()));
+        let exit = exit_slot.lock().clone().unwrap();
+        assert_ne!(
+            exit.kind,
+            SessionExitKind::Clean,
+            "hardened client must refuse weak SHA-1 KEX"
+        );
+    }
+
+    // 2. Server offering ONLY legacy AES-256-CBC cipher must be refused by hardened client.
+    {
+        let kh = work.path().join("kh_cbc");
+        let srv = rt
+            .block_on(LoopbackSshServer::start(
+                LoopbackSshOptions::weak_legacy_cbc_cipher(),
+            ))
+            .expect("start weak CBC server");
+        srv.write_known_hosts_entry(&kh).unwrap();
+
+        let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+        let exit_cb = Arc::clone(&exit_slot);
+        let _s = SshSession::spawn_with_hooks(srv.ssh_config(kh), true, |_| {}, || {}, move |e| {
+            *exit_cb.lock() = Some(e);
+        })
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || exit_slot.lock().is_some()));
+        let exit = exit_slot.lock().clone().unwrap();
+        assert_ne!(
+            exit.kind,
+            SessionExitKind::Clean,
+            "hardened client must refuse weak CBC cipher"
+        );
+    }
+}
+
+#[test]
+fn loopback_ssh_startup_command_exit_signal_and_tunnel_only() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("lifecycle");
+    let kh = work.path().join("known_hosts");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions::default()))
+        .expect("start lifecycle server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    // 1. RFC 4254 §6.5 `startup_command` (exec with PTY)
+    {
+        let mut cfg = server.ssh_config(kh.clone());
+        cfg.startup_command = Some("echo STARTUP_CMD_OK".to_string());
+        let output = Arc::new(Mutex::new(String::new()));
+        let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+        let out_cb = Arc::clone(&output);
+        let exit_cb = Arc::clone(&exit_slot);
+        let _s = SshSession::spawn_with_hooks(
+            cfg,
+            true,
+            move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+            || {},
+            move |e| *exit_cb.lock() = Some(e),
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || exit_slot.lock().is_some()));
+        assert!(
+            output.lock().contains("STARTUP_CMD_OK"),
+            "missing startup_command output; got {:?}",
+            *output.lock()
+        );
+        assert_eq!(exit_slot.lock().as_ref().unwrap().kind, SessionExitKind::Clean);
+        assert!(
+            server
+                .telemetry()
+                .exec_commands
+                .iter()
+                .any(|c| c == "echo STARTUP_CMD_OK")
+        );
+    }
+
+    // 2. RFC 4254 §6.10 `exit-signal` classifies as Disconnected with signal name
+    {
+        let cfg = server.ssh_config(kh.clone());
+        let output = Arc::new(Mutex::new(String::new()));
+        let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+        let out_cb = Arc::clone(&output);
+        let exit_cb = Arc::clone(&exit_slot);
+        let sess = SshSession::spawn_with_hooks(
+            cfg,
+            true,
+            move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+            || {},
+            move |e| *exit_cb.lock() = Some(e),
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || output.lock().contains("READY")));
+        sess.write(b"kill-term\n").unwrap();
+        assert!(wait_until(Duration::from_secs(5), || exit_slot.lock().is_some()));
+        let exit = exit_slot.lock().clone().unwrap();
+        assert_eq!(exit.kind, SessionExitKind::Disconnected);
+        assert_eq!(exit.signal.as_deref(), Some("TERM"));
+    }
+
+    // 3. Tunnel-only (`-N`) stays alive without shell and exits cleanly on Ctrl+C (`0x03`)
+    {
+        let mut cfg = server.ssh_config(kh);
+        cfg.tunnel_only = true;
+        let connected = Arc::new(AtomicBool::new(false));
+        let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+        let conn_cb = Arc::clone(&connected);
+        let exit_cb = Arc::clone(&exit_slot);
+        let sess = SshSession::spawn_with_hooks(
+            cfg,
+            true,
+            |_| {},
+            move || conn_cb.store(true, Ordering::Release),
+            move |e| *exit_cb.lock() = Some(e),
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || connected.load(Ordering::Acquire)));
+        sess.write(&[0x03]).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || exit_slot.lock().is_some()));
+        let exit = exit_slot.lock().clone().unwrap();
+        assert!(matches!(
+            exit.kind,
+            SessionExitKind::Clean | SessionExitKind::ClosedByUser
+        ));
+    }
+}
+
+#[test]
+fn loopback_sftp_short_reads_and_no_posix_rename_fallback() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("sftp-edge");
+    let kh = work.path().join("known_hosts");
+
+    // Cap server reads to 4 KiB (< 32 KiB client request) and disable `posix-rename@openssh.com`.
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions {
+            sftp_max_read_chunk: Some(4096),
+            sftp_advertise_posix_rename: false,
+            ..Default::default()
+        }))
+        .expect("start short-read SFTP server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    let sftp = SftpSession::new(server.ssh_config(kh));
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let payload_v1: Vec<u8> = (0usize..(128 * 1024))
+        .map(|i| ((i.wrapping_mul(19) + 3) & 0xFF) as u8)
+        .collect();
+    let payload_v2: Vec<u8> = (0usize..(200 * 1024))
+        .map(|i| ((i.wrapping_mul(53) ^ (i >> 5)) & 0xFF) as u8)
+        .collect();
+    let src1 = work.path().join("v1.bin");
+    let src2 = work.path().join("v2.bin");
+    fs::write(&src1, &payload_v1).unwrap();
+    fs::write(&src2, &payload_v2).unwrap();
+
+    // Upload v1 then overwrite with v2 (exercises non-posix-rename fallback overwrite path!).
+    sftp.upload_file_streaming(
+        src1,
+        "/target.bin".to_string(),
+        TransferConflictPolicy::Overwrite,
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .expect("upload v1");
+    sftp.upload_file_streaming(
+        src2,
+        "/target.bin".to_string(),
+        TransferConflictPolicy::Overwrite,
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .expect("overwrite v2 without posix-rename");
+
+    // Download v2 while server caps every read to 4 KiB (50 sequential short reads!).
+    let dl_dir = work.path().join("dl");
+    fs::create_dir_all(&dl_dir).unwrap();
+    let dl = sftp
+        .download_file_streaming(
+            "/target.bin".to_string(),
+            dl_dir.clone(),
+            TransferConflictPolicy::Overwrite,
+            Some(payload_v2.len() as u64),
+            None,
+            cancel,
+            |_| {},
+        )
+        .expect("short-read download");
+    assert_eq!(dl.bytes_transferred, payload_v2.len() as u64);
+    assert_eq!(fs::read(dl_dir.join("target.bin")).unwrap(), payload_v2);
+}
+
+#[test]
+fn loopback_sftp_mid_transfer_drop_auto_recovers_upload_and_download() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("sftp-drop");
+    let kh = work.path().join("known_hosts");
+
+    // Inject a one-shot connection drop mid-upload (after 4 writes) AND mid-download (after 4 reads).
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions {
+            sftp_drop_once_after_writes: Some(4),
+            sftp_drop_once_after_reads: Some(4),
+            ..Default::default()
+        }))
+        .expect("start fault-injection SFTP server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    let sftp = SftpSession::new(server.ssh_config(kh));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let payload: Vec<u8> = (0usize..(512 * 1024))
+        .map(|i| ((i.wrapping_mul(73) ^ (i >> 4)) & 0xFF) as u8)
+        .collect();
+    let src = work.path().join("resilient.bin");
+    fs::write(&src, &payload).unwrap();
+
+    let up = sftp
+        .upload_file_streaming(
+            src,
+            "/resilient.bin".to_string(),
+            TransferConflictPolicy::Overwrite,
+            Arc::clone(&cancel),
+            |_| {},
+        )
+        .expect("upload should auto-recover from mid-stream disconnect");
+    assert!(
+        up.retries >= 1,
+        "expected upload retry after injected drop, got retries={}",
+        up.retries
+    );
+    assert_eq!(fs::read(server.sftp_root().join("resilient.bin")).unwrap(), payload);
+
+    let dl_dir = work.path().join("dl");
+    fs::create_dir_all(&dl_dir).unwrap();
+    let dl = sftp
+        .download_file_streaming(
+            "/resilient.bin".to_string(),
+            dl_dir.clone(),
+            TransferConflictPolicy::Overwrite,
+            Some(payload.len() as u64),
+            None,
+            cancel,
+            |_| {},
+        )
+        .expect("download should auto-recover from mid-stream disconnect");
+    assert!(
+        dl.retries >= 1,
+        "expected download retry after injected drop, got retries={}",
+        dl.retries
+    );
+    assert_eq!(fs::read(dl_dir.join("resilient.bin")).unwrap(), payload);
+}
+
+#[test]
+fn loopback_sftp_recursive_tree_delete_and_symlink_refusal() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("sftp-tree");
+    let kh = work.path().join("known_hosts");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions::default()))
+        .expect("start tree SFTP server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    let sftp = SftpSession::new(server.ssh_config(kh));
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // Create nested directories and upload files into them.
+    sftp.ensure_remote_dirs_blocking(vec![
+        "/tree/a/b".to_string(),
+        "/tree/c".to_string(),
+    ])
+    .expect("ensure_remote_dirs");
+
+    let f1 = work.path().join("one.txt");
+    let f2 = work.path().join("two.txt");
+    fs::write(&f1, b"alpha").unwrap();
+    fs::write(&f2, b"beta").unwrap();
+    sftp.upload_file_streaming(
+        f1,
+        "/tree/a/b/one.txt".to_string(),
+        TransferConflictPolicy::Overwrite,
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .expect("upload one.txt");
+    sftp.upload_file_streaming(
+        f2,
+        "/tree/c/two.txt".to_string(),
+        TransferConflictPolicy::Overwrite,
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .expect("upload two.txt");
+
+    // Collect remote tree and confirm both nested files are discovered.
+    let tree = sftp
+        .collect_remote_tree_blocking("/tree".to_string())
+        .expect("collect_remote_tree");
+    assert!(tree.iter().any(|e| e.remote_path == "/tree/a/b/one.txt" && !e.is_dir));
+    assert!(tree.iter().any(|e| e.remote_path == "/tree/c/two.txt" && !e.is_dir));
+
+    // Security check (Unix): refusing symlink upload (`O_NOFOLLOW`) and symlink download overwrite.
+    #[cfg(unix)]
+    {
+        let real_secret = work.path().join("secret.txt");
+        fs::write(&real_secret, b"top-secret").unwrap();
+        let sym_upload = work.path().join("sym-upload.txt");
+        std::os::unix::fs::symlink(&real_secret, &sym_upload).unwrap();
+        let up_res = sftp.upload_file_streaming(
+            sym_upload,
+            "/should-fail.txt".to_string(),
+            TransferConflictPolicy::Overwrite,
+            Arc::clone(&cancel),
+            |_| {},
+        );
+        assert!(up_res.is_err(), "SFTP upload must refuse local symlinks (O_NOFOLLOW)");
+    }
+
+    // Recursive delete removes entire `/tree` hierarchy cleanly.
+    let (deleted_count, after) = sftp
+        .delete_recursive_and_list_blocking("/tree".to_string(), true, false, "/".to_string())
+        .expect("delete_recursive");
+    assert!(deleted_count >= 5, "expected recursive delete count >= 5, got {deleted_count}");
+    assert!(!after.entries.iter().any(|e| e.name == "tree"));
+}

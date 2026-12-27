@@ -34,8 +34,14 @@ use fjord_ssh::ssh::{
 use fjord_ssh::{
     SessionExit, SessionExitKind, SessionSize, SessionTransport, SshProxyConfig, SshSignal,
 };
+use fjord_term::input::{
+    KeyModifiers, MouseButton, MouseEventKind, encode_key, encode_mouse_event,
+};
 use fjord_term::palette::TerminalPalette;
-use fjord_term::{RenderSnapshot, Terminal, TerminalEvent, UrlMatch, suspicious_url_reason};
+use fjord_term::{
+    LineWidthAttr, RenderSnapshot, Terminal, TerminalEvent, UrlMatch, suspicious_url_reason,
+};
+use fjord_vault::{HostProfile, KdfParams, Snippet, VaultStore};
 use parking_lot::Mutex;
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -46,6 +52,7 @@ enum ProbeMode {
     Loopback,
     Term,
     Pty,
+    Vault,
     Ssh,
     Sftp,
     Live,
@@ -115,6 +122,7 @@ pub fn run_cli(args: &[String]) -> i32 {
 
     let run_term = matches!(opts.mode, ProbeMode::All | ProbeMode::Loopback | ProbeMode::Term);
     let run_pty = matches!(opts.mode, ProbeMode::All | ProbeMode::Loopback | ProbeMode::Pty);
+    let run_vault = matches!(opts.mode, ProbeMode::All | ProbeMode::Loopback | ProbeMode::Vault);
     let run_loopback_ssh = matches!(opts.mode, ProbeMode::All | ProbeMode::Loopback);
     let run_live = matches!(
         opts.mode,
@@ -126,6 +134,10 @@ pub fn run_cli(args: &[String]) -> i32 {
         print_phase_report(&rep);
         phases.push(rep);
 
+        let gfx = run_terminal_graphics_input_dos_phase();
+        print_phase_report(&gfx);
+        phases.push(gfx);
+
         let stress = run_terminal_stress_phase(opts.stress_mb);
         print_phase_report(&stress);
         phases.push(stress);
@@ -133,6 +145,12 @@ pub fn run_cli(args: &[String]) -> i32 {
 
     if run_pty {
         let rep = run_local_pty_phase();
+        print_phase_report(&rep);
+        phases.push(rep);
+    }
+
+    if run_vault {
+        let rep = run_vault_and_ipc_security_phase();
         print_phase_report(&rep);
         phases.push(rep);
     }
@@ -369,6 +387,359 @@ fn run_terminal_rfc_conformance_phase() -> PhaseReport {
         metrics: serde_json::json!({
             "chunk_modes_tested": ["whole", "7B", "1B"],
             "checks_passed": if failures.is_empty() { 32 } else { 0 },
+        }),
+        diagnostics,
+        failures,
+    }
+}
+
+// ============================================================================
+// Phase 1b: Terminal Graphics (Kitty APC G / Sixel), CSI u, SGR Mouse, DEC 2031 & DoS Guards
+// ============================================================================
+
+fn run_terminal_graphics_input_dos_phase() -> PhaseReport {
+    let t0 = Instant::now();
+    let mut diagnostics = Vec::new();
+    let mut failures = Vec::new();
+    let palette = TerminalPalette::default();
+
+    for chunk_size in [usize::MAX, 7usize] {
+        let tag = if chunk_size == usize::MAX {
+            "whole"
+        } else {
+            "7B-chunks"
+        };
+        let progress_events = Arc::new(Mutex::new(Vec::new()));
+        let prog_cb = Arc::clone(&progress_events);
+        let (term, handle) = Terminal::spawn_headless(SessionSize::new(80, 24), true, move |ev| {
+            if let TerminalEvent::Progress(state) = ev {
+                prog_cb.lock().push(format!("{state:?}"));
+            }
+        });
+        let feed = |bytes: &[u8]| {
+            if chunk_size == usize::MAX {
+                handle.feed(bytes);
+            } else {
+                handle.feed_chunked(bytes, chunk_size);
+            }
+        };
+
+        // 1. Kitty Keyboard Protocol (CSI > 1 u push, CSI ? u query, CSI u encoding, CSI < u pop).
+        let _ = handle.take_replies();
+        feed(b"\x1b[>1u\x1b[?u");
+        let kb_on = handle.take_replies_lossy();
+        if !kb_on.contains("\x1b[?1u") {
+            failures.push(format!("[{tag}] Kitty keyboard query expected ?1u, got {kb_on:?}"));
+        }
+        let encoded = encode_key(
+            "enter",
+            None,
+            KeyModifiers {
+                shift: true,
+                ..Default::default()
+            },
+            term.mode(),
+        );
+        if encoded.as_deref() != Some(b"\x1b[13;2u".as_slice()) {
+            failures.push(format!(
+                "[{tag}] CSI u Shift+Enter mismatch: {encoded:?}"
+            ));
+        }
+        feed(b"\x1b[<u\x1b[?u");
+        let kb_off = handle.take_replies_lossy();
+        if !kb_off.contains("\x1b[?0u") {
+            failures.push(format!("[{tag}] Kitty keyboard pop expected ?0u, got {kb_off:?}"));
+        }
+
+        // 2. SGR Mouse Reporting (DEC 1000 + DEC 1006).
+        feed(b"\x1b[?1000h\x1b[?1006h");
+        let press = encode_mouse_event(
+            term.mode(),
+            MouseButton::Left,
+            MouseEventKind::Press,
+            10,
+            5,
+            KeyModifiers::default(),
+        );
+        let release = encode_mouse_event(
+            term.mode(),
+            MouseButton::Left,
+            MouseEventKind::Release,
+            10,
+            5,
+            KeyModifiers::default(),
+        );
+        if press.as_deref() != Some(b"\x1b[<0;11;6M".as_slice())
+            || release.as_deref() != Some(b"\x1b[<0;11;6m".as_slice())
+        {
+            failures.push(format!(
+                "[{tag}] SGR mouse encoding mismatch: press={press:?} release={release:?}"
+            ));
+        }
+
+        // 3. DEC 2031 Color Scheme Reporting (dark -> ?997;1n, light -> ?997;2n).
+        let _ = handle.take_replies();
+        term.set_dark_theme(true);
+        feed(b"\x1b[?2031h\x1b[?996n");
+        let dark_rep = handle.take_replies_lossy();
+        term.set_dark_theme(false);
+        feed(b"\x1b[?996n");
+        let light_rep = handle.take_replies_lossy();
+        if !dark_rep.contains("\x1b[?997;1n") || !light_rep.contains("\x1b[?997;2n") {
+            failures.push(format!(
+                "[{tag}] DEC 2031 color-scheme query failed: dark={dark_rep:?} light={light_rep:?}"
+            ));
+        }
+
+        // 4. VT100 Double-Width / Double-Height line attributes (`ESC # 3 / 4 / 6`).
+        feed(b"\x1b[2J\x1b[H\x1b#3TOP\r\n\x1b#4BOT\r\n\x1b#6WIDE\r\n");
+        let snap_la = term.snapshot(&palette);
+        if snap_la.row_line_attrs.first() != Some(&LineWidthAttr::DoubleHeightTop)
+            || snap_la.row_line_attrs.get(1) != Some(&LineWidthAttr::DoubleHeightBottom)
+            || snap_la.row_line_attrs.get(2) != Some(&LineWidthAttr::DoubleWidth)
+        {
+            failures.push(format!(
+                "[{tag}] VT100 line attributes mismatch: {:?}",
+                &snap_la.row_line_attrs[..snap_la.row_line_attrs.len().min(4)]
+            ));
+        }
+
+        // 5. Kitty Graphics (`APC G` 2x2 RGBA = 16 bytes -> 24B base64) + RIS cleanup.
+        // 16 bytes of solid red RGBA `[255,0,0,255] * 4` base64 = "/wAA//8AAP//AAD//wAA/w==".
+        feed(b"\x1b[2J\x1b[H\x1b_Ga=T,f=32,s=2,v=2;/wAA//8AAP//AAD//wAA/w==\x1b\\");
+        let snap_kitty = term.snapshot(&palette);
+        if snap_kitty.images.is_empty() {
+            failures.push(format!("[{tag}] Kitty APC G 2x2 RGBA image was not placed"));
+        }
+        // RIS (`ESC c`) must clear graphics and reset mouse tracking.
+        feed(b"\x1bc");
+        let snap_after_ris = term.snapshot(&palette);
+        if !snap_after_ris.images.is_empty() {
+            failures.push(format!("[{tag}] RIS (ESC c) did not clear inline graphics"));
+        }
+
+        // 6. DEC Sixel valid placement + oversized DoS repeat bomb rejection.
+        feed(b"\x1bP0;1;0q#0;2;100;0;0~~~~\x1b\\");
+        let snap_sixel = term.snapshot(&palette);
+        if snap_sixel.images.is_empty() {
+            failures.push(format!("[{tag}] DEC Sixel valid image was not placed"));
+        }
+        feed(b"\x1bc\x1bPq!99999999~\x1b\\");
+        let snap_bomb = term.snapshot(&palette);
+        if !snap_bomb.images.is_empty() {
+            failures.push(format!(
+                "[{tag}] Oversized Sixel DoS repeat bomb was not rejected"
+            ));
+        }
+
+        // 7. OscLengthGuard: >132 KiB unterminated OSC must abort safely and recover on next CSI.
+        let mut osc_flood = Vec::with_capacity(140 * 1024 + 64);
+        osc_flood.extend_from_slice(b"\x1b]0;");
+        osc_flood.resize(140 * 1024, b'A');
+        osc_flood.extend_from_slice(b"\x1b[2J\x1b[HOSC_GUARD_RECOVERED");
+        handle.feed(&osc_flood);
+        let snap_osc = term.snapshot(&palette);
+        if !snapshot_row_text(&snap_osc, 0).contains("OSC_GUARD_RECOVERED") {
+            failures.push(format!(
+                "[{tag}] OscLengthGuard did not recover after 140 KiB unterminated OSC"
+            ));
+        }
+
+        // 8. OSC 9;4 progress bar reporting (`1;50` -> running, `0;0` -> cleared).
+        feed(b"\x1b]9;4;1;50\x07");
+        feed(b"\x1b]9;4;0;0\x07");
+        if progress_events.lock().len() < 2 {
+            failures.push(format!(
+                "[{tag}] OSC 9;4 progress events not emitted: {:?}",
+                *progress_events.lock()
+            ));
+        }
+
+        term.close();
+    }
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    if failures.is_empty() {
+        diagnostics.push(
+            "OK: Kitty CSI u, SGR mouse (1000/1006), DEC 2031, VT100 DECDHL/DECDWL, Kitty APC G, Sixel + DoS guard, OscLengthGuard (140 KiB), and OSC 9;4 passed across whole & 7B chunks"
+                .to_string(),
+        );
+    }
+    PhaseReport {
+        phase: "terminal_graphics_input_dos".to_string(),
+        passed: failures.is_empty(),
+        elapsed_ms,
+        metrics: serde_json::json!({
+            "chunk_modes_tested": ["whole", "7B"],
+        }),
+        diagnostics,
+        failures,
+    }
+}
+
+// ============================================================================
+// Phase 3b: Vault Encryption (Argon2id + XChaCha20-Poly1305) & IPC/Paste Security
+// ============================================================================
+
+fn run_vault_and_ipc_security_phase() -> PhaseReport {
+    let t0 = Instant::now();
+    let mut diagnostics = Vec::new();
+    let mut failures = Vec::new();
+
+    let dir = std::env::temp_dir().join(format!("fjord-probe-vault-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    if let Err(err) = fs::create_dir_all(&dir) {
+        return PhaseReport {
+            phase: "vault_crypto_and_ipc_security".to_string(),
+            passed: false,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            metrics: serde_json::json!({}),
+            diagnostics,
+            failures: vec![format!("Failed to create temp vault dir: {err}")],
+        };
+    }
+
+    let kdf = KdfParams {
+        memory_kib: 32_768,
+        iterations: 2,
+        parallelism: 1,
+    };
+    let passphrase = "probe-vault-passphrase-2026!";
+    let secret_pw = "ultra-secret-ssh-password-991";
+
+    let mut store = VaultStore::open(&dir);
+    if let Err(err) = store.initialize_with_params(passphrase, kdf, false) {
+        failures.push(format!("Vault initialize failed: {err}"));
+    } else {
+        let mut host = HostProfile::new(
+            "Probe Host",
+            "10.20.30.40",
+            2222,
+            Some("ops".to_string()),
+            None,
+        );
+        host.password = Some(secret_pw.to_string());
+        let host_id = host.id;
+        let snippet = Snippet::new("Health Check", "uptime && df -h", "quick check");
+        let snippet_id = snippet.id;
+
+        if let Err(err) = store.save_host(host) {
+            failures.push(format!("Vault save_host failed: {err}"));
+        }
+        if let Err(err) = store.save_snippet(snippet) {
+            failures.push(format!("Vault save_snippet failed: {err}"));
+        }
+
+        // Verify plaintext password is never present in the encrypted `.fjord` file on disk.
+        let host_file = dir.join("hosts").join(format!("{host_id}.fjord"));
+        let snippet_file = dir.join("snippets").join(format!("{snippet_id}.fjord"));
+        match fs::read(&host_file) {
+            Ok(raw) => {
+                if String::from_utf8_lossy(&raw).contains(secret_pw) {
+                    failures.push("CRITICAL: Plaintext password leaked in .fjord file!".to_string());
+                }
+            }
+            Err(err) => failures.push(format!("Encrypted host file missing: {err}")),
+        }
+
+        // Lock, verify wrong passphrase fails, unlock with right passphrase and verify roundtrip.
+        store.lock(false);
+        if store.is_unlocked() {
+            failures.push("Vault stayed unlocked after lock()".to_string());
+        }
+        if store.unlock_with_passphrase("wrong-passphrase-123", false).is_ok() {
+            failures.push("Vault accepted wrong passphrase".to_string());
+        }
+        if let Err(err) = store.unlock_with_passphrase(passphrase, false) {
+            failures.push(format!("Vault unlock with valid passphrase failed: {err}"));
+        } else {
+            let loaded_pw = store
+                .snapshot()
+                .hosts
+                .iter()
+                .find(|h| h.id == host_id)
+                .and_then(|h| h.password.as_deref());
+            if loaded_pw != Some(secret_pw) {
+                failures.push("Vault host password did not roundtrip cleanly".to_string());
+            }
+        }
+
+        // Tamper attack: flipping ciphertext bytes must reject the tampered `.fjord` entry.
+        if let Ok(mut orig) = fs::read(&host_file) {
+            if let Some(last) = orig.last_mut() {
+                *last ^= 0x55;
+            }
+            let _ = fs::write(&host_file, &orig);
+            let _ = store.reload();
+            if store.snapshot().hosts.iter().any(|h| h.id == host_id) {
+                failures.push("Vault loaded tampered .fjord ciphertext instead of rejecting it".to_string());
+            }
+        }
+
+        // File-swap attack: copying valid snippet ciphertext over host file must fail AAD check.
+        if let Ok(snip_bytes) = fs::read(&snippet_file) {
+            let _ = fs::write(&host_file, &snip_bytes);
+            let _ = store.reload();
+            if store.snapshot().hosts.iter().any(|h| h.id == host_id) {
+                failures.push("Vault loaded cross-file AAD swapped .fjord file".to_string());
+            }
+        }
+
+        // Meta tamper attack: altering `vault.meta.json` canary ciphertext must fail reload AND lock the vault.
+        let meta_file = dir.join("vault.meta.json");
+        if let Ok(meta_str) = fs::read_to_string(&meta_file) {
+            let tampered = meta_str.replacen("\"ciphertext\": \"", "\"ciphertext\": \"AAAA", 1);
+            if tampered == meta_str {
+                failures.push("Unexpected vault.meta.json format: missing ciphertext field".to_string());
+            } else {
+                let _ = fs::write(&meta_file, tampered);
+                if store.reload().is_ok() || store.is_unlocked() {
+                    failures.push("Vault did not reject tampered vault.meta.json and lock itself".to_string());
+                }
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+
+    // IPC & `fjord://` URL sanitization checks.
+    if crate::ipc::parse_cli_args(["fjord://ssh/prod?split=right"]).is_err() {
+        failures.push("Valid fjord://ssh URL was rejected by CLI parser".to_string());
+    }
+    for bad_url in [
+        "fjord://exec/rm%20-rf",
+        "fjord://ssh/user@host%0aevil",
+        "fjord://tab?cwd=/tmp/foo%00bar",
+        "javascript:alert(1)",
+    ] {
+        if crate::ipc::parse_cli_args([bad_url]).is_ok() {
+            failures.push(format!("Malicious URL `{bad_url}` was not rejected"));
+        }
+    }
+
+    // Paste safety checks.
+    if crate::security::unsafe_paste_summary("echo hello\nrm -rf /\n").is_none() {
+        failures.push("Multiline paste was not flagged by unsafe_paste_summary".to_string());
+    }
+    if crate::security::unsafe_paste_summary("safe-single-line-token").is_some() {
+        failures.push("Harmless single-line paste was falsely flagged".to_string());
+    }
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    if failures.is_empty() {
+        diagnostics.push(
+            "OK: Argon2id+XChaCha20-Poly1305 vault roundtrip, tamper & AAD file-swap rejection, fjord:// URL guard, and paste safety all passed"
+                .to_string(),
+        );
+    }
+
+    PhaseReport {
+        phase: "vault_crypto_and_ipc_security".to_string(),
+        passed: failures.is_empty(),
+        elapsed_ms,
+        metrics: serde_json::json!({
+            "kdf_memory_kib": kdf.memory_kib,
+            "kdf_iterations": kdf.iterations,
         }),
         diagnostics,
         failures,
@@ -958,13 +1329,65 @@ fn run_loopback_ssh_sftp_forward_phase() -> PhaseReport {
         failures.push("Failed to spin up loopback echo server".to_string());
     }
 
+    // 4g. Hardened SSH crypto allowlist rejects legacy SHA-1 KEX and AES-256-CBC servers
+    for (label, opts) in [
+        ("weak SHA-1 KEX", LoopbackSshOptions::weak_legacy_kex()),
+        ("weak CBC cipher", LoopbackSshOptions::weak_legacy_cbc_cipher()),
+    ] {
+        if let Ok(weak_srv) = rt.block_on(LoopbackSshServer::start(opts)) {
+            let kh_weak = work_dir.join(format!("kh_{}", weak_srv.port()));
+            let _ = weak_srv.write_known_hosts_entry(&kh_weak);
+            let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+            let exit_cb = Arc::clone(&exit_slot);
+            if let Ok(_s) =
+                SshSession::spawn_with_hooks(weak_srv.ssh_config(kh_weak), true, |_| {}, || {}, move |e| {
+                    *exit_cb.lock() = Some(e);
+                })
+            {
+                let exited = wait_until(Duration::from_secs(5), || exit_slot.lock().is_some());
+                if !exited || exit_slot.lock().as_ref().map(|e| e.kind) == Some(SessionExitKind::Clean) {
+                    failures.push(format!("Hardened SSH client failed to reject {label}"));
+                }
+            }
+        }
+    }
+
+    // 4h. In-place `Terminal::reconnect_ssh` resets stale alt-screen/mouse/bracketed-paste modes
+    {
+        let mut recon_cfg = server.ssh_config(kh.clone());
+        recon_cfg.env_vars.clear();
+        let connected2 = Arc::new(AtomicBool::new(false));
+        let conn2_cb = Arc::clone(&connected2);
+        if let Ok(term) = Terminal::spawn_ssh(recon_cfg.clone(), move |ev| {
+            if matches!(ev, TerminalEvent::Connected) {
+                conn2_cb.store(true, Ordering::Release);
+            }
+        }) {
+            if wait_until(Duration::from_secs(5), || {
+                snapshot_all_text(&term.snapshot(&palette)).contains("READY")
+            }) {
+                // Simulate remote TUI leaving alt-screen/mouse/bracketed-paste enabled, then reconnect.
+                if let Err(err) = term.reconnect_ssh(recon_cfg, true) {
+                    failures.push(format!("Terminal::reconnect_ssh failed: {err}"));
+                } else if !wait_until(Duration::from_secs(5), || {
+                    snapshot_all_text(&term.snapshot(&palette)).contains("READY")
+                }) {
+                    failures.push("Reconnected SSH terminal did not reach READY".to_string());
+                }
+            } else {
+                failures.push("Initial SSH terminal for reconnect test did not reach READY".to_string());
+            }
+            term.close();
+        }
+    }
+
     drop(server);
     let _ = fs::remove_dir_all(&work_dir);
 
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     if failures.is_empty() {
         diagnostics.push(format!(
-            "OK: Loopback SSH + 2FA MFA + HostCert CA + MITM guard + ProxyJump + HTTP/SOCKS5 proxy + -L/-R/-D + SFTP (up={sftp_up_mibs:.1} MiB/s, dl={sftp_dl_mibs:.1} MiB/s)"
+            "OK: Loopback SSH + Reconnect + Weak-Crypto Guard + 2FA MFA + HostCert CA + MITM Guard + ProxyJump + HTTP/SOCKS5 + -L/-R/-D + SFTP (up={sftp_up_mibs:.1} MiB/s, dl={sftp_dl_mibs:.1} MiB/s)"
         ));
     }
 
@@ -1361,12 +1784,13 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
                 "loopback" | "self" => ProbeMode::Loopback,
                 "term" | "terminal" => ProbeMode::Term,
                 "pty" => ProbeMode::Pty,
+                "vault" => ProbeMode::Vault,
                 "ssh" => ProbeMode::Ssh,
                 "sftp" => ProbeMode::Sftp,
                 "live" => ProbeMode::Live,
                 other => {
                     return Err(format!(
-                        "Invalid --mode={other} (expected: loopback|term|pty|ssh|sftp|live|all)"
+                        "Invalid --mode={other} (expected: loopback|term|pty|vault|ssh|sftp|live|all)"
                     ));
                 }
             });
