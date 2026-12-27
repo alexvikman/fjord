@@ -197,7 +197,7 @@ impl ToolsModal {
         let fwd_target_raw = self.fwd_target.text();
         let rule = if self.fwd_direction == ForwardDirection::Dynamic {
             let name = if fwd_name_raw.trim().is_empty() {
-                format!("SOCKS5 127.0.0.1:{port}")
+                format!("Proxy 127.0.0.1:{port}")
             } else {
                 fwd_name_raw.trim().to_string()
             };
@@ -1001,7 +1001,7 @@ impl Render for ToolsModal {
                                                         cx.stop_propagation();
                                                     }),
                                                 )
-                                                .child("SOCKS5 (-D)"),
+                                                .child("SOCKS5 / HTTP (-D)"),
                                         ),
                                 )
                                 .child(fwd_name_field)
@@ -1039,7 +1039,7 @@ impl Render for ToolsModal {
                                             }),
                                         )
                                         .child(if is_dynamic {
-                                            "Add SOCKS5 Proxy (-D)"
+                                            "Add Dynamic Proxy (-D)"
                                         } else if is_remote {
                                             "Add Remote Forward (-R)"
                                         } else {

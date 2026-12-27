@@ -1,4 +1,4 @@
-//! Native Rust SSH port forwarding (`-L` local, `-R` remote, and `-D` RFC 1928 SOCKS5 dynamic) powered by `russh`.
+//! Native Rust SSH port forwarding (`-L` local, `-R` remote, and `-D` dual-protocol SOCKS5 + HTTP CONNECT dynamic proxy) powered by `russh`.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -91,14 +91,14 @@ pub struct RemoteForwardSpec {
     pub local_target_port: u16,
 }
 
-/// Specification for a dynamic SOCKS5 proxy tunnel (`-D bind_host:bind_port`, RFC 1928).
+/// Specification for a dynamic proxy tunnel (`-D bind_host:bind_port`, RFC 1928 SOCKS5 + RFC 9110 HTTP CONNECT).
 #[derive(Debug, Clone)]
 pub struct DynamicForwardSpec {
     pub id: String,
     pub ssh: SshConfig,
     /// Local loopback bind address (defaults to `127.0.0.1`).
     pub bind_host: String,
-    /// Local SOCKS5 listening port (`1..=65535`).
+    /// Local dynamic proxy listening port (`1..=65535`).
     pub bind_port: u16,
 }
 
@@ -701,10 +701,13 @@ impl PortForwardManager {
         }
     }
 
-    /// Start a local RFC 1928 SOCKS5 dynamic port forward (`-D bind_host:bind_port` via SSH).
+    /// Start a local dual-protocol dynamic proxy (`-D bind_host:bind_port` via SSH).
+    ///
+    /// Automatically detects RFC 1928 SOCKS5 (`0x05` greeting) and RFC 9110 HTTP `CONNECT`
+    /// requests on the same loopback listener port.
     pub fn start_dynamic(&self, spec: DynamicForwardSpec) -> Result<(), String> {
         if spec.bind_port == 0 {
-            return Err("SOCKS5 bind port must be non-zero".to_string());
+            return Err("Dynamic proxy bind port must be non-zero".to_string());
         }
         spec.ssh.validate()?;
 
@@ -715,7 +718,7 @@ impl PortForwardManager {
         };
         if !is_loopback_bind_host(&bind_host) {
             return Err(format!(
-                "Refusing non-loopback SOCKS5 bind address `{bind_host}` (use 127.0.0.1, ::1, or localhost)"
+                "Refusing non-loopback dynamic proxy bind address `{bind_host}` (use 127.0.0.1, ::1, or localhost)"
             ));
         }
         let bind_addr = if bind_host.contains(':') && !bind_host.starts_with('[') {
@@ -724,7 +727,7 @@ impl PortForwardManager {
             format!("{bind_host}:{}", spec.bind_port)
         };
         let summary = format!(
-            "D {}:{} (SOCKS5) via {}",
+            "D {}:{} (SOCKS5 + HTTP) via {}",
             bind_host,
             spec.bind_port,
             spec.ssh.display_target()
@@ -832,7 +835,7 @@ impl PortForwardManager {
                                 let transport_dead = Arc::clone(&transport_dead);
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    handle_socks5_connection(
+                                    handle_dynamic_connection(
                                         inbound,
                                         peer,
                                         session,
@@ -905,25 +908,39 @@ impl Drop for PortForwardManager {
 }
 
 const SOCKS5_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HTTP_CONNECT_HEADER_BYTES: usize = 16 * 1024;
 
-/// Parsed RFC 1928 SOCKS5 `CONNECT` destination.
+/// Parsed RFC 1928 SOCKS5 or RFC 9110 HTTP `CONNECT` destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Socks5Target {
     host: String,
     port: u16,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DynamicProxyProtocol {
+    Socks5,
+    HttpConnect { trailing: Vec<u8> },
+}
+
 /// Complete an RFC 1928 SOCKS5 greeting + `CONNECT` request handshake over `stream`.
 /// Returns `Ok(target)` on valid `CONNECT`, or `Err(socks5_reply_code)` after sending error reply.
+#[cfg(test)]
 async fn socks5_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
 ) -> Result<Socks5Target, u8> {
-    let mut greeting = [0u8; 2];
-    stream.read_exact(&mut greeting).await.map_err(|_| 0x01u8)?;
-    if greeting[0] != 0x05 {
+    let first = stream.read_u8().await.map_err(|_| 0x01u8)?;
+    if first != 0x05 {
         return Err(0x01);
     }
-    let nmethods = greeting[1] as usize;
+    socks5_handshake_after_version(stream).await
+}
+
+/// Complete RFC 1928 SOCKS5 handshake after the initial version byte (`0x05`) has already been read.
+async fn socks5_handshake_after_version<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<Socks5Target, u8> {
+    let nmethods = stream.read_u8().await.map_err(|_| 0x01u8)? as usize;
     if nmethods == 0 {
         let _ = stream.write_all(&[0x05, 0xFF]).await;
         return Err(0xFF);
@@ -1007,19 +1024,221 @@ async fn send_socks5_reply<S: AsyncWrite + Unpin>(stream: &mut S, rep: u8) -> st
     stream.flush().await
 }
 
-async fn handle_socks5_connection(
+async fn send_http_error<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status_line: &str,
+    extra_headers: &str,
+) -> std::io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 {status_line}\r\n{extra_headers}Connection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await
+}
+
+fn find_http_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    for i in 0..buf.len() {
+        if i + 4 <= buf.len() && &buf[i..i + 4] == b"\r\n\r\n" {
+            return Some((i, i + 4));
+        }
+        if i + 2 <= buf.len() && &buf[i..i + 2] == b"\n\n" {
+            return Some((i, i + 2));
+        }
+    }
+    None
+}
+
+/// Parse an RFC 9110 §9.3.6 `CONNECT` authority (`host:port` or `[ipv6]:port`).
+fn parse_http_connect_authority(authority: &str) -> Result<Socks5Target, u16> {
+    if authority.is_empty()
+        || authority.contains("://")
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+        || authority.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
+        return Err(400);
+    }
+
+    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
+        let (ipv6, after) = rest.split_once(']').ok_or(400u16)?;
+        let port_str = after.strip_prefix(':').ok_or(400u16)?;
+        // Reject invalid IPv6 literals inside brackets.
+        if ipv6.parse::<Ipv6Addr>().is_err() {
+            return Err(400);
+        }
+        (ipv6.to_string(), port_str)
+    } else {
+        let (host, port_str) = authority.rsplit_once(':').ok_or(400u16)?;
+        // Unbracketed IPv6 literals contain additional colons and are invalid in authority-form.
+        if host.contains(':') {
+            return Err(400);
+        }
+        (host.to_string(), port_str)
+    };
+
+    if host.is_empty() || validate_ssh_host(&host).is_err() {
+        return Err(400);
+    }
+    let port = port_str.parse::<u16>().map_err(|_| 400u16)?;
+    if port == 0 {
+        return Err(400);
+    }
+
+    Ok(Socks5Target { host, port })
+}
+
+/// Complete an RFC 9110 §9.3.6 HTTP `CONNECT` proxy handshake after reading `first_byte`.
+/// Returns `Ok((target, trailing_pipelined_bytes))` or `Err(http_status_code)` after sending error reply.
+async fn http_connect_handshake_with_first_byte<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    first_byte: u8,
+) -> Result<(Socks5Target, Vec<u8>), u16> {
+    if !first_byte.is_ascii_alphabetic() {
+        let _ = send_http_error(stream, "400 Bad Request", "").await;
+        return Err(400);
+    }
+
+    let mut buf = Vec::with_capacity(512);
+    buf.push(first_byte);
+    let mut tmp = [0u8; 1024];
+
+    let (header_end, body_start) = loop {
+        if let Some(pos) = find_http_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HTTP_CONNECT_HEADER_BYTES {
+            let _ = send_http_error(stream, "431 Request Header Fields Too Large", "").await;
+            return Err(431);
+        }
+        let n = stream.read(&mut tmp).await.map_err(|_| 400u16)?;
+        if n == 0 {
+            let _ = send_http_error(stream, "400 Bad Request", "").await;
+            return Err(400);
+        }
+        let remaining = MAX_HTTP_CONNECT_HEADER_BYTES.saturating_sub(buf.len());
+        let to_copy = n.min(remaining);
+        buf.extend_from_slice(&tmp[..to_copy]);
+        if n > remaining && find_http_header_end(&buf).is_none() {
+            let _ = send_http_error(stream, "431 Request Header Fields Too Large", "").await;
+            return Err(431);
+        }
+    };
+
+    let Ok(header_text) = std::str::from_utf8(&buf[..header_end]) else {
+        let _ = send_http_error(stream, "400 Bad Request", "").await;
+        return Err(400);
+    };
+    let trailing = buf[body_start..].to_vec();
+
+    let mut lines = header_text.split('\n');
+    let Some(raw_req_line) = lines.next() else {
+        let _ = send_http_error(stream, "400 Bad Request", "").await;
+        return Err(400);
+    };
+    let req_line = raw_req_line.strip_suffix('\r').unwrap_or(raw_req_line);
+    if req_line.contains('\r') {
+        let _ = send_http_error(stream, "400 Bad Request", "").await;
+        return Err(400);
+    }
+
+    let mut parts = req_line.split(' ');
+    let (Some(method), Some(authority), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        let _ = send_http_error(stream, "400 Bad Request", "").await;
+        return Err(400);
+    };
+
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        if version.starts_with("HTTP/") {
+            let _ = send_http_error(stream, "505 HTTP Version Not Supported", "").await;
+            return Err(505);
+        }
+        let _ = send_http_error(stream, "400 Bad Request", "").await;
+        return Err(400);
+    }
+
+    if method != "CONNECT" {
+        let _ = send_http_error(stream, "405 Method Not Allowed", "Allow: CONNECT\r\n").await;
+        return Err(405);
+    }
+
+    let target = match parse_http_connect_authority(authority) {
+        Ok(t) => t,
+        Err(code) => {
+            let _ = send_http_error(stream, "400 Bad Request", "").await;
+            return Err(code);
+        }
+    };
+
+    // Validate header lines and reject request smuggling (Transfer-Encoding or non-zero Content-Length).
+    for raw_line in lines {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        if line.contains('\r') {
+            let _ = send_http_error(stream, "400 Bad Request", "").await;
+            return Err(400);
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            let _ = send_http_error(stream, "400 Bad Request", "").await;
+            return Err(400);
+        };
+        if name.trim().eq_ignore_ascii_case("transfer-encoding") {
+            let _ = send_http_error(stream, "400 Bad Request", "").await;
+            return Err(400);
+        }
+        if name.trim().eq_ignore_ascii_case("content-length") && val.trim() != "0" {
+            let _ = send_http_error(stream, "400 Bad Request", "").await;
+            return Err(400);
+        }
+    }
+
+    Ok((target, trailing))
+}
+
+async fn handle_dynamic_connection(
     mut inbound: TcpStream,
     peer: std::net::SocketAddr,
     session: Arc<russh::client::Handle<crate::ssh::FjordClientHandler>>,
     mut cancel_rx: watch::Receiver<bool>,
     transport_dead: Arc<Notify>,
 ) {
-    let target = tokio::select! {
+    let first_byte = tokio::select! {
         _ = wait_cancelled(&mut cancel_rx) => return,
-        res = tokio::time::timeout(SOCKS5_HANDSHAKE_TIMEOUT, socks5_handshake(&mut inbound)) => match res {
-            Ok(Ok(t)) => t,
+        res = tokio::time::timeout(SOCKS5_HANDSHAKE_TIMEOUT, inbound.read_u8()) => match res {
+            Ok(Ok(b)) => b,
             _ => return,
         }
+    };
+
+    let (target, protocol) = if first_byte == 0x05 {
+        let target = tokio::select! {
+            _ = wait_cancelled(&mut cancel_rx) => return,
+            res = tokio::time::timeout(
+                SOCKS5_HANDSHAKE_TIMEOUT,
+                socks5_handshake_after_version(&mut inbound),
+            ) => match res {
+                Ok(Ok(t)) => t,
+                _ => return,
+            }
+        };
+        (target, DynamicProxyProtocol::Socks5)
+    } else {
+        let (target, trailing) = tokio::select! {
+            _ = wait_cancelled(&mut cancel_rx) => return,
+            res = tokio::time::timeout(
+                SOCKS5_HANDSHAKE_TIMEOUT,
+                http_connect_handshake_with_first_byte(&mut inbound, first_byte),
+            ) => match res {
+                Ok(Ok(parsed)) => parsed,
+                _ => return,
+            }
+        };
+        (target, DynamicProxyProtocol::HttpConnect { trailing })
     };
 
     let open_res = tokio::select! {
@@ -1037,16 +1256,38 @@ async fn handle_socks5_connection(
 
     match open_res {
         Ok(Ok(channel)) => {
-            let reply_ok = matches!(
-                tokio::time::timeout(SOCKS5_HANDSHAKE_TIMEOUT, send_socks5_reply(&mut inbound, 0x00))
+            let reply_ok = match &protocol {
+                DynamicProxyProtocol::Socks5 => matches!(
+                    tokio::time::timeout(
+                        SOCKS5_HANDSHAKE_TIMEOUT,
+                        send_socks5_reply(&mut inbound, 0x00),
+                    )
                     .await,
-                Ok(Ok(()))
-            );
+                    Ok(Ok(()))
+                ),
+                DynamicProxyProtocol::HttpConnect { .. } => matches!(
+                    tokio::time::timeout(SOCKS5_HANDSHAKE_TIMEOUT, async {
+                        inbound
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await?;
+                        inbound.flush().await
+                    })
+                    .await,
+                    Ok(Ok(()))
+                ),
+            };
             if !reply_ok {
                 let _ = channel.close().await;
                 return;
             }
             let mut ssh_stream = channel.into_stream();
+            if let DynamicProxyProtocol::HttpConnect { trailing } = protocol
+                && !trailing.is_empty()
+                && (ssh_stream.write_all(&trailing).await.is_err()
+                    || ssh_stream.flush().await.is_err())
+            {
+                return;
+            }
             tokio::select! {
                 _ = wait_cancelled(&mut cancel_rx) => {}
                 _ = tokio::io::copy_bidirectional_with_sizes(
@@ -1058,25 +1299,33 @@ async fn handle_socks5_connection(
             }
         }
         Ok(Err(err)) => {
-            debug!("SOCKS5 direct-tcpip channel failed: {err}");
+            debug!("Dynamic proxy direct-tcpip channel failed: {err}");
             if session.is_closed() {
                 transport_dead.notify_one();
             }
-            let _ = tokio::time::timeout(
-                SOCKS5_HANDSHAKE_TIMEOUT,
-                send_socks5_reply(&mut inbound, 0x05),
-            )
+            let _ = tokio::time::timeout(SOCKS5_HANDSHAKE_TIMEOUT, async {
+                match protocol {
+                    DynamicProxyProtocol::Socks5 => send_socks5_reply(&mut inbound, 0x05).await,
+                    DynamicProxyProtocol::HttpConnect { .. } => {
+                        send_http_error(&mut inbound, "502 Bad Gateway", "").await
+                    }
+                }
+            })
             .await;
         }
         Err(_) => {
-            debug!("SOCKS5 direct-tcpip channel open timed out");
+            debug!("Dynamic proxy direct-tcpip channel open timed out");
             if session.is_closed() {
                 transport_dead.notify_one();
             }
-            let _ = tokio::time::timeout(
-                SOCKS5_HANDSHAKE_TIMEOUT,
-                send_socks5_reply(&mut inbound, 0x04),
-            )
+            let _ = tokio::time::timeout(SOCKS5_HANDSHAKE_TIMEOUT, async {
+                match protocol {
+                    DynamicProxyProtocol::Socks5 => send_socks5_reply(&mut inbound, 0x04).await,
+                    DynamicProxyProtocol::HttpConnect { .. } => {
+                        send_http_error(&mut inbound, "504 Gateway Timeout", "").await
+                    }
+                }
+            })
             .await;
         }
     }
@@ -1199,6 +1448,110 @@ mod tests {
             });
             assert_eq!(socks5_handshake(&mut server).await, Err(0x07));
             req.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn parses_rfc9110_http_connect_handshakes_and_guards_against_abuse() {
+        runtime().block_on(async {
+            // 1. Valid domain CONNECT with pipelined TLS bytes
+            let (mut client, mut server) = tokio::io::duplex(512);
+            let req = tokio::spawn(async move {
+                client
+                    .write_all(
+                        b"CONNECT api.internal.example:443 HTTP/1.1\r\nHost: api.internal.example:443\r\nUser-Agent: curl/8.0\r\n\r\nPIPELINED",
+                    )
+                    .await
+                    .unwrap();
+            });
+            let first = server.read_u8().await.unwrap();
+            let (target, trailing) = http_connect_handshake_with_first_byte(&mut server, first)
+                .await
+                .unwrap();
+            req.await.unwrap();
+            assert_eq!(
+                target,
+                Socks5Target {
+                    host: "api.internal.example".to_string(),
+                    port: 443,
+                }
+            );
+            assert_eq!(trailing, b"PIPELINED");
+
+            // 2. Valid bracketed IPv6 CONNECT
+            let (mut client, mut server) = tokio::io::duplex(512);
+            let req = tokio::spawn(async move {
+                client
+                    .write_all(b"CONNECT [::1]:8443 HTTP/1.1\r\nHost: [::1]:8443\r\n\r\n")
+                    .await
+                    .unwrap();
+            });
+            let first = server.read_u8().await.unwrap();
+            let (target, trailing) = http_connect_handshake_with_first_byte(&mut server, first)
+                .await
+                .unwrap();
+            req.await.unwrap();
+            assert_eq!(
+                target,
+                Socks5Target {
+                    host: "::1".to_string(),
+                    port: 8443,
+                }
+            );
+            assert!(trailing.is_empty());
+
+            // 3. Non-CONNECT HTTP method returns 405 Method Not Allowed
+            let (mut client, mut server) = tokio::io::duplex(512);
+            let req = tokio::spawn(async move {
+                client
+                    .write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut resp = Vec::new();
+                client.read_to_end(&mut resp).await.unwrap();
+                let resp_str = String::from_utf8_lossy(&resp);
+                assert!(resp_str.starts_with("HTTP/1.1 405 Method Not Allowed"));
+                assert!(resp_str.contains("Allow: CONNECT"));
+            });
+            let first = server.read_u8().await.unwrap();
+            assert_eq!(
+                http_connect_handshake_with_first_byte(&mut server, first).await,
+                Err(405)
+            );
+            drop(server);
+            req.await.unwrap();
+
+            // 4. Request smuggling (Transfer-Encoding or non-zero Content-Length) returns 400
+            let (mut client, mut server) = tokio::io::duplex(512);
+            let req = tokio::spawn(async move {
+                client
+                    .write_all(
+                        b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nContent-Length: 42\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut resp = Vec::new();
+                client.read_to_end(&mut resp).await.unwrap();
+                assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 400"));
+            });
+            let first = server.read_u8().await.unwrap();
+            assert_eq!(
+                http_connect_handshake_with_first_byte(&mut server, first).await,
+                Err(400)
+            );
+            drop(server);
+            req.await.unwrap();
+
+            // 5. Invalid authority (scheme/path/port 0/credentials) returns 400
+            for bad in [
+                "http://example.com:443",
+                "user@example.com:443",
+                "example.com:0",
+                "example.com/path:443",
+                "::1:443",
+            ] {
+                assert_eq!(parse_http_connect_authority(bad), Err(400));
+            }
         });
     }
 

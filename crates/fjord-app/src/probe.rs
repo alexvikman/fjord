@@ -2299,9 +2299,14 @@ fn run_loopback_ssh_sftp_forward_phase() -> PhaseReport {
             bind_host: "127.0.0.1".to_string(),
             bind_port: dport,
         }) {
-            failures.push(format!("Dynamic SOCKS5 forward (-D) failed: {err}"));
-        } else if !check_socks5_echo(dport, echo.port(), b"FJORD_PROBE_SOCKS5") {
-            failures.push("Dynamic SOCKS5 forward (-D) echo roundtrip failed".to_string());
+            failures.push(format!("Dynamic proxy forward (-D) failed: {err}"));
+        } else {
+            if !check_socks5_echo(dport, echo.port(), b"FJORD_PROBE_SOCKS5") {
+                failures.push("Dynamic SOCKS5 forward (-D) echo roundtrip failed".to_string());
+            }
+            if !check_http_connect_echo(dport, echo.port(), b"FJORD_PROBE_HTTP_CONNECT") {
+                failures.push("Dynamic HTTP CONNECT forward (-D) echo roundtrip failed".to_string());
+            }
         }
 
         mgr.stop_all();
@@ -3273,6 +3278,31 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
                 if !ok_socks {
                     failures.push("Real OpenSSH -D SOCKS5 tunnel did not reach container sshd".to_string());
                 }
+                if let Ok(mut hs) = TcpStream::connect(("127.0.0.1", dport)) {
+                    let _ = hs.set_read_timeout(Some(Duration::from_secs(3)));
+                    let ok_http = hs
+                        .write_all(b"CONNECT 127.0.0.1:22 HTTP/1.1\r\nHost: 127.0.0.1:22\r\n\r\n")
+                        .is_ok()
+                        && {
+                            let mut hdr = Vec::new();
+                            let mut b = [0u8; 1];
+                            while !hdr.ends_with(b"\r\n\r\n") && hdr.len() < 1024 {
+                                if hs.read_exact(&mut b).is_err() {
+                                    break;
+                                }
+                                hdr.push(b[0]);
+                            }
+                            String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 200")
+                        }
+                        && {
+                            let mut banner = [0u8; 32];
+                            let n = hs.read(&mut banner).unwrap_or(0);
+                            String::from_utf8_lossy(&banner[..n]).contains("SSH-2.0-OpenSSH")
+                        };
+                    if !ok_http {
+                        failures.push("Real OpenSSH -D HTTP CONNECT tunnel did not reach container sshd".to_string());
+                    }
+                }
             }
 
             // -R reverse forward: bind port 18421 inside container, connect from inside container to verify echo!
@@ -4016,6 +4046,35 @@ fn check_socks5_echo(socks_port: u16, target_port: u16, msg: &[u8]) -> bool {
     }
     let mut rep = [0u8; 10];
     if stream.read_exact(&mut rep).is_err() || rep[0] != 0x05 || rep[1] != 0x00 {
+        return false;
+    }
+    if stream.write_all(msg).is_err() {
+        return false;
+    }
+    let mut buf = vec![0u8; msg.len()];
+    stream.read_exact(&mut buf).is_ok() && buf == msg
+}
+
+fn check_http_connect_echo(proxy_port: u16, target_port: u16, msg: &[u8]) -> bool {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", proxy_port)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let req = format!(
+        "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut hdr = Vec::new();
+    let mut b = [0u8; 1];
+    while !hdr.ends_with(b"\r\n\r\n") && hdr.len() < 1024 {
+        if stream.read_exact(&mut b).is_err() {
+            return false;
+        }
+        hdr.push(b[0]);
+    }
+    if !String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 200") {
         return false;
     }
     if stream.write_all(msg).is_err() {

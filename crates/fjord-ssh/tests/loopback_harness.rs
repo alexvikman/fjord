@@ -809,6 +809,33 @@ fn loopback_port_forward_local_remote_and_socks5_dynamic() {
         assert_eq!(&buf, b"HELLO_SOCKS5_DYNAMIC");
     }
 
+    // 4. Same `-D` port serves RFC 9110 HTTP CONNECT tunneling alongside SOCKS5
+    {
+        let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            echo.port(),
+            echo.port()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut hdr = Vec::new();
+        let mut byte = [0u8; 1];
+        while !hdr.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            hdr.push(byte[0]);
+        }
+        assert!(
+            String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 200"),
+            "unexpected HTTP CONNECT response: {}",
+            String::from_utf8_lossy(&hdr)
+        );
+        stream.write_all(b"HELLO_HTTP_CONNECT").unwrap();
+        let mut buf = [0u8; 18];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"HELLO_HTTP_CONNECT");
+    }
+
     mgr.stop_all();
 }
 
