@@ -174,6 +174,13 @@ impl ToolsModal {
         cx.notify();
     }
 
+    pub fn select_ssh_keys_tab(&mut self, cx: &mut Context<Self>) {
+        self.tab = ActiveTab::SshKeys;
+        self.active_input = ActiveInput::KeyName;
+        self.error = None;
+        cx.notify();
+    }
+
     fn active_field_state(&self) -> &TextFieldState {
         match self.active_input {
             ActiveInput::SnippetName => &self.snippet_name,

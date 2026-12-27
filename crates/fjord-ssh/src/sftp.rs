@@ -385,6 +385,7 @@ struct SftpSharedTransport {
     handle: AsyncMutex<Option<(u64, Arc<Handle<FjordClientHandler>>)>>,
     hop_secrets: SyncMutex<Option<(u64, Vec<CachedHopSecret>)>>,
     sftp_unavailable: AtomicBool,
+    allow_scp_fallback: AtomicBool,
 }
 
 impl SftpSharedTransport {
@@ -397,6 +398,7 @@ impl SftpSharedTransport {
             handle: AsyncMutex::new(None),
             hop_secrets: SyncMutex::new(hop_secrets),
             sftp_unavailable: AtomicBool::new(false),
+            allow_scp_fallback: AtomicBool::new(true),
         }
     }
 
@@ -606,6 +608,15 @@ impl SftpSession {
         });
     }
 
+    /// Control whether this SFTP session automatically falls back to SCP when the remote server
+    /// rejects or lacks the `sftp` subsystem.
+    pub fn set_scp_fallback(&self, enabled: bool) {
+        self.inner
+            .shared
+            .allow_scp_fallback
+            .store(enabled, Ordering::Release);
+    }
+
     async fn ensure_client<'a>(
         &self,
         slot: &'a mut Option<SftpClient>,
@@ -656,7 +667,10 @@ impl SftpSession {
             let had_existing = slot.is_some();
             let client = match this.ensure_client(&mut slot).await {
                 Ok(c) => c,
-                Err(err) if is_sftp_subsystem_unavailable(&err) => {
+                Err(err)
+                    if is_sftp_subsystem_unavailable(&err)
+                        && this.inner.shared.allow_scp_fallback.load(Ordering::Acquire) =>
+                {
                     let shared_handle = this.inner.shared.live_handle().await;
                     let effective_cfg = this.inner.shared.effective_config(&this.inner.config);
                     let (listing, captured_pwd) = crate::scp::scp_list_directory_async(
@@ -1114,7 +1128,10 @@ impl SftpSession {
                 }
                 let client = match this.ensure_client(&mut slot).await {
                     Ok(c) => c,
-                    Err(err) if is_sftp_subsystem_unavailable(&err) => {
+                    Err(err)
+                        if is_sftp_subsystem_unavailable(&err)
+                            && this.inner.shared.allow_scp_fallback.load(Ordering::Acquire) =>
+                    {
                         staging.cleanup_on_abort().await;
                         let shared_handle = this.inner.shared.live_handle().await;
                         let effective_cfg = this.inner.shared.effective_config(&this.inner.config);
@@ -1225,7 +1242,10 @@ impl SftpSession {
                 }
                 let client = match this.ensure_client(&mut slot).await {
                     Ok(c) => c,
-                    Err(err) if is_sftp_subsystem_unavailable(&err) => {
+                    Err(err)
+                        if is_sftp_subsystem_unavailable(&err)
+                            && this.inner.shared.allow_scp_fallback.load(Ordering::Acquire) =>
+                    {
                         let shared_handle = this.inner.shared.live_handle().await;
                         let effective_cfg = this.inner.shared.effective_config(&this.inner.config);
                         let (outcome, captured_pwd) = crate::scp::scp_upload_file_async(

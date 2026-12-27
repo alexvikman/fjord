@@ -281,6 +281,7 @@ pub struct TerminalView {
     is_focused: bool,
     broadcast_enabled: bool,
     confirm_multiline_paste: bool,
+    ssh_auto_reconnect: bool,
     copy_on_select: bool,
     cursor_blink: bool,
     cursor_blink_visible: bool,
@@ -889,6 +890,7 @@ impl TerminalView {
             search_error: None,
             broadcast_enabled: false,
             confirm_multiline_paste: true,
+            ssh_auto_reconnect: true,
             copy_on_select: false,
             cursor_blink: false,
             cursor_blink_visible: true,
@@ -1016,9 +1018,11 @@ impl TerminalView {
                     .clone()
                     .unwrap_or_else(|| "Connection closed by remote host".to_string());
                 self.exited = Some(exit);
-                if self.ssh_config.is_some() {
+                if self.ssh_config.is_some() && self.ssh_auto_reconnect {
                     let max_attempts = AUTO_RECONNECT_BACKOFF_SECS.len() as u8;
                     self.start_reconnect_countdown(1, max_attempts, reason, cx);
+                } else if self.ssh_config.is_some() {
+                    self.ssh_reconnect = SshReconnectState::Paused { reason };
                 } else {
                     self.ssh_reconnect = SshReconnectState::Failed {
                         reason,
@@ -1353,6 +1357,10 @@ impl TerminalView {
 
     pub fn set_confirm_multiline_paste(&mut self, enabled: bool) {
         self.confirm_multiline_paste = enabled;
+    }
+
+    pub fn set_ssh_auto_reconnect(&mut self, enabled: bool) {
+        self.ssh_auto_reconnect = enabled;
     }
 
     pub fn set_copy_on_select(&mut self, enabled: bool) {

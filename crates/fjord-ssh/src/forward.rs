@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -166,15 +166,34 @@ fn activate_tunnel_if_token(
 }
 
 /// Manages active SSH port-forwarding tunnels in the background Tokio runtime.
-#[derive(Default)]
 pub struct PortForwardManager {
     tunnels: Arc<Mutex<HashMap<String, RunningTunnel>>>,
     next_token: Arc<AtomicU64>,
+    auto_reconnect: Arc<AtomicBool>,
+}
+
+impl Default for PortForwardManager {
+    fn default() -> Self {
+        Self {
+            tunnels: Arc::new(Mutex::new(HashMap::new())),
+            next_token: Arc::new(AtomicU64::new(0)),
+            auto_reconnect: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 impl PortForwardManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enable or disable automatic exponential-backoff reconnection when an SSH tunnel transport drops.
+    pub fn set_auto_reconnect(&self, enabled: bool) {
+        self.auto_reconnect.store(enabled, Ordering::Release);
+    }
+
+    pub fn auto_reconnect(&self) -> bool {
+        self.auto_reconnect.load(Ordering::Acquire)
     }
 
     /// Returns the current lifecycle status of tunnel `id`, or `None` if stopped.
@@ -295,6 +314,7 @@ impl PortForwardManager {
         let ssh_cfg = spec.ssh.clone();
         let tunnel_id = spec.id.clone();
         let tunnels_map = Arc::clone(&self.tunnels);
+        let auto_reconnect = Arc::clone(&self.auto_reconnect);
         let task_cancel_tx = cancel_tx.clone();
 
         runtime().spawn(async move {
@@ -461,7 +481,7 @@ impl PortForwardManager {
                 }
                 acquired.release().await;
 
-                if user_stopped || *cancel_rx.borrow() {
+                if user_stopped || *cancel_rx.borrow() || !auto_reconnect.load(Ordering::Acquire) {
                     break 'tunnel;
                 }
 
@@ -591,6 +611,7 @@ impl PortForwardManager {
         let remote_bind_for_task = remote_bind_host.clone();
         let local_host_for_task = local_target_host.clone();
         let tunnels_map = Arc::clone(&self.tunnels);
+        let auto_reconnect = Arc::clone(&self.auto_reconnect);
         let task_cancel_tx = cancel_tx.clone();
         runtime().spawn(async move {
             // Pin resolved local destination addresses once at startup (eliminates per-connection
@@ -811,7 +832,7 @@ impl PortForwardManager {
                     .await;
                 }
 
-                if user_stopped || *cancel_rx.borrow() {
+                if user_stopped || *cancel_rx.borrow() || !auto_reconnect.load(Ordering::Acquire) {
                     break 'remote_tunnel;
                 }
 
@@ -1022,6 +1043,7 @@ impl PortForwardManager {
         let ssh_cfg = spec.ssh.clone();
         let tunnel_id = spec.id.clone();
         let tunnels_map = Arc::clone(&self.tunnels);
+        let auto_reconnect = Arc::clone(&self.auto_reconnect);
         let task_cancel_tx = cancel_tx.clone();
 
         runtime().spawn(async move {
@@ -1155,7 +1177,7 @@ impl PortForwardManager {
                 }
                 acquired.release().await;
 
-                if user_stopped || *cancel_rx.borrow() {
+                if user_stopped || *cancel_rx.borrow() || !auto_reconnect.load(Ordering::Acquire) {
                     break 'dyn_tunnel;
                 }
 

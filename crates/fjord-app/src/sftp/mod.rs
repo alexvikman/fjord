@@ -619,6 +619,16 @@ impl Drop for SftpBrowserView {
     }
 }
 
+fn parse_default_conflict_policy(raw: &str) -> Option<TransferConflictPolicy> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "overwrite" => Some(TransferConflictPolicy::Overwrite),
+        "resume" => Some(TransferConflictPolicy::Resume),
+        "overwrite_if_newer" => Some(TransferConflictPolicy::OverwriteIfNewer),
+        "skip" => Some(TransferConflictPolicy::Skip),
+        _ => None,
+    }
+}
+
 impl SftpBrowserView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -692,6 +702,9 @@ impl SftpBrowserView {
             }
         });
 
+        browse_session.set_scp_fallback(prefs.allow_scp_fallback);
+        let initial_show_hidden = prefs.show_hidden;
+        let initial_conflict_policy = parse_default_conflict_policy(&prefs.conflict_policy);
         let now = Instant::now();
         let parent_entity = cx.entity();
         let remote_list_view = cx.new(|cx| SftpFileListView::new(PaneSide::Remote, &parent_entity, cx));
@@ -707,7 +720,7 @@ impl SftpBrowserView {
             browse_session,
             conn_status: ConnectionStatus::Connecting,
             swap_panes: false,
-            show_hidden: true,
+            show_hidden: initial_show_hidden,
             focused_pane: PaneSide::Remote,
             dock_open: false,
             dock_tab: DockTab::Queue,
@@ -747,7 +760,7 @@ impl SftpBrowserView {
             queue_counts: QueueCounts::default(),
             queue_scroll: UniformListScrollHandle::new(),
             queue_paused: false,
-            default_conflict_policy: None,
+            default_conflict_policy: initial_conflict_policy,
             conflict_apply_all: false,
             active_conflict: None,
             pending_conflicts: VecDeque::new(),
@@ -831,8 +844,18 @@ impl SftpBrowserView {
 
     pub fn set_prefs(&mut self, prefs: SftpViewPrefs, cx: &mut Context<Self>) {
         let view_changed = self.prefs.folders_first != prefs.folders_first
-            || self.prefs.date_format != prefs.date_format;
+            || self.prefs.date_format != prefs.date_format
+            || self.prefs.show_hidden != prefs.show_hidden;
         let concurrency_increased = prefs.max_concurrent > self.prefs.max_concurrent;
+        if self.prefs.show_hidden != prefs.show_hidden {
+            self.show_hidden = prefs.show_hidden;
+        }
+        if self.prefs.conflict_policy != prefs.conflict_policy {
+            self.default_conflict_policy = parse_default_conflict_policy(&prefs.conflict_policy);
+        }
+        if self.prefs.allow_scp_fallback != prefs.allow_scp_fallback {
+            self.browse_session.set_scp_fallback(prefs.allow_scp_fallback);
+        }
         self.prefs = prefs;
         if view_changed {
             self.remote_view_dirty = true;

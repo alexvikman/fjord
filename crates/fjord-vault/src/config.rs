@@ -125,6 +125,16 @@ pub struct LocalAppConfig {
     /// Maximum number of concurrent SFTP transfers (1–8, multiplexed over the shared SSH session).
     #[serde(default = "default_sftp_max_concurrent")]
     pub sftp_max_concurrent: u8,
+    /// Show dotfiles (hidden files starting with `.`) by default in SFTP file browser tabs.
+    #[serde(default = "default_true")]
+    pub sftp_show_hidden: bool,
+    /// Default file conflict policy for SFTP transfers (`"ask"`, `"overwrite"`, `"resume"`,
+    /// `"overwrite_if_newer"`, `"skip"`).
+    #[serde(default = "default_sftp_conflict_policy")]
+    pub sftp_conflict_policy: String,
+    /// Automatically fall back to SCP (`scp -t`/`scp -f`) when a server lacks an SFTP subsystem.
+    #[serde(default = "default_true")]
+    pub sftp_allow_scp_fallback: bool,
     /// Optional UI theme override for Settings (`None` = match Main Window theme).
     #[serde(default)]
     pub settings_theme: Option<String>,
@@ -216,6 +226,13 @@ pub struct LocalAppConfig {
     /// SSH keepalive interval in seconds (`0` disables keepalives).
     #[serde(default = "default_ssh_keepalive_secs")]
     pub ssh_keepalive_secs: u16,
+    /// Automatically reconnect unexpectedly dropped SSH sessions and active port-forward tunnels.
+    #[serde(default = "default_true")]
+    pub ssh_auto_reconnect: bool,
+    /// Optional machine-local default outbound SSH proxy URL (`http://...` or `socks5://...`)
+    /// used when a host profile does not define its own proxy. Stored strictly in local `config.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_ssh_proxy: Option<String>,
     /// Automatically record plain-text session logs for every SSH connection (per-host `auto_log_session` also enables logging).
     #[serde(default)]
     pub auto_log_ssh_sessions: bool,
@@ -267,6 +284,12 @@ pub struct SyncedGlobalSettings {
     pub sftp_col_permissions: bool,
     #[serde(default = "default_sftp_max_concurrent")]
     pub sftp_max_concurrent: u8,
+    #[serde(default = "default_true")]
+    pub sftp_show_hidden: bool,
+    #[serde(default = "default_sftp_conflict_policy")]
+    pub sftp_conflict_policy: String,
+    #[serde(default = "default_true")]
+    pub sftp_allow_scp_fallback: bool,
     #[serde(default = "default_line_height")]
     pub line_height: f32,
     #[serde(default = "default_font_weight")]
@@ -311,6 +334,8 @@ pub struct SyncedGlobalSettings {
     pub copy_on_select: bool,
     #[serde(default = "default_ssh_keepalive_secs")]
     pub ssh_keepalive_secs: u16,
+    #[serde(default = "default_true")]
+    pub ssh_auto_reconnect: bool,
     #[serde(default)]
     pub auto_log_ssh_sessions: bool,
     #[serde(default = "default_true")]
@@ -354,6 +379,7 @@ struct LocalMachineFile<'a> {
     auto_check_updates: bool,
     perf_profiler_enabled: bool,
     startup_directory: Option<&'a str>,
+    default_ssh_proxy: Option<&'a str>,
     onboarding_completed: bool,
     device_id: Uuid,
     device_name: &'a str,
@@ -371,6 +397,9 @@ pub struct SftpViewPrefs {
     pub show_kind: bool,
     pub show_permissions: bool,
     pub max_concurrent: u8,
+    pub show_hidden: bool,
+    pub conflict_policy: String,
+    pub allow_scp_fallback: bool,
 }
 
 impl Default for SftpViewPrefs {
@@ -383,7 +412,24 @@ impl Default for SftpViewPrefs {
             show_kind: false,
             show_permissions: false,
             max_concurrent: default_sftp_max_concurrent(),
+            show_hidden: true,
+            conflict_policy: default_sftp_conflict_policy(),
+            allow_scp_fallback: true,
         }
+    }
+}
+
+fn default_sftp_conflict_policy() -> String {
+    "ask".to_string()
+}
+
+pub fn normalize_sftp_conflict_policy(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "overwrite" => "overwrite",
+        "resume" => "resume",
+        "overwrite_if_newer" => "overwrite_if_newer",
+        "skip" => "skip",
+        _ => "ask",
     }
 }
 
@@ -528,6 +574,9 @@ impl Default for LocalAppConfig {
             sftp_col_kind: false,
             sftp_col_permissions: false,
             sftp_max_concurrent: default_sftp_max_concurrent(),
+            sftp_show_hidden: true,
+            sftp_conflict_policy: default_sftp_conflict_policy(),
+            sftp_allow_scp_fallback: true,
             settings_theme: None,
             font_size: default_font_size(),
             font_family: None,
@@ -561,6 +610,8 @@ impl Default for LocalAppConfig {
             host_key_policy: default_host_key_policy(),
             default_ssh_user: None,
             ssh_keepalive_secs: default_ssh_keepalive_secs(),
+            ssh_auto_reconnect: true,
+            default_ssh_proxy: None,
             auto_log_ssh_sessions: false,
             session_log_timestamps: true,
             keybindings: BTreeMap::new(),
@@ -584,6 +635,9 @@ impl LocalAppConfig {
             show_kind: self.sftp_col_kind,
             show_permissions: self.sftp_col_permissions,
             max_concurrent: self.sftp_max_concurrent.clamp(1, 8),
+            show_hidden: self.sftp_show_hidden,
+            conflict_policy: normalize_sftp_conflict_policy(&self.sftp_conflict_policy).to_string(),
+            allow_scp_fallback: self.sftp_allow_scp_fallback,
         }
     }
 
@@ -599,6 +653,10 @@ impl LocalAppConfig {
         self.sftp_col_kind = prefs.show_kind;
         self.sftp_col_permissions = prefs.show_permissions;
         self.sftp_max_concurrent = prefs.max_concurrent.clamp(1, 8);
+        self.sftp_show_hidden = prefs.show_hidden;
+        self.sftp_conflict_policy =
+            normalize_sftp_conflict_policy(&prefs.conflict_policy).to_string();
+        self.sftp_allow_scp_fallback = prefs.allow_scp_fallback;
     }
 
     /// Extract the cross-platform preferences stored in `<vault_dir>/settings.json`.
@@ -615,6 +673,10 @@ impl LocalAppConfig {
             sftp_col_kind: self.sftp_col_kind,
             sftp_col_permissions: self.sftp_col_permissions,
             sftp_max_concurrent: self.sftp_max_concurrent.clamp(1, 8),
+            sftp_show_hidden: self.sftp_show_hidden,
+            sftp_conflict_policy: normalize_sftp_conflict_policy(&self.sftp_conflict_policy)
+                .to_string(),
+            sftp_allow_scp_fallback: self.sftp_allow_scp_fallback,
             line_height: self.line_height.clamp(1.0, 1.8),
             font_weight: self.font_weight.clone(),
             font_ligatures: self.font_ligatures,
@@ -637,6 +699,7 @@ impl LocalAppConfig {
             confirm_quit_always: self.confirm_quit_always,
             copy_on_select: self.copy_on_select,
             ssh_keepalive_secs: self.ssh_keepalive_secs,
+            ssh_auto_reconnect: self.ssh_auto_reconnect,
             auto_log_ssh_sessions: self.auto_log_ssh_sessions,
             session_log_timestamps: self.session_log_timestamps,
         }
@@ -655,6 +718,10 @@ impl LocalAppConfig {
         self.sftp_col_kind = gs.sftp_col_kind;
         self.sftp_col_permissions = gs.sftp_col_permissions;
         self.sftp_max_concurrent = gs.sftp_max_concurrent;
+        self.sftp_show_hidden = gs.sftp_show_hidden;
+        self.sftp_conflict_policy =
+            normalize_sftp_conflict_policy(&gs.sftp_conflict_policy).to_string();
+        self.sftp_allow_scp_fallback = gs.sftp_allow_scp_fallback;
         self.line_height = gs.line_height;
         self.font_weight = gs.font_weight;
         self.font_ligatures = gs.font_ligatures;
@@ -677,6 +744,7 @@ impl LocalAppConfig {
         self.confirm_quit_always = gs.confirm_quit_always;
         self.copy_on_select = gs.copy_on_select;
         self.ssh_keepalive_secs = gs.ssh_keepalive_secs;
+        self.ssh_auto_reconnect = gs.ssh_auto_reconnect;
         self.auto_log_ssh_sessions = gs.auto_log_ssh_sessions;
         self.session_log_timestamps = gs.session_log_timestamps;
     }
@@ -737,6 +805,7 @@ impl LocalAppConfig {
         self.auto_check_updates = other.auto_check_updates;
         self.perf_profiler_enabled = other.perf_profiler_enabled;
         self.startup_directory = other.startup_directory.clone();
+        self.default_ssh_proxy = other.default_ssh_proxy.clone();
         self.device_name = other.device_name.clone();
     }
 
@@ -1273,6 +1342,7 @@ impl LocalAppConfig {
             auto_check_updates: self.auto_check_updates,
             perf_profiler_enabled: self.perf_profiler_enabled,
             startup_directory: self.startup_directory.as_deref(),
+            default_ssh_proxy: self.default_ssh_proxy.as_deref(),
             onboarding_completed: self.onboarding_completed,
             device_id: self.device_id,
             device_name: &self.device_name,

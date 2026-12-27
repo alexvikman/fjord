@@ -599,6 +599,7 @@ impl Workspace {
             .and_then(|d| d.uuid().ok())
             .map(|u| u.to_string());
 
+        let ssh_auto_reconnect = config.ssh_auto_reconnect;
         let mut workspace = Self {
             config,
             config_notice,
@@ -614,7 +615,11 @@ impl Workspace {
             sidebar,
             _sidebar_subscription: sidebar_subscription,
             sidebar_open: false,
-            forwards: Arc::new(PortForwardManager::new()),
+            forwards: {
+                let mgr = Arc::new(PortForwardManager::new());
+                mgr.set_auto_reconnect(ssh_auto_reconnect);
+                mgr
+            },
             pane_forwards: HashMap::new(),
             setup_screen: None,
             overlay: None,

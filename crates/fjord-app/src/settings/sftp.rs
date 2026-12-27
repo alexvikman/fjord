@@ -12,6 +12,9 @@ impl SettingsModal {
         let col_kind = self.draft.sftp_col_kind;
         let col_perms = self.draft.sftp_col_permissions;
         let max_concurrent = self.draft.sftp_max_concurrent.clamp(1, 8);
+        let show_hidden = self.draft.sftp_show_hidden;
+        let conflict_policy = fjord_vault::normalize_sftp_conflict_policy(&self.draft.sftp_conflict_policy);
+        let allow_scp = self.draft.sftp_allow_scp_fallback;
 
         let date_card = |id: &'static str,
                          title: &'static str,
@@ -382,6 +385,238 @@ impl SettingsModal {
                                         count.to_string()
                                     })
                             })),
+                    ),
+            )
+            // Default Transfer Conflict Policy
+            .child(
+                div()
+                    .p(px(14.0))
+                    .rounded(px(8.0))
+                    .bg(theme.modal_card_bg())
+                    .border_1()
+                    .border_color(theme.modal_border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_primary)
+                                    .child("Default Transfer Conflict Policy"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Action taken when an uploaded or downloaded file already exists at the destination."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .children(
+                                [
+                                    ("ask", "Ask (Default)"),
+                                    ("overwrite", "Overwrite"),
+                                    ("resume", "Resume"),
+                                    ("overwrite_if_newer", "Overwrite if Newer"),
+                                    ("skip", "Skip"),
+                                ]
+                                .into_iter()
+                                .map(|(id, label)| {
+                                    let active = conflict_policy == id;
+                                    div()
+                                        .id(SharedString::from(format!("sftp-conflict-{id}")))
+                                        .px(px(12.0))
+                                        .h(px(30.0))
+                                        .rounded(px(6.0))
+                                        .bg(if active {
+                                            theme.accent
+                                        } else {
+                                            theme.tab_hover_bg
+                                        })
+                                        .border_1()
+                                        .border_color(if active {
+                                            theme.accent
+                                        } else {
+                                            theme.modal_border()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .text_color(if active {
+                                            theme.accent_fg
+                                        } else {
+                                            theme.text_secondary
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|h| {
+                                            if active {
+                                                h.opacity(0.92)
+                                            } else {
+                                                h.bg(theme.button_hover_bg)
+                                                    .text_color(theme.text_primary)
+                                            }
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.draft.sftp_conflict_policy = id.to_string();
+                                                this.dirty = true;
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(label)
+                                }),
+                            ),
+                    ),
+            )
+            // Show Hidden Files by Default
+            .child(
+                div()
+                    .p(px(14.0))
+                    .rounded(px(8.0))
+                    .bg(theme.modal_card_bg())
+                    .border_1()
+                    .border_color(theme.modal_border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_primary)
+                                    .child("Show Hidden Files by Default"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Display dotfiles (starting with '.') when opening new SFTP file browser tabs."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("sftp-toggle-show-hidden")
+                            .px(px(12.0))
+                            .h(px(28.0))
+                            .rounded(px(6.0))
+                            .bg(if show_hidden {
+                                theme.accent
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .border_1()
+                            .border_color(if show_hidden {
+                                theme.accent
+                            } else {
+                                theme.modal_border()
+                            })
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .text_color(if show_hidden {
+                                theme.accent_fg
+                            } else {
+                                theme.text_secondary
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.draft.sftp_show_hidden = !this.draft.sftp_show_hidden;
+                                    this.dirty = true;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(if show_hidden { "On" } else { "Off" }),
+                    ),
+            )
+            // Automatic SCP Fallback
+            .child(
+                div()
+                    .p(px(14.0))
+                    .rounded(px(8.0))
+                    .bg(theme.modal_card_bg())
+                    .border_1()
+                    .border_color(theme.modal_border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_primary)
+                                    .child("Automatic SCP Fallback"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Fall back to SCP transfers and POSIX listing on routers or minimal servers without an SFTP subsystem."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("sftp-toggle-scp-fallback")
+                            .px(px(12.0))
+                            .h(px(28.0))
+                            .rounded(px(6.0))
+                            .bg(if allow_scp {
+                                theme.accent
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .border_1()
+                            .border_color(if allow_scp {
+                                theme.accent
+                            } else {
+                                theme.modal_border()
+                            })
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .text_color(if allow_scp {
+                                theme.accent_fg
+                            } else {
+                                theme.text_secondary
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.draft.sftp_allow_scp_fallback =
+                                        !this.draft.sftp_allow_scp_fallback;
+                                    this.dirty = true;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(if allow_scp { "Auto SFTP → SCP" } else { "SFTP Only" }),
                     ),
             )
             .into_any_element()

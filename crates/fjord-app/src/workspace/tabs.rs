@@ -393,6 +393,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let confirm_paste = self.config.confirm_multiline_paste;
+        let ssh_auto_reconnect = self.config.ssh_auto_reconnect;
         let copy_on_select = self.config.copy_on_select;
         let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
         let min_contrast = self.config.minimum_contrast;
@@ -401,6 +402,7 @@ impl Workspace {
         let triggers = self.compiled_trigger_specs();
         view.update(cx, |v, cx| {
             v.set_confirm_multiline_paste(confirm_paste);
+            v.set_ssh_auto_reconnect(ssh_auto_reconnect);
             v.set_copy_on_select(copy_on_select);
             v.set_option_as_alt(option_as_alt);
             v.set_minimum_contrast(min_contrast, cx);
@@ -471,6 +473,17 @@ impl Workspace {
             config.host_key_policy = HostKeyPolicy::Strict;
         }
         config.keepalive_interval_secs = self.config.ssh_keepalive_secs;
+        if config.proxy.is_none()
+            && let Some(raw_proxy) = self
+                .config
+                .default_ssh_proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            && let Ok(parsed) = fjord_ssh::SshProxyConfig::parse(raw_proxy)
+        {
+            config.proxy = Some(parsed);
+        }
         let font_config = self.current_font_config();
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
@@ -620,6 +633,17 @@ impl Workspace {
             config.host_key_policy = HostKeyPolicy::Strict;
         }
         config.keepalive_interval_secs = self.config.ssh_keepalive_secs;
+        if config.proxy.is_none()
+            && let Some(raw_proxy) = self
+                .config
+                .default_ssh_proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            && let Ok(parsed) = fjord_ssh::SshProxyConfig::parse(raw_proxy)
+        {
+            config.proxy = Some(parsed);
+        }
         let font_config = self.current_font_config();
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
@@ -1434,6 +1458,17 @@ impl Workspace {
             config.host_key_policy = HostKeyPolicy::Strict;
         }
         config.keepalive_interval_secs = self.config.ssh_keepalive_secs;
+        if config.proxy.is_none()
+            && let Some(raw_proxy) = self
+                .config
+                .default_ssh_proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            && let Ok(parsed) = fjord_ssh::SshProxyConfig::parse(raw_proxy)
+        {
+            config.proxy = Some(parsed);
+        }
         let font_config = self.current_font_config();
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();

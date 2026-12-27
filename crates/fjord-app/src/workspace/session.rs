@@ -455,6 +455,8 @@ impl Workspace {
             sb.set_theme(new_theme.clone(), cx);
         });
 
+        self.forwards
+            .set_auto_reconnect(self.config.ssh_auto_reconnect);
         let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
         let copy_on_select = self.config.copy_on_select;
         let min_contrast = self.config.minimum_contrast;
@@ -500,6 +502,7 @@ impl Workspace {
                     view.set_scrollback_lines(scrollback_lines);
                     view.set_cursor_style(&cursor_style, cx);
                     view.set_confirm_multiline_paste(self.config.confirm_multiline_paste);
+                    view.set_ssh_auto_reconnect(self.config.ssh_auto_reconnect);
                     view.set_copy_on_select(copy_on_select);
                     view.set_option_as_alt(option_as_alt);
                     view.set_minimum_contrast(min_contrast, cx);

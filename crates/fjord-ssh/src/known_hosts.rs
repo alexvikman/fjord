@@ -61,6 +61,110 @@ struct KnownHostEntry {
     key: PublicKey,
 }
 
+/// Human-readable summary of a single entry in `~/.ssh/known_hosts` for Settings inspection/removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownHostSummary {
+    /// 1-based line number in `known_hosts`.
+    pub line: usize,
+    pub pattern: String,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub is_cert_authority: bool,
+    pub is_revoked: bool,
+}
+
+/// List parsed host-key entries in the default `~/.ssh/known_hosts` file (returns empty if missing).
+pub fn list_known_hosts() -> Result<Vec<KnownHostSummary>, String> {
+    let Some(path) = default_known_hosts_path() else {
+        return Ok(Vec::new());
+    };
+    list_known_hosts_in(&path)
+}
+
+/// List parsed host-key entries in `path` (returns empty if `path` does not exist).
+pub fn list_known_hosts_in(path: &Path) -> Result<Vec<KnownHostSummary>, String> {
+    match load_known_hosts_entries(path) {
+        Ok(entries) => Ok(entries
+            .into_iter()
+            .map(|e| KnownHostSummary {
+                line: e.line,
+                pattern: e.patterns,
+                algorithm: e.key.algorithm().to_string(),
+                fingerprint: e.key.fingerprint(HashAlg::Sha256).to_string(),
+                is_cert_authority: e.kind == EntryKind::CertAuthority,
+                is_revoked: e.kind == EntryKind::Revoked,
+            })
+            .collect()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(format!("Could not read known_hosts: {err}")),
+    }
+}
+
+/// Atomically remove a single 1-based line from the default `~/.ssh/known_hosts` file.
+pub fn remove_known_host_line(target_line: usize) -> Result<(), String> {
+    let Some(path) = default_known_hosts_path() else {
+        return Err("Could not determine home directory for known_hosts".to_string());
+    };
+    remove_known_host_line_in(&path, target_line)
+}
+
+/// Atomically remove a single 1-based line from `path`, refusing symlinks and preserving `0o600`.
+pub fn remove_known_host_line_in(path: &Path, target_line: usize) -> Result<(), String> {
+    if target_line == 0 {
+        return Err("Invalid known_hosts line number 0".to_string());
+    }
+    let _guard = write_lock().lock();
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|err| format!("Could not stat known_hosts: {err}"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("Refusing to modify symlink or non-regular known_hosts file".to_string());
+    }
+    if meta.len() > MAX_KNOWN_HOSTS_BYTES {
+        return Err("known_hosts exceeds 4 MiB safety limit".to_string());
+    }
+    let content = std::fs::read_to_string(path)
+        .map_err(|err| format!("Could not read known_hosts: {err}"))?;
+    let mut out = String::with_capacity(content.len());
+    let mut removed = false;
+    for (idx, line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        if line_no == target_line {
+            removed = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !removed {
+        return Err(format!("Line {target_line} not found in known_hosts"));
+    }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| "known_hosts has no parent directory".to_string())?;
+    let tmp_path = parent.join(format!(".known_hosts.fjord.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut tmp = opts
+        .open(&tmp_path)
+        .map_err(|err| format!("Could not create temp known_hosts: {err}"))?;
+    if let Err(err) = tmp.write_all(out.as_bytes()).and_then(|_| tmp.sync_all()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed writing updated known_hosts: {err}"));
+    }
+    drop(tmp);
+    std::fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("Failed replacing known_hosts: {err}")
+    })
+}
+
 /// Default path to the user's OpenSSH `known_hosts` file (`~/.ssh/known_hosts`).
 pub fn default_known_hosts_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -1213,6 +1317,46 @@ mod tests {
                 learn_known_hosts_in_path("new.example.com", 22, key_a.public_key(), &kh).is_err()
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lists_and_atomically_removes_known_hosts_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "fjord-kh-list-rm-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let kh = dir.join("known_hosts");
+
+        let key_a = test_ed25519_key(11);
+        let key_b = test_ed25519_key(22);
+        let content = format!(
+            "# comment line\nalpha.example.com {}\n@cert-authority *.corp.example {}\n",
+            key_a.public_key().to_openssh().unwrap(),
+            key_b.public_key().to_openssh().unwrap(),
+        );
+        std::fs::write(&kh, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&kh, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let entries = list_known_hosts_in(&kh).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].line, 2);
+        assert_eq!(entries[0].pattern, "alpha.example.com");
+        assert!(!entries[0].is_cert_authority);
+        assert_eq!(entries[1].line, 3);
+        assert!(entries[1].is_cert_authority);
+
+        remove_known_host_line_in(&kh, 2).unwrap();
+        let after = list_known_hosts_in(&kh).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].pattern, "*.corp.example");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

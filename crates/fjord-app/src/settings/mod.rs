@@ -11,6 +11,7 @@ mod vault;
 use std::path::PathBuf;
 
 use fjord_ssh::agent::{AgentStatus, detect_agent_status};
+use fjord_ssh::known_hosts::{KnownHostSummary, list_known_hosts, remove_known_host_line};
 use fjord_vault::{
     LocalAppConfig, OutputTriggerConfig, VaultStore, current_os_id, custom_themes_dir,
     expand_user_path, validate_vault_dir,
@@ -58,6 +59,7 @@ pub enum SettingsEvent {
     VaultDirUpdated(Box<LocalAppConfig>),
     SchemesReloaded(Vec<ColorScheme>),
     ImportSshConfig,
+    OpenSshKeys,
     CheckUpdates(UpdateChannel),
     InstallUpdate(UpdateChannel),
     CopyDebugInfo,
@@ -94,7 +96,10 @@ enum ActiveField {
     TriggerPattern,
     SyncFolder,
     VaultPassphrase,
+    DeviceName,
     DefaultSshUser,
+    DefaultSshProxy,
+    KnownHostsFilter,
 }
 
 /// Interactive two-pane Settings view with explicit Save/Cancel and scrollable body.
@@ -132,7 +137,13 @@ pub struct SettingsModal {
     sync_path_buf: TextFieldState,
     vault_passphrase_buf: TextFieldState,
     vault_error: Option<String>,
+    device_name_buf: TextFieldState,
     default_user_buf: TextFieldState,
+    default_ssh_proxy_buf: TextFieldState,
+    ssh_proxy_error: Option<String>,
+    known_hosts_entries: Vec<KnownHostSummary>,
+    known_hosts_filter_buf: TextFieldState,
+    known_hosts_error: Option<String>,
     recording_keybinding: Option<&'static str>,
     status_note: Option<String>,
     update_state: UpdateState,
@@ -198,10 +209,17 @@ impl SettingsModal {
             TextFieldState::with_text(config.startup_directory.clone().unwrap_or_default());
         let sync_path_buf =
             TextFieldState::with_text(config.vault_dir.to_string_lossy().into_owned());
+        let device_name_buf = TextFieldState::with_text(config.device_name.clone());
         let default_user_buf =
             TextFieldState::with_text(config.default_ssh_user.clone().unwrap_or_default());
+        let default_ssh_proxy_buf =
+            TextFieldState::with_text(config.default_ssh_proxy.clone().unwrap_or_default());
         let available_shells = fjord_ssh::pty::detect_available_shells();
         let agent_status = detect_agent_status();
+        let (known_hosts_entries, known_hosts_error) = match list_known_hosts() {
+            Ok(list) => (list, None),
+            Err(err) => (Vec::new(), Some(err)),
+        };
 
         Self {
             theme,
@@ -235,7 +253,13 @@ impl SettingsModal {
             sync_path_buf,
             vault_passphrase_buf: TextFieldState::new(),
             vault_error: None,
+            device_name_buf,
             default_user_buf,
+            default_ssh_proxy_buf,
+            ssh_proxy_error: None,
+            known_hosts_entries,
+            known_hosts_filter_buf: TextFieldState::new(),
+            known_hosts_error,
             recording_keybinding: None,
             status_note: None,
             update_state,
@@ -373,6 +397,37 @@ impl SettingsModal {
             Some(trimmed_user)
         };
 
+        let trimmed_proxy = self.default_ssh_proxy_buf.text().trim().to_string();
+        if trimmed_proxy.is_empty() {
+            self.draft.default_ssh_proxy = None;
+            self.ssh_proxy_error = None;
+        } else {
+            match fjord_ssh::SshProxyConfig::parse(&trimmed_proxy) {
+                Ok(_) => {
+                    self.draft.default_ssh_proxy = Some(trimmed_proxy);
+                    self.ssh_proxy_error = None;
+                }
+                Err(err) => {
+                    self.section = SettingsSection::Ssh;
+                    self.ssh_proxy_error = Some(err);
+                    self.active_field = ActiveField::DefaultSshProxy;
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        let clean_dev: String = self
+            .device_name_buf
+            .text()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        if !clean_dev.trim().is_empty() {
+            self.draft.device_name = clean_dev.trim().to_string();
+        }
+
         let sync_folder_changed = self.draft.vault_dir != self.initial_vault_dir;
         let global_settings_edited = !self.draft.same_global_settings(&self.initial_config);
         let os_profile_edited = !self.draft.same_os_profile(&self.initial_config);
@@ -487,6 +542,32 @@ impl SettingsModal {
         self.mark_dirty(cx);
     }
 
+    fn refresh_known_hosts(&mut self, cx: &mut Context<Self>) {
+        match list_known_hosts() {
+            Ok(list) => {
+                self.known_hosts_entries = list;
+                self.known_hosts_error = None;
+            }
+            Err(err) => {
+                self.known_hosts_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn remove_known_host_entry(&mut self, line: usize, cx: &mut Context<Self>) {
+        match remove_known_host_line(line) {
+            Ok(()) => {
+                self.status_note = Some(format!("Removed known_hosts entry at line {line}"));
+                self.refresh_known_hosts(cx);
+            }
+            Err(err) => {
+                self.known_hosts_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
     fn active_field_state(&self) -> Option<(&TextFieldState, bool)> {
         match self.active_field {
             ActiveField::None => None,
@@ -496,7 +577,10 @@ impl SettingsModal {
             ActiveField::TriggerPattern => Some((&self.trigger_pattern_buf, false)),
             ActiveField::SyncFolder => Some((&self.sync_path_buf, false)),
             ActiveField::VaultPassphrase => Some((&self.vault_passphrase_buf, true)),
+            ActiveField::DeviceName => Some((&self.device_name_buf, false)),
             ActiveField::DefaultSshUser => Some((&self.default_user_buf, false)),
+            ActiveField::DefaultSshProxy => Some((&self.default_ssh_proxy_buf, false)),
+            ActiveField::KnownHostsFilter => Some((&self.known_hosts_filter_buf, false)),
         }
     }
 
@@ -569,13 +653,18 @@ impl SettingsModal {
             let field = field.clone();
             let is_pass = self.active_field == ActiveField::VaultPassphrase;
             let is_sync = self.active_field == ActiveField::SyncFolder;
+            let is_proxy = self.active_field == ActiveField::DefaultSshProxy;
+            let is_kh_filter = self.active_field == ActiveField::KnownHostsFilter;
             let outcome = field.handle_key_down(event, masked, cx);
             if outcome.handled {
                 if outcome.text_changed {
                     if is_pass || is_sync {
                         self.vault_error = None;
                     }
-                    if is_pass {
+                    if is_proxy {
+                        self.ssh_proxy_error = None;
+                    }
+                    if is_pass || is_kh_filter {
                         cx.notify();
                     } else {
                         self.mark_dirty(cx);

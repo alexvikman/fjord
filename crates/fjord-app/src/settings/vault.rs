@@ -712,6 +712,25 @@ impl SettingsModal {
                                         )),
                                 ),
                         )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .child("This Device Name"),
+                                )
+                                .child(self.render_text_input(
+                                    "settings-device-name-input",
+                                    &self.device_name_buf,
+                                    "Label for this machine in Synced Devices",
+                                    ActiveField::DeviceName,
+                                    cx,
+                                )),
+                        )
                         .child(device_rows),
                 )
             })

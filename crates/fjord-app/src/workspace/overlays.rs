@@ -549,6 +549,9 @@ impl Workspace {
                 SettingsEvent::ImportSshConfig => {
                     this.import_ssh_config(window, cx);
                 }
+                SettingsEvent::OpenSshKeys => {
+                    this.open_tools_on_ssh_keys(window, cx);
+                }
                 SettingsEvent::CheckUpdates(channel) => {
                     this.start_update_check(*channel, false, window, cx);
                 }
@@ -920,6 +923,13 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn open_tools_on_ssh_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tools(window, cx);
+        if let Some(ActiveOverlay::Tools { view, .. }) = &self.overlay {
+            view.update(cx, |m, cx| m.select_ssh_keys_tab(cx));
+        }
+    }
+
     pub(super) fn open_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.setup_screen.is_some() {
             return;
@@ -1241,6 +1251,13 @@ impl Workspace {
             .as_deref()
             .map(str::trim)
             .filter(|p| !p.is_empty())
+            .or_else(|| {
+                self.config
+                    .default_ssh_proxy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+            })
             .and_then(|raw| match fjord_ssh::SshProxyConfig::parse(raw) {
                 Ok(parsed) => Some(parsed),
                 Err(err) => {
