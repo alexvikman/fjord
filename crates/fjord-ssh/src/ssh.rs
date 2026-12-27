@@ -91,6 +91,7 @@ type JumpHopPoolKey = (
     u16,
     HostKeyPolicy,
     Option<PathBuf>,
+    Option<PathBuf>,
     Option<String>,
     Option<ProxyPoolIdentity>,
 );
@@ -102,6 +103,7 @@ pub(crate) struct PoolKey {
     username: String,
     host_key_policy: HostKeyPolicy,
     known_hosts_path: Option<PathBuf>,
+    agent_socket_override: Option<PathBuf>,
     preferred_key_fingerprint: Option<String>,
     proxy: Option<ProxyPoolIdentity>,
     jump_chain: Vec<JumpHopPoolKey>,
@@ -454,6 +456,7 @@ fn pool_key_for(config: &SshConfig) -> Option<PoolKey> {
         username: config.username.clone(),
         host_key_policy: config.host_key_policy,
         known_hosts_path: config.known_hosts_path.clone(),
+        agent_socket_override: config.agent_socket_override.clone(),
         preferred_key_fingerprint: config
             .preferred_key_fingerprint
             .as_deref()
@@ -644,6 +647,10 @@ pub struct SshConfig {
     /// Optional explicit `known_hosts` file path (defaults to `~/.ssh/known_hosts` when `None`).
     /// Used by headless probes and loopback tests to isolate host-key state cleanly.
     pub known_hosts_path: Option<PathBuf>,
+    /// Optional explicit SSH agent Unix socket path (defaults to normal agent discovery when `None`).
+    /// Used by headless probes and loopback tests to exercise RFC 4252 §7 `publickey` auth
+    /// without touching the user's real SSH agent or `$SSH_AUTH_SOCK`.
+    pub agent_socket_override: Option<PathBuf>,
 }
 
 /// Strip control characters (including ANSI/OSC escapes) and Unicode Bidi overrides
@@ -856,6 +863,7 @@ impl SshConfig {
                 jump.port,
                 jump.host_key_policy,
                 jump.known_hosts_path.clone(),
+                jump.agent_socket_override.clone(),
                 jump.preferred_key_fingerprint
                     .as_deref()
                     .map(str::trim)
@@ -894,6 +902,7 @@ impl SshConfig {
             startup_command: self.startup_command.clone(),
             tunnel_only: self.tunnel_only,
             known_hosts_path: self.known_hosts_path.clone(),
+            agent_socket_override: self.agent_socket_override.clone(),
         }
     }
 
@@ -934,6 +943,7 @@ impl SshConfig {
             startup_command: None,
             tunnel_only: false,
             known_hosts_path: None,
+            agent_socket_override: None,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -3486,7 +3496,14 @@ where
     let mut last_remaining: Option<MethodSet> = None;
 
     if try_agent {
-        let endpoints = discover_agent_endpoints();
+        let endpoints = if let Some(ref sock_path) = config.agent_socket_override {
+            vec![crate::agent::AgentEndpoint {
+                kind: crate::agent::AgentKind::SystemEnv,
+                address: sock_path.to_string_lossy().into_owned(),
+            }]
+        } else {
+            discover_agent_endpoints()
+        };
         if endpoints.is_empty() {
             agent_notes.push("No local SSH agent socket/pipe found".to_string());
         } else {

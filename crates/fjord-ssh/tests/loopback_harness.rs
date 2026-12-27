@@ -29,11 +29,16 @@ use fjord_ssh::ssh::{
 use fjord_ssh::{
     SessionExit, SessionExitKind, SessionSize, SessionTransport, SshProxyConfig, SshSignal,
 };
-use parking_lot::Mutex;
+#[cfg(unix)]
+use parking_lot::RwLockWriteGuard;
+use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use zeroize::Zeroizing;
 
 /// Serializes tests that install process-global interactive UI callbacks (host-key / MFA prompts).
 static GLOBAL_HANDLER_LOCK: Mutex<()> = Mutex::new(());
+/// Prevents `clear_pooled_sessions()` (which bumps global `AUTH_CACHE_EPOCH` to purge cached SFTP
+/// session passwords) from racing with parallel SFTP tests in the same test process.
+static GLOBAL_EPOCH_LOCK: RwLock<()> = RwLock::new(());
 
 fn build_server_rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -43,10 +48,30 @@ fn build_server_rt() -> tokio::runtime::Runtime {
         .expect("tokio test runtime")
 }
 
-struct TempWorkDir(PathBuf);
+enum EpochGuard {
+    Read(#[allow(dead_code)] RwLockReadGuard<'static, ()>),
+    #[cfg(unix)]
+    Write(#[allow(dead_code)] RwLockWriteGuard<'static, ()>),
+}
+
+struct TempWorkDir {
+    path: PathBuf,
+    _epoch: EpochGuard,
+}
 
 impl TempWorkDir {
     fn new(tag: &str) -> Self {
+        let guard = GLOBAL_EPOCH_LOCK.read();
+        Self::create(tag, EpochGuard::Read(guard))
+    }
+
+    #[cfg(unix)]
+    fn new_exclusive(tag: &str) -> Self {
+        let guard = GLOBAL_EPOCH_LOCK.write();
+        Self::create(tag, EpochGuard::Write(guard))
+    }
+
+    fn create(tag: &str, epoch: EpochGuard) -> Self {
         static SEQ: AtomicUsize = AtomicUsize::new(1);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -55,17 +80,20 @@ impl TempWorkDir {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp work dir");
-        Self(dir)
+        Self {
+            path: dir,
+            _epoch: epoch,
+        }
     }
 
     fn path(&self) -> &std::path::Path {
-        &self.0
+        &self.path
     }
 }
 
 impl Drop for TempWorkDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -1763,4 +1791,312 @@ fn loopback_ssh_ipv6_loopback_roundtrip() {
     sess.write(b"ping\n").unwrap();
     assert!(wait_until(Duration::from_secs(3), || output.lock().contains("PONG")));
     sess.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn loopback_ssh_publickey_agent_key_pinning_and_pool_multiplexing() {
+    use fjord_ssh::loopback::LoopbackSshAgent;
+    use fjord_ssh::ssh::{SshAuth, clear_pooled_sessions};
+    use russh::keys::HashAlg;
+
+    let rt = build_server_rt();
+    let work = TempWorkDir::new_exclusive("pubkey-agent");
+    let kh = work.path().join("known_hosts");
+
+    let untrusted_key = ephemeral_ed25519_key(0x61);
+    let authorized_key = ephemeral_ed25519_key(0x62);
+    let authorized_fp = authorized_key
+        .public_key()
+        .fingerprint(HashAlg::Sha256)
+        .to_string();
+
+    let agent = rt
+        .block_on(LoopbackSshAgent::start(vec![
+            (untrusted_key, "untrusted".to_string()),
+            (authorized_key.clone(), "authorized".to_string()),
+        ]))
+        .expect("start loopback SSH agent");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions {
+            password: None,
+            authorized_public_keys: vec![authorized_key.public_key().clone()],
+            ..Default::default()
+        }))
+        .expect("start publickey loopback SSH server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    clear_pooled_sessions();
+
+    let mut cfg = server.ssh_config(kh);
+    cfg.auth = SshAuth::Agent;
+    cfg.agent_socket_override = Some(agent.socket_path().to_path_buf());
+    cfg.preferred_key_fingerprint = Some(authorized_fp.clone());
+
+    // 1. Session 1 authenticates via RFC 4252 §7 publickey using pinned key only.
+    let out1 = Arc::new(Mutex::new(String::new()));
+    let out1_cb = Arc::clone(&out1);
+    let s1 = SshSession::spawn_with_hooks(
+        cfg.clone(),
+        true,
+        move |b| out1_cb.lock().push_str(&String::from_utf8_lossy(b)),
+        || {},
+        |_| {},
+    )
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || out1.lock().contains("READY")));
+    s1.write(b"ping\n").unwrap();
+    assert!(wait_until(Duration::from_secs(3), || out1.lock().contains("PONG")));
+
+    // Verify ONLY the pinned key was asked to sign (untrusted key was never offered/signed).
+    let signed = agent.signed_fingerprints();
+    assert_eq!(signed, vec![authorized_fp.clone()]);
+    assert_eq!(server.telemetry().auth_success_count, 1);
+
+    // 2. Session 2 to same host+agent+pinned key MUST multiplex over the pooled transport!
+    let out2 = Arc::new(Mutex::new(String::new()));
+    let out2_cb = Arc::clone(&out2);
+    let s2 = SshSession::spawn_with_hooks(
+        cfg.clone(),
+        true,
+        move |b| out2_cb.lock().push_str(&String::from_utf8_lossy(b)),
+        || {},
+        |_| {},
+    )
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || out2.lock().contains("READY")));
+    assert_eq!(
+        server.telemetry().auth_success_count,
+        1,
+        "second Agent session should multiplex over pooled transport without re-authenticating"
+    );
+    s1.close();
+    s2.close();
+
+    // 3. Clearing the pool (e.g. vault lock) forces a brand new SSH handshake & pubkey auth.
+    clear_pooled_sessions();
+    let out3 = Arc::new(Mutex::new(String::new()));
+    let out3_cb = Arc::clone(&out3);
+    let s3 = SshSession::spawn_with_hooks(
+        cfg,
+        true,
+        move |b| out3_cb.lock().push_str(&String::from_utf8_lossy(b)),
+        || {},
+        |_| {},
+    )
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || out3.lock().contains("READY")));
+    assert_eq!(
+        server.telemetry().auth_success_count,
+        2,
+        "after clear_pooled_sessions(), next connection must re-authenticate cleanly"
+    );
+    s3.close();
+    clear_pooled_sessions();
+}
+
+#[test]
+fn loopback_ssh_keepalive_detects_silent_blackhole_disconnect() {
+    use fjord_ssh::loopback::LoopbackBlackholeProxy;
+
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("keepalive");
+    let kh = work.path().join("known_hosts");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions::default()))
+        .expect("start loopback SSH server");
+    let proxy = rt
+        .block_on(LoopbackBlackholeProxy::start(server.addr()))
+        .expect("start loopback blackhole proxy");
+
+    // Record server's host key under the proxy's port.
+    let key_str = server.host_public_key().to_openssh().unwrap();
+    fs::write(&kh, format!("[127.0.0.1]:{} {key_str}\n", proxy.port())).unwrap();
+
+    let mut cfg = server.ssh_config(kh);
+    cfg.port = proxy.port();
+    cfg.keepalive_interval_secs = 1; // keepalive_max = 3 => detects silent drop in ~3-4s
+
+    let output = Arc::new(Mutex::new(String::new()));
+    let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+    let out_cb = Arc::clone(&output);
+    let exit_cb = Arc::clone(&exit_slot);
+    let _sess = SshSession::spawn_with_hooks(
+        cfg,
+        true,
+        move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+        || {},
+        move |e| *exit_cb.lock() = Some(e),
+    )
+    .unwrap();
+
+    assert!(wait_until(Duration::from_secs(5), || output.lock().contains("READY")));
+
+    // Freeze TCP forwarding silently while keeping sockets open.
+    proxy.freeze();
+
+    assert!(
+        wait_until(Duration::from_secs(8), || exit_slot.lock().is_some()),
+        "keepalive@openssh.com should detect silent blackhole link within 8s"
+    );
+    let exit = exit_slot.lock().clone().unwrap();
+    assert_eq!(
+        exit.kind,
+        SessionExitKind::Disconnected,
+        "silent blackhole must classify as Disconnected, got {exit:?}"
+    );
+}
+
+#[test]
+fn loopback_sftp_conflict_policies_overwrite_if_newer_and_size() {
+    use std::time::SystemTime;
+
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("sftp-policy");
+    let kh = work.path().join("known_hosts");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions::default()))
+        .expect("start loopback SFTP server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    let sftp = SftpSession::new(server.ssh_config(kh));
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let older_time = SystemTime::now() - Duration::from_secs(3600);
+    let newer_time = SystemTime::now() - Duration::from_secs(60);
+
+    // Pre-populate remote `/item.txt` with newer timestamp and 5 bytes.
+    let remote_file = server.sftp_root().join("item.txt");
+    fs::write(&remote_file, b"NEW01").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&remote_file)
+        .unwrap()
+        .set_modified(newer_time)
+        .unwrap();
+
+    // Local file is OLDER and same size -> OverwriteIfNewer upload MUST skip!
+    let local_old = work.path().join("item.txt");
+    fs::write(&local_old, b"OLD01").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&local_old)
+        .unwrap()
+        .set_modified(older_time)
+        .unwrap();
+
+    let res_skip = sftp
+        .upload_file_streaming(
+            local_old.clone(),
+            "/item.txt".to_string(),
+            TransferConflictPolicy::OverwriteIfNewer,
+            Arc::clone(&cancel),
+            |_| {},
+        )
+        .expect("upload OverwriteIfNewer skip");
+    assert!(res_skip.skipped, "older local file must be skipped under OverwriteIfNewer");
+    assert_eq!(fs::read(&remote_file).unwrap(), b"NEW01");
+
+    // Local file is OLDER but DIFFERENT size -> OverwriteIfDifferentSizeOrNewer MUST overwrite!
+    fs::write(&local_old, b"DIFFERENT_SIZE_PAYLOAD").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&local_old)
+        .unwrap()
+        .set_modified(older_time)
+        .unwrap();
+    let res_size = sftp
+        .upload_file_streaming(
+            local_old.clone(),
+            "/item.txt".to_string(),
+            TransferConflictPolicy::OverwriteIfDifferentSizeOrNewer,
+            Arc::clone(&cancel),
+            |_| {},
+        )
+        .expect("upload OverwriteIfDifferentSizeOrNewer");
+    assert!(
+        !res_size.skipped,
+        "different-size local file must overwrite under OverwriteIfDifferentSizeOrNewer"
+    );
+    assert_eq!(fs::read(&remote_file).unwrap(), b"DIFFERENT_SIZE_PAYLOAD");
+
+    // Download: local file is NEWER than remote -> OverwriteIfNewer MUST skip!
+    let dl_dir = work.path().join("dl");
+    fs::create_dir_all(&dl_dir).unwrap();
+    let local_dl = dl_dir.join("item.txt");
+    fs::write(&local_dl, b"LOCAL_NEWER_KEEP_ME").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&local_dl)
+        .unwrap()
+        .set_modified(newer_time)
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&remote_file)
+        .unwrap()
+        .set_modified(older_time)
+        .unwrap();
+
+    let dl_skip = sftp
+        .download_file_streaming(
+            "/item.txt".to_string(),
+            dl_dir.clone(),
+            TransferConflictPolicy::OverwriteIfNewer,
+            None,
+            None,
+            cancel,
+            |_| {},
+        )
+        .expect("download OverwriteIfNewer skip");
+    assert!(dl_skip.skipped, "older remote file must be skipped under OverwriteIfNewer");
+    assert_eq!(fs::read(&local_dl).unwrap(), b"LOCAL_NEWER_KEEP_ME");
+}
+
+#[cfg(unix)]
+#[test]
+fn loopback_sftp_remote_symlink_never_followed_in_tree_or_recursive_delete() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("sftp-rsym");
+    let kh = work.path().join("known_hosts");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions::default()))
+        .expect("start loopback SFTP server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    // Create `/protected/precious.txt` and `/staging/escape -> ../protected` on the server.
+    let protected_dir = server.sftp_root().join("protected");
+    let staging_dir = server.sftp_root().join("staging");
+    fs::create_dir_all(&protected_dir).unwrap();
+    fs::create_dir_all(&staging_dir).unwrap();
+    let precious = protected_dir.join("precious.txt");
+    fs::write(&precious, b"DO_NOT_DELETE").unwrap();
+    std::os::unix::fs::symlink(&protected_dir, staging_dir.join("escape")).unwrap();
+
+    let sftp = SftpSession::new(server.ssh_config(kh));
+
+    // 1. Recursive tree walk of `/staging` MUST NOT descend through symlink into `/protected`.
+    let tree = sftp
+        .collect_remote_tree_blocking("/staging".to_string())
+        .expect("collect_remote_tree on dir containing symlink");
+    assert!(
+        !tree.iter().any(|e| e.remote_path.contains("precious.txt")),
+        "collect_remote_tree must never follow remote symlinks: {tree:?}"
+    );
+
+    // 2. Recursive delete of `/staging` MUST unlink the symlink without touching `/protected`!
+    sftp.delete_recursive_and_list_blocking("/staging".to_string(), true, false, "/".to_string())
+        .expect("recursive delete of staging dir");
+    assert!(
+        !staging_dir.exists(),
+        "/staging should have been deleted"
+    );
+    assert_eq!(
+        fs::read(&precious).expect("symlink target must remain intact!"),
+        b"DO_NOT_DELETE"
+    );
 }

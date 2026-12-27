@@ -35,7 +35,8 @@ use fjord_ssh::{
     SessionExit, SessionExitKind, SessionSize, SessionTransport, SshProxyConfig, SshSignal,
 };
 use fjord_term::input::{
-    KeyModifiers, MouseButton, MouseEventKind, encode_key, encode_mouse_event,
+    KeyEncodeOptions, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind, OptionAsAlt,
+    encode_key, encode_key_event, encode_mouse_event,
 };
 use fjord_term::palette::TerminalPalette;
 use fjord_term::session_extras::{TriggerActionKind, TriggerRuleSpec};
@@ -43,7 +44,10 @@ use fjord_term::{
     LineWidthAttr, RenderSnapshot, RgbColor, Terminal, TerminalEvent, UrlMatch, contrast_ratio,
     enforce_minimum_contrast, suspicious_url_reason,
 };
-use fjord_vault::{HostProfile, KdfParams, LocalAppConfig, Snippet, VaultStore};
+use fjord_vault::{
+    DeviceProfile, HostGroup, HostProfile, KdfParams, LocalAppConfig, PortForwardRule, Snippet,
+    VaultStore, parse_host_port_forwards,
+};
 use parking_lot::Mutex;
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -466,6 +470,76 @@ fn run_terminal_rfc_conformance_phase() -> PhaseReport {
             ));
         }
 
+        // 18. DECOM (?6) + DECSTBM (CSI top;bot r) + IL/DL/ICH/DCH/ECH/SU/SD inside scroll region.
+        feed(b"\x1bc\x1b[3;6r\x1b[?6h\x1b[HORIGIN_TOP\r\nLINE_B\x1b[1;1H\x1b[1LINSERTED\x1b[1;1H\x1b[1M\x1b[1;1H\x1b[2@\x1b[1P\x1b[?6l\x1b[r");
+        let snap_decom = term.snapshot(&palette);
+        let r2_decom = snapshot_row_text(&snap_decom, 2);
+        if !r2_decom.contains("ORIGIN_TOP") {
+            failures.push(format!(
+                "[{tag}] DECOM/DECSTBM/IL/DL/ICH/DCH check failed: row2={r2_decom:?}"
+            ));
+        }
+
+        // 19. DECAWM (?7l off vs ?7h on): writing past the right-most column (100 after resize)
+        // must overwrite the last cell without wrapping onto row 1.
+        feed(b"\x1b[2J\x1b[H\x1b[?7l\x1b[1;99HABCD\x1b[?7h");
+        let snap_awm = term.snapshot(&palette);
+        let awm_r0 = snapshot_row_text(&snap_awm, 0);
+        let awm_r1 = snapshot_row_text(&snap_awm, 1);
+        if !awm_r0.ends_with("AD") || !awm_r1.trim().is_empty() {
+            failures.push(format!(
+                "[{tag}] DECAWM (?7l) off failed: r0_tail={:?} r1={:?}",
+                &awm_r0[awm_r0.len().saturating_sub(4)..],
+                awm_r1
+            ));
+        }
+
+        // 20. DECSLRM + DECIC (CSI 1 ' }) & DECDC (CSI 1 ' ~) column insert/delete within margins.
+        feed(b"\x1b[2J\x1b[HABCDEFGH\x1b[?69h\x1b[2;6s\x1b[1;3H\x1b[1'}\x1b[?69l");
+        let ic_r0 = snapshot_row_text(&term.snapshot(&palette), 0);
+        feed(b"\x1b[?69h\x1b[2;6s\x1b[1;3H\x1b[1'~\x1b[?69l");
+        let dc_r0 = snapshot_row_text(&term.snapshot(&palette), 0);
+        if !ic_r0.starts_with("AB CDEGH") || !dc_r0.starts_with("ABCDE GH") {
+            failures.push(format!(
+                "[{tag}] DECSLRM DECIC/DECDC mismatch: after_ic={ic_r0:?}, after_dc={dc_r0:?}"
+            ));
+        }
+
+        // 21. VT420 DECCARA/DECRARA/DECSERA/DECERA + DECRQSS ("p, r, "q, SP q).
+        feed(b"\x1b[2J\x1b[H\x1b[1\"qPP\x1b[0\"qUU\x1b[1;1;1;2;1$r");
+        let bold_after_cara = term
+            .snapshot(&palette)
+            .row_cells(0)
+            .first()
+            .is_some_and(|c| c.bold());
+        feed(b"\x1b[1;1;1;2;1$t");
+        let bold_after_rara = term
+            .snapshot(&palette)
+            .row_cells(0)
+            .first()
+            .is_some_and(|c| c.bold());
+        feed(b"\x1b[1;1;1;4${");
+        let sera_r0 = snapshot_row_text(&term.snapshot(&palette), 0);
+        feed(b"\x1b[1;1;1;4$z");
+        let era_r0 = snapshot_row_text(&term.snapshot(&palette), 0);
+        let _ = handle.take_replies();
+        feed(b"\x1b[2;10r\x1b[1\"q\x1b[5 q\x1bP$q\"p\x1b\\\x1bP$qr\x1b\\\x1bP$q\"q\x1b\\\x1bP$q q\x1b\\\x1b[0\"q\x1b[r");
+        let qss_all = handle.take_replies_lossy();
+        if !bold_after_cara
+            || bold_after_rara
+            || !sera_r0.contains("PP")
+            || sera_r0.contains("UU")
+            || era_r0.contains("PP")
+            || !qss_all.contains("2;10r")
+            || !qss_all.contains("1\"q")
+            || !qss_all.contains("5 q")
+            || !qss_all.contains("\"p")
+        {
+            failures.push(format!(
+                "[{tag}] VT420 DECCARA/DECRARA/DECSERA/DECERA/DECRQSS failed: cara={bold_after_cara} rara={bold_after_rara} sera={sera_r0:?} era={era_r0:?} qss={qss_all:?}"
+            ));
+        }
+
         term.close();
     }
 
@@ -498,7 +572,7 @@ fn run_terminal_rfc_conformance_phase() -> PhaseReport {
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     if failures.is_empty() {
         diagnostics.push(
-            "OK: VT/ECMA-48/DECSTR/DECRQSS/DECRQM/DSR/DA1/XTGETTCAP/modifyOtherKeys/DECSCA/DECCRA/DEC2026/DEC2048/OSC7/OSC8/OSC10/OSC52/UTF-8+NFD+CJK passed across whole, 7B, and 1B chunks"
+            "OK: VT/ECMA-48/DECSTR/DECRQSS/DECRQM/DSR/DA1/XTGETTCAP/DECOM/DECSTBM/DECAWM/DECSLRM/DECIC/DECDC/DECSCA/DECFRA/DECCRA/DECCARA/DECRARA/DECSERA/DECERA/DEC2026/DEC2048/OSC4-12/OSC52/OSC133/UTF-8+NFD+CJK passed across whole, 7B, and 1B chunks"
                 .to_string(),
         );
     }
@@ -571,6 +645,87 @@ fn run_terminal_graphics_input_dos_phase() -> PhaseReport {
         let kb_off = handle.take_replies_lossy();
         if !kb_off.contains("\x1b[?0u") {
             failures.push(format!("[{tag}] Kitty keyboard pop expected ?0u, got {kb_off:?}"));
+        }
+
+        // 1b. DECCKM application cursor keys, OptionAsAlt, and Kitty REPORT_EVENT_TYPES (:2/:3).
+        feed(b"\x1b[?1h");
+        let up_app = encode_key("up", None, KeyModifiers::default(), term.mode());
+        feed(b"\x1b[?1l");
+        let up_norm = encode_key("up", None, KeyModifiers::default(), term.mode());
+        if up_app.as_deref() != Some(b"\x1bOA".as_slice())
+            || up_norm.as_deref() != Some(b"\x1b[A".as_slice())
+        {
+            failures.push(format!(
+                "[{tag}] DECCKM cursor encoding mismatch: app={up_app:?} norm={up_norm:?}"
+            ));
+        }
+        let opt_always = encode_key_event(
+            "f",
+            Some("ƒ"),
+            KeyModifiers {
+                alt: true,
+                ..Default::default()
+            },
+            term.mode(),
+            KeyEncodeOptions {
+                option_as_alt: OptionAsAlt::Always,
+                ..Default::default()
+            },
+        );
+        let opt_never = encode_key_event(
+            "f",
+            Some("ƒ"),
+            KeyModifiers {
+                alt: true,
+                ..Default::default()
+            },
+            term.mode(),
+            KeyEncodeOptions {
+                option_as_alt: OptionAsAlt::Never,
+                ..Default::default()
+            },
+        );
+        if opt_always.as_deref() != Some(b"\x1bf".as_slice())
+            || opt_never.as_deref() != Some("ƒ".as_bytes())
+        {
+            failures.push(format!(
+                "[{tag}] OptionAsAlt encoding mismatch: always={opt_always:?} never={opt_never:?}"
+            ));
+        }
+        feed(b"\x1b[>3u");
+        let kb_rep = encode_key_event(
+            "a",
+            Some("a"),
+            KeyModifiers {
+                control: true,
+                ..Default::default()
+            },
+            term.mode(),
+            KeyEncodeOptions {
+                event_kind: KeyEventKind::Repeat,
+                ..Default::default()
+            },
+        );
+        let kb_rel = encode_key_event(
+            "a",
+            Some("a"),
+            KeyModifiers {
+                control: true,
+                ..Default::default()
+            },
+            term.mode(),
+            KeyEncodeOptions {
+                event_kind: KeyEventKind::Release,
+                ..Default::default()
+            },
+        );
+        feed(b"\x1b[<u");
+        if kb_rep.as_deref() != Some(b"\x1b[97;5:2u".as_slice())
+            || kb_rel.as_deref() != Some(b"\x1b[97;5:3u".as_slice())
+        {
+            failures.push(format!(
+                "[{tag}] Kitty REPORT_EVENT_TYPES mismatch: repeat={kb_rep:?} release={kb_rel:?}"
+            ));
         }
 
         // 2. SGR Mouse Reporting (DEC 1000 + DEC 1006).
@@ -659,6 +814,25 @@ fn run_terminal_graphics_input_dos_phase() -> PhaseReport {
         let snap_after_ris = term.snapshot(&palette);
         if !snap_after_ris.images.is_empty() {
             failures.push(format!("[{tag}] RIS (ESC c) did not clear inline graphics"));
+        }
+
+        // 5b. Kitty Graphics zlib-compressed (`o=z`) 2x2 RGBA + oversized-dim & `t=t`/`t=s` refusal.
+        let _ = handle.take_replies();
+        feed(b"\x1b_Gi=32,a=T,f=32,s=2,v=2,o=z;eJz7z8DwHwwZ/oMBAEXKCfc=\x1b\\");
+        let z_rep = handle.take_replies_lossy();
+        if !z_rep.contains("\x1b_Gi=32;OK\x1b\\") || term.snapshot(&palette).images.is_empty() {
+            failures.push(format!("[{tag}] Kitty APC G zlib o=z 2x2 RGBA failed: reply={z_rep:?}"));
+        }
+        let _ = handle.take_replies();
+        feed(b"\x1bc\x1b_Gi=33,a=T,f=32,s=4097,v=1;AAAA\x1b\\\x1b_Gi=34,a=T,t=s,f=100;AAAA\x1b\\");
+        let guard_rep = handle.take_replies_lossy();
+        if !term.snapshot(&palette).images.is_empty()
+            || !guard_rep.contains("EINVAL")
+            || !guard_rep.contains("ENOTSUP")
+        {
+            failures.push(format!(
+                "[{tag}] Kitty APC G oversized-dim or t=s guard failed: reply={guard_rep:?}"
+            ));
         }
 
         // 6. DEC Sixel valid placement + oversized DoS repeat bomb rejection.
@@ -772,7 +946,7 @@ fn run_terminal_graphics_input_dos_phase() -> PhaseReport {
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     if failures.is_empty() {
         diagnostics.push(
-            "OK: Kitty CSI u, SGR mouse (1000/1006), DEC 2031, VT100 DECDHL/DECDWL, Kitty APC G, Sixel + DoS guard, OscLengthGuard (140 KiB), and OSC 9;4 passed across whole & 7B chunks"
+            "OK: Kitty CSI u (+REPORT_EVENT_TYPES), DECCKM, OptionAsAlt, SGR mouse (1000/1006), DEC 2031, VT100 DECDHL/DECDWL, Kitty APC G (+zlib o=z, t=f/t=s refusal), Sixel + DoS guard, OSC 1337, OscLengthGuard (140 KiB), TriggerEngine, SessionLogger & OSC 9;4 passed"
                 .to_string(),
         );
     }
@@ -833,12 +1007,38 @@ fn run_vault_and_ipc_security_phase() -> PhaseReport {
         let host_id = host.id;
         let snippet = Snippet::new("Health Check", "uptime && df -h", "quick check");
         let snippet_id = snippet.id;
+        let group = HostGroup::new("Production", None);
+        let group_id = group.id;
+        let fwd_local = PortForwardRule::new_local("DB", Some(host_id), 15432, "127.0.0.1", 5432);
+        let fwd_remote = PortForwardRule::new_remote("Hook", Some(host_id), 18080, "127.0.0.1", 3000);
+        let fwd_dyn = PortForwardRule::new_dynamic("SOCKS", Some(host_id), 11080);
+        let fwd_id = fwd_local.id;
+        let dev = DeviceProfile {
+            id: uuid::Uuid::new_v4(),
+            name: "Probe Workstation".to_string(),
+            os: fjord_vault::current_os_id().to_string(),
+            window_state_json: Some("{\"windows\":[]}".to_string()),
+            updated_at: fjord_vault::model::now_millis(),
+            deleted: false,
+        };
+        let dev_id = dev.id;
 
         if let Err(err) = store.save_host(host) {
             failures.push(format!("Vault save_host failed: {err}"));
         }
         if let Err(err) = store.save_snippet(snippet) {
             failures.push(format!("Vault save_snippet failed: {err}"));
+        }
+        if let Err(err) = store.save_group(group) {
+            failures.push(format!("Vault save_group failed: {err}"));
+        }
+        for fwd in [fwd_local, fwd_remote, fwd_dyn] {
+            if let Err(err) = store.save_forward(fwd) {
+                failures.push(format!("Vault save_forward failed: {err}"));
+            }
+        }
+        if let Err(err) = store.save_device_profile(dev) {
+            failures.push(format!("Vault save_device_profile failed: {err}"));
         }
 
         // Verify plaintext password is never present in the encrypted `.fjord` file on disk.
@@ -873,6 +1073,25 @@ fn run_vault_and_ipc_security_phase() -> PhaseReport {
             if loaded_pw != Some(secret_pw) {
                 failures.push("Vault host password did not roundtrip cleanly".to_string());
             }
+            let snap_v = store.snapshot();
+            if !snap_v.groups.iter().any(|g| g.id == group_id)
+                || !snap_v.forwards.iter().any(|f| f.id == fwd_id)
+                || snap_v.forwards.len() < 3
+                || !snap_v.devices.iter().any(|d| d.id == dev_id)
+            {
+                failures.push(
+                    "Vault HostGroup / PortForwardRule / DeviceProfile did not roundtrip cleanly"
+                        .to_string(),
+                );
+            }
+        }
+
+        // Port-forward specification parser must reject non-loopback bind hosts (`0.0.0.0`).
+        if parse_host_port_forwards("L 5432:127.0.0.1:5432, D 1080").is_err() {
+            failures.push("Valid host port-forward spec was rejected".to_string());
+        }
+        if parse_host_port_forwards("L 0.0.0.0:5432:127.0.0.1:5432").is_ok() {
+            failures.push("Non-loopback bind host 0.0.0.0 was not rejected by port-forward parser".to_string());
         }
 
         // Tamper attack: flipping ciphertext bytes must reject the tampered `.fjord` entry.
@@ -898,9 +1117,10 @@ fn run_vault_and_ipc_security_phase() -> PhaseReport {
 
         // Meta tamper attack: altering `vault.meta.json` canary ciphertext must fail reload AND lock the vault.
         let meta_file = dir.join("vault.meta.json");
-        if let Ok(meta_str) = fs::read_to_string(&meta_file) {
+        let orig_meta = fs::read_to_string(&meta_file).ok();
+        if let Some(ref meta_str) = orig_meta {
             let tampered = meta_str.replacen("\"ciphertext\": \"", "\"ciphertext\": \"AAAA", 1);
-            if tampered == meta_str {
+            if tampered == *meta_str {
                 failures.push("Unexpected vault.meta.json format: missing ciphertext field".to_string());
             } else {
                 let _ = fs::write(&meta_file, tampered);
@@ -908,7 +1128,68 @@ fn run_vault_and_ipc_security_phase() -> PhaseReport {
                     failures.push("Vault did not reject tampered vault.meta.json and lock itself".to_string());
                 }
             }
+
+            // Unsafe KDF parameter tampering (too weak = 512 KiB; OOM DoS = 2 GiB) must be rejected before Argon2id.
+            for bad_mem in ["512", "2097152"] {
+                let bad_kdf = meta_str.replacen("32768", bad_mem, 1);
+                let _ = fs::write(&meta_file, bad_kdf);
+                let mut probe_store = VaultStore::open(&dir);
+                if probe_store.unlock_with_passphrase(passphrase, false).is_ok() {
+                    failures.push(format!(
+                        "Vault accepted unsafe Argon2id memory_kib={bad_mem} in vault.meta.json"
+                    ));
+                }
+            }
         }
+    }
+
+    // Corrupt `LocalAppConfig` JSON recovery check (must fall back safely without panicking).
+    let corrupt_cfg_path = dir.join("corrupt-config.json");
+    let _ = fs::write(&corrupt_cfg_path, "{ not valid json !!!");
+    let load_res = LocalAppConfig::load_from_path_with_report(&corrupt_cfg_path);
+    if load_res.notice.is_none() {
+        failures.push("Corrupt LocalAppConfig JSON did not emit recovery notice".to_string());
+    }
+
+    // Live authenticated local IPC server/client roundtrip in an isolated temp dir
+    // (Unix domain socket + peer UID check on Unix; loopback TCP + 256-bit HMAC handshake on Windows).
+    let ipc_dir = dir.join("ipc-run");
+    let (ipc_tx, ipc_rx) = async_channel::bounded(8);
+    match crate::ipc::start_ipc_server_in(&ipc_dir, ipc_tx) {
+        Ok(_ipc_guard) => {
+            let commands = [
+                crate::ipc::DispatchedCommand::from_cli(crate::ipc::IpcCommand::Focus),
+                crate::ipc::DispatchedCommand::from_cli(crate::ipc::IpcCommand::Split {
+                    direction: crate::ipc::SplitDirection::Right,
+                    cwd: None,
+                }),
+                crate::ipc::DispatchedCommand::from_external_url(crate::ipc::IpcCommand::Ssh {
+                    target: "prod-web".to_string(),
+                    split: None,
+                }),
+            ];
+            for cmd in &commands {
+                match crate::ipc::send_ipc_command_in(&ipc_dir, cmd) {
+                    Ok(true) => {}
+                    other => {
+                        failures.push(format!("Live local IPC send failed for {:?}: {other:?}", cmd.command));
+                    }
+                }
+            }
+            for expected in &commands {
+                if !wait_until(Duration::from_secs(2), || !ipc_rx.is_empty()) {
+                    failures.push("Timed out waiting for live IPC command delivery".to_string());
+                    break;
+                }
+                match ipc_rx.try_recv() {
+                    Ok(got) if got == *expected => {}
+                    other => {
+                        failures.push(format!("Live IPC command mismatch: expected={expected:?}, got={other:?}"));
+                    }
+                }
+            }
+        }
+        Err(err) => failures.push(format!("Failed to start isolated local IPC server: {err}")),
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -939,7 +1220,7 @@ fn run_vault_and_ipc_security_phase() -> PhaseReport {
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     if failures.is_empty() {
         diagnostics.push(
-            "OK: Argon2id+XChaCha20-Poly1305 vault roundtrip, tamper & AAD file-swap rejection, fjord:// URL guard, and paste safety all passed"
+            "OK: Argon2id+XChaCha20-Poly1305 vault (Host/Group/Snippet/Forward/Device) roundtrip, tamper/AAD/KDF-DoS rejection, corrupt config recovery, live authenticated local IPC roundtrip, fjord:// URL guard & paste safety all passed"
                 .to_string(),
         );
     }
@@ -1185,10 +1466,108 @@ Host *
         ));
     }
 
+    // 6. PaneNode split/swap/ratio-clamp/collapse & drop-zone geometry invariants.
+    {
+        use crate::pane_tree::{PaneDropZone, PaneNode, SplitAxis};
+        let p1 = uuid::Uuid::new_v4();
+        let p2 = uuid::Uuid::new_v4();
+        let p3 = uuid::Uuid::new_v4();
+        let tree = PaneNode::new_leaf(p1, "one");
+        let (tree, ok1) = tree.split_pane(p1, SplitAxis::Vertical, p2, "two");
+        let (mut tree, ok2) = tree.split_pane(p2, SplitAxis::Horizontal, p3, "three");
+        let root_split = match &tree {
+            PaneNode::Split { split_id, .. } => *split_id,
+            PaneNode::Leaf { .. } => uuid::Uuid::nil(),
+        };
+        let swap_ok = tree.swap_leaves(p1, p3);
+        let nan_rejected = !tree.set_ratio(root_split, f32::NAN);
+        let clamp_ok = tree.set_ratio(root_split, 0.99);
+        let (rem, focus) = tree.remove_pane(p2);
+        if !ok1
+            || !ok2
+            || !swap_ok
+            || !nan_rejected
+            || !clamp_ok
+            || rem.as_ref().map(PaneNode::pane_count) != Some(2)
+            || focus.is_none()
+            || PaneDropZone::from_normalized(0.5, 0.5, true) != PaneDropZone::Center
+            || PaneDropZone::from_normalized(0.05, 0.5, true) != PaneDropZone::Left
+        {
+            failures.push("PaneNode split/swap/ratio/collapse invariants failed".to_string());
+        }
+    }
+
+    // 7. Session state multi-window geometry & pane-tree sanitization invariants.
+    {
+        use crate::session_state::{SavedAppState, SavedPaneNode, SavedSplitAxis, SavedTab, SavedWindowMode, SavedWindowState};
+        // Construct a malicious >8-level deep split tree that must be rejected cleanly.
+        let mut deep = SavedPaneNode::Leaf { cwd: Some("/tmp".to_string()) };
+        for _ in 0..10 {
+            deep = SavedPaneNode::Split {
+                axis: SavedSplitAxis::Vertical,
+                ratio: 0.5,
+                first: Box::new(deep),
+                second: Box::new(SavedPaneNode::Leaf { cwd: None }),
+            };
+        }
+        let mut app_state = SavedAppState {
+            windows: vec![SavedWindowState {
+                display_uuid: Some("not-a-valid-uuid".to_string()),
+                mode: SavedWindowMode::Windowed,
+                x: f32::NAN,
+                y: f32::INFINITY,
+                width: 10.0,
+                height: 99_999.0,
+                sidebar_open: true,
+                active_tab: 99,
+                tabs: vec![
+                    SavedTab {
+                        custom_title: Some("  Prod\x1b[31mTab  ".to_string()),
+                        color_tag: Some("blue;evil".to_string()),
+                        active_pane_index: 99,
+                        zoomed_pane_index: Some(99),
+                        root: SavedPaneNode::Split {
+                            axis: SavedSplitAxis::Horizontal,
+                            ratio: f32::NAN,
+                            first: Box::new(SavedPaneNode::Leaf {
+                                cwd: Some("/tmp/bad\0path".to_string()),
+                            }),
+                            second: Box::new(SavedPaneNode::Leaf { cwd: None }),
+                        },
+                    },
+                    SavedTab {
+                        custom_title: None,
+                        color_tag: None,
+                        active_pane_index: 0,
+                        zoomed_pane_index: None,
+                        root: deep,
+                    },
+                ],
+            }],
+        };
+        app_state.sanitize();
+        let w = &app_state.windows[0];
+        if w.display_uuid.is_some()
+            || !w.x.is_finite()
+            || !w.y.is_finite()
+            || w.width < 480.0
+            || w.height > 8192.0
+            || w.tabs.len() != 1
+            || w.active_tab != 0
+            || w.tabs[0].zoomed_pane_index.is_some()
+            || w.tabs[0]
+                .custom_title
+                .as_deref()
+                .is_some_and(|t| t.contains('\x1b'))
+        {
+            failures.push(format!("SavedAppState sanitization invariant failed: {w:?}"));
+        }
+    }
+
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     if failures.is_empty() {
         diagnostics.push(
-            "OK: Updater Ed25519 SSHSIG + rollback/URL guards, synced dotfile isolation, vault tombstone/dangling-ref cleanup, ssh_config wildcard security, and WCAG contrast passed"
+            "OK: Updater Ed25519 SSHSIG + rollback/URL guards, synced dotfile isolation, vault tombstone/dangling-ref cleanup, ssh_config wildcard security, PaneNode/SavedAppState sanitization & WCAG contrast passed"
                 .to_string(),
         );
     }
@@ -1941,13 +2320,83 @@ fn run_loopback_ssh_sftp_forward_phase() -> PhaseReport {
         }
     }
 
+    // 4k. RFC 4252 §7 `publickey` authentication + key pinning + SSH connection pool multiplexing (Unix)
+    #[cfg(unix)]
+    {
+        use fjord_ssh::loopback::LoopbackSshAgent;
+        use fjord_ssh::ssh::clear_pooled_sessions;
+        use ssh_key::HashAlg;
+
+        let wrong_key = ephemeral_ed25519_key(0x71);
+        let auth_key = ephemeral_ed25519_key(0x72);
+        let auth_fp = auth_key.public_key().fingerprint(HashAlg::Sha256).to_string();
+        if let (Ok(agent), Ok(pk_srv)) = (
+            rt.block_on(LoopbackSshAgent::start(vec![
+                (wrong_key, "wrong".to_string()),
+                (auth_key.clone(), "probe-ed25519".to_string()),
+            ])),
+            rt.block_on(LoopbackSshServer::start(LoopbackSshOptions {
+                password: None,
+                authorized_public_keys: vec![auth_key.public_key().clone()],
+                ..Default::default()
+            })),
+        ) {
+            let kh_pk = work_dir.join("known_hosts_pk");
+            let _ = pk_srv.write_known_hosts_entry(&kh_pk);
+            clear_pooled_sessions();
+            let mut pk_cfg = pk_srv.ssh_config(kh_pk);
+            pk_cfg.auth = SshAuth::Agent;
+            pk_cfg.agent_socket_override = Some(agent.socket_path().to_path_buf());
+            pk_cfg.preferred_key_fingerprint = Some(auth_fp.clone());
+
+            let out1 = Arc::new(Mutex::new(String::new()));
+            let out1_cb = Arc::clone(&out1);
+            let out2 = Arc::new(Mutex::new(String::new()));
+            let out2_cb = Arc::clone(&out2);
+            if let Ok(s1) = SshSession::spawn_with_hooks(
+                pk_cfg.clone(),
+                true,
+                move |b| out1_cb.lock().push_str(&String::from_utf8_lossy(b)),
+                || {},
+                |_| {},
+            ) {
+                if !wait_until(Duration::from_secs(5), || out1.lock().contains("READY")) {
+                    failures.push("RFC 4252 publickey session 1 did not reach READY".to_string());
+                } else if let Ok(s2) = SshSession::spawn_with_hooks(
+                    pk_cfg,
+                    true,
+                    move |b| out2_cb.lock().push_str(&String::from_utf8_lossy(b)),
+                    || {},
+                    |_| {},
+                ) {
+                    if !wait_until(Duration::from_secs(5), || out2.lock().contains("READY")) {
+                        failures.push("Pooled RFC 4252 publickey session 2 did not reach READY".to_string());
+                    } else if pk_srv.telemetry().auth_success_count != 1 {
+                        failures.push(format!(
+                            "Expected 1 multiplexed SSH auth for 2 pooled sessions, got {}",
+                            pk_srv.telemetry().auth_success_count
+                        ));
+                    } else if agent.signed_fingerprints() != vec![auth_fp] {
+                        failures.push(format!(
+                            "Key pinning failed: signed={:?}",
+                            agent.signed_fingerprints()
+                        ));
+                    }
+                    s2.close();
+                }
+                s1.close();
+            }
+            clear_pooled_sessions();
+        }
+    }
+
     drop(server);
     let _ = fs::remove_dir_all(&work_dir);
 
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     if failures.is_empty() {
         diagnostics.push(format!(
-            "OK: Loopback SSH + Reconnect + Weak-Crypto Guard + 2FA MFA + HostCert CA + MITM Guard + ProxyJump + HTTP/SOCKS5 + -L/-R/-D + SFTP (up={sftp_up_mibs:.1} MiB/s, dl={sftp_dl_mibs:.1} MiB/s)"
+            "OK: Loopback SSH + PubKey/Agent Pooling + Reconnect + Weak-Crypto Guard + 2FA MFA + HostCert CA + MITM Guard + ProxyJump + HTTP/SOCKS5 + -L/-R/-D + SFTP OOO/Short-Read (up={sftp_up_mibs:.1} MiB/s, dl={sftp_dl_mibs:.1} MiB/s)"
         ));
     }
 
@@ -2015,6 +2464,7 @@ fn run_live_host_phase(opts: &ProbeOptions) -> PhaseReport {
         startup_command: None,
         tunnel_only: false,
         known_hosts_path: None,
+        agent_socket_override: None,
     };
 
     let mut connect_ms: Option<u64> = None;

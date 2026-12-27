@@ -1426,4 +1426,69 @@ mod tests {
         let out_pct = store.handle_osc1337_file(pct_payload.as_bytes(), 0, 0, 8, 16, 80, 24, false);
         assert_eq!(out_pct.cursor_advance_rows, 12);
     }
+
+    #[test]
+    fn decodes_zlib_rgba_rejects_zlib_bomb_and_evicts_lru_on_memory_cap() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write as _;
+
+        let mut store = GraphicsStore::new();
+
+        // 1. Valid zlib-compressed 2x2 RGBA (`o=z,f=32,s=2,v=2`).
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&[
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 10, 20, 30, 255,
+        ])
+        .unwrap();
+        let z_b64 = BASE64.encode(enc.finish().unwrap());
+        let z_cmd = format!("a=T,i=50,f=32,s=2,v=2,o=z;{z_b64}");
+        let out = store.handle_apc_command(z_cmd.as_bytes(), 0, 0, 8, 16, 80, false);
+        assert_eq!(out.reply, Some(b"\x1b_Gi=50;OK\x1b\\".to_vec()));
+        assert!(out.dirty);
+
+        // 2. Zlib decompression bomb (> MAX_SINGLE_IMAGE_BYTES = 16 MiB) must be rejected cleanly.
+        let mut bomb_enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        let zeros = vec![0u8; 256 * 1024];
+        for _ in 0..68 {
+            // 17 MiB uncompressed -> ~17 KiB compressed
+            bomb_enc.write_all(&zeros).unwrap();
+        }
+        let bomb_b64 = BASE64.encode(bomb_enc.finish().unwrap());
+        let bomb_cmd = format!("a=T,i=51,f=32,s=2048,v=2048,o=z;{bomb_b64}");
+        let bomb_out = store.handle_apc_command(bomb_cmd.as_bytes(), 0, 0, 8, 16, 80, false);
+        assert!(!bomb_out.dirty);
+        let bomb_reply = String::from_utf8(bomb_out.reply.unwrap()).unwrap();
+        assert!(
+            bomb_reply.contains("EFBIG") || bomb_reply.contains("EINVAL"),
+            "expected bomb error reply, got {bomb_reply:?}"
+        );
+        assert!(!store.live_image_ids().contains(&51));
+
+        // 3. Memory-cap LRU eviction: inserting five 16 MiB images exceeds 64 MiB cap and evicts oldest.
+        store.handle_apc_command(b"a=d,d=A", 0, 0, 8, 16, 80, false);
+        let big = vec![0x42u8; 16 * 1024 * 1024]; // 2048x2048 RGBA = 16 MiB
+        for id in 100u32..105 {
+            store.insert_image(
+                Arc::new(TerminalImage {
+                    id,
+                    width: 2048,
+                    height: 2048,
+                    bgra: Arc::new(big.clone()),
+                }),
+                false,
+            );
+        }
+        assert!(
+            store.total_bytes <= MAX_TOTAL_GRAPHICS_BYTES,
+            "total_bytes={} exceeded cap={}",
+            store.total_bytes,
+            MAX_TOTAL_GRAPHICS_BYTES
+        );
+        assert!(
+            !store.live_image_ids().contains(&100),
+            "oldest image (id=100) must be evicted by LRU"
+        );
+        assert!(store.live_image_ids().contains(&104));
+    }
 }

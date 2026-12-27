@@ -1251,6 +1251,7 @@ impl Workspace {
             startup_command: profile.startup_command.clone(),
             tunnel_only: profile.tunnel_only,
             known_hosts_path: None,
+            agent_socket_override: None,
         }
     }
 
@@ -1596,6 +1597,7 @@ impl Workspace {
             startup_command: None,
             tunnel_only: false,
             known_hosts_path: None,
+            agent_socket_override: None,
         };
         cfg.validate()?;
         Ok(cfg)

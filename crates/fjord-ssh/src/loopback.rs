@@ -81,6 +81,8 @@ pub fn sign_host_certificate(
 pub struct LoopbackSshOptions {
     pub username: String,
     pub password: Option<String>,
+    /// Optional RFC 4252 §7 authorized public keys for `publickey` authentication.
+    pub authorized_public_keys: Vec<PublicKey>,
     /// Optional RFC 4256 `keyboard-interactive` prompt + expected answer.
     pub mfa_challenge: Option<(String, String)>,
     pub host_key: Option<PrivateKey>,
@@ -118,6 +120,7 @@ impl Default for LoopbackSshOptions {
         Self {
             username: "fjord-probe".to_string(),
             password: Some("loopback-secret".to_string()),
+            authorized_public_keys: Vec::new(),
             mfa_challenge: None,
             host_key: None,
             host_certificate: None,
@@ -169,6 +172,7 @@ impl LoopbackSshOptions {
 /// Live server-side telemetry captured by [`LoopbackSshServer`] for assertions.
 #[derive(Debug, Default, Clone)]
 pub struct LoopbackServerTelemetry {
+    pub auth_success_count: u64,
     pub received_env: Vec<(String, String)>,
     pub received_resizes: Vec<(u32, u32, u32, u32)>,
     pub received_signals: Vec<String>,
@@ -217,6 +221,9 @@ impl LoopbackSshServer {
         };
 
         let mut methods = MethodSet::empty();
+        if !opts.authorized_public_keys.is_empty() {
+            methods.push(MethodKind::PublicKey);
+        }
         if opts.password.is_some() {
             methods.push(MethodKind::Password);
         }
@@ -255,6 +262,7 @@ impl LoopbackSshServer {
         let shared = Arc::new(SharedServerState {
             username: opts.username.clone(),
             password: opts.password.clone(),
+            authorized_public_keys: opts.authorized_public_keys,
             mfa_challenge: opts.mfa_challenge,
             sftp_root: sftp_root.clone(),
             allow_direct_tcpip: opts.allow_direct_tcpip,
@@ -360,6 +368,7 @@ impl LoopbackSshServer {
             startup_command: None,
             tunnel_only: false,
             known_hosts_path: Some(known_hosts_path),
+            agent_socket_override: None,
         }
     }
 
@@ -382,6 +391,7 @@ impl Drop for LoopbackSshServer {
 struct SharedServerState {
     username: String,
     password: Option<String>,
+    authorized_public_keys: Vec<PublicKey>,
     mfa_challenge: Option<(String, String)>,
     sftp_root: PathBuf,
     allow_direct_tcpip: bool,
@@ -441,6 +451,9 @@ impl Handler for LoopbackClientHandler {
 
     async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
         let mut methods = MethodSet::empty();
+        if !self.shared.authorized_public_keys.is_empty() {
+            methods.push(MethodKind::PublicKey);
+        }
         if self.shared.password.is_some() {
             methods.push(MethodKind::Password);
         }
@@ -451,6 +464,51 @@ impl Handler for LoopbackClientHandler {
             proceed_with_methods: Some(methods),
             partial_success: false,
         })
+    }
+
+    async fn auth_publickey_offered(
+        &mut self,
+        user: &str,
+        offer: server::PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if user == self.shared.username
+            && self
+                .shared
+                .authorized_public_keys
+                .iter()
+                .any(|k| k.key_data() == offer.public_key.key_data())
+        {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        verified: server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if user == self.shared.username
+            && self
+                .shared
+                .authorized_public_keys
+                .iter()
+                .any(|k| k.key_data() == verified.public_key.key_data())
+        {
+            if self.shared.mfa_challenge.is_some() {
+                let mut next = MethodSet::empty();
+                next.push(MethodKind::KeyboardInteractive);
+                Ok(Auth::Reject {
+                    proceed_with_methods: Some(next),
+                    partial_success: true,
+                })
+            } else {
+                Ok(Auth::Accept)
+            }
+        } else {
+            Ok(Auth::reject())
+        }
     }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
@@ -505,6 +563,7 @@ impl Handler for LoopbackClientHandler {
     }
 
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        self.shared.telemetry.lock().auth_success_count += 1;
         if self.shared.probe_unsolicited_channels {
             let handle = session.handle();
             let telemetry = Arc::clone(&self.shared.telemetry);
@@ -1691,5 +1750,250 @@ impl LoopbackSocks5Proxy {
 impl Drop for LoopbackSocks5Proxy {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// Loopback TCP proxy that forwards traffic transparently until [`Self::freeze`] is called,
+/// after which it holds both sockets open without forwarding any bytes (simulating a silent
+/// network blackhole to verify SSH `keepalive@openssh.com` dead-link detection).
+pub struct LoopbackBlackholeProxy {
+    addr: SocketAddr,
+    frozen: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LoopbackBlackholeProxy {
+    pub async fn start(upstream: SocketAddr) -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind blackhole proxy failed: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("blackhole proxy local_addr failed: {e}"))?;
+        let frozen = Arc::new(AtomicBool::new(false));
+        let frozen_flag = Arc::clone(&frozen);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((client, _)) = listener.accept().await else {
+                    break;
+                };
+                let _ = client.set_nodelay(true);
+                let frozen_c = Arc::clone(&frozen_flag);
+                tokio::spawn(async move {
+                    let Ok(server) = TcpStream::connect(upstream).await else {
+                        return;
+                    };
+                    let _ = server.set_nodelay(true);
+                    let (mut cr, mut cw) = client.into_split();
+                    let (mut sr, mut sw) = server.into_split();
+                    let f1 = Arc::clone(&frozen_c);
+                    let c2s = tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = cr.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if f1.load(Ordering::Acquire) {
+                                // Hold connection open silently without forwarding bytes.
+                                std::future::pending::<()>().await;
+                            }
+                            if sw.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let f2 = Arc::clone(&frozen_c);
+                    let s2c = tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = sr.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if f2.load(Ordering::Acquire) {
+                                std::future::pending::<()>().await;
+                            }
+                            if cw.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let _ = tokio::join!(c2s, s2c);
+                });
+            }
+        });
+
+        Ok(Self { addr, frozen, task })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    /// Silently stall all further traffic while keeping TCP sockets open.
+    pub fn freeze(&self) {
+        self.frozen.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for LoopbackBlackholeProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// In-process Unix domain socket SSH agent (`draft-miller-ssh-agent`) serving ephemeral
+/// in-memory keys with real Ed25519 signing for RFC 4252 §7 `publickey` auth probes.
+#[cfg(unix)]
+pub struct LoopbackSshAgent {
+    dir: PathBuf,
+    sock_path: PathBuf,
+    signed_fingerprints: Arc<Mutex<Vec<String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl LoopbackSshAgent {
+    pub async fn start(keys: Vec<(PrivateKey, String)>) -> Result<Self, String> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use tokio::net::UnixListener;
+
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("fjord-agent-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("create temp agent dir failed: {e}"))?;
+        let sock_path = dir.join("agent.sock");
+
+        let listener = UnixListener::bind(&sock_path)
+            .map_err(|e| format!("bind loopback SSH agent socket failed: {e}"))?;
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod loopback SSH agent socket failed: {e}"))?;
+
+        let keys = Arc::new(keys);
+        let signed_fingerprints = Arc::new(Mutex::new(Vec::new()));
+        let signed_ref = Arc::clone(&signed_fingerprints);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let keys = Arc::clone(&keys);
+                let signed = Arc::clone(&signed_ref);
+                tokio::spawn(async move {
+                    let mut len_buf = [0u8; 4];
+                    while stream.read_exact(&mut len_buf).await.is_ok() {
+                        let len = u32::from_be_bytes(len_buf) as usize;
+                        if len == 0 || len > 256 * 1024 {
+                            break;
+                        }
+                        let mut req = vec![0u8; len];
+                        if stream.read_exact(&mut req).await.is_err() {
+                            break;
+                        }
+                        let resp = handle_agent_request(&req, &keys, &signed);
+                        let resp_len = (resp.len() as u32).to_be_bytes();
+                        if stream.write_all(&resp_len).await.is_err()
+                            || stream.write_all(&resp).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        Ok(Self {
+            dir,
+            sock_path,
+            signed_fingerprints,
+            task,
+        })
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.sock_path
+    }
+
+    pub fn signed_fingerprints(&self) -> Vec<String> {
+        self.signed_fingerprints.lock().clone()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LoopbackSshAgent {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+fn handle_agent_request(
+    req: &[u8],
+    keys: &[(PrivateKey, String)],
+    signed: &Mutex<Vec<String>>,
+) -> Vec<u8> {
+    use russh::keys::HashAlg;
+    use russh::keys::signature::Signer;
+    use russh::keys::ssh_encoding::Encode;
+
+    const SSH_AGENT_FAILURE: u8 = 5;
+    const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
+    const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12;
+    const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
+    const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
+
+    let mut r = PacketReader::new(req);
+    let Some(op) = r.read_u8() else {
+        return vec![SSH_AGENT_FAILURE];
+    };
+    match op {
+        SSH_AGENTC_REQUEST_IDENTITIES => {
+            let mut w = PacketWriter::new(SSH_AGENT_IDENTITIES_ANSWER);
+            w.write_u32(keys.len() as u32);
+            for (key, comment) in keys {
+                let Ok(blob) = key.public_key().to_bytes() else {
+                    return vec![SSH_AGENT_FAILURE];
+                };
+                w.write_bytes(&blob);
+                w.write_str(comment);
+            }
+            w.into_bytes()
+        }
+        SSH_AGENTC_SIGN_REQUEST => {
+            let Some(key_blob) = r.read_bytes() else {
+                return vec![SSH_AGENT_FAILURE];
+            };
+            let Some(data) = r.read_bytes() else {
+                return vec![SSH_AGENT_FAILURE];
+            };
+            let _flags = r.read_u32().unwrap_or(0);
+            for (key, _) in keys {
+                let Ok(blob) = key.public_key().to_bytes() else {
+                    continue;
+                };
+                if blob == key_blob {
+                    let Ok(sig) = Signer::try_sign(key.key_data(), &data) else {
+                        return vec![SSH_AGENT_FAILURE];
+                    };
+                    let mut sig_wire = Vec::new();
+                    if sig.encode(&mut sig_wire).is_err() {
+                        return vec![SSH_AGENT_FAILURE];
+                    }
+                    let fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+                    signed.lock().push(fp);
+                    let mut w = PacketWriter::new(SSH_AGENT_SIGN_RESPONSE);
+                    w.write_bytes(&sig_wire);
+                    return w.into_bytes();
+                }
+            }
+            vec![SSH_AGENT_FAILURE]
+        }
+        _ => vec![SSH_AGENT_FAILURE],
     }
 }

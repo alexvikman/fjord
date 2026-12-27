@@ -1335,6 +1335,15 @@ pub fn start_ipc_server(
     platform::start_server_in(&dir, tx)
 }
 
+/// Start the local IPC server in an explicit directory (used by headless probes and tests
+/// so live IPC roundtrips never collide with a running Fjord instance).
+pub(crate) fn start_ipc_server_in(
+    dir: &Path,
+    tx: async_channel::Sender<DispatchedCommand>,
+) -> Result<IpcServerHandle, String> {
+    platform::start_server_in(dir, tx)
+}
+
 /// Send a command to an already-running Fjord instance.
 ///
 /// Returns `Ok(true)` if delivered to a live instance, `Ok(false)` if no instance is running,
@@ -1343,6 +1352,15 @@ pub fn send_ipc_command(dispatched: &DispatchedCommand) -> Result<bool, String> 
     validate_command(&dispatched.command)?;
     let dir = ipc_runtime_dir()?;
     platform::send_command_in(&dir, dispatched)
+}
+
+/// Send a command to a local IPC server rooted at `dir` (used by headless probes and tests).
+pub(crate) fn send_ipc_command_in(
+    dir: &Path,
+    dispatched: &DispatchedCommand,
+) -> Result<bool, String> {
+    validate_command(&dispatched.command)?;
+    platform::send_command_in(dir, dispatched)
 }
 
 #[cfg(test)]
