@@ -106,6 +106,11 @@ pub struct LoopbackSshOptions {
     /// One-shot fault injection: abruptly disconnect the SSH session after N `SSH_FXP_WRITE`
     /// packets on the first connection to test automatic SFTP reconnect + resume.
     pub sftp_drop_once_after_writes: Option<u64>,
+    /// When true, reverse batches of >= 2 pipelined SFTP responses before sending them back
+    /// to test out-of-order response matching per `draft-ietf-secsh-filexfer-02`.
+    pub sftp_reorder_replies: bool,
+    /// When true, bind on `[::1]:0` (IPv6 loopback) instead of `127.0.0.1:0`.
+    pub bind_ipv6: bool,
 }
 
 impl Default for LoopbackSshOptions {
@@ -126,6 +131,8 @@ impl Default for LoopbackSshOptions {
             sftp_advertise_posix_rename: true,
             sftp_drop_once_after_reads: None,
             sftp_drop_once_after_writes: None,
+            sftp_reorder_replies: false,
+            bind_ipv6: false,
         }
     }
 }
@@ -232,9 +239,14 @@ impl LoopbackSshServer {
             cfg.certificates.push(cert);
         }
 
-        let listener = TcpListener::bind("127.0.0.1:0")
+        let bind_addr = if opts.bind_ipv6 {
+            "[::1]:0"
+        } else {
+            "127.0.0.1:0"
+        };
+        let listener = TcpListener::bind(bind_addr)
             .await
-            .map_err(|e| format!("bind loopback SSH listener failed: {e}"))?;
+            .map_err(|e| format!("bind loopback SSH listener on {bind_addr} failed: {e}"))?;
         let addr = listener
             .local_addr()
             .map_err(|e| format!("local_addr failed: {e}"))?;
@@ -253,6 +265,7 @@ impl LoopbackSshServer {
             sftp_advertise_posix_rename: opts.sftp_advertise_posix_rename,
             sftp_drop_once_after_reads: opts.sftp_drop_once_after_reads,
             sftp_drop_once_after_writes: opts.sftp_drop_once_after_writes,
+            sftp_reorder_replies: opts.sftp_reorder_replies,
             sftp_read_drop_fired: AtomicBool::new(false),
             sftp_write_drop_fired: AtomicBool::new(false),
             telemetry: Arc::clone(&telemetry),
@@ -312,7 +325,8 @@ impl LoopbackSshServer {
             .host_public_key
             .to_openssh()
             .map_err(|e| format!("format openssh pubkey failed: {e}"))?;
-        let line = format!("[127.0.0.1]:{} {key_str}\n", self.addr.port());
+        let host_ip = self.addr.ip();
+        let line = format!("[{host_ip}]:{} {key_str}\n", self.addr.port());
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -330,7 +344,7 @@ impl LoopbackSshServer {
             None => SshAuth::Agent,
         };
         SshConfig {
-            host: "127.0.0.1".to_string(),
+            host: self.addr.ip().to_string(),
             port: self.addr.port(),
             username: self.username.clone(),
             auth,
@@ -378,6 +392,7 @@ struct SharedServerState {
     sftp_advertise_posix_rename: bool,
     sftp_drop_once_after_reads: Option<u64>,
     sftp_drop_once_after_writes: Option<u64>,
+    sftp_reorder_replies: bool,
     sftp_read_drop_fired: AtomicBool,
     sftp_write_drop_fired: AtomicBool,
     telemetry: Arc<Mutex<LoopbackServerTelemetry>>,
@@ -723,6 +738,9 @@ impl Handler for LoopbackClientHandler {
             }
             if processed > 0 {
                 self.shared.telemetry.lock().sftp_requests += processed;
+            }
+            if self.shared.sftp_reorder_replies && responses.len() >= 2 {
+                responses.reverse();
             }
             for resp in responses {
                 let mut framed = Vec::with_capacity(4 + resp.len());

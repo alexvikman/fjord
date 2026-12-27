@@ -503,6 +503,15 @@ impl ProtocolInterceptor {
                         self.reverse_video.store(false, Ordering::Release);
                         self.modify_other_keys.store(0, Ordering::Release);
                         self.pending_osc99 = None;
+                        // Discard any graphics, prompts, progress, or notifications parsed before
+                        // `RIS` (`ESC c`) in the same chunk so they never survive a full reset.
+                        outcome.graphics_commands.clear();
+                        outcome.inline_image_commands.clear();
+                        outcome.sixel_commands.clear();
+                        outcome.prompt_events.clear();
+                        outcome.notifications.clear();
+                        outcome.progress = None;
+                        outcome.cwd = None;
                         outcome.had_ris_reset = true;
                         outcome.had_full_clear = true;
                         outcome.sync_ended = true;

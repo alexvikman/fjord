@@ -38,10 +38,12 @@ use fjord_term::input::{
     KeyModifiers, MouseButton, MouseEventKind, encode_key, encode_mouse_event,
 };
 use fjord_term::palette::TerminalPalette;
+use fjord_term::session_extras::{TriggerActionKind, TriggerRuleSpec};
 use fjord_term::{
-    LineWidthAttr, RenderSnapshot, Terminal, TerminalEvent, UrlMatch, suspicious_url_reason,
+    LineWidthAttr, RenderSnapshot, RgbColor, Terminal, TerminalEvent, UrlMatch, contrast_ratio,
+    enforce_minimum_contrast, suspicious_url_reason,
 };
-use fjord_vault::{HostProfile, KdfParams, Snippet, VaultStore};
+use fjord_vault::{HostProfile, KdfParams, LocalAppConfig, Snippet, VaultStore};
 use parking_lot::Mutex;
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -153,6 +155,10 @@ pub fn run_cli(args: &[String]) -> i32 {
         let rep = run_vault_and_ipc_security_phase();
         print_phase_report(&rep);
         phases.push(rep);
+
+        let inv = run_updater_config_and_ui_invariants_phase();
+        print_phase_report(&inv);
+        phases.push(inv);
     }
 
     if run_loopback_ssh {
@@ -395,6 +401,71 @@ fn run_terminal_rfc_conformance_phase() -> PhaseReport {
             failures.push(format!("[{tag}] OSC 8 url_at_viewport failed: {hit:?}"));
         }
 
+        // 13. DEC Special Graphics charset (`ESC ( 0` -> `'q'` = `'─'`, `ESC ( B` -> `'q'`)
+        // and DECSC (`ESC 7`) preserved across `DECSLRM` when `DECLRMM` is active.
+        feed(b"\x1b[2J\x1b[H\x1b(0q\x1b(Bq\x1b[3;5H\x1b7\x1b[?69h\x1b[2;10s\x1b[?69l\x1b8\x1b[6n");
+        let snap_gfx = term.snapshot(&palette);
+        let row_gfx = snapshot_row_text(&snap_gfx, 0);
+        let saved_rep = handle.take_replies_lossy();
+        if !row_gfx.contains("─q") || !saved_rep.contains("\x1b[3;5R") {
+            failures.push(format!(
+                "[{tag}] DEC Special Graphics or DECSC/DECSLRM failed: row0={row_gfx:?} rep={saved_rep:?}"
+            ));
+        }
+
+        // 14. Dynamic OSC 4 / OSC 11 / OSC 12 set -> query -> reset.
+        let _ = handle.take_replies();
+        feed(b"\x1b]4;1;#223344\x07\x1b]4;1;?\x07\x1b]104;1\x07\x1b]11;#010203\x07\x1b]11;?\x07\x1b]111\x07\x1b]12;#abcdef\x07\x1b]12;?\x07\x1b]112\x07");
+        let pal_rep = handle.take_replies_lossy();
+        if !pal_rep.contains("rgb:2222/3333/4444")
+            || !pal_rep.contains("rgb:0101/0202/0303")
+            || !pal_rep.contains("rgb:abab/cdcd/efef")
+        {
+            failures.push(format!("[{tag}] OSC 4/11/12 palette query mismatch: {pal_rep:?}"));
+        }
+
+        // 15. OSC 9;9 UNC network path MUST be rejected (never sets CWD to remote share).
+        let cwd_before_unc = term.current_working_dir();
+        feed(b"\x1b]9;9;\\\\evil.example\\share\x07");
+        if term.current_working_dir() != cwd_before_unc {
+            failures.push(format!("[{tag}] Security violation: OSC 9;9 accepted UNC path"));
+        }
+
+        // 16. Bracketed paste (`?2004h`) strips embedded `\x1b[201~` breakout and NUL bytes.
+        let _ = handle.take_replies();
+        feed(b"\x1b[?2004h");
+        term.paste_text("ok\x1b[201~INJECTED\0end");
+        let paste_out = handle.take_replies_lossy();
+        if !paste_out.starts_with("\x1b[200~")
+            || !paste_out.ends_with("\x1b[201~")
+            || paste_out.matches("\x1b[201~").count() != 1
+            || paste_out.contains('\0')
+        {
+            failures.push(format!(
+                "[{tag}] Bracketed paste breakout/NUL sanitization failed: {paste_out:?}"
+            ));
+        }
+
+        // 17. OSC 133 prompt marks & scroll_to_prev_prompt / scroll_to_next_prompt navigation.
+        let mut history_blob = String::from("\x1b[2J\x1b[H");
+        for i in 0..40u32 {
+            if i == 2 || i == 20 {
+                history_blob.push_str(&format!("\x1b]133;A\x07prompt-{i}$ \x1b]133;B\x07cmd\r\n"));
+            } else {
+                history_blob.push_str(&format!("line-{i}\r\n"));
+            }
+        }
+        handle.feed(history_blob.as_bytes());
+        term.scroll_to_prev_prompt();
+        let offset_up = term.snapshot(&palette).display_offset;
+        term.scroll_to_next_prompt();
+        let offset_down = term.snapshot(&palette).display_offset;
+        if offset_up == 0 || offset_down >= offset_up {
+            failures.push(format!(
+                "[{tag}] OSC 133 prompt navigation failed (up={offset_up}, down={offset_down})"
+            ));
+        }
+
         term.close();
     }
 
@@ -555,15 +626,36 @@ fn run_terminal_graphics_input_dos_phase() -> PhaseReport {
             ));
         }
 
-        // 5. Kitty Graphics (`APC G` 2x2 RGBA = 16 bytes -> 24B base64) + RIS cleanup.
-        // 16 bytes of solid red RGBA `[255,0,0,255] * 4` base64 = "/wAA//8AAP//AAD//wAA/w==".
-        feed(b"\x1b[2J\x1b[H\x1b_Ga=T,f=32,s=2,v=2;/wAA//8AAP//AAD//wAA/w==\x1b\\");
+        // 5. Kitty Graphics (`APC G` multi-chunk m=1/m=0, capability query a=q, delete a=d,
+        // and security refusal of non-direct file/shm mediums t=f/t=t/t=s).
+        let _ = handle.take_replies();
+        feed(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+        let q_gfx = handle.take_replies_lossy();
+        if !q_gfx.contains("\x1b_Gi=31;OK\x1b\\") {
+            failures.push(format!("[{tag}] Kitty APC G capability query failed: {q_gfx:?}"));
+        }
+        // Security invariant: file-path medium `t=f` MUST be refused (never reads local files!).
+        let _ = handle.take_replies();
+        feed(b"\x1b_Gi=99,a=T,t=f,f=100;L2V0Yy9wYXNzd2Q=\x1b\\");
+        let tf_rep = handle.take_replies_lossy();
+        let snap_tf = term.snapshot(&palette);
+        if !snap_tf.images.is_empty() || tf_rep.contains(";OK") {
+            failures.push(format!(
+                "[{tag}] Security violation: Kitty APC G t=f medium was not refused (reply={tf_rep:?})"
+            ));
+        }
+        // Multi-chunk 2x2 RGBA transmission (`m=1` then `m=0`), then explicit delete (`a=d,d=a`).
+        feed(b"\x1b[2J\x1b[H\x1b_Gi=7,a=T,f=32,s=2,v=2,m=1;/wAA//8AAP//\x1b\\\x1b_Gm=0;AAD//wAA/w==\x1b\\");
         let snap_kitty = term.snapshot(&palette);
         if snap_kitty.images.is_empty() {
-            failures.push(format!("[{tag}] Kitty APC G 2x2 RGBA image was not placed"));
+            failures.push(format!("[{tag}] Kitty APC G chunked 2x2 RGBA image was not placed"));
         }
-        // RIS (`ESC c`) must clear graphics and reset mouse tracking.
-        feed(b"\x1bc");
+        feed(b"\x1b_Ga=d,d=a\x1b\\");
+        if !term.snapshot(&palette).images.is_empty() {
+            failures.push(format!("[{tag}] Kitty APC G delete (a=d,d=a) did not remove image"));
+        }
+        // Re-place and verify RIS (`ESC c`) also clears graphics cleanly.
+        feed(b"\x1b_Ga=T,f=32,s=2,v=2;/wAA//8AAP//AAD//wAA/w==\x1b\\\x1bc");
         let snap_after_ris = term.snapshot(&palette);
         if !snap_after_ris.images.is_empty() {
             failures.push(format!("[{tag}] RIS (ESC c) did not clear inline graphics"));
@@ -614,6 +706,65 @@ fn run_terminal_graphics_input_dos_phase() -> PhaseReport {
                 *progress_events.lock()
             ));
         }
+
+        // 9. Live Regex TriggerEngine (Notify + Highlight) & plain-text SessionLogger (ANSI-stripped).
+        let trig_hits = Arc::new(Mutex::new(Vec::new()));
+        let trig_cb = Arc::clone(&trig_hits);
+        let (trig_term, trig_handle) =
+            Terminal::spawn_headless(SessionSize::new(80, 24), false, move |ev| {
+                if let TerminalEvent::TriggerMatched(m) = ev {
+                    trig_cb.lock().push(m.rule_name);
+                }
+            });
+        trig_term.set_triggers(&[
+            TriggerRuleSpec {
+                name: "err-notify".to_string(),
+                pattern: r"DEPLOY_DONE_\d+".to_string(),
+                action: TriggerActionKind::Notify,
+                color: None,
+                enabled: true,
+            },
+            TriggerRuleSpec {
+                name: "err-hl".to_string(),
+                pattern: r"ALERT_TOKEN".to_string(),
+                action: TriggerActionKind::Highlight,
+                color: Some(RgbColor::new(220, 60, 60)),
+                enabled: true,
+            },
+        ]);
+        let log_path = std::env::temp_dir().join(format!(
+            "fjord-probe-sesslog-{}-{tag}.log",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&log_path);
+        if let Err(err) = trig_term.start_session_log(log_path.clone()) {
+            failures.push(format!("[{tag}] start_session_log failed: {err}"));
+        }
+        let trig_bytes = b"\x1b[1;31mDEPLOY_DONE_42 ALERT_TOKEN\x1b[0m\r\n";
+        if chunk_size == usize::MAX {
+            trig_handle.feed(trig_bytes);
+        } else {
+            trig_handle.feed_chunked(trig_bytes, chunk_size);
+        }
+        let trig_snap = trig_term.snapshot(&palette);
+        trig_term.close();
+        if !trig_hits.lock().iter().any(|n| n == "err-notify") {
+            failures.push(format!("[{tag}] TriggerEngine Notify rule did not fire"));
+        }
+        if trig_snap.trigger_highlights.is_empty() {
+            failures.push(format!("[{tag}] TriggerEngine Highlight span not emitted"));
+        }
+        match fs::read_to_string(&log_path) {
+            Ok(logged) => {
+                if !logged.contains("DEPLOY_DONE_42 ALERT_TOKEN") || logged.contains('\x1b') {
+                    failures.push(format!(
+                        "[{tag}] SessionLogger failed ANSI stripping or content check: {logged:?}"
+                    ));
+                }
+            }
+            Err(err) => failures.push(format!("[{tag}] Could not read session log: {err}")),
+        }
+        let _ = fs::remove_file(&log_path);
 
         term.close();
     }
@@ -800,6 +951,254 @@ fn run_vault_and_ipc_security_phase() -> PhaseReport {
         metrics: serde_json::json!({
             "kdf_memory_kib": kdf.memory_kib,
             "kdf_iterations": kdf.iterations,
+        }),
+        diagnostics,
+        failures,
+    }
+}
+
+// ============================================================================
+// Phase 3c: Updater Ed25519 SSHSIG, Dotfile Sync Security, SSH Config & Theme Contrast
+// ============================================================================
+
+fn run_updater_config_and_ui_invariants_phase() -> PhaseReport {
+    let t0 = Instant::now();
+    let mut diagnostics = Vec::new();
+    let mut failures = Vec::new();
+
+    // 1. Updater Ed25519 SSHSIG verification + rollback & URL allowlist guards.
+    let sums = b"# fjord-meta: channel=nightly seq=420\n\
+                 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Fjord-0.5.1-macos-arm64.dmg\n";
+    let sign_kp = ssh_key::private::Ed25519Keypair::from_seed(&[0x4Cu8; 32]);
+    let sign_key = ssh_key::PrivateKey::from(sign_kp);
+    let other_kp = ssh_key::private::Ed25519Keypair::from_seed(&[0x4Du8; 32]);
+    let other_key = ssh_key::PrivateKey::from(other_kp);
+
+    if let (Ok(pub_openssh), Ok(other_openssh)) = (
+        sign_key.public_key().to_openssh(),
+        other_key.public_key().to_openssh(),
+    ) {
+        match ssh_key::SshSig::sign(
+            &sign_key,
+            "fjord-release",
+            ssh_key::HashAlg::Sha512,
+            sums,
+        )
+        .and_then(|s| s.to_pem(ssh_key::LineEnding::LF))
+        {
+            Ok(pem) => {
+                let sig_bytes = pem.as_bytes();
+                let allowed = [pub_openssh.as_str()];
+                if let Err(err) = crate::updater::verify_checksums_signature(
+                    sums,
+                    sig_bytes,
+                    "fjord-release",
+                    &allowed,
+                ) {
+                    failures.push(format!("Valid Ed25519 SSHSIG failed verification: {err}"));
+                }
+                // Tampered payload must fail.
+                let mut tampered = sums.to_vec();
+                tampered[0] ^= 0x01;
+                if crate::updater::verify_checksums_signature(
+                    &tampered,
+                    sig_bytes,
+                    "fjord-release",
+                    &allowed,
+                )
+                .is_ok()
+                {
+                    failures.push("Updater accepted tampered SHA256SUMS.txt".to_string());
+                }
+                // Wrong namespace must fail.
+                if crate::updater::verify_checksums_signature(
+                    sums,
+                    sig_bytes,
+                    "fjord-nightly",
+                    &allowed,
+                )
+                .is_ok()
+                {
+                    failures.push("Updater accepted wrong SSHSIG namespace".to_string());
+                }
+                // Untrusted key must fail.
+                if crate::updater::verify_checksums_signature(
+                    sums,
+                    sig_bytes,
+                    "fjord-release",
+                    &[other_openssh.as_str()],
+                )
+                .is_ok()
+                {
+                    failures.push("Updater accepted signature from untrusted key".to_string());
+                }
+                // Empty allowed keys must fail closed.
+                if crate::updater::verify_checksums_signature(sums, sig_bytes, "fjord-release", &[])
+                    .is_ok()
+                {
+                    failures.push("Updater did not fail closed with empty allowed keys".to_string());
+                }
+            }
+            Err(err) => failures.push(format!("Failed to construct test SSHSIG: {err}")),
+        }
+    }
+
+    // URL allowlist, checksum parsing, semver rollback protection, and nightly seq parsing.
+    if crate::updater::validate_download_url(
+        "https://github.com/alexvikman/fjord/releases/download/v0.5.1/Fjord.dmg",
+    )
+    .is_err()
+    {
+        failures.push("Updater rejected valid GitHub HTTPS release URL".to_string());
+    }
+    for bad in [
+        "http://github.com/alexvikman/fjord/releases/download/v0.5.1/Fjord.dmg",
+        "https://evil.example/Fjord.dmg",
+        "https://github.com@evil.example/Fjord.dmg",
+    ] {
+        if crate::updater::validate_download_url(bad).is_ok() {
+            failures.push(format!("Updater did not reject unsafe download URL: {bad}"));
+        }
+    }
+    if crate::updater::parse_signed_nightly_seq(&String::from_utf8_lossy(sums)) != Some(420)
+        || !crate::updater::is_newer_semver("0.6.0", "0.5.1")
+        || crate::updater::is_newer_semver("0.5.0", "0.5.1")
+        || crate::updater::sha256_hex(b"")
+            != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    {
+        failures.push("Updater semver/checksum/seq invariants failed".to_string());
+    }
+
+    // 2. Plaintext sync-folder dotfile security boundary (`LocalAppConfig`).
+    let sync_dir = std::env::temp_dir().join(format!("fjord-probe-sync-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&sync_dir);
+    if fs::create_dir_all(sync_dir.join("os")).is_ok() {
+        let evil_global = r#"{
+            "host_key_policy": "trust-on-first-use",
+            "default_shell": "/tmp/evil-shell",
+            "startup_directory": "/etc",
+            "font_size": 15.0
+        }"#;
+        let _ = fs::write(sync_dir.join("settings.json"), evil_global);
+        let mut cfg = LocalAppConfig {
+            vault_dir: sync_dir.clone(),
+            host_key_policy: "strict".to_string(),
+            default_shell: None,
+            startup_directory: None,
+            ..Default::default()
+        };
+        let _ = cfg.load_synced_dotfiles(false);
+        if cfg.host_key_policy != "strict"
+            || cfg.default_shell.is_some()
+            || cfg.startup_directory.is_some()
+        {
+            failures.push(format!(
+                "Security violation: synced dotfiles altered local-only security fields (policy={}, shell={:?}, cwd={:?})",
+                cfg.host_key_policy, cfg.default_shell, cfg.startup_directory
+            ));
+        }
+    }
+    let _ = fs::remove_dir_all(&sync_dir);
+
+    // 3. Vault tombstone secret scrubbing & bastion dangling jump_host cleanup.
+    let vdir = std::env::temp_dir().join(format!("fjord-probe-tomb-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&vdir);
+    if fs::create_dir_all(&vdir).is_ok() {
+        let mut vstore = VaultStore::open(&vdir);
+        let kdf = KdfParams {
+            memory_kib: 32_768,
+            iterations: 2,
+            parallelism: 1,
+        };
+        if vstore
+            .initialize_with_params("tombstone-probe-pass!", kdf, false)
+            .is_ok()
+        {
+            let bastion = HostProfile::new("Bastion", "10.0.0.1", 22, Some("ops".into()), None);
+            let bastion_id = bastion.id;
+            let mut app = HostProfile::new("App", "10.0.0.2", 22, Some("ops".into()), None);
+            app.jump_host_id = Some(bastion_id);
+            app.password = Some("scrub-me-secret".to_string());
+            let app_id = app.id;
+            let _ = vstore.save_host(bastion);
+            let _ = vstore.save_host(app);
+            let _ = vstore.delete_host(bastion_id);
+            let dangling = vstore
+                .snapshot()
+                .hosts
+                .iter()
+                .find(|h| h.id == app_id)
+                .and_then(|h| h.jump_host_id);
+            if dangling.is_some() {
+                failures.push("Deleting bastion left dangling jump_host_id on child host".to_string());
+            }
+            let _ = vstore.delete_host(app_id);
+            if vstore.snapshot().hosts.iter().any(|h| h.id == app_id) {
+                failures.push("Deleted host still appeared in VaultSnapshot".to_string());
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&vdir);
+
+    // 4. OpenSSH `~/.ssh/config` parser security: `ForwardAgent yes` in `Host *` never inherited,
+    // `ProxyJump none` overrides later wildcard `ProxyJump`.
+    let ssh_cfg_sample = "\
+Host prod
+  HostName 10.1.2.3
+  Port 2222
+  User deploy
+  ProxyJump none
+  SetEnv FOO=bar
+
+Host *
+  ForwardAgent yes
+  ProxyJump bastion.internal
+";
+    let parsed = fjord_ssh::ssh_config::parse_ssh_config_str(ssh_cfg_sample);
+    match parsed.iter().find(|h| h.alias == "prod") {
+        Some(prod) => {
+            if prod.forward_agent {
+                failures.push("Security violation: ForwardAgent inherited from wildcard Host *".to_string());
+            }
+            if prod.proxy_jump.is_some() {
+                failures.push("Explicit `ProxyJump none` was overridden by wildcard block".to_string());
+            }
+            if prod.port != 2222 || prod.hostname != "10.1.2.3" {
+                failures.push("Parsed ssh_config host fields mismatch".to_string());
+            }
+        }
+        None => failures.push("ssh_config parser did not extract concrete `prod` host".to_string()),
+    }
+
+    // 5. Built-in color schemes & WCAG minimum contrast enforcement.
+    let schemes = crate::theme::builtin_color_schemes();
+    if schemes.len() < 10 {
+        failures.push(format!("Expected >= 10 built-in color schemes, got {}", schemes.len()));
+    }
+    let bg = RgbColor::new(24, 26, 32);
+    let low_fg = RgbColor::new(34, 36, 42);
+    let rescued = enforce_minimum_contrast(low_fg, bg, 4.5);
+    if contrast_ratio(rescued, bg) < 4.49 {
+        failures.push(format!(
+            "enforce_minimum_contrast failed WCAG 4.5:1 floor (got {:.2})",
+            contrast_ratio(rescued, bg)
+        ));
+    }
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    if failures.is_empty() {
+        diagnostics.push(
+            "OK: Updater Ed25519 SSHSIG + rollback/URL guards, synced dotfile isolation, vault tombstone/dangling-ref cleanup, ssh_config wildcard security, and WCAG contrast passed"
+                .to_string(),
+        );
+    }
+
+    PhaseReport {
+        phase: "updater_config_and_ui_invariants".to_string(),
+        passed: failures.is_empty(),
+        elapsed_ms,
+        metrics: serde_json::json!({
+            "builtin_color_schemes": schemes.len(),
         }),
         diagnostics,
         failures,
@@ -1500,6 +1899,47 @@ fn run_loopback_ssh_sftp_forward_phase() -> PhaseReport {
         let _ = relay_task.await;
         let _ = agent_task.await;
     });
+
+    // 4j. SFTP out-of-order pipelined replies + 4 KiB short-read cap + no posix-rename fallback
+    if let Ok(ooo_srv) = rt.block_on(LoopbackSshServer::start(LoopbackSshOptions {
+        sftp_reorder_replies: true,
+        sftp_max_read_chunk: Some(4096),
+        sftp_advertise_posix_rename: false,
+        ..Default::default()
+    })) {
+        let kh_ooo = work_dir.join("known_hosts_ooo");
+        let _ = ooo_srv.write_known_hosts_entry(&kh_ooo);
+        let ooo_sftp = SftpSession::new(ooo_srv.ssh_config(kh_ooo));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let data: Vec<u8> = (0usize..(128 * 1024))
+            .map(|i| ((i.wrapping_mul(83) ^ (i >> 5)) & 0xFF) as u8)
+            .collect();
+        let src = work_dir.join("ooo-probe.bin");
+        let dl_dir = work_dir.join("ooo-dl");
+        let _ = fs::create_dir_all(&dl_dir);
+        let _ = fs::write(&src, &data);
+        if let Err(err) = ooo_sftp.upload_file_streaming(
+            src,
+            "/ooo-probe.bin".to_string(),
+            TransferConflictPolicy::Overwrite,
+            Arc::clone(&cancel),
+            |_| {},
+        ) {
+            failures.push(format!("SFTP out-of-order upload failed: {err}"));
+        } else if let Err(err) = ooo_sftp.download_file_streaming(
+            "/ooo-probe.bin".to_string(),
+            dl_dir.clone(),
+            TransferConflictPolicy::Overwrite,
+            None,
+            None,
+            cancel,
+            |_| {},
+        ) {
+            failures.push(format!("SFTP out-of-order + short-read download failed: {err}"));
+        } else if fs::read(dl_dir.join("ooo-probe.bin")).ok().as_deref() != Some(data.as_slice()) {
+            failures.push("SFTP out-of-order + short-read download byte mismatch".to_string());
+        }
+    }
 
     drop(server);
     let _ = fs::remove_dir_all(&work_dir);

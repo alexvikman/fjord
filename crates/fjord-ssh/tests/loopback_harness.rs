@@ -1450,3 +1450,317 @@ fn loopback_ssh_hashed_known_hosts_entry_matches_strict() {
     );
     sess.close();
 }
+
+#[test]
+fn loopback_sftp_out_of_order_pipelined_replies_empty_file_and_rename_policy() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("sftp-ooo");
+    let kh = work.path().join("known_hosts");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions {
+            sftp_reorder_replies: true,
+            ..Default::default()
+        }))
+        .expect("start out-of-order SFTP server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    let sftp = SftpSession::new(server.ssh_config(kh));
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // 1. 0-byte empty file upload + download
+    let empty_src = work.path().join("empty.dat");
+    fs::write(&empty_src, b"").unwrap();
+    let up0 = sftp
+        .upload_file_streaming(
+            empty_src,
+            "/empty.dat".to_string(),
+            TransferConflictPolicy::Overwrite,
+            Arc::clone(&cancel),
+            |_| {},
+        )
+        .expect("upload 0-byte file");
+    assert_eq!(up0.bytes_transferred, 0);
+
+    let dl_dir = work.path().join("dl");
+    fs::create_dir_all(&dl_dir).unwrap();
+    let dl0 = sftp
+        .download_file_streaming(
+            "/empty.dat".to_string(),
+            dl_dir.clone(),
+            TransferConflictPolicy::Overwrite,
+            Some(0),
+            None,
+            Arc::clone(&cancel),
+            |_| {},
+        )
+        .expect("download 0-byte file");
+    assert_eq!(dl0.bytes_transferred, 0);
+    assert_eq!(fs::read(dl_dir.join("empty.dat")).unwrap(), b"");
+
+    // 2. 512 KiB pipelined upload + download with server reversing every response batch!
+    let payload: Vec<u8> = (0usize..(512 * 1024))
+        .map(|i| ((i.wrapping_mul(101) ^ (i >> 9)) & 0xFF) as u8)
+        .collect();
+    let src = work.path().join("ooo.bin");
+    fs::write(&src, &payload).unwrap();
+
+    let up = sftp
+        .upload_file_streaming(
+            src,
+            "/ooo.bin".to_string(),
+            TransferConflictPolicy::Overwrite,
+            Arc::clone(&cancel),
+            |_| {},
+        )
+        .expect("out-of-order upload");
+    assert_eq!(up.bytes_transferred, payload.len() as u64);
+    assert_eq!(fs::read(server.sftp_root().join("ooo.bin")).unwrap(), payload);
+
+    let dl = sftp
+        .download_file_streaming(
+            "/ooo.bin".to_string(),
+            dl_dir.clone(),
+            TransferConflictPolicy::Overwrite,
+            None, // omit total_size to exercise open-ended EOF read loop
+            None,
+            Arc::clone(&cancel),
+            |_| {},
+        )
+        .expect("out-of-order download");
+    assert_eq!(dl.bytes_transferred, payload.len() as u64);
+    assert_eq!(fs::read(dl_dir.join("ooo.bin")).unwrap(), payload);
+
+    // 3. Conflict policy Rename creates a distinct non-clobbering copy.
+    let renamed = sftp
+        .download_file_streaming(
+            "/ooo.bin".to_string(),
+            dl_dir.clone(),
+            TransferConflictPolicy::Rename,
+            Some(payload.len() as u64),
+            None,
+            cancel,
+            |_| {},
+        )
+        .expect("rename-policy download");
+    assert_ne!(
+        PathBuf::from(&renamed.dest_path),
+        dl_dir.join("ooo.bin"),
+        "Rename policy must not overwrite existing destination"
+    );
+    assert_eq!(fs::read(&renamed.dest_path).unwrap(), payload);
+
+    // 4. `create_empty_file_and_list_blocking` (O_EXCL) and `chmod_and_list_blocking`.
+    let created = sftp
+        .create_empty_file_and_list_blocking("/touch.txt".to_string(), "/".to_string())
+        .expect("create_empty_file");
+    assert!(created.entries.iter().any(|e| e.name == "touch.txt"));
+    assert!(
+        sftp.create_empty_file_and_list_blocking("/touch.txt".to_string(), "/".to_string())
+            .is_err(),
+        "O_EXCL create_empty_file must fail if file already exists"
+    );
+    sftp.chmod_and_list_blocking("/touch.txt".to_string(), 0o600, "/".to_string())
+        .expect("chmod");
+}
+
+#[test]
+fn loopback_socks5_rfc1928_domain_errors_and_non_loopback_bind_refusal() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("socks5-rfc");
+    let kh = work.path().join("known_hosts");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions::default()))
+        .expect("start socks5 rfc server");
+    server.write_known_hosts_entry(&kh).unwrap();
+    let echo = rt
+        .block_on(LoopbackEchoServer::start())
+        .expect("start echo server");
+
+    let cfg = server.ssh_config(kh);
+    let mgr = PortForwardManager::new();
+
+    // Security invariant: non-loopback bind addresses MUST be rejected for `-L` and `-D`.
+    assert!(
+        mgr.start_local(LocalForwardSpec {
+            id: "bad-local".to_string(),
+            ssh: cfg.clone(),
+            bind_host: "0.0.0.0".to_string(),
+            bind_port: free_loopback_port(),
+            target_host: "127.0.0.1".to_string(),
+            target_port: echo.port(),
+        })
+        .is_err()
+    );
+    assert!(
+        mgr.start_dynamic(DynamicForwardSpec {
+            id: "bad-socks".to_string(),
+            ssh: cfg.clone(),
+            bind_host: "0.0.0.0".to_string(),
+            bind_port: free_loopback_port(),
+        })
+        .is_err()
+    );
+
+    let socks_port = free_loopback_port();
+    mgr.start_dynamic(DynamicForwardSpec {
+        id: "rfc-socks".to_string(),
+        ssh: cfg,
+        bind_host: "127.0.0.1".to_string(),
+        bind_port: socks_port,
+    })
+    .expect("start SOCKS5 dynamic forward");
+
+    // 1. RFC 1928 §3: unsupported auth methods -> [0x05, 0xFF]
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(&[0x05, 0x01, 0x02]).unwrap();
+        let mut resp = [0u8; 2];
+        s.read_exact(&mut resp).unwrap();
+        assert_eq!(resp, [0x05, 0xFF]);
+    }
+
+    // 2. RFC 1928 §6: unsupported CMD (0x02 BIND) -> REP = 0x07 (Command not supported)
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut g = [0u8; 2];
+        s.read_exact(&mut g).unwrap();
+        assert_eq!(g, [0x05, 0x00]);
+        let p = echo.port().to_be_bytes();
+        s.write_all(&[0x05, 0x02, 0x00, 0x01, 127, 0, 0, 1, p[0], p[1]])
+            .unwrap();
+        let mut r = [0u8; 10];
+        s.read_exact(&mut r).unwrap();
+        assert_eq!(r[1], 0x07);
+    }
+
+    // 3. RFC 1928 §6: unsupported ATYP (0x09) -> REP = 0x08 (Address type not supported)
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut g = [0u8; 2];
+        s.read_exact(&mut g).unwrap();
+        s.write_all(&[0x05, 0x01, 0x00, 0x09]).unwrap();
+        let mut r = [0u8; 10];
+        s.read_exact(&mut r).unwrap();
+        assert_eq!(r[1], 0x08);
+    }
+
+    // 4. RFC 1928 §5: ATYP = 0x03 (DOMAINNAME "localhost") echo roundtrip
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut g = [0u8; 2];
+        s.read_exact(&mut g).unwrap();
+        let domain = b"localhost";
+        let p = echo.port().to_be_bytes();
+        let mut req = vec![0x05, 0x01, 0x00, 0x03, domain.len() as u8];
+        req.extend_from_slice(domain);
+        req.extend_from_slice(&p);
+        s.write_all(&req).unwrap();
+        let mut r = [0u8; 10];
+        s.read_exact(&mut r).unwrap();
+        assert_eq!(r[1], 0x00);
+        s.write_all(b"DOMAIN_ATYP_OK").unwrap();
+        let mut buf = [0u8; 14];
+        s.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"DOMAIN_ATYP_OK");
+    }
+
+    mgr.stop_all();
+}
+
+#[test]
+fn loopback_proxy_auth_rejection_paths() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("proxy-err");
+    let kh = work.path().join("known_hosts");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions::default()))
+        .expect("start ssh server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    let http_proxy = rt
+        .block_on(LoopbackHttpProxy::start(Some(("u".into(), "right".into()))))
+        .expect("start http proxy");
+    let socks_proxy = rt
+        .block_on(LoopbackSocks5Proxy::start(Some(("u".into(), "right".into()))))
+        .expect("start socks5 proxy");
+
+    // 1. HTTP 407 Proxy Auth Required
+    {
+        let mut cfg = server.ssh_config(kh.clone());
+        cfg.proxy = Some(
+            SshProxyConfig::parse(&format!("http://u:wrong@127.0.0.1:{}", http_proxy.port()))
+                .unwrap(),
+        );
+        let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+        let exit_cb = Arc::clone(&exit_slot);
+        let _s = SshSession::spawn_with_hooks(cfg, true, |_| {}, || {}, move |e| {
+            *exit_cb.lock() = Some(e);
+        })
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || exit_slot.lock().is_some()));
+        let exit = exit_slot.lock().clone().unwrap();
+        assert_ne!(exit.kind, SessionExitKind::Clean);
+    }
+
+    // 2. SOCKS5 RFC 1929 auth rejected
+    {
+        let mut cfg = server.ssh_config(kh);
+        cfg.proxy = Some(
+            SshProxyConfig::parse(&format!(
+                "socks5h://u:wrong@127.0.0.1:{}",
+                socks_proxy.port()
+            ))
+            .unwrap(),
+        );
+        let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+        let exit_cb = Arc::clone(&exit_slot);
+        let _s = SshSession::spawn_with_hooks(cfg, true, |_| {}, || {}, move |e| {
+            *exit_cb.lock() = Some(e);
+        })
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || exit_slot.lock().is_some()));
+        let exit = exit_slot.lock().clone().unwrap();
+        assert_ne!(exit.kind, SessionExitKind::Clean);
+    }
+}
+
+#[test]
+fn loopback_ssh_ipv6_loopback_roundtrip() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("ipv6");
+    let kh = work.path().join("known_hosts");
+
+    // Skip cleanly on environments without IPv6 loopback enabled.
+    let Ok(server) = rt.block_on(LoopbackSshServer::start(LoopbackSshOptions {
+        bind_ipv6: true,
+        ..Default::default()
+    })) else {
+        return;
+    };
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    let output = Arc::new(Mutex::new(String::new()));
+    let out_cb = Arc::clone(&output);
+    let sess = SshSession::spawn_with_hooks(
+        server.ssh_config(kh),
+        true,
+        move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+        || {},
+        |_| {},
+    )
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || output.lock().contains("READY")));
+    sess.write(b"ping\n").unwrap();
+    assert!(wait_until(Duration::from_secs(3), || output.lock().contains("PONG")));
+    sess.close();
+}

@@ -2,7 +2,8 @@
 //!
 //! Uses Fjord's existing `russh` + 1Password SSH agent authentication with zero external SFTP crates.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -64,6 +65,7 @@ const SSH_FILEXFER_ATTR_EXTENDED: u32 = 0x8000_0000;
 const MAX_SFTP_PACKET: usize = 4 * 1024 * 1024;
 const CHUNK_SIZE: usize = 32 * 1024;
 const SFTP_PIPELINE_DEPTH: usize = 32;
+const MAX_PENDING_SFTP_REPLIES: usize = SFTP_PIPELINE_DEPTH * 2 + 8;
 const LOCAL_IO_BUF_BYTES: usize = 256 * 1024;
 const SFTP_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ATTR_EXTENSIONS: u32 = 256;
@@ -1464,6 +1466,7 @@ async fn open_sftp_with_shared(
         next_id: 1,
         supports_posix_rename: false,
         known_remote_dirs: HashSet::with_capacity(64),
+        pending_replies: HashMap::new(),
     };
 
     // Send SSH_FXP_INIT (version 3).
@@ -2042,7 +2045,8 @@ where
             };
 
             match client.recv_read_response(expected_id).await? {
-                Some(bytes) if !bytes.is_empty() => {
+                Some((reply_buf, data_range)) if !data_range.is_empty() => {
+                    let bytes = &reply_buf[data_range];
                     if bytes.len() > CHUNK_SIZE {
                         return Err(format!(
                             "SFTP transport error: server returned oversized read chunk ({} > {})",
@@ -2059,7 +2063,7 @@ where
                             );
                         }
                         writer
-                            .write_all(&bytes)
+                            .write_all(bytes)
                             .await
                             .map_err(|e| format!("Local write failed: {e}"))?;
                         written_offset = new_total;
@@ -2783,7 +2787,8 @@ async fn download_file_with_client(
             };
 
             match client.recv_read_response(expected_id).await? {
-                Some(bytes) if !bytes.is_empty() => {
+                Some((reply_buf, data_range)) if !data_range.is_empty() => {
+                    let bytes = &reply_buf[data_range];
                     if bytes.len() > CHUNK_SIZE {
                         return Err(format!(
                             "SFTP transport error: server returned oversized read chunk ({} > {})",
@@ -2800,7 +2805,7 @@ async fn download_file_with_client(
                             );
                         }
                         writer
-                            .write_all(&bytes)
+                            .write_all(bytes)
                             .await
                             .map_err(|e| format!("SFTP transport error: local write failed: {e}"))?;
                         written_offset = new_total;
@@ -2983,6 +2988,8 @@ struct SftpClient {
     next_id: u32,
     supports_posix_rename: bool,
     known_remote_dirs: HashSet<String>,
+    /// Bounded buffer for out-of-order pipelined replies permitted by `draft-ietf-secsh-filexfer-02`.
+    pending_replies: HashMap<u32, Vec<u8>>,
 }
 
 impl Drop for SftpClient {
@@ -3023,13 +3030,7 @@ impl SftpClient {
         id
     }
 
-    async fn write_packet_raw(&mut self, payload: &[u8], flush: bool) -> Result<(), String> {
-        let len = payload.len() as u32;
-        self.write_buf.clear();
-        self.write_buf.reserve(4 + payload.len());
-        self.write_buf.extend_from_slice(&len.to_be_bytes());
-        self.write_buf.extend_from_slice(payload);
-
+    async fn write_buffered_packet(&mut self, flush: bool) -> Result<(), String> {
         let write_buf = &self.write_buf;
         let stream = self
             .stream
@@ -3050,6 +3051,15 @@ impl SftpClient {
         })
         .await
         .map_err(|_| "SFTP write timed out".to_string())?
+    }
+
+    async fn write_packet_raw(&mut self, payload: &[u8], flush: bool) -> Result<(), String> {
+        let len = payload.len() as u32;
+        self.write_buf.clear();
+        self.write_buf.reserve(4 + payload.len());
+        self.write_buf.extend_from_slice(&len.to_be_bytes());
+        self.write_buf.extend_from_slice(payload);
+        self.write_buffered_packet(flush).await
     }
 
     async fn write_packet(&mut self, payload: &[u8]) -> Result<(), String> {
@@ -3085,6 +3095,30 @@ impl SftpClient {
         })
         .await
         .map_err(|_| "SFTP read timed out".to_string())?
+    }
+
+    /// Read the SFTP response matching `expected_id`, buffering out-of-order pipelined responses
+    /// cleanly (up to `MAX_PENDING_SFTP_REPLIES`) per `draft-ietf-secsh-filexfer-02`.
+    async fn read_packet_for_id(&mut self, expected_id: u32) -> Result<Vec<u8>, String> {
+        if let Some(cached) = self.pending_replies.remove(&expected_id) {
+            return Ok(cached);
+        }
+        loop {
+            let reply = self.read_packet().await?;
+            if reply.len() < 5 {
+                return Err("Truncated SFTP response packet".to_string());
+            }
+            let rid = u32::from_be_bytes([reply[1], reply[2], reply[3], reply[4]]);
+            if rid == expected_id {
+                return Ok(reply);
+            }
+            if self.pending_replies.len() >= MAX_PENDING_SFTP_REPLIES {
+                return Err(format!(
+                    "SFTP transport error: too many out-of-order replies (expected {expected_id}, got {rid})"
+                ));
+            }
+            self.pending_replies.insert(rid, reply);
+        }
     }
 
     async fn realpath(&mut self, path: &str) -> Result<String, String> {
@@ -3242,26 +3276,37 @@ impl SftpClient {
         len: u32,
     ) -> Result<u32, String> {
         let id = self.take_id();
-        let mut pkt = Vec::with_capacity(24 + handle.len());
-        pkt.push(SSH_FXP_READ);
-        pkt.extend_from_slice(&id.to_be_bytes());
-        put_bytes(&mut pkt, handle);
-        pkt.extend_from_slice(&offset.to_be_bytes());
-        pkt.extend_from_slice(&len.to_be_bytes());
-        self.write_packet_raw(&pkt, false).await?;
+        let body_len = 1 + 4 + 4 + handle.len() + 8 + 4;
+        self.write_buf.clear();
+        self.write_buf.reserve(4 + body_len);
+        self.write_buf.extend_from_slice(&(body_len as u32).to_be_bytes());
+        self.write_buf.push(SSH_FXP_READ);
+        self.write_buf.extend_from_slice(&id.to_be_bytes());
+        put_bytes(&mut self.write_buf, handle);
+        self.write_buf.extend_from_slice(&offset.to_be_bytes());
+        self.write_buf.extend_from_slice(&len.to_be_bytes());
+        self.write_buffered_packet(false).await?;
         Ok(id)
     }
 
-    async fn recv_read_response(&mut self, expected_id: u32) -> Result<Option<Vec<u8>>, String> {
-        let reply = self.read_packet().await?;
+    async fn recv_read_response(
+        &mut self,
+        expected_id: u32,
+    ) -> Result<Option<(Vec<u8>, Range<usize>)>, String> {
+        let reply = self.read_packet_for_id(expected_id).await?;
         let mut rd = PacketReader::new(&reply);
         let ptype = rd.u8()?;
-        let rid = rd.u32()?;
-        if rid != expected_id {
-            return Err("Mismatched SFTP response ID".to_string());
-        }
+        let _rid = rd.u32()?;
         match ptype {
-            SSH_FXP_DATA => Ok(Some(rd.bytes()?)),
+            SSH_FXP_DATA => {
+                let data_len = rd.u32()? as usize;
+                let start = rd.pos;
+                let end = start
+                    .checked_add(data_len)
+                    .filter(|&e| e <= reply.len())
+                    .ok_or_else(|| "Truncated SFTP data packet".to_string())?;
+                Ok(Some((reply, start..end)))
+            }
             SSH_FXP_STATUS => {
                 let code = rd.u32()?;
                 if code == SSH_FX_EOF {
@@ -3282,24 +3327,24 @@ impl SftpClient {
         data: &[u8],
     ) -> Result<u32, String> {
         let id = self.take_id();
-        let mut pkt = Vec::with_capacity(24 + handle.len() + data.len());
-        pkt.push(SSH_FXP_WRITE);
-        pkt.extend_from_slice(&id.to_be_bytes());
-        put_bytes(&mut pkt, handle);
-        pkt.extend_from_slice(&offset.to_be_bytes());
-        put_bytes(&mut pkt, data);
-        self.write_packet_raw(&pkt, false).await?;
+        let body_len = 1 + 4 + 4 + handle.len() + 8 + 4 + data.len();
+        self.write_buf.clear();
+        self.write_buf.reserve(4 + body_len);
+        self.write_buf.extend_from_slice(&(body_len as u32).to_be_bytes());
+        self.write_buf.push(SSH_FXP_WRITE);
+        self.write_buf.extend_from_slice(&id.to_be_bytes());
+        put_bytes(&mut self.write_buf, handle);
+        self.write_buf.extend_from_slice(&offset.to_be_bytes());
+        put_bytes(&mut self.write_buf, data);
+        self.write_buffered_packet(false).await?;
         Ok(id)
     }
 
     async fn expect_ok_status(&mut self, id: u32, op_name: &str) -> Result<(), String> {
-        let reply = self.read_packet().await?;
+        let reply = self.read_packet_for_id(id).await?;
         let mut rd = PacketReader::new(&reply);
         let ptype = rd.u8()?;
-        let rid = rd.u32()?;
-        if rid != id {
-            return Err("Mismatched SFTP response ID".to_string());
-        }
+        let _rid = rd.u32()?;
         if ptype == SSH_FXP_STATUS {
             let code = rd.u32()?;
             if code == SSH_FX_OK {
@@ -3402,13 +3447,10 @@ impl SftpClient {
         expected_id: u32,
         op_name: &str,
     ) -> Result<(), String> {
-        let reply = self.read_packet().await?;
+        let reply = self.read_packet_for_id(expected_id).await?;
         let mut rd = PacketReader::new(&reply);
         let ptype = rd.u8()?;
-        let rid = rd.u32()?;
-        if rid != expected_id {
-            return Err("Mismatched SFTP response ID".to_string());
-        }
+        let _rid = rd.u32()?;
         if ptype != SSH_FXP_STATUS {
             return Err(format!("Unexpected SFTP {op_name} packet: {ptype}"));
         }

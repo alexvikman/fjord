@@ -2580,13 +2580,22 @@ impl Terminal {
 
     /// Scroll to the previous shell prompt mark recorded via `OSC 133;A`.
     pub fn scroll_to_prev_prompt(&self) {
-        let current_top = {
+        let (current_offset, screen_lines, history_size) = {
             let term = self.term.lock();
-            -(term.grid().display_offset() as i32)
+            (
+                term.grid().display_offset() as i32,
+                term.screen_lines() as i32,
+                term.history_size() as i32,
+            )
         };
+        let target_offset_for = |line: i32| ((screen_lines / 2) - line).clamp(0, history_size);
         let target = {
             let marks = self.prompt_marks.lock();
-            marks.iter().rev().copied().find(|&m| m < current_top)
+            marks
+                .iter()
+                .rev()
+                .copied()
+                .find(|&m| target_offset_for(m) > current_offset)
         };
         if let Some(line) = target {
             self.scroll_to_line(line);
@@ -2595,13 +2604,21 @@ impl Terminal {
 
     /// Scroll to the next shell prompt mark recorded via `OSC 133;A` (or bottom if none newer).
     pub fn scroll_to_next_prompt(&self) {
-        let current_top = {
+        let (current_offset, screen_lines, history_size) = {
             let term = self.term.lock();
-            -(term.grid().display_offset() as i32)
+            (
+                term.grid().display_offset() as i32,
+                term.screen_lines() as i32,
+                term.history_size() as i32,
+            )
         };
+        let target_offset_for = |line: i32| ((screen_lines / 2) - line).clamp(0, history_size);
         let target = {
             let marks = self.prompt_marks.lock();
-            marks.iter().copied().find(|&m| m > current_top)
+            marks
+                .iter()
+                .copied()
+                .find(|&m| target_offset_for(m) < current_offset)
         };
         match target {
             Some(line) => self.scroll_to_line(line),
