@@ -2208,7 +2208,6 @@ fn run_loopback_ssh_sftp_forward_phase() -> PhaseReport {
         let _ = fs::write(&src_file, &payload);
         let cancel = Arc::new(AtomicBool::new(false));
 
-        let t_up = Instant::now();
         match sftp.upload_file_streaming(
             src_file,
             "/probe-1mb.bin".to_string(),
@@ -2217,7 +2216,7 @@ fn run_loopback_ssh_sftp_forward_phase() -> PhaseReport {
             |_| {},
         ) {
             Ok(up) => {
-                let secs = t_up.elapsed().as_secs_f64().max(0.0001);
+                let secs = (up.elapsed_ms.max(1) as f64) / 1000.0;
                 sftp_up_mibs = (up.bytes_transferred as f64 / (1024.0 * 1024.0)) / secs;
                 if up.bytes_transferred != payload.len() as u64 {
                     failures.push("SFTP upload byte count mismatch".to_string());
@@ -2226,7 +2225,6 @@ fn run_loopback_ssh_sftp_forward_phase() -> PhaseReport {
             Err(err) => failures.push(format!("Loopback SFTP upload failed: {err}")),
         }
 
-        let t_dl = Instant::now();
         match sftp.download_file_streaming(
             "/probe-1mb.bin".to_string(),
             dl_dir.clone(),
@@ -2237,7 +2235,7 @@ fn run_loopback_ssh_sftp_forward_phase() -> PhaseReport {
             |_| {},
         ) {
             Ok(dl) => {
-                let secs = t_dl.elapsed().as_secs_f64().max(0.0001);
+                let secs = (dl.elapsed_ms.max(1) as f64) / 1000.0;
                 sftp_dl_mibs = (dl.bytes_transferred as f64 / (1024.0 * 1024.0)) / secs;
                 if fs::read(dl_dir.join("probe-1mb.bin")).ok().as_deref() != Some(payload.as_slice()) {
                     failures.push("Loopback SFTP download bytes did not match upload".to_string());
@@ -3349,7 +3347,6 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
         let remote_file = format!("{remote_base}/docker-4mb.bin");
         let remote_renamed = format!("{remote_base}/docker-4mb-renamed.bin");
 
-        let t_up = Instant::now();
         match sftp.upload_file_streaming(
             src,
             remote_file.clone(),
@@ -3359,7 +3356,7 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
         ) {
             Ok(up) => {
                 up_mibs = (up.bytes_transferred as f64 / (1024.0 * 1024.0))
-                    / t_up.elapsed().as_secs_f64().max(0.0001);
+                    / (up.elapsed_ms.max(1) as f64 / 1000.0);
             }
             Err(err) => failures.push(format!("Real OpenSSH SFTP 4 MiB upload failed: {err}")),
         }
@@ -3387,7 +3384,6 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
         ) {
             failures.push(format!("Real OpenSSH SFTP posix-rename failed: {err}"));
         } else {
-            let t_dl = Instant::now();
             match sftp.download_file_streaming(
                 remote_renamed.clone(),
                 dl_dir.clone(),
@@ -3399,7 +3395,7 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
             ) {
                 Ok(dl) => {
                     dl_mibs = (dl.bytes_transferred as f64 / (1024.0 * 1024.0))
-                        / t_dl.elapsed().as_secs_f64().max(0.0001);
+                        / (dl.elapsed_ms.max(1) as f64 / 1000.0);
                     if fs::read(dl_dir.join("docker-4mb-renamed.bin")).ok().as_deref()
                         != Some(payload.as_slice())
                     {
@@ -3643,7 +3639,6 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
         let _ = fs::write(&src, &payload);
 
         let rpath = "/home/probe/probe-work/wan-1mb.bin".to_string();
-        let t_up = Instant::now();
         match wan_sftp.upload_file_streaming(
             src,
             rpath.clone(),
@@ -3653,12 +3648,11 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
         ) {
             Ok(up) => {
                 wan_up_mibs = (up.bytes_transferred as f64 / (1024.0 * 1024.0))
-                    / t_up.elapsed().as_secs_f64().max(0.0001);
+                    / (up.elapsed_ms.max(1) as f64 / 1000.0);
             }
             Err(err) => failures.push(format!("Degraded WAN SFTP upload failed: {err}")),
         }
 
-        let t_dl = Instant::now();
         match wan_sftp.download_file_streaming(
             rpath.clone(),
             dl_dir.clone(),
@@ -3670,7 +3664,7 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
         ) {
             Ok(dl) => {
                 wan_dl_mibs = (dl.bytes_transferred as f64 / (1024.0 * 1024.0))
-                    / t_dl.elapsed().as_secs_f64().max(0.0001);
+                    / (dl.elapsed_ms.max(1) as f64 / 1000.0);
                 if fs::read(dl_dir.join("wan-1mb.bin")).ok().as_deref() != Some(payload.as_slice())
                 {
                     failures.push("Degraded WAN SFTP download byte mismatch".to_string());

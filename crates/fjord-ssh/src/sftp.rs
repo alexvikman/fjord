@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex as SyncMutex;
 use russh::client::Handle;
 use russh::Disconnect;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufStream, BufWriter};
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
@@ -64,7 +64,17 @@ const SSH_FILEXFER_ATTR_EXTENDED: u32 = 0x8000_0000;
 
 const MAX_SFTP_PACKET: usize = 4 * 1024 * 1024;
 const CHUNK_SIZE: usize = 32 * 1024;
+/// OpenSSH `sftp-server` accepts `SSH_FXP_WRITE` payloads up to 256 KiB (`SFTP_MAX_MSG_LENGTH`);
+/// 64 KiB chunks halve `SSH_FXP_WRITE`/`pwrite()`/`SSH_FXP_STATUS` overhead while staying well
+/// within server limits.
+const OPENSSH_WRITE_CHUNK_SIZE: usize = 64 * 1024;
+/// Read/write buffer around `russh::ChannelStream` so SFTP frames pack continuously into full
+/// 32 KiB SSH channel packets (eliminating 29-byte runt SSH frames on 32 KiB writes) and
+/// coalesced `SSH_FXP_READ` requests / `SSH_FXP_STATUS` ACKs batch into single SSH packets.
+const SFTP_STREAM_BUF_BYTES: usize = 128 * 1024;
 const SFTP_PIPELINE_DEPTH: usize = 32;
+const SFTP_UPLOAD_ACK_BATCH: usize = 4;
+const SFTP_READ_REFILL_BATCH: usize = 8;
 const MAX_PENDING_SFTP_REPLIES: usize = SFTP_PIPELINE_DEPTH * 2 + 8;
 const LOCAL_IO_BUF_BYTES: usize = 256 * 1024;
 const SFTP_OP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1528,9 +1538,13 @@ async fn open_sftp_with_shared(
 
     let mut client = SftpClient {
         acquired,
-        stream: Some(channel.into_stream()),
-        write_buf: Vec::with_capacity(CHUNK_SIZE + 64),
-        io_buf: vec![0u8; CHUNK_SIZE],
+        stream: Some(BufStream::with_capacity(
+            SFTP_STREAM_BUF_BYTES,
+            SFTP_STREAM_BUF_BYTES,
+            channel.into_stream(),
+        )),
+        write_buf: Vec::with_capacity(OPENSSH_WRITE_CHUNK_SIZE + 64),
+        io_buf: vec![0u8; OPENSSH_WRITE_CHUNK_SIZE],
         next_id: 1,
         supports_posix_rename: false,
         known_remote_dirs: HashSet::with_capacity(64),
@@ -2085,23 +2099,27 @@ where
                 return Err("Transfer cancelled".to_string());
             }
             let mut queued_any = false;
-            while in_flight.len() < SFTP_PIPELINE_DEPTH {
-                if let Some(total) = total_size
-                    && next_request_offset >= total
-                    && (!in_flight.is_empty() || queued_any)
-                {
-                    break;
-                }
-                let req_id = client
-                    .send_read_request(&handle, next_request_offset, CHUNK_SIZE as u32)
-                    .await?;
-                in_flight.push_back((req_id, next_request_offset));
-                next_request_offset += CHUNK_SIZE as u64;
-                queued_any = true;
-                if let Some(total) = total_size
-                    && next_request_offset >= total
-                {
-                    break;
+            if in_flight.is_empty()
+                || in_flight.len() <= SFTP_PIPELINE_DEPTH.saturating_sub(SFTP_READ_REFILL_BATCH)
+            {
+                while in_flight.len() < SFTP_PIPELINE_DEPTH {
+                    if let Some(total) = total_size
+                        && next_request_offset >= total
+                        && (!in_flight.is_empty() || queued_any)
+                    {
+                        break;
+                    }
+                    let req_id = client
+                        .send_read_request(&handle, next_request_offset, CHUNK_SIZE as u32)
+                        .await?;
+                    in_flight.push_back((req_id, next_request_offset));
+                    next_request_offset += CHUNK_SIZE as u64;
+                    queued_any = true;
+                    if let Some(total) = total_size
+                        && next_request_offset >= total
+                    {
+                        break;
+                    }
                 }
             }
             if queued_any {
@@ -2499,10 +2517,18 @@ where
         elapsed_ms: staging.active_elapsed.as_millis() as u64,
     });
 
-    // Reuse the client's 32 KiB scratch buffer instead of heap-allocating per file.
+    // Use 64 KiB write chunks on OpenSSH-compatible servers (`posix-rename@openssh.com`) to halve
+    // SFTP write/ACK & remote `pwrite()` overhead; keep 32 KiB on minimal SFTP v3 servers.
+    let write_chunk = if client.supports_posix_rename {
+        OPENSSH_WRITE_CHUNK_SIZE
+    } else {
+        CHUNK_SIZE
+    };
+
+    // Reuse the client's scratch buffer instead of heap-allocating per file.
     let mut buf = std::mem::take(&mut client.io_buf);
-    if buf.len() < CHUNK_SIZE {
-        buf.resize(CHUNK_SIZE, 0);
+    if buf.len() < write_chunk {
+        buf.resize(write_chunk, 0);
     }
 
     let mut offset = start_offset;
@@ -2520,7 +2546,7 @@ where
                 break;
             }
             let n = reader
-                .read(&mut buf[..CHUNK_SIZE])
+                .read(&mut buf[..write_chunk])
                 .await
                 .map_err(|e| format!("Local read failed: {e}"))?;
             if n == 0 {
@@ -2530,20 +2556,28 @@ where
             offset += n as u64;
             in_flight.push_back((req_id, offset));
 
-            if in_flight.len() >= SFTP_PIPELINE_DEPTH
-                && let Some((expected_id, end_off)) = in_flight.pop_front()
-            {
+            if in_flight.len() >= SFTP_PIPELINE_DEPTH {
+                // Flush once per batch and drain a small ACK batch so consecutive writes pack
+                // into full 32 KiB SSH packets without stalling the pipeline.
                 client.flush_stream().await?;
-                match client.expect_ok_status(expected_id, "write").await {
-                    Ok(()) => {
-                        acked_offset = end_off;
-                    }
-                    Err(err) if is_transport_error(&err) => return Err(err),
-                    Err(err) => {
-                        if first_app_err.is_none() {
-                            first_app_err = Some(err);
-                        }
+                let target_len = SFTP_PIPELINE_DEPTH.saturating_sub(SFTP_UPLOAD_ACK_BATCH);
+                let mut had_err = false;
+                while in_flight.len() > target_len {
+                    let Some((expected_id, end_off)) = in_flight.pop_front() else {
                         break;
+                    };
+                    match client.expect_ok_status(expected_id, "write").await {
+                        Ok(()) => {
+                            acked_offset = end_off;
+                        }
+                        Err(err) if is_transport_error(&err) => return Err(err),
+                        Err(err) => {
+                            if first_app_err.is_none() {
+                                first_app_err = Some(err);
+                            }
+                            had_err = true;
+                            break;
+                        }
                     }
                 }
                 if last_report.elapsed() >= Duration::from_millis(60) {
@@ -2557,6 +2591,9 @@ where
                             .saturating_sub(staging.initial_start_offset),
                         elapsed_ms: active_ms,
                     });
+                }
+                if had_err {
+                    break;
                 }
             }
         }
@@ -3050,7 +3087,7 @@ pub async fn delete_entry(
 
 struct SftpClient {
     acquired: AcquiredSession,
-    stream: Option<russh::ChannelStream<russh::client::Msg>>,
+    stream: Option<BufStream<russh::ChannelStream<russh::client::Msg>>>,
     write_buf: Vec<u8>,
     io_buf: Vec<u8>,
     next_id: u32,
@@ -3075,7 +3112,9 @@ impl Drop for SftpClient {
 }
 
 impl SftpClient {
-    fn stream_mut(&mut self) -> Result<&mut russh::ChannelStream<russh::client::Msg>, String> {
+    fn stream_mut(
+        &mut self,
+    ) -> Result<&mut BufStream<russh::ChannelStream<russh::client::Msg>>, String> {
         self.stream
             .as_mut()
             .ok_or_else(|| "SFTP read failed: channel closed".to_string())
