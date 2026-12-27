@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 
 use crate::ssh::{
     RemoteForwardRegistry, RemoteForwardTarget, SshConfig, acquire_pooled_session,
-    connect_dedicated_for_remote_forward, runtime, validate_ssh_host,
+    connect_dedicated_for_remote_forward, is_non_retryable_ssh_error, runtime, validate_ssh_host,
 };
 
 const MAX_CONCURRENT_FORWARD_CONNS: usize = 256;
@@ -22,8 +22,15 @@ const MAX_PINNED_LOCAL_ADDRS: usize = 8;
 const FORWARD_START_TIMEOUT: Duration = Duration::from_secs(90);
 const FORWARD_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const FORWARD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-const FORWARD_HEALTH_POLL: Duration = Duration::from_secs(2);
+const FORWARD_HEALTH_POLL: Duration = Duration::from_millis(500);
 const FORWARD_COPY_BUF_BYTES: usize = 64 * 1024;
+const TUNNEL_RECONNECT_BACKOFF_MS: &[u64] = &[200, 500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
+
+fn tunnel_reconnect_delay(attempt: u32) -> Duration {
+    let idx = (attempt.saturating_sub(1) as usize)
+        .min(TUNNEL_RECONNECT_BACKOFF_MS.len().saturating_sub(1));
+    Duration::from_millis(TUNNEL_RECONNECT_BACKOFF_MS[idx])
+}
 
 pub(crate) async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     loop {
@@ -102,11 +109,22 @@ pub struct DynamicForwardSpec {
     pub bind_port: u16,
 }
 
+/// Live lifecycle state of a managed port-forward tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelStatus {
+    /// Initial bind and SSH handshake in progress.
+    Starting,
+    /// Tunnel is live and forwarding traffic.
+    Active,
+    /// Underlying SSH transport dropped; automatically reconnecting with exponential backoff.
+    Reconnecting { attempt: u32 },
+}
+
 type TunnelReservation = (u64, watch::Sender<bool>, watch::Receiver<bool>);
 
 struct RunningTunnel {
     token: u64,
-    active: bool,
+    status: TunnelStatus,
     cancel_tx: watch::Sender<bool>,
     summary: String,
 }
@@ -118,23 +136,33 @@ fn remove_tunnel_if_token(tunnels: &Mutex<HashMap<String, RunningTunnel>>, id: &
     }
 }
 
-fn activate_tunnel_if_token(
+fn set_tunnel_status_if_token(
     tunnels: &Mutex<HashMap<String, RunningTunnel>>,
     id: &str,
     token: u64,
+    status: TunnelStatus,
     updated_summary: Option<String>,
 ) -> bool {
     let mut guard = tunnels.lock();
     if let Some(entry) = guard.get_mut(id)
         && entry.token == token
     {
-        entry.active = true;
+        entry.status = status;
         if let Some(summary) = updated_summary {
             entry.summary = summary;
         }
         return true;
     }
     false
+}
+
+fn activate_tunnel_if_token(
+    tunnels: &Mutex<HashMap<String, RunningTunnel>>,
+    id: &str,
+    token: u64,
+    updated_summary: Option<String>,
+) -> bool {
+    set_tunnel_status_if_token(tunnels, id, token, TunnelStatus::Active, updated_summary)
 }
 
 /// Manages active SSH port-forwarding tunnels in the background Tokio runtime.
@@ -149,21 +177,41 @@ impl PortForwardManager {
         Self::default()
     }
 
-    /// Returns true if a tunnel with `id` is currently running and accepting connections.
+    /// Returns the current lifecycle status of tunnel `id`, or `None` if stopped.
+    pub fn status(&self, id: &str) -> Option<TunnelStatus> {
+        self.tunnels.lock().get(id).map(|t| t.status)
+    }
+
+    /// Returns true if a tunnel with `id` is active or automatically reconnecting.
     pub fn is_active(&self, id: &str) -> bool {
+        self.tunnels.lock().get(id).is_some_and(|t| {
+            matches!(
+                t.status,
+                TunnelStatus::Active | TunnelStatus::Reconnecting { .. }
+            )
+        })
+    }
+
+    /// Returns true strictly when tunnel `id` has a live connected SSH transport.
+    pub fn is_connected(&self, id: &str) -> bool {
         self.tunnels
             .lock()
             .get(id)
-            .is_some_and(|t| t.active)
+            .is_some_and(|t| t.status == TunnelStatus::Active)
     }
 
-    /// List active tunnel summaries.
+    /// List active (and reconnecting) tunnel summaries.
     pub fn active_summaries(&self) -> Vec<(String, String)> {
         self.tunnels
             .lock()
             .iter()
-            .filter(|(_, v)| v.active)
-            .map(|(k, v)| (k.clone(), v.summary.clone()))
+            .filter_map(|(k, v)| match v.status {
+                TunnelStatus::Active => Some((k.clone(), v.summary.clone())),
+                TunnelStatus::Reconnecting { attempt } => {
+                    Some((k.clone(), format!("{} [reconnecting #{attempt}]", v.summary)))
+                }
+                TunnelStatus::Starting => None,
+            })
             .collect()
     }
 
@@ -176,7 +224,10 @@ impl PortForwardManager {
     ) -> Result<Option<TunnelReservation>, String> {
         let mut guard = self.tunnels.lock();
         if let Some(existing) = guard.get(id) {
-            if existing.active {
+            if matches!(
+                existing.status,
+                TunnelStatus::Active | TunnelStatus::Reconnecting { .. }
+            ) {
                 return Ok(None);
             }
             return Err("Tunnel is already starting".to_string());
@@ -187,7 +238,7 @@ impl PortForwardManager {
             id.to_string(),
             RunningTunnel {
                 token,
-                active: false,
+                status: TunnelStatus::Starting,
                 cancel_tx: cancel_tx.clone(),
                 summary,
             },
@@ -270,7 +321,7 @@ impl PortForwardManager {
             }
 
             let mut sink = |_bytes: &[u8]| {};
-            let acquired = tokio::select! {
+            let mut acquired = tokio::select! {
                 _ = wait_cancelled(&mut cancel_rx) => {
                     drop(ssh_cfg);
                     remove_tunnel_if_token(&tunnels_map, &tunnel_id, token);
@@ -286,11 +337,9 @@ impl PortForwardManager {
                     }
                 }
             };
-            // Drop SSH credentials immediately once the transport session is acquired.
-            drop(ssh_cfg);
-            let session = Arc::clone(&acquired.handle);
 
             if !activate_tunnel_if_token(&tunnels_map, &tunnel_id, token, None) {
+                drop(ssh_cfg);
                 acquired.release().await;
                 return;
             }
@@ -301,108 +350,177 @@ impl PortForwardManager {
                 "SSH local port forward started"
             );
             if ready_tx.send(Ok(())).is_err() {
+                drop(ssh_cfg);
                 remove_tunnel_if_token(&tunnels_map, &tunnel_id, token);
                 acquired.release().await;
                 return;
             }
 
             let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_FORWARD_CONNS));
-            let transport_dead = Arc::new(Notify::new());
-            let stream_cancel_proto = cancel_rx.clone();
 
-            loop {
-                tokio::select! {
-                    _ = wait_cancelled(&mut cancel_rx) => {
-                        debug!(%tunnel_id, "stopping local port forward");
-                        break;
-                    }
-                    _ = transport_dead.notified() => {
-                        warn!(%tunnel_id, "local port forward SSH transport closed");
-                        break;
-                    }
-                    _ = tokio::time::sleep(FORWARD_HEALTH_POLL) => {
-                        if acquired.handle.is_closed() {
-                            warn!(%tunnel_id, "local port forward SSH transport closed");
+            'tunnel: loop {
+                let session = Arc::clone(&acquired.handle);
+                let transport_dead = Arc::new(Notify::new());
+                let (session_cancel_tx, session_cancel_rx) = watch::channel(false);
+                let mut user_stopped = false;
+
+                loop {
+                    tokio::select! {
+                        _ = wait_cancelled(&mut cancel_rx) => {
+                            debug!(%tunnel_id, "stopping local port forward");
+                            user_stopped = true;
                             break;
                         }
-                    }
-                    accepted = listener.accept() => {
-                        match accepted {
-                            Ok((mut inbound, peer)) => {
-                                let _ = inbound.set_nodelay(true);
-                                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
-                                    warn!(%tunnel_id, "port forward concurrency limit ({MAX_CONCURRENT_FORWARD_CONNS}) reached; dropping connection");
-                                    drop(inbound);
-                                    continue;
-                                };
-                                let session = Arc::clone(&session);
-                                let target_host = target_host.clone();
-                                let mut stream_cancel = stream_cancel_proto.clone();
-                                let transport_dead = Arc::clone(&transport_dead);
-                                tokio::spawn(async move {
-                                    let _permit = permit;
-                                    let open_res = tokio::select! {
-                                        _ = wait_cancelled(&mut stream_cancel) => return,
-                                        res = tokio::time::timeout(
-                                            FORWARD_CHANNEL_OPEN_TIMEOUT,
-                                            session.channel_open_direct_tcpip(
-                                                target_host,
-                                                target_port as u32,
-                                                peer.ip().to_string(),
-                                                peer.port() as u32,
-                                            ),
-                                        ) => res,
+                        _ = transport_dead.notified() => {
+                            warn!(%tunnel_id, "local port forward SSH transport closed; will auto-reconnect");
+                            break;
+                        }
+                        _ = tokio::time::sleep(FORWARD_HEALTH_POLL) => {
+                            if acquired.handle.is_closed() {
+                                warn!(%tunnel_id, "local port forward SSH transport closed; will auto-reconnect");
+                                break;
+                            }
+                        }
+                        accepted = listener.accept() => {
+                            match accepted {
+                                Ok((mut inbound, peer)) => {
+                                    let _ = inbound.set_nodelay(true);
+                                    let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                                        warn!(%tunnel_id, "port forward concurrency limit ({MAX_CONCURRENT_FORWARD_CONNS}) reached; dropping connection");
+                                        drop(inbound);
+                                        continue;
                                     };
-                                    match open_res {
-                                        Ok(Ok(channel)) => {
-                                            let mut stream = channel.into_stream();
-                                            tokio::select! {
-                                                _ = wait_cancelled(&mut stream_cancel) => {}
-                                                _ = tokio::io::copy_bidirectional_with_sizes(
-                                                    &mut inbound,
-                                                    &mut stream,
-                                                    FORWARD_COPY_BUF_BYTES,
-                                                    FORWARD_COPY_BUF_BYTES,
-                                                ) => {}
+                                    let session = Arc::clone(&session);
+                                    let target_host = target_host.clone();
+                                    let mut stream_cancel = session_cancel_rx.clone();
+                                    let transport_dead = Arc::clone(&transport_dead);
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        let open_res = tokio::select! {
+                                            _ = wait_cancelled(&mut stream_cancel) => return,
+                                            res = tokio::time::timeout(
+                                                FORWARD_CHANNEL_OPEN_TIMEOUT,
+                                                session.channel_open_direct_tcpip(
+                                                    target_host,
+                                                    target_port as u32,
+                                                    peer.ip().to_string(),
+                                                    peer.port() as u32,
+                                                ),
+                                            ) => res,
+                                        };
+                                        match open_res {
+                                            Ok(Ok(channel)) => {
+                                                let mut stream = channel.into_stream();
+                                                tokio::select! {
+                                                    _ = wait_cancelled(&mut stream_cancel) => {}
+                                                    _ = tokio::io::copy_bidirectional_with_sizes(
+                                                        &mut inbound,
+                                                        &mut stream,
+                                                        FORWARD_COPY_BUF_BYTES,
+                                                        FORWARD_COPY_BUF_BYTES,
+                                                    ) => {}
+                                                }
+                                            }
+                                            Ok(Err(err)) => {
+                                                warn!("direct-tcpip channel failed: {err}");
+                                                if session.is_closed() {
+                                                    transport_dead.notify_one();
+                                                }
+                                            }
+                                            Err(_) => {
+                                                warn!("direct-tcpip channel open timed out");
+                                                if session.is_closed() {
+                                                    transport_dead.notify_one();
+                                                }
                                             }
                                         }
-                                        Ok(Err(err)) => {
-                                            warn!("direct-tcpip channel failed: {err}");
-                                            if session.is_closed() {
-                                                transport_dead.notify_one();
-                                            }
+                                    });
+                                }
+                                Err(err) if is_transient_accept_error(&err) => {
+                                    debug!("transient port forward accept error: {err}");
+                                }
+                                Err(err) => {
+                                    warn!("port forward accept error (retrying): {err}");
+                                    tokio::select! {
+                                        _ = wait_cancelled(&mut cancel_rx) => {
+                                            user_stopped = true;
+                                            break;
                                         }
-                                        Err(_) => {
-                                            warn!("direct-tcpip channel open timed out");
-                                            if session.is_closed() {
-                                                transport_dead.notify_one();
-                                            }
-                                        }
+                                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                                     }
-                                });
-                            }
-                            Err(err) if is_transient_accept_error(&err) => {
-                                debug!("transient port forward accept error: {err}");
-                            }
-                            Err(err) => {
-                                warn!("port forward accept error (retrying): {err}");
-                                tokio::select! {
-                                    _ = wait_cancelled(&mut cancel_rx) => break,
-                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                                 }
                             }
                         }
                     }
                 }
+
+                // Tear down streams tied to the closed transport while keeping the local listener bound.
+                let _ = session_cancel_tx.send(true);
+                if acquired.handle.is_closed() {
+                    acquired.mark_broken();
+                }
+                acquired.release().await;
+
+                if user_stopped || *cancel_rx.borrow() {
+                    break 'tunnel;
+                }
+
+                // Exponential-backoff auto-reconnect preserving the bound local listener.
+                let mut attempt: u32 = 0;
+                loop {
+                    attempt = attempt.saturating_add(1);
+                    if !set_tunnel_status_if_token(
+                        &tunnels_map,
+                        &tunnel_id,
+                        token,
+                        TunnelStatus::Reconnecting { attempt },
+                        None,
+                    ) {
+                        break 'tunnel;
+                    }
+                    let delay = tunnel_reconnect_delay(attempt);
+                    tokio::select! {
+                        _ = wait_cancelled(&mut cancel_rx) => break 'tunnel,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    let mut sink = |_bytes: &[u8]| {};
+                    let res = tokio::select! {
+                        _ = wait_cancelled(&mut cancel_rx) => break 'tunnel,
+                        res = acquire_pooled_session(&ssh_cfg, &mut sink) => res,
+                    };
+                    match res {
+                        Ok(new_acquired) => {
+                            if !activate_tunnel_if_token(&tunnels_map, &tunnel_id, token, None) {
+                                new_acquired.release().await;
+                                break 'tunnel;
+                            }
+                            info!(
+                                %tunnel_id,
+                                attempt,
+                                multiplexed = new_acquired.reused,
+                                "SSH local port forward reconnected"
+                            );
+                            acquired = new_acquired;
+                            break;
+                        }
+                        Err(err) => {
+                            if is_non_retryable_ssh_error(&err) {
+                                warn!(
+                                    %tunnel_id,
+                                    %err,
+                                    "stopping local port forward auto-reconnect after non-retryable error"
+                                );
+                                break 'tunnel;
+                            }
+                            warn!(%tunnel_id, attempt, %err, "local port forward reconnect failed; retrying");
+                        }
+                    }
+                }
             }
 
-            // Signal any in-flight forwarded streams to tear down immediately.
+            drop(ssh_cfg);
             let _ = task_cancel_tx.send(true);
             remove_tunnel_if_token(&tunnels_map, &tunnel_id, token);
-            if acquired.handle.is_closed() {
-                acquired.mark_broken();
-            }
-            acquired.release().await;
         });
 
         // Wait with a bounded timeout for bind + SSH handshake outcome.
@@ -502,8 +620,9 @@ impl PortForwardManager {
                 return;
             }
 
-            let registry = Arc::new(RemoteForwardRegistry::new(cancel_rx.clone()));
-            let handle = tokio::select! {
+            let (mut session_cancel_tx, session_cancel_rx) = watch::channel(false);
+            let mut registry = Arc::new(RemoteForwardRegistry::new(session_cancel_rx));
+            let mut handle = tokio::select! {
                 _ = wait_cancelled(&mut cancel_rx) => {
                     drop(ssh_cfg);
                     remove_tunnel_if_token(&tunnels_map, &tunnel_id, token);
@@ -519,10 +638,10 @@ impl PortForwardManager {
                     }
                 }
             };
-            drop(ssh_cfg);
 
-            let bound_port = tokio::select! {
+            let mut bound_port = tokio::select! {
                 _ = wait_cancelled(&mut cancel_rx) => {
+                    drop(ssh_cfg);
                     remove_tunnel_if_token(&tunnels_map, &tunnel_id, token);
                     if !handle.is_closed() {
                         let _ = tokio::time::timeout(
@@ -544,6 +663,7 @@ impl PortForwardManager {
                             port
                         };
                         if resolved == 0 || resolved > u16::MAX as u32 {
+                            drop(ssh_cfg);
                             remove_tunnel_if_token(&tunnels_map, &tunnel_id, token);
                             if !handle.is_closed() {
                                 let _ = tokio::time::timeout(
@@ -560,6 +680,7 @@ impl PortForwardManager {
                         resolved
                     }
                     Ok(Err(err)) => {
+                        drop(ssh_cfg);
                         remove_tunnel_if_token(&tunnels_map, &tunnel_id, token);
                         if !handle.is_closed() {
                             let _ = tokio::time::timeout(
@@ -574,6 +695,7 @@ impl PortForwardManager {
                         return;
                     }
                     Err(_) => {
+                        drop(ssh_cfg);
                         remove_tunnel_if_token(&tunnels_map, &tunnel_id, token);
                         if !handle.is_closed() {
                             let _ = tokio::time::timeout(
@@ -593,7 +715,7 @@ impl PortForwardManager {
             registry.set_target(RemoteForwardTarget {
                 bind_address: remote_bind_for_task.clone(),
                 bound_port,
-                local_addrs: pinned_local_addrs,
+                local_addrs: pinned_local_addrs.clone(),
             });
 
             let resolved_summary = format!(
@@ -610,6 +732,8 @@ impl PortForwardManager {
                 token,
                 Some(resolved_summary),
             ) {
+                drop(ssh_cfg);
+                let _ = session_cancel_tx.send(true);
                 registry.clear();
                 if !handle.is_closed() {
                     let _ = tokio::time::timeout(
@@ -633,6 +757,8 @@ impl PortForwardManager {
                 "SSH remote port forward started"
             );
             if ready_tx.send(Ok(bound_port as u16)).is_err() {
+                drop(ssh_cfg);
+                let _ = session_cancel_tx.send(true);
                 let _ = task_cancel_tx.send(true);
                 remove_tunnel_if_token(&tunnels_map, &tunnel_id, token);
                 registry.clear();
@@ -651,37 +777,192 @@ impl PortForwardManager {
                 return;
             }
 
-            // Keep the dedicated SSH session alive until stopped or the server disconnects.
-            loop {
-                tokio::select! {
-                    _ = wait_cancelled(&mut cancel_rx) => {
-                        debug!(%tunnel_id, "stopping remote port forward");
-                        break;
-                    }
-                    _ = tokio::time::sleep(FORWARD_HEALTH_POLL) => {
-                        if handle.is_closed() {
-                            debug!(%tunnel_id, "remote port forward SSH transport closed");
+            // Monitor transport health and automatically re-establish remote `tcpip-forward` on drops.
+            'remote_tunnel: loop {
+                let mut user_stopped = false;
+                loop {
+                    tokio::select! {
+                        _ = wait_cancelled(&mut cancel_rx) => {
+                            debug!(%tunnel_id, "stopping remote port forward");
+                            user_stopped = true;
                             break;
+                        }
+                        _ = tokio::time::sleep(FORWARD_HEALTH_POLL) => {
+                            if handle.is_closed() {
+                                warn!(%tunnel_id, "remote port forward SSH transport closed; will auto-reconnect");
+                                break;
+                            }
                         }
                     }
                 }
+
+                let _ = session_cancel_tx.send(true);
+                registry.clear();
+                if !handle.is_closed() {
+                    let _ = tokio::time::timeout(
+                        FORWARD_SHUTDOWN_TIMEOUT,
+                        handle.cancel_tcpip_forward(&remote_bind_for_task, bound_port),
+                    )
+                    .await;
+                    let _ = tokio::time::timeout(
+                        FORWARD_SHUTDOWN_TIMEOUT,
+                        handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
+                    )
+                    .await;
+                }
+
+                if user_stopped || *cancel_rx.borrow() {
+                    break 'remote_tunnel;
+                }
+
+                let mut attempt: u32 = 0;
+                loop {
+                    attempt = attempt.saturating_add(1);
+                    if !set_tunnel_status_if_token(
+                        &tunnels_map,
+                        &tunnel_id,
+                        token,
+                        TunnelStatus::Reconnecting { attempt },
+                        None,
+                    ) {
+                        break 'remote_tunnel;
+                    }
+                    let delay = tunnel_reconnect_delay(attempt);
+                    tokio::select! {
+                        _ = wait_cancelled(&mut cancel_rx) => break 'remote_tunnel,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+
+                    let (new_session_cancel_tx, new_session_cancel_rx) = watch::channel(false);
+                    let new_registry = Arc::new(RemoteForwardRegistry::new(new_session_cancel_rx));
+                    let new_handle = match tokio::select! {
+                        _ = wait_cancelled(&mut cancel_rx) => break 'remote_tunnel,
+                        res = connect_dedicated_for_remote_forward(&ssh_cfg, Arc::clone(&new_registry)) => res,
+                    } {
+                        Ok(h) => h,
+                        Err(err) => {
+                            if is_non_retryable_ssh_error(&err) {
+                                warn!(
+                                    %tunnel_id,
+                                    %err,
+                                    "stopping remote port forward auto-reconnect after non-retryable error"
+                                );
+                                break 'remote_tunnel;
+                            }
+                            warn!(%tunnel_id, attempt, %err, "remote port forward reconnect failed; retrying");
+                            continue;
+                        }
+                    };
+
+                    let fwd_res = tokio::select! {
+                        _ = wait_cancelled(&mut cancel_rx) => {
+                            if !new_handle.is_closed() {
+                                let _ = tokio::time::timeout(
+                                    FORWARD_SHUTDOWN_TIMEOUT,
+                                    new_handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
+                                )
+                                .await;
+                            }
+                            break 'remote_tunnel;
+                        }
+                        res = tokio::time::timeout(
+                            FORWARD_CHANNEL_OPEN_TIMEOUT,
+                            new_handle.tcpip_forward(&remote_bind_for_task, requested_port as u32),
+                        ) => res,
+                    };
+
+                    let new_port = match fwd_res {
+                        Ok(Ok(port)) => {
+                            let resolved = if port == 0 {
+                                requested_port as u32
+                            } else {
+                                port
+                            };
+                            if resolved == 0 || resolved > u16::MAX as u32 {
+                                warn!(%tunnel_id, resolved, "remote forward reconnect got invalid port; retrying");
+                                if !new_handle.is_closed() {
+                                    let _ = tokio::time::timeout(
+                                        FORWARD_SHUTDOWN_TIMEOUT,
+                                        new_handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
+                                    )
+                                    .await;
+                                }
+                                continue;
+                            }
+                            resolved
+                        }
+                        Ok(Err(err)) => {
+                            warn!(%tunnel_id, attempt, %err, "remote tcpip-forward re-registration failed; retrying");
+                            if !new_handle.is_closed() {
+                                let _ = tokio::time::timeout(
+                                    FORWARD_SHUTDOWN_TIMEOUT,
+                                    new_handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
+                                )
+                                .await;
+                            }
+                            continue;
+                        }
+                        Err(_) => {
+                            warn!(%tunnel_id, attempt, "remote tcpip-forward re-registration timed out; retrying");
+                            if !new_handle.is_closed() {
+                                let _ = tokio::time::timeout(
+                                    FORWARD_SHUTDOWN_TIMEOUT,
+                                    new_handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
+                                )
+                                .await;
+                            }
+                            continue;
+                        }
+                    };
+
+                    new_registry.set_target(RemoteForwardTarget {
+                        bind_address: remote_bind_for_task.clone(),
+                        bound_port: new_port,
+                        local_addrs: pinned_local_addrs.clone(),
+                    });
+                    let updated_summary = format!(
+                        "R {}:{} -> {}:{} via {}",
+                        remote_bind_for_task,
+                        new_port,
+                        local_host_for_task,
+                        local_target_port,
+                        display_target
+                    );
+                    if !activate_tunnel_if_token(
+                        &tunnels_map,
+                        &tunnel_id,
+                        token,
+                        Some(updated_summary),
+                    ) {
+                        new_registry.clear();
+                        let _ = new_session_cancel_tx.send(true);
+                        if !new_handle.is_closed() {
+                            let _ = tokio::time::timeout(
+                                FORWARD_SHUTDOWN_TIMEOUT,
+                                new_handle.cancel_tcpip_forward(&remote_bind_for_task, new_port),
+                            )
+                            .await;
+                            let _ = tokio::time::timeout(
+                                FORWARD_SHUTDOWN_TIMEOUT,
+                                new_handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
+                            )
+                            .await;
+                        }
+                        break 'remote_tunnel;
+                    }
+
+                    info!(%tunnel_id, attempt, bound_port = new_port, "SSH remote port forward reconnected");
+                    session_cancel_tx = new_session_cancel_tx;
+                    registry = new_registry;
+                    handle = new_handle;
+                    bound_port = new_port;
+                    break;
+                }
             }
 
+            drop(ssh_cfg);
             let _ = task_cancel_tx.send(true);
             remove_tunnel_if_token(&tunnels_map, &tunnel_id, token);
-            registry.clear();
-            if !handle.is_closed() {
-                let _ = tokio::time::timeout(
-                    FORWARD_SHUTDOWN_TIMEOUT,
-                    handle.cancel_tcpip_forward(&remote_bind_for_task, bound_port),
-                )
-                .await;
-                let _ = tokio::time::timeout(
-                    FORWARD_SHUTDOWN_TIMEOUT,
-                    handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
-                )
-                .await;
-            }
         });
 
         match runtime().block_on(async {
@@ -767,7 +1048,7 @@ impl PortForwardManager {
             }
 
             let mut sink = |_bytes: &[u8]| {};
-            let acquired = tokio::select! {
+            let mut acquired = tokio::select! {
                 _ = wait_cancelled(&mut cancel_rx) => {
                     drop(ssh_cfg);
                     remove_tunnel_if_token(&tunnels_map, &tunnel_id, token);
@@ -783,89 +1064,156 @@ impl PortForwardManager {
                     }
                 }
             };
-            drop(ssh_cfg);
-            let session = Arc::clone(&acquired.handle);
 
             if !activate_tunnel_if_token(&tunnels_map, &tunnel_id, token, None) {
+                drop(ssh_cfg);
                 acquired.release().await;
                 return;
             }
             info!(
                 %tunnel_id,
                 multiplexed = acquired.reused,
-                "SSH dynamic SOCKS5 proxy started"
+                "SSH dynamic proxy started"
             );
             if ready_tx.send(Ok(())).is_err() {
+                drop(ssh_cfg);
                 remove_tunnel_if_token(&tunnels_map, &tunnel_id, token);
                 acquired.release().await;
                 return;
             }
 
             let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_FORWARD_CONNS));
-            let transport_dead = Arc::new(Notify::new());
-            let stream_cancel_proto = cancel_rx.clone();
 
-            loop {
-                tokio::select! {
-                    _ = wait_cancelled(&mut cancel_rx) => {
-                        debug!(%tunnel_id, "stopping dynamic SOCKS5 proxy");
-                        break;
-                    }
-                    _ = transport_dead.notified() => {
-                        warn!(%tunnel_id, "dynamic SOCKS5 SSH transport closed");
-                        break;
-                    }
-                    _ = tokio::time::sleep(FORWARD_HEALTH_POLL) => {
-                        if acquired.handle.is_closed() {
-                            warn!(%tunnel_id, "dynamic SOCKS5 SSH transport closed");
+            'dyn_tunnel: loop {
+                let session = Arc::clone(&acquired.handle);
+                let transport_dead = Arc::new(Notify::new());
+                let (session_cancel_tx, session_cancel_rx) = watch::channel(false);
+                let mut user_stopped = false;
+
+                loop {
+                    tokio::select! {
+                        _ = wait_cancelled(&mut cancel_rx) => {
+                            debug!(%tunnel_id, "stopping dynamic proxy");
+                            user_stopped = true;
                             break;
                         }
-                    }
-                    accepted = listener.accept() => {
-                        match accepted {
-                            Ok((inbound, peer)) => {
-                                let _ = inbound.set_nodelay(true);
-                                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
-                                    warn!(%tunnel_id, "SOCKS5 concurrency limit ({MAX_CONCURRENT_FORWARD_CONNS}) reached; dropping connection");
-                                    drop(inbound);
-                                    continue;
-                                };
-                                let session = Arc::clone(&session);
-                                let stream_cancel = stream_cancel_proto.clone();
-                                let transport_dead = Arc::clone(&transport_dead);
-                                tokio::spawn(async move {
-                                    let _permit = permit;
-                                    handle_dynamic_connection(
-                                        inbound,
-                                        peer,
-                                        session,
-                                        stream_cancel,
-                                        transport_dead,
-                                    )
-                                    .await;
-                                });
+                        _ = transport_dead.notified() => {
+                            warn!(%tunnel_id, "dynamic proxy SSH transport closed; will auto-reconnect");
+                            break;
+                        }
+                        _ = tokio::time::sleep(FORWARD_HEALTH_POLL) => {
+                            if acquired.handle.is_closed() {
+                                warn!(%tunnel_id, "dynamic proxy SSH transport closed; will auto-reconnect");
+                                break;
                             }
-                            Err(err) if is_transient_accept_error(&err) => {
-                                debug!("transient SOCKS5 accept error: {err}");
-                            }
-                            Err(err) => {
-                                warn!("SOCKS5 accept error (retrying): {err}");
-                                tokio::select! {
-                                    _ = wait_cancelled(&mut cancel_rx) => break,
-                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
+                        accepted = listener.accept() => {
+                            match accepted {
+                                Ok((inbound, peer)) => {
+                                    let _ = inbound.set_nodelay(true);
+                                    let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                                        warn!(%tunnel_id, "dynamic proxy concurrency limit ({MAX_CONCURRENT_FORWARD_CONNS}) reached; dropping connection");
+                                        drop(inbound);
+                                        continue;
+                                    };
+                                    let session = Arc::clone(&session);
+                                    let stream_cancel = session_cancel_rx.clone();
+                                    let transport_dead = Arc::clone(&transport_dead);
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        handle_dynamic_connection(
+                                            inbound,
+                                            peer,
+                                            session,
+                                            stream_cancel,
+                                            transport_dead,
+                                        )
+                                        .await;
+                                    });
+                                }
+                                Err(err) if is_transient_accept_error(&err) => {
+                                    debug!("transient dynamic proxy accept error: {err}");
+                                }
+                                Err(err) => {
+                                    warn!("dynamic proxy accept error (retrying): {err}");
+                                    tokio::select! {
+                                        _ = wait_cancelled(&mut cancel_rx) => {
+                                            user_stopped = true;
+                                            break;
+                                        }
+                                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                    }
                                 }
                             }
                         }
                     }
                 }
+
+                let _ = session_cancel_tx.send(true);
+                if acquired.handle.is_closed() {
+                    acquired.mark_broken();
+                }
+                acquired.release().await;
+
+                if user_stopped || *cancel_rx.borrow() {
+                    break 'dyn_tunnel;
+                }
+
+                let mut attempt: u32 = 0;
+                loop {
+                    attempt = attempt.saturating_add(1);
+                    if !set_tunnel_status_if_token(
+                        &tunnels_map,
+                        &tunnel_id,
+                        token,
+                        TunnelStatus::Reconnecting { attempt },
+                        None,
+                    ) {
+                        break 'dyn_tunnel;
+                    }
+                    let delay = tunnel_reconnect_delay(attempt);
+                    tokio::select! {
+                        _ = wait_cancelled(&mut cancel_rx) => break 'dyn_tunnel,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    let mut sink = |_bytes: &[u8]| {};
+                    let res = tokio::select! {
+                        _ = wait_cancelled(&mut cancel_rx) => break 'dyn_tunnel,
+                        res = acquire_pooled_session(&ssh_cfg, &mut sink) => res,
+                    };
+                    match res {
+                        Ok(new_acquired) => {
+                            if !activate_tunnel_if_token(&tunnels_map, &tunnel_id, token, None) {
+                                new_acquired.release().await;
+                                break 'dyn_tunnel;
+                            }
+                            info!(
+                                %tunnel_id,
+                                attempt,
+                                multiplexed = new_acquired.reused,
+                                "SSH dynamic proxy reconnected"
+                            );
+                            acquired = new_acquired;
+                            break;
+                        }
+                        Err(err) => {
+                            if is_non_retryable_ssh_error(&err) {
+                                warn!(
+                                    %tunnel_id,
+                                    %err,
+                                    "stopping dynamic proxy auto-reconnect after non-retryable error"
+                                );
+                                break 'dyn_tunnel;
+                            }
+                            warn!(%tunnel_id, attempt, %err, "dynamic proxy reconnect failed; retrying");
+                        }
+                    }
+                }
             }
 
+            drop(ssh_cfg);
             let _ = task_cancel_tx.send(true);
             remove_tunnel_if_token(&tunnels_map, &tunnel_id, token);
-            if acquired.handle.is_closed() {
-                acquired.mark_broken();
-            }
-            acquired.release().await;
         });
 
         match runtime().block_on(async {

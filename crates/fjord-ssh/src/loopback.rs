@@ -199,6 +199,7 @@ pub struct LoopbackSshServer {
     username: String,
     password: Option<String>,
     telemetry: Arc<Mutex<LoopbackServerTelemetry>>,
+    active_sessions: Arc<Mutex<Vec<server::Handle>>>,
     handle: RunningServerHandle,
     task: tokio::task::JoinHandle<()>,
 }
@@ -265,6 +266,7 @@ impl LoopbackSshServer {
             .map_err(|e| format!("local_addr failed: {e}"))?;
 
         let telemetry = Arc::new(Mutex::new(LoopbackServerTelemetry::default()));
+        let active_sessions = Arc::new(Mutex::new(Vec::new()));
         let shared = Arc::new(SharedServerState {
             username: opts.username.clone(),
             password: opts.password.clone(),
@@ -282,6 +284,7 @@ impl LoopbackSshServer {
             sftp_reorder_replies: opts.sftp_reorder_replies,
             sftp_read_drop_fired: AtomicBool::new(false),
             sftp_write_drop_fired: AtomicBool::new(false),
+            active_sessions: Arc::clone(&active_sessions),
             telemetry: Arc::clone(&telemetry),
         });
 
@@ -308,6 +311,7 @@ impl LoopbackSshServer {
             username: opts.username,
             password: opts.password,
             telemetry,
+            active_sessions,
             handle,
             task,
         })
@@ -378,6 +382,24 @@ impl LoopbackSshServer {
         }
     }
 
+    /// Abruptly disconnect all currently connected client SSH transports while keeping
+    /// the server listening for automatic reconnections (simulates a network drop).
+    pub async fn disconnect_all_clients(&self) {
+        let handles: Vec<server::Handle> = {
+            let mut guard = self.active_sessions.lock();
+            std::mem::take(&mut *guard)
+        };
+        for h in handles {
+            let _ = h
+                .disconnect(
+                    russh::Disconnect::ConnectionLost,
+                    "simulated transport drop".to_string(),
+                    "en".to_string(),
+                )
+                .await;
+        }
+    }
+
     /// Stop the server cleanly.
     pub fn shutdown(&self) {
         self.handle.shutdown("loopback shutdown".to_string());
@@ -411,6 +433,7 @@ struct SharedServerState {
     sftp_reorder_replies: bool,
     sftp_read_drop_fired: AtomicBool,
     sftp_write_drop_fired: AtomicBool,
+    active_sessions: Arc<Mutex<Vec<server::Handle>>>,
     telemetry: Arc<Mutex<LoopbackServerTelemetry>>,
 }
 
@@ -570,6 +593,7 @@ impl Handler for LoopbackClientHandler {
 
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
         self.shared.telemetry.lock().auth_success_count += 1;
+        self.shared.active_sessions.lock().push(session.handle());
         if self.shared.probe_unsolicited_channels {
             let handle = session.handle();
             let telemetry = Arc::clone(&self.shared.telemetry);

@@ -2183,3 +2183,122 @@ fn loopback_sftp_preserves_jump_host_and_proxy_passwords_in_epoch_cache() {
         .expect("SFTP over authenticated HTTP CONNECT proxy must succeed");
     assert!(listing2.entries.iter().any(|e| e.name == "hop.txt"));
 }
+
+#[test]
+fn loopback_port_forwards_auto_reconnect_after_transport_drop() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("fwd-reconnect");
+    let kh = work.path().join("known_hosts");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions::default()))
+        .expect("start loopback SSH server");
+    server.write_known_hosts_entry(&kh).unwrap();
+    let echo = rt
+        .block_on(LoopbackEchoServer::start())
+        .expect("start echo server");
+
+    let cfg = server.ssh_config(kh);
+    let mgr = PortForwardManager::new();
+
+    let local_port = free_loopback_port();
+    mgr.start_local(LocalForwardSpec {
+        id: "recon-local".to_string(),
+        ssh: cfg.clone(),
+        bind_host: "127.0.0.1".to_string(),
+        bind_port: local_port,
+        target_host: "127.0.0.1".to_string(),
+        target_port: echo.port(),
+    })
+    .expect("start -L");
+
+    let remote_port = free_loopback_port();
+    let bound_remote = mgr
+        .start_remote(RemoteForwardSpec {
+            id: "recon-remote".to_string(),
+            ssh: cfg.clone(),
+            remote_bind_host: "127.0.0.1".to_string(),
+            remote_bind_port: remote_port,
+            local_target_host: "127.0.0.1".to_string(),
+            local_target_port: echo.port(),
+        })
+        .expect("start -R");
+
+    let dyn_port = free_loopback_port();
+    mgr.start_dynamic(DynamicForwardSpec {
+        id: "recon-dyn".to_string(),
+        ssh: cfg,
+        bind_host: "127.0.0.1".to_string(),
+        bind_port: dyn_port,
+    })
+    .expect("start -D");
+
+    // Verify all 3 tunnels carry traffic before the simulated drop.
+    let echo_check = |port: u16, msg: &[u8]| -> bool {
+        let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else {
+            return false;
+        };
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        if s.write_all(msg).is_err() {
+            return false;
+        }
+        let mut buf = vec![0u8; msg.len()];
+        s.read_exact(&mut buf).is_ok() && buf == msg
+    };
+    let http_connect_check = |proxy_port: u16, target_port: u16, msg: &[u8]| -> bool {
+        let Ok(mut s) = TcpStream::connect(("127.0.0.1", proxy_port)) else {
+            return false;
+        };
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let req = format!(
+            "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
+        );
+        if s.write_all(req.as_bytes()).is_err() {
+            return false;
+        }
+        let mut hdr = Vec::new();
+        let mut b = [0u8; 1];
+        while !hdr.ends_with(b"\r\n\r\n") && hdr.len() < 1024 {
+            if s.read_exact(&mut b).is_err() {
+                return false;
+            }
+            hdr.push(b[0]);
+        }
+        if !String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 200") {
+            return false;
+        }
+        if s.write_all(msg).is_err() {
+            return false;
+        }
+        let mut buf = vec![0u8; msg.len()];
+        s.read_exact(&mut buf).is_ok() && buf == msg
+    };
+
+    assert!(echo_check(local_port, b"BEFORE_DROP_L"));
+    assert!(echo_check(bound_remote, b"BEFORE_DROP_R"));
+    assert!(http_connect_check(dyn_port, echo.port(), b"BEFORE_DROP_D"));
+
+    let auths_before = server.telemetry().auth_success_count;
+
+    // Abruptly disconnect all SSH transports from the server side!
+    rt.block_on(server.disconnect_all_clients());
+
+    // Wait for automatic reconnect to establish new SSH sessions and restore all 3 tunnels.
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            server.telemetry().auth_success_count > auths_before
+                && mgr.is_connected("recon-local")
+                && mgr.is_connected("recon-remote")
+                && mgr.is_connected("recon-dyn")
+                && echo_check(local_port, b"AFTER_DROP_L")
+                && echo_check(bound_remote, b"AFTER_DROP_R")
+                && http_connect_check(dyn_port, echo.port(), b"AFTER_DROP_D")
+        }),
+        "all 3 port forwards (-L/-R/-D) must auto-reconnect and carry traffic after transport drop"
+    );
+
+    mgr.stop_all();
+    assert!(!mgr.is_active("recon-local"));
+    assert!(!mgr.is_active("recon-remote"));
+    assert!(!mgr.is_active("recon-dyn"));
+}

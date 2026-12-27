@@ -2309,6 +2309,20 @@ fn run_loopback_ssh_sftp_forward_phase() -> PhaseReport {
             }
         }
 
+        // Verify -L and -D tunnels automatically survive an abrupt server-side SSH transport drop.
+        let auths_before = server.telemetry().auth_success_count;
+        rt.block_on(server.disconnect_all_clients());
+        let tunnels_recovered = wait_until(Duration::from_secs(6), || {
+            server.telemetry().auth_success_count > auths_before
+                && mgr.is_connected("probe-local")
+                && mgr.is_connected("probe-socks")
+                && check_tcp_echo(lport, b"FJORD_PROBE_LOCAL_RECON")
+                && check_http_connect_echo(dport, echo.port(), b"FJORD_PROBE_HTTP_RECON")
+        });
+        if !tunnels_recovered {
+            failures.push("Port forwards (-L/-D) failed to auto-reconnect after transport drop".to_string());
+        }
+
         mgr.stop_all();
     } else {
         failures.push("Failed to spin up loopback echo server".to_string());

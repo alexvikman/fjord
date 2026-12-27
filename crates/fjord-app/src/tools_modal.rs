@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fjord_ssh::forward::{
-    DynamicForwardSpec, LocalForwardSpec, PortForwardManager, RemoteForwardSpec,
+    DynamicForwardSpec, LocalForwardSpec, PortForwardManager, RemoteForwardSpec, TunnelStatus,
 };
 use fjord_ssh::ssh::{SshConfig, validate_ssh_host};
 use fjord_vault::{ForwardDirection, PortForwardRule, Snippet, VaultSnapshot};
@@ -93,24 +93,16 @@ impl ToolsModal {
 
         let poll_forwards = Arc::clone(&forwards);
         let poll_task = cx.spawn(async move |weak, cx| {
-            let mut last_active: Vec<String> = poll_forwards
-                .active_summaries()
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-            last_active.sort();
+            let mut last_state: Vec<(String, String)> = poll_forwards.active_summaries();
+            last_state.sort();
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_secs(2))
+                    .timer(Duration::from_secs(1))
                     .await;
-                let mut current: Vec<String> = poll_forwards
-                    .active_summaries()
-                    .into_iter()
-                    .map(|(id, _)| id)
-                    .collect();
+                let mut current: Vec<(String, String)> = poll_forwards.active_summaries();
                 current.sort();
-                if current != last_active {
-                    last_active = current;
+                if current != last_state {
+                    last_state = current;
                     let still_alive = cx.update(|cx| {
                         if let Some(entity) = weak.upgrade() {
                             entity.update(cx, |_, cx| cx.notify());
@@ -524,9 +516,20 @@ impl Render for ToolsModal {
         for rule in &self.snapshot.forwards {
             let r_clone = rule.clone();
             let r_id = rule.id;
-            let active = self.forwards.is_active(&r_id.to_string());
-            let starting = self.starting_ids.contains(&r_id);
+            let status = self.forwards.status(&r_id.to_string());
+            let active = matches!(status, Some(TunnelStatus::Active));
+            let reconnecting_attempt = match status {
+                Some(TunnelStatus::Reconnecting { attempt }) => Some(attempt),
+                _ => None,
+            };
+            let starting = self.starting_ids.contains(&r_id)
+                || matches!(status, Some(TunnelStatus::Starting));
             let t = theme.clone();
+            let subtitle = if let Some(attempt) = reconnecting_attempt {
+                format!("{} · Reconnecting (#{attempt})…", rule.summary())
+            } else {
+                rule.summary()
+            };
             forward_rows.push(
                 div()
                     .id(("tool-fwd", r_id.as_u128() as usize))
@@ -552,6 +555,8 @@ impl Render for ToolsModal {
                                     .rounded_full()
                                     .bg(if active {
                                         t.status_active
+                                    } else if reconnecting_attempt.is_some() {
+                                        gpui::rgb(0xe5c07b).into()
                                     } else if starting {
                                         t.accent
                                     } else {
@@ -573,8 +578,12 @@ impl Render for ToolsModal {
                                     .child(
                                         div()
                                             .text_size(px(10.5))
-                                            .text_color(t.text_muted)
-                                            .child(rule.summary()),
+                                            .text_color(if reconnecting_attempt.is_some() {
+                                                gpui::rgb(0xe5c07b).into()
+                                            } else {
+                                                t.text_muted
+                                            })
+                                            .child(subtitle),
                                     ),
                             ),
                     )
@@ -589,17 +598,19 @@ impl Render for ToolsModal {
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(4.0))
-                                    .bg(if active || starting {
+                                    .bg(if active || reconnecting_attempt.is_some() || starting {
                                         gpui::rgb(0xe06c75).into()
                                     } else {
                                         t.accent
                                     })
                                     .text_size(px(11.0))
-                                    .text_color(if active || starting {
-                                        gpui::rgb(0xffffff).into()
-                                    } else {
-                                        t.accent_fg
-                                    })
+                                    .text_color(
+                                        if active || reconnecting_attempt.is_some() || starting {
+                                            gpui::rgb(0xffffff).into()
+                                        } else {
+                                            t.accent_fg
+                                        },
+                                    )
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -608,7 +619,7 @@ impl Render for ToolsModal {
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child(if active {
+                                    .child(if active || reconnecting_attempt.is_some() {
                                         "Stop"
                                     } else if starting {
                                         "Cancel"
