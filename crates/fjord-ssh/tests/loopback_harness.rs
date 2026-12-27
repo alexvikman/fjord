@@ -2357,3 +2357,74 @@ fn loopback_ssh_authenticates_with_generated_vault_key_pem_and_redacts_debug() {
     }));
     session.close();
 }
+
+#[test]
+fn loopback_sftp_automatically_falls_back_to_scp_when_subsystem_unavailable() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("scp-fallback");
+    let kh = work.path().join("known_hosts");
+
+    // Disable SFTP subsystem on server to simulate Dropbear / embedded routers.
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions {
+            allow_sftp: false,
+            ..Default::default()
+        }))
+        .expect("start no-sftp loopback server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    let payload: Vec<u8> = (0..(192 * 1024))
+        .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+        .collect();
+    let local_src = work.path().join("upload_src.bin");
+    fs::write(&local_src, &payload).unwrap();
+
+    let sftp = SftpSession::new(server.ssh_config(kh));
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // 1. Upload via SftpSession transparently falls back to SCP (`scp -t`).
+    let mut progress_seen = 0u64;
+    let up = sftp
+        .upload_file_streaming(
+            local_src,
+            "/uploaded_via_scp.bin".to_string(),
+            TransferConflictPolicy::Overwrite,
+            Arc::clone(&cancel),
+            |p| progress_seen = p.transferred,
+        )
+        .expect("SFTP upload must transparently fall back to SCP");
+    assert_eq!(up.bytes_transferred, payload.len() as u64);
+    assert_eq!(progress_seen, payload.len() as u64);
+    assert_eq!(
+        fs::read(server.sftp_root().join("uploaded_via_scp.bin")).unwrap(),
+        payload
+    );
+
+    // 2. Directory listing falls back to POSIX `ls -la`.
+    let listing = sftp
+        .list_directory_blocking("/".to_string())
+        .expect("SFTP listing must fall back to POSIX ls");
+    assert!(
+        listing
+            .entries
+            .iter()
+            .any(|e| e.name == "uploaded_via_scp.bin" && e.size == payload.len() as u64)
+    );
+
+    // 3. Download via SftpSession transparently falls back to SCP (`scp -f`).
+    let dl_dir = work.path().join("downloads");
+    fs::create_dir_all(&dl_dir).unwrap();
+    let dl = sftp
+        .download_file_streaming(
+            "/uploaded_via_scp.bin".to_string(),
+            dl_dir.clone(),
+            TransferConflictPolicy::Overwrite,
+            None,
+            None,
+            cancel,
+            |_| {},
+        )
+        .expect("SFTP download must transparently fall back to SCP");
+    assert_eq!(dl.bytes_transferred, payload.len() as u64);
+    assert_eq!(fs::read(dl_dir.join("uploaded_via_scp.bin")).unwrap(), payload);
+}

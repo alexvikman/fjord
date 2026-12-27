@@ -3603,7 +3603,7 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
             &mut failures,
         );
 
-        let db_sftp = SftpSession::new(db_cfg);
+        let db_sftp = SftpSession::new(db_cfg.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         let db_dl = work_dir.join("dropbear-dl");
         let _ = fs::create_dir_all(&db_dl);
@@ -3613,7 +3613,7 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
             TransferConflictPolicy::Overwrite,
             None,
             None,
-            cancel,
+            Arc::clone(&cancel),
             |_| {},
         ) {
             Ok(_) => {
@@ -3625,10 +3625,46 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
             Err(err) => failures.push(format!("Dropbear SFTP download failed: {err}")),
         }
 
+        // Direct SCP upload + download roundtrip against real Dropbear (`scp -t` / `scp -f`)!
+        let scp_src = work_dir.join("dropbear_scp_up.bin");
+        let scp_payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 19 + 3) & 0xFF) as u8).collect();
+        let _ = fs::write(&scp_src, &scp_payload);
+        match fjord_ssh::scp::scp_upload_file_blocking(
+            db_cfg.clone(),
+            scp_src,
+            "/home/probe/probe-work/dropbear_scp_up.bin".to_string(),
+            Arc::clone(&cancel),
+            |_| {},
+        ) {
+            Ok(up) if up.bytes_transferred == scp_payload.len() as u64 => {
+                let scp_dl = work_dir.join("dropbear-scp-dl");
+                let _ = fs::create_dir_all(&scp_dl);
+                match fjord_ssh::scp::scp_download_file_blocking(
+                    db_cfg,
+                    "/home/probe/probe-work/dropbear_scp_up.bin".to_string(),
+                    scp_dl.clone(),
+                    TransferConflictPolicy::Overwrite,
+                    cancel,
+                    |_| {},
+                ) {
+                    Ok(dl) if dl.bytes_transferred == scp_payload.len() as u64 => {
+                        if fs::read(scp_dl.join("dropbear_scp_up.bin")).ok().as_deref()
+                            != Some(scp_payload.as_slice())
+                        {
+                            failures.push("Dropbear SCP roundtrip payload mismatch".to_string());
+                        }
+                    }
+                    other => failures.push(format!("Dropbear SCP download failed: {other:?}")),
+                }
+            }
+            other => failures.push(format!("Dropbear SCP upload failed: {other:?}")),
+        }
+
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         if failures.is_empty() {
             diagnostics.push(
-                "OK: Real Dropbear SSH-2 KEX/cipher/channel/exec + SFTP interop passed".to_string(),
+                "OK: Real Dropbear SSH-2 KEX/cipher/channel/exec + SFTP + SCP roundtrip interop passed"
+                    .to_string(),
             );
         }
         reports.push(PhaseReport {

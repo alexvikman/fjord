@@ -14,6 +14,7 @@ pub mod loopback;
 pub mod profiler;
 pub mod proxy;
 pub mod pty;
+pub mod scp;
 pub mod sftp;
 pub mod ssh;
 pub mod ssh_config;

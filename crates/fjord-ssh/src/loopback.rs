@@ -94,6 +94,8 @@ pub struct LoopbackSshOptions {
     pub host_key: Option<PrivateKey>,
     pub host_certificate: Option<Certificate>,
     pub sftp_root: Option<PathBuf>,
+    /// Whether the `sftp` subsystem is enabled (set `false` to test automatic SCP fallback).
+    pub allow_sftp: bool,
     pub allow_direct_tcpip: bool,
     pub allow_tcpip_forward: bool,
     /// When true, after authentication succeeds the server proactively attempts unsolicited
@@ -131,6 +133,7 @@ impl Default for LoopbackSshOptions {
             host_key: None,
             host_certificate: None,
             sftp_root: None,
+            allow_sftp: true,
             allow_direct_tcpip: true,
             allow_tcpip_forward: true,
             probe_unsolicited_channels: false,
@@ -273,6 +276,7 @@ impl LoopbackSshServer {
             authorized_public_keys: opts.authorized_public_keys,
             mfa_challenge: opts.mfa_challenge,
             sftp_root: sftp_root.clone(),
+            allow_sftp: opts.allow_sftp,
             allow_direct_tcpip: opts.allow_direct_tcpip,
             allow_tcpip_forward: opts.allow_tcpip_forward,
             probe_unsolicited_channels: opts.probe_unsolicited_channels,
@@ -423,6 +427,7 @@ struct SharedServerState {
     authorized_public_keys: Vec<PublicKey>,
     mfa_challenge: Option<(String, String)>,
     sftp_root: PathBuf,
+    allow_sftp: bool,
     allow_direct_tcpip: bool,
     allow_tcpip_forward: bool,
     probe_unsolicited_channels: bool,
@@ -451,9 +456,19 @@ impl Server for LoopbackServerFactory {
             mfa_prompt_sent: false,
             shell_lines: HashMap::new(),
             sftp_channels: HashMap::new(),
+            scp_channels: HashMap::new(),
             remote_forwards: HashMap::new(),
         }
     }
+}
+
+enum ScpChannelState {
+    /// `scp -t <target>` sink waiting for `C<mode> <size> <name>\n`, then exact payload + trailing 0x00.
+    SinkHeader { target: PathBuf, rx: Vec<u8> },
+    SinkData { target: PathBuf, remaining: usize, buf: Vec<u8> },
+    SinkFinalAck { target: PathBuf, buf: Vec<u8> },
+    /// `scp -f <source>` source waiting for client 0x00 ready bytes.
+    SourceReady { name: String, data: Vec<u8>, stage: u8 },
 }
 
 struct LoopbackClientHandler {
@@ -461,6 +476,7 @@ struct LoopbackClientHandler {
     mfa_prompt_sent: bool,
     shell_lines: HashMap<ChannelId, Vec<u8>>,
     sftp_channels: HashMap<ChannelId, SftpConnectionState>,
+    scp_channels: HashMap<ChannelId, ScpChannelState>,
     remote_forwards: HashMap<(String, u32), tokio::task::JoinHandle<()>>,
 }
 
@@ -744,6 +760,78 @@ impl Handler for LoopbackClientHandler {
     ) -> Result<(), Self::Error> {
         let cmd = String::from_utf8_lossy(data).trim().to_string();
         self.shared.telemetry.lock().exec_commands.push(cmd.clone());
+
+        // Support in-process SCP sink (`scp -t <path>`) and source (`scp -f <path>`) for
+        // deterministic loopback SCP & SFTP->SCP fallback testing.
+        if let Some(raw_target) = cmd.strip_prefix("scp -t ") {
+            let unquoted = raw_target.trim().trim_matches('\'').replace("'\\''", "'");
+            let rel = unquoted.trim_start_matches('/');
+            let full = self.shared.sftp_root.join(rel);
+            session.channel_success(channel)?;
+            self.scp_channels.insert(
+                channel,
+                ScpChannelState::SinkHeader {
+                    target: full,
+                    rx: Vec::new(),
+                },
+            );
+            session.data(channel, vec![0x00])?;
+            return Ok(());
+        }
+        if let Some(raw_source) = cmd.strip_prefix("scp -f ") {
+            let unquoted = raw_source.trim().trim_matches('\'').replace("'\\''", "'");
+            let rel = unquoted.trim_start_matches('/');
+            let full = self.shared.sftp_root.join(rel);
+            session.channel_success(channel)?;
+            match fs::read(&full) {
+                Ok(bytes) => {
+                    let name = full
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    self.scp_channels.insert(
+                        channel,
+                        ScpChannelState::SourceReady {
+                            name,
+                            data: bytes,
+                            stage: 0,
+                        },
+                    );
+                }
+                Err(err) => {
+                    let mut msg = vec![0x01];
+                    msg.extend_from_slice(format!("scp: {err}\n").as_bytes());
+                    session.data(channel, msg)?;
+                    session.exit_status_request(channel, 1)?;
+                    session.eof(channel)?;
+                    session.close(channel)?;
+                }
+            }
+            return Ok(());
+        }
+        if cmd.contains("LC_ALL=C ls -la") {
+            session.channel_success(channel)?;
+            let mut out = String::from("/\n");
+            if let Ok(rd) = fs::read_dir(&self.shared.sftp_root) {
+                for entry in rd.flatten() {
+                    if let Ok(meta) = entry.metadata() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        let kind = if meta.is_dir() { "drwxr-xr-x" } else { "-rw-r--r--" };
+                        out.push_str(&format!(
+                            "{kind} 1 probe probe {} Dec 27 14:00 {name}\n",
+                            meta.len()
+                        ));
+                    }
+                }
+            }
+            session.data(channel, out.into_bytes())?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            return Ok(());
+        }
+
         session.channel_success(channel)?;
         let (output, code) = self.eval_shell_command(&cmd);
         if !output.is_empty() {
@@ -761,7 +849,7 @@ impl Handler for LoopbackClientHandler {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if name != "sftp" {
+        if name != "sftp" || !self.shared.allow_sftp {
             session.channel_failure(channel)?;
             return Ok(());
         }
@@ -783,6 +871,96 @@ impl Handler for LoopbackClientHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if let Some(mut state) = self.scp_channels.remove(&channel) {
+            let mut slice = data;
+            while !slice.is_empty() || matches!(state, ScpChannelState::SourceReady { stage: 0, .. }) {
+                match state {
+                    ScpChannelState::SinkHeader { target, mut rx } => {
+                        if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                            rx.extend_from_slice(&slice[..nl]);
+                            slice = &slice[nl + 1..];
+                            let line = String::from_utf8_lossy(&rx).into_owned();
+                            let parts: Vec<&str> = line.splitn(3, ' ').collect();
+                            let size = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                            session.data(channel, vec![0x00])?;
+                            state = if size == 0 {
+                                ScpChannelState::SinkFinalAck { target, buf: Vec::new() }
+                            } else {
+                                ScpChannelState::SinkData {
+                                    target,
+                                    remaining: size,
+                                    buf: Vec::with_capacity(size),
+                                }
+                            };
+                        } else {
+                            rx.extend_from_slice(slice);
+                            slice = &[];
+                            state = ScpChannelState::SinkHeader { target, rx };
+                        }
+                    }
+                    ScpChannelState::SinkData { target, remaining, mut buf } => {
+                        let take = remaining.min(slice.len());
+                        buf.extend_from_slice(&slice[..take]);
+                        slice = &slice[take..];
+                        let rem = remaining - take;
+                        state = if rem == 0 {
+                            ScpChannelState::SinkFinalAck { target, buf }
+                        } else {
+                            ScpChannelState::SinkData { target, remaining: rem, buf }
+                        };
+                    }
+                    ScpChannelState::SinkFinalAck { target, buf } => {
+                        if let Some(parent) = target.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let _ = fs::write(&target, &buf);
+                        session.data(channel, vec![0x00])?;
+                        session.exit_status_request(channel, 0)?;
+                        session.eof(channel)?;
+                        session.close(channel)?;
+                        return Ok(());
+                    }
+                    ScpChannelState::SourceReady { name, data: file_bytes, stage } => {
+                        if slice.is_empty() {
+                            state = ScpChannelState::SourceReady { name, data: file_bytes, stage };
+                            break;
+                        }
+                        slice = &slice[1..];
+                        match stage {
+                            0 => {
+                                let hdr = format!("C0644 {} {name}\n", file_bytes.len());
+                                session.data(channel, hdr.into_bytes())?;
+                                state = ScpChannelState::SourceReady {
+                                    name,
+                                    data: file_bytes,
+                                    stage: 1,
+                                };
+                            }
+                            1 => {
+                                for chunk in file_bytes.chunks(16 * 1024) {
+                                    session.data(channel, chunk.to_vec())?;
+                                }
+                                session.data(channel, vec![0x00])?;
+                                state = ScpChannelState::SourceReady {
+                                    name,
+                                    data: Vec::new(),
+                                    stage: 2,
+                                };
+                            }
+                            _ => {
+                                session.exit_status_request(channel, 0)?;
+                                session.eof(channel)?;
+                                session.close(channel)?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            self.scp_channels.insert(channel, state);
+            return Ok(());
+        }
+
         if let Some(sftp) = self.sftp_channels.get_mut(&channel) {
             sftp.rx_buf.extend_from_slice(data);
             let mut responses = Vec::new();

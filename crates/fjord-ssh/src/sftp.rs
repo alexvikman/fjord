@@ -84,6 +84,11 @@ const MAX_RECURSIVE_ENTRIES: usize = 10_000;
 const MAX_SYMLINK_STATS_PER_DIR: usize = 128;
 const MAX_TRANSFER_RETRIES: u8 = 3;
 const RETRY_BACKOFF_MS: [u64; 3] = [500, 1_500, 3_000];
+const SFTP_UNAVAILABLE_PREFIX: &str = "SFTP subsystem unavailable:";
+
+fn is_sftp_subsystem_unavailable(err: &str) -> bool {
+    err.starts_with(SFTP_UNAVAILABLE_PREFIX)
+}
 
 static ATOMIC_PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -379,6 +384,7 @@ fn apply_hop_secrets(config: &mut SshConfig, secrets: &[CachedHopSecret]) {
 struct SftpSharedTransport {
     handle: AsyncMutex<Option<(u64, Arc<Handle<FjordClientHandler>>)>>,
     hop_secrets: SyncMutex<Option<(u64, Vec<CachedHopSecret>)>>,
+    sftp_unavailable: AtomicBool,
 }
 
 impl SftpSharedTransport {
@@ -390,6 +396,7 @@ impl SftpSharedTransport {
         Self {
             handle: AsyncMutex::new(None),
             hop_secrets: SyncMutex::new(hop_secrets),
+            sftp_unavailable: AtomicBool::new(false),
         }
     }
 
@@ -603,14 +610,33 @@ impl SftpSession {
         &self,
         slot: &'a mut Option<SftpClient>,
     ) -> Result<&'a mut SftpClient, String> {
+        if self.inner.shared.sftp_unavailable.load(Ordering::Acquire) {
+            return Err(format!("{SFTP_UNAVAILABLE_PREFIX} cached subsystem refusal"));
+        }
         if slot.as_ref().is_some_and(|c| c.is_closed()) {
             self.drop_broken_client(slot).await;
         }
         if slot.is_none() {
             let shared_handle = self.inner.shared.live_handle().await;
             let effective_cfg = self.inner.shared.effective_config(&self.inner.config);
-            let (client, captured_password) =
-                open_sftp_with_shared(&effective_cfg, shared_handle.as_ref()).await?;
+            let (client, captured_password) = match open_sftp_with_shared(
+                &effective_cfg,
+                shared_handle.as_ref(),
+                Some(&self.inner.shared),
+            )
+            .await
+            {
+                Ok(ok) => ok,
+                Err(err) => {
+                    if is_sftp_subsystem_unavailable(&err) {
+                        self.inner
+                            .shared
+                            .sftp_unavailable
+                            .store(true, Ordering::Release);
+                    }
+                    return Err(err);
+                }
+            };
             self.inner
                 .shared
                 .store_handle_if_needed(Arc::clone(&client.acquired.handle))
@@ -628,7 +654,24 @@ impl SftpSession {
         runtime().block_on(async move {
             let mut slot = this.inner.client.lock().await;
             let had_existing = slot.is_some();
-            let client = this.ensure_client(&mut slot).await?;
+            let client = match this.ensure_client(&mut slot).await {
+                Ok(c) => c,
+                Err(err) if is_sftp_subsystem_unavailable(&err) => {
+                    let shared_handle = this.inner.shared.live_handle().await;
+                    let effective_cfg = this.inner.shared.effective_config(&this.inner.config);
+                    let (listing, captured_pwd) = crate::scp::scp_list_directory_async(
+                        &effective_cfg,
+                        shared_handle.as_ref(),
+                        &remote_path,
+                    )
+                    .await?;
+                    if let Some(pwd) = captured_pwd {
+                        this.inner.shared.store_session_password(pwd);
+                    }
+                    return Ok(listing);
+                }
+                Err(err) => return Err(err),
+            };
             match list_directory_with_client(client, &remote_path).await {
                 Ok(listing) => Ok(listing),
                 Err(err) if had_existing && is_transport_error(&err) => {
@@ -1071,6 +1114,25 @@ impl SftpSession {
                 }
                 let client = match this.ensure_client(&mut slot).await {
                     Ok(c) => c,
+                    Err(err) if is_sftp_subsystem_unavailable(&err) => {
+                        staging.cleanup_on_abort().await;
+                        let shared_handle = this.inner.shared.live_handle().await;
+                        let effective_cfg = this.inner.shared.effective_config(&this.inner.config);
+                        let (outcome, captured_pwd) = crate::scp::scp_download_file_async(
+                            &effective_cfg,
+                            shared_handle.as_ref(),
+                            &remote_path,
+                            &dest_dir,
+                            policy,
+                            &cancel,
+                            on_progress,
+                        )
+                        .await?;
+                        if let Some(pwd) = captured_pwd {
+                            this.inner.shared.store_session_password(pwd);
+                        }
+                        return Ok(outcome);
+                    }
                     Err(err) => {
                         if attempt < MAX_TRANSFER_RETRIES
                             && !cancel.load(Ordering::Acquire)
@@ -1163,6 +1225,23 @@ impl SftpSession {
                 }
                 let client = match this.ensure_client(&mut slot).await {
                     Ok(c) => c,
+                    Err(err) if is_sftp_subsystem_unavailable(&err) => {
+                        let shared_handle = this.inner.shared.live_handle().await;
+                        let effective_cfg = this.inner.shared.effective_config(&this.inner.config);
+                        let (outcome, captured_pwd) = crate::scp::scp_upload_file_async(
+                            &effective_cfg,
+                            shared_handle.as_ref(),
+                            &local_path,
+                            &remote_path,
+                            &cancel,
+                            on_progress,
+                        )
+                        .await?;
+                        if let Some(pwd) = captured_pwd {
+                            this.inner.shared.store_session_password(pwd);
+                        }
+                        return Ok(outcome);
+                    }
                     Err(err) => {
                         if attempt < MAX_TRANSFER_RETRIES
                             && !cancel.load(Ordering::Acquire)
@@ -1520,21 +1599,65 @@ pub fn sanitize_download_name(remote_path: &str) -> Result<String, String> {
 }
 
 async fn open_sftp(config: &SshConfig) -> Result<SftpClient, String> {
-    let (client, _) = open_sftp_with_shared(config, None).await?;
+    let (client, _) = open_sftp_with_shared(config, None, None).await?;
     Ok(client)
 }
 
 async fn open_sftp_with_shared(
     config: &SshConfig,
     shared_handle: Option<&Arc<Handle<FjordClientHandler>>>,
+    shared_transport: Option<&SftpSharedTransport>,
 ) -> Result<(SftpClient, Option<Zeroizing<String>>), String> {
     let mut sink = |_bytes: &[u8]| {};
-    let (acquired, channel, captured_password) =
+    let (acquired, mut channel, captured_password) =
         open_sftp_session_channel(config, shared_handle, &mut sink).await?;
-    tokio::time::timeout(SFTP_OP_TIMEOUT, channel.request_subsystem(true, "sftp"))
+    if let Some(shared) = shared_transport {
+        shared
+            .store_handle_if_needed(Arc::clone(&acquired.handle))
+            .await;
+        if let Some(ref pwd) = captured_password {
+            shared.store_session_password(pwd.clone());
+        }
+    }
+    if let Err(err) = tokio::time::timeout(SFTP_OP_TIMEOUT, channel.request_subsystem(true, "sftp"))
         .await
         .map_err(|_| "Timed out starting SFTP subsystem".to_string())?
-        .map_err(|e| format!("Failed to start SFTP subsystem: {e}"))?;
+    {
+        acquired.release().await;
+        return Err(format!("{SFTP_UNAVAILABLE_PREFIX} {err}"));
+    }
+
+    // RFC 4254 §6.5: wait explicitly for `SSH_MSG_CHANNEL_SUCCESS` vs `SSH_MSG_CHANNEL_FAILURE`
+    // so servers without `sftp-server` (e.g. Dropbear, embedded routers) trigger instant SCP
+    // fallback instead of stalling on `SSH_FXP_INIT`.
+    let subsys_ok = tokio::time::timeout(SFTP_OP_TIMEOUT, async {
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::Success => return Ok(()),
+                russh::ChannelMsg::Failure => {
+                    return Err(format!(
+                        "{SFTP_UNAVAILABLE_PREFIX} remote server rejected sftp subsystem"
+                    ));
+                }
+                russh::ChannelMsg::Close | russh::ChannelMsg::Eof => {
+                    return Err(format!(
+                        "{SFTP_UNAVAILABLE_PREFIX} remote sftp subsystem channel closed"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Err(format!(
+            "{SFTP_UNAVAILABLE_PREFIX} remote sftp subsystem channel closed"
+        ))
+    })
+    .await
+    .map_err(|_| "Timed out waiting for SFTP subsystem confirmation".to_string())?;
+    if let Err(err) = subsys_ok {
+        let _ = channel.close().await;
+        acquired.release().await;
+        return Err(err);
+    }
 
     let mut client = SftpClient {
         acquired,
@@ -1555,9 +1678,14 @@ async fn open_sftp_with_shared(
     let mut init = Vec::with_capacity(5);
     init.push(SSH_FXP_INIT);
     init.extend_from_slice(&3u32.to_be_bytes());
-    client.write_packet(&init).await?;
+    if let Err(err) = client.write_packet(&init).await {
+        return Err(format!("{SFTP_UNAVAILABLE_PREFIX} {err}"));
+    }
 
-    let reply = client.read_packet().await?;
+    let reply = match client.read_packet().await {
+        Ok(r) => r,
+        Err(err) => return Err(format!("{SFTP_UNAVAILABLE_PREFIX} {err}")),
+    };
     if reply.first() != Some(&SSH_FXP_VERSION) {
         return Err("Unexpected SFTP server handshake response".to_string());
     }
