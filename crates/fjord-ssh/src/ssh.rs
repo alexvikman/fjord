@@ -1759,6 +1759,25 @@ fn filter_agent_identities_reply(resp_payload: &[u8], pinned_fp: &str) -> Option
     Some(out)
 }
 
+/// Compute the OpenSSH `SHA256:...` fingerprint of a raw SSH wire-encoded public key blob.
+pub fn ssh_wire_key_fingerprint(key_blob: &[u8]) -> String {
+    sha256_wire_blob_fingerprint(key_blob)
+}
+
+/// Public entrypoint for Fjord's allowlisted SSH agent forwarding relay (`draft-miller-ssh-agent`),
+/// restricting remote peers to `REQUEST_IDENTITIES` / `SIGN_REQUEST` and optional key pinning.
+pub async fn relay_filtered_agent_stream<S, A>(
+    remote: S,
+    local_agent: A,
+    pinned_fingerprint: Option<&str>,
+) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    relay_filtered_agent_channel(remote, local_agent, pinned_fingerprint).await
+}
+
 /// Allowlisted SSH agent forwarding relay (`draft-miller-ssh-agent`):
 /// Only permits read/sign operations (`SSH_AGENTC_REQUEST_IDENTITIES = 11` and
 /// `SSH_AGENTC_SIGN_REQUEST = 13`) from the remote host, rejecting mutating or locking

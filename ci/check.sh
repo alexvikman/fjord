@@ -5,20 +5,43 @@
 #   ./ci/check.sh                     # Run all checks
 #   ./ci/check.sh secrets deps        # Run selected checks only
 #
-# Checks: clippy, test, deps, scripts, secrets
+# Checks: clippy, test, probe, deps, scripts, secrets
 set -eu
 
 ROOT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT_DIR"
 
+EXTRA_FEATURES=""
+if [ "$(uname -s)" = "Darwin" ] && ! xcrun -sdk macosx metal -v >/dev/null 2>&1; then
+    echo "==> Metal Toolchain CLI not available; enabling fjord-app/runtime-shaders"
+    EXTRA_FEATURES="fjord-app/runtime-shaders"
+fi
+
 run_clippy() {
     echo "==> cargo clippy"
-    cargo clippy --locked --workspace --all-targets -- -D warnings
+    if [ -n "$EXTRA_FEATURES" ]; then
+        cargo clippy --locked --workspace --all-targets --features "$EXTRA_FEATURES" -- -D warnings
+    else
+        cargo clippy --locked --workspace --all-targets -- -D warnings
+    fi
 }
 
 run_test() {
     echo "==> cargo test"
-    cargo test --locked --workspace --no-fail-fast
+    if [ -n "$EXTRA_FEATURES" ]; then
+        cargo test --locked --workspace --features "$EXTRA_FEATURES" --no-fail-fast
+    else
+        cargo test --locked --workspace --no-fail-fast
+    fi
+}
+
+run_probe() {
+    echo "==> fjord-app --probe --self-check"
+    if [ -n "$EXTRA_FEATURES" ]; then
+        cargo run --locked -p fjord-app --features "$EXTRA_FEATURES" -- --probe --self-check
+    else
+        cargo run --locked -p fjord-app -- --probe --self-check
+    fi
 }
 
 run_deps() {
@@ -39,18 +62,19 @@ run_secrets() {
 }
 
 if [ "$#" -eq 0 ]; then
-    set -- clippy test deps scripts secrets
+    set -- clippy test probe deps scripts secrets
 fi
 
 for step in "$@"; do
     case "$step" in
         clippy) run_clippy ;;
         test) run_test ;;
+        probe) run_probe ;;
         deps) run_deps ;;
         scripts) run_scripts ;;
         secrets) run_secrets ;;
         *)
-            echo "check.sh: unknown check '$step' (expected: clippy, test, deps, scripts, secrets)" >&2
+            echo "check.sh: unknown check '$step' (expected: clippy, test, probe, deps, scripts, secrets)" >&2
             exit 2 ;;
     esac
 done

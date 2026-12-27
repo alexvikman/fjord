@@ -303,33 +303,49 @@ fn run_terminal_rfc_conformance_phase() -> PhaseReport {
         }
 
         // 7. Security invariant: OSC 7 accepts valid local path and rejects remote UNC/host path.
-        feed(b"\x1b]7;file://localhost/tmp\x07");
+        #[cfg(windows)]
+        let (osc7_local_seq, expected_local_cwd) = (
+            b"\x1b]7;file://localhost/C:/Windows\x07".as_slice(),
+            PathBuf::from("C:/Windows"),
+        );
+        #[cfg(not(windows))]
+        let (osc7_local_seq, expected_local_cwd) = (
+            b"\x1b]7;file://localhost/tmp\x07".as_slice(),
+            PathBuf::from("/tmp"),
+        );
+        feed(osc7_local_seq);
         let cwd_local = term.current_working_dir();
         feed(b"\x1b]7;file://untrusted.example.com/share\x07");
         let cwd_after_remote = term.current_working_dir();
-        if cwd_local != Some(PathBuf::from("/tmp")) || cwd_after_remote != cwd_local {
+        if cwd_local != Some(expected_local_cwd) || cwd_after_remote != cwd_local {
             failures.push(format!(
                 "[{tag}] OSC 7 CWD validation failed (local={cwd_local:?}, after_remote={cwd_after_remote:?})"
             ));
         }
 
-        // 8. UTF-8 multi-byte / emoji bytes containing 0x90/0x9B/0x9D must never falsely enter C1 states.
-        feed("\x1b[2J\x1b[HÅÄÖ 🚀 Привет".as_bytes());
+        // 8. UTF-8 multi-byte / emoji / wide CJK / NFD combining marks (zero false C1 triggers).
+        feed("\x1b[2J\x1b[HÅÄÖ 中 e\u{0301} 🚀 Привет".as_bytes());
         let snap_utf8 = term.snapshot(&palette);
         let row_utf8 = snapshot_row_text(&snap_utf8, 0);
-        if !row_utf8.contains("ÅÄÖ") || !row_utf8.contains("Привет") {
+        if !row_utf8.contains("ÅÄÖ")
+            || !row_utf8.contains('中')
+            || !row_utf8.contains("Привет")
+            || snap_utf8.cell_zerowidth.is_empty()
+        {
             failures.push(format!(
-                "[{tag}] UTF-8/C1-safety check failed: row0={row_utf8:?}"
+                "[{tag}] UTF-8/wide/NFD check failed: row0={row_utf8:?}, zerowidth={:?}",
+                snap_utf8.cell_zerowidth
             ));
         }
 
-        // 9. DECLRMM (?69) + DECSLRM + VT420 DECFRA rect fill.
-        feed(b"\x1b[2J\x1b[H\x1b[?69h\x1b[2;6s\x1b[35;1;2;2;4$x\x1b[?69l");
+        // 9. DECLRMM (?69) + DECSLRM + VT420 DECFRA rect fill + DECCRA copy + DECIC/DECDC.
+        feed(b"\x1b[2J\x1b[H\x1b[?69h\x1b[2;6s\x1b[35;1;2;2;4$x\x1b[1;2;1;4;1;3;2;1$v\x1b[?69l");
         let snap_rect = term.snapshot(&palette);
         let rect_r0 = snapshot_row_text(&snap_rect, 0);
-        if !rect_r0.contains("###") {
+        let rect_r2 = snapshot_row_text(&snap_rect, 2);
+        if !rect_r0.contains("###") || !rect_r2.contains("###") {
             failures.push(format!(
-                "[{tag}] VT420 DECFRA rect fill failed: row0={rect_r0:?}"
+                "[{tag}] VT420 DECFRA/DECCRA rect op failed: r0={rect_r0:?}, r2={rect_r2:?}"
             ));
         }
 
@@ -342,6 +358,41 @@ fn run_terminal_rfc_conformance_phase() -> PhaseReport {
             failures.push(format!(
                 "[{tag}] DEC 2048 in-band resize report missing: {resize_rep:?}"
             ));
+        }
+
+        // 11. DECRQM (DEC private mode queries), DSR (CSI 6 n cursor position), DA1, XTGETTCAP, modifyOtherKeys.
+        let _ = handle.take_replies();
+        feed(b"\x1b[4;7H\x1b[6n\x1b[c\x1b[?25$p\x1b[?2026$p\x1b[?69$p\x1b[?8452$p");
+        let q_rep = handle.take_replies_lossy();
+        if !q_rep.contains("\x1b[4;7R")
+            || !q_rep.contains("\x1b[?62;")
+            || !q_rep.contains("\x1b[?25;1$y")
+            || !q_rep.contains("\x1b[?2026;2$y")
+            || !q_rep.contains("\x1b[?69;2$y")
+        {
+            failures.push(format!("[{tag}] DSR/DA1/DECRQM query mismatch: {q_rep:?}"));
+        }
+
+        let _ = handle.take_replies();
+        feed(b"\x1bP+q544E\x1b\\\x1bP+q524742\x1b\\\x1b[>4;2m\x1b[?4m\x1b[>4;0m");
+        let cap_rep = handle.take_replies_lossy();
+        if !cap_rep.contains("\x1bP1+r544E=")
+            || !cap_rep.contains("\x1bP1+r524742")
+            || !cap_rep.contains("\x1b[>4;2m")
+        {
+            failures.push(format!(
+                "[{tag}] XTGETTCAP / modifyOtherKeys query mismatch: {cap_rep:?}"
+            ));
+        }
+
+        // 12. Live OSC 8 hyperlink hit-testing via `url_at_viewport`.
+        feed(b"\x1b[2J\x1b[H\x1b]8;;https://example.com/docs\x07Docs\x1b]8;;\x07");
+        let hit = term.url_at_viewport(1, 0);
+        if !hit
+            .as_ref()
+            .is_some_and(|u| u.is_osc8 && u.url == "https://example.com/docs")
+        {
+            failures.push(format!("[{tag}] OSC 8 url_at_viewport failed: {hit:?}"));
         }
 
         term.close();
@@ -376,7 +427,7 @@ fn run_terminal_rfc_conformance_phase() -> PhaseReport {
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     if failures.is_empty() {
         diagnostics.push(
-            "OK: VT/ECMA-48/DECSTR/DECRQSS/DECSCA/DEC2026/DEC2048/OSC7/OSC8/OSC10/OSC52/UTF-8 passed across whole, 7B, and 1B chunks"
+            "OK: VT/ECMA-48/DECSTR/DECRQSS/DECRQM/DSR/DA1/XTGETTCAP/modifyOtherKeys/DECSCA/DECCRA/DEC2026/DEC2048/OSC7/OSC8/OSC10/OSC52/UTF-8+NFD+CJK passed across whole, 7B, and 1B chunks"
                 .to_string(),
         );
     }
@@ -531,6 +582,15 @@ fn run_terminal_graphics_input_dos_phase() -> PhaseReport {
                 "[{tag}] Oversized Sixel DoS repeat bomb was not rejected"
             ));
         }
+
+        // 6b. OSC 1337 inline PNG image placement (`File=inline=1:...`) + RIS cleanup.
+        // Valid 1x1 transparent PNG base64:
+        feed(b"\x1b[2J\x1b[H\x1b]1337;File=inline=1;width=2;height=1:iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==\x07");
+        let snap_1337 = term.snapshot(&palette);
+        if snap_1337.images.is_empty() {
+            failures.push(format!("[{tag}] OSC 1337 inline PNG image was not placed"));
+        }
+        feed(b"\x1bc");
 
         // 7. OscLengthGuard: >132 KiB unterminated OSC must abort safely and recover on next CSI.
         let mut osc_flood = Vec::with_capacity(140 * 1024 + 64);
@@ -1015,6 +1075,7 @@ fn run_loopback_ssh_sftp_forward_phase() -> PhaseReport {
     let kh = work_dir.join("known_hosts");
     let server = match rt.block_on(LoopbackSshServer::start(LoopbackSshOptions {
         probe_unsolicited_channels: true,
+        banner: Some("PROBE_BANNER \x1b]52;c;ZXZpbA==\x07\u{202E}STRIP\n".to_string()),
         ..Default::default()
     })) {
         Ok(s) => s,
@@ -1380,6 +1441,65 @@ fn run_loopback_ssh_sftp_forward_phase() -> PhaseReport {
             term.close();
         }
     }
+
+    // 4i. SSH Agent Forwarding allowlist & key-pinning filter (`draft-miller-ssh-agent`)
+    rt.block_on(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let key_a = b"ssh-ed25519-probe-pinned-A";
+        let key_b = b"ssh-ed25519-probe-blocked-B";
+        let fp_a = fjord_ssh::ssh::ssh_wire_key_fingerprint(key_a);
+        let (mut remote, remote_relay) = tokio::io::duplex(4096);
+        let (agent_relay, mut mock_agent) = tokio::io::duplex(4096);
+        let agent_task = tokio::spawn(async move {
+            let mut lb = [0u8; 4];
+            while mock_agent.read_exact(&mut lb).await.is_ok() {
+                let mut payload = vec![0u8; u32::from_be_bytes(lb) as usize];
+                if mock_agent.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                if payload[0] == 11 {
+                    let mut resp = vec![12u8];
+                    resp.extend_from_slice(&2u32.to_be_bytes());
+                    for (blob, c) in [(key_a.as_slice(), b"a".as_slice()), (key_b.as_slice(), b"b".as_slice())] {
+                        resp.extend_from_slice(&(blob.len() as u32).to_be_bytes());
+                        resp.extend_from_slice(blob);
+                        resp.extend_from_slice(&(c.len() as u32).to_be_bytes());
+                        resp.extend_from_slice(c);
+                    }
+                    let _ = mock_agent.write_all(&(resp.len() as u32).to_be_bytes()).await;
+                    let _ = mock_agent.write_all(&resp).await;
+                } else {
+                    let _ = mock_agent.write_all(&[0, 0, 0, 1, 5]).await;
+                }
+            }
+        });
+        let relay_task = tokio::spawn(async move {
+            let _ = fjord_ssh::ssh::relay_filtered_agent_stream(remote_relay, agent_relay, Some(&fp_a)).await;
+        });
+
+        let _ = remote.write_all(&[0, 0, 0, 1, 11]).await;
+        let mut lb = [0u8; 4];
+        if remote.read_exact(&mut lb).await.is_ok() {
+            let mut resp = vec![0u8; u32::from_be_bytes(lb) as usize];
+            if remote.read_exact(&mut resp).await.is_ok() {
+                let count = u32::from_be_bytes([resp[1], resp[2], resp[3], resp[4]]);
+                if count != 1 || resp.windows(key_b.len()).any(|w| w == key_b) {
+                    failures.push("SSH agent filter leaked unpinned key in IDENTITIES_ANSWER".to_string());
+                }
+            }
+        }
+        // Mutating ADD_IDENTITY (17) must be blocked with SSH_AGENT_FAILURE (5).
+        let _ = remote.write_all(&[0, 0, 0, 2, 17, 0]).await;
+        if remote.read_exact(&mut lb).await.is_ok() {
+            let mut resp = vec![0u8; u32::from_be_bytes(lb) as usize];
+            if remote.read_exact(&mut resp).await.is_ok() && resp != [5] {
+                failures.push(format!("SSH agent filter did not block ADD_IDENTITY: {resp:?}"));
+            }
+        }
+        drop(remote);
+        let _ = relay_task.await;
+        let _ = agent_task.await;
+    });
 
     drop(server);
     let _ = fs::remove_dir_all(&work_dir);

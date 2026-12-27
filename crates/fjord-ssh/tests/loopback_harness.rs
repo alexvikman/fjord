@@ -1176,3 +1176,277 @@ fn loopback_sftp_recursive_tree_delete_and_symlink_refusal() {
     assert!(deleted_count >= 5, "expected recursive delete count >= 5, got {deleted_count}");
     assert!(!after.entries.iter().any(|e| e.name == "tree"));
 }
+
+#[test]
+fn loopback_ssh_agent_filter_pins_key_and_blocks_mutating_opcodes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rt = build_server_rt();
+    rt.block_on(async {
+        let key_a = b"ssh-ed25519-mock-key-blob-A";
+        let key_b = b"ssh-ed25519-mock-key-blob-B";
+        let fp_a = fjord_ssh::ssh::ssh_wire_key_fingerprint(key_a);
+
+        let (mut remote_client, remote_relay) = tokio::io::duplex(8192);
+        let (agent_relay, mut mock_agent) = tokio::io::duplex(8192);
+
+        let agent_saw_forbidden = Arc::new(AtomicBool::new(false));
+        let agent_saw_sign_a = Arc::new(AtomicBool::new(false));
+        let forbid_flag = Arc::clone(&agent_saw_forbidden);
+        let sign_a_flag = Arc::clone(&agent_saw_sign_a);
+
+        // In-process mock SSH agent serving two keys (A and B).
+        let agent_task = tokio::spawn(async move {
+            let mut len_b = [0u8; 4];
+            while mock_agent.read_exact(&mut len_b).await.is_ok() {
+                let len = u32::from_be_bytes(len_b) as usize;
+                let mut payload = vec![0u8; len];
+                mock_agent.read_exact(&mut payload).await.unwrap();
+                match payload[0] {
+                    11 => {
+                        // SSH_AGENT_IDENTITIES_ANSWER (12) with both key_a and key_b
+                        let mut resp = vec![12u8];
+                        resp.extend_from_slice(&2u32.to_be_bytes());
+                        for (blob, comment) in [(key_a.as_slice(), b"key-a".as_slice()), (key_b.as_slice(), b"key-b".as_slice())] {
+                            resp.extend_from_slice(&(blob.len() as u32).to_be_bytes());
+                            resp.extend_from_slice(blob);
+                            resp.extend_from_slice(&(comment.len() as u32).to_be_bytes());
+                            resp.extend_from_slice(comment);
+                        }
+                        mock_agent.write_all(&(resp.len() as u32).to_be_bytes()).await.unwrap();
+                        mock_agent.write_all(&resp).await.unwrap();
+                    }
+                    13 => {
+                        // Verify only pinned key_a ever reaches SIGN_REQUEST!
+                        let blob_len = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+                        let blob = &payload[5..5 + blob_len];
+                        if blob == key_a {
+                            sign_a_flag.store(true, Ordering::Release);
+                            let resp = [14u8, 0, 0, 0, 4, b'S', b'I', b'G', b'!'];
+                            mock_agent.write_all(&(resp.len() as u32).to_be_bytes()).await.unwrap();
+                            mock_agent.write_all(&resp).await.unwrap();
+                        } else {
+                            forbid_flag.store(true, Ordering::Release);
+                            mock_agent.write_all(&[0, 0, 0, 1, 5]).await.unwrap();
+                        }
+                    }
+                    _ => {
+                        forbid_flag.store(true, Ordering::Release);
+                        mock_agent.write_all(&[0, 0, 0, 1, 5]).await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let relay_task = tokio::spawn(async move {
+            let _ = fjord_ssh::ssh::relay_filtered_agent_stream(
+                remote_relay,
+                agent_relay,
+                Some(&fp_a),
+            )
+            .await;
+        });
+
+        async fn rpc(stream: &mut tokio::io::DuplexStream, payload: &[u8]) -> Vec<u8> {
+            stream.write_all(&(payload.len() as u32).to_be_bytes()).await.unwrap();
+            stream.write_all(payload).await.unwrap();
+            let mut lb = [0u8; 4];
+            stream.read_exact(&mut lb).await.unwrap();
+            let mut resp = vec![0u8; u32::from_be_bytes(lb) as usize];
+            stream.read_exact(&mut resp).await.unwrap();
+            resp
+        }
+
+        // 1. REQUEST_IDENTITIES returns ONLY pinned key_a (key_b stripped!).
+        let ids_resp = rpc(&mut remote_client, &[11]).await;
+        assert_eq!(ids_resp[0], 12);
+        let count = u32::from_be_bytes([ids_resp[1], ids_resp[2], ids_resp[3], ids_resp[4]]);
+        assert_eq!(count, 1, "agent filter must expose ONLY the pinned key");
+        assert!(ids_resp.windows(key_a.len()).any(|w| w == key_a));
+        assert!(!ids_resp.windows(key_b.len()).any(|w| w == key_b));
+
+        // 2. Mutating/locking/extension opcodes must be rejected with SSH_AGENT_FAILURE (5).
+        for bad_op in [17u8, 18, 19, 22, 23, 27] {
+            let r = rpc(&mut remote_client, &[bad_op, 0, 0, 0, 0]).await;
+            assert_eq!(r, vec![5], "opcode {bad_op} must return SSH_AGENT_FAILURE");
+        }
+
+        // 3. SIGN_REQUEST for unpinned key_b must be blocked before reaching local agent.
+        let mut sign_b = vec![13u8];
+        sign_b.extend_from_slice(&(key_b.len() as u32).to_be_bytes());
+        sign_b.extend_from_slice(key_b);
+        sign_b.extend_from_slice(&4u32.to_be_bytes());
+        sign_b.extend_from_slice(b"data");
+        sign_b.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(rpc(&mut remote_client, &sign_b).await, vec![5]);
+
+        // 4. SIGN_REQUEST for pinned key_a succeeds.
+        let mut sign_a = vec![13u8];
+        sign_a.extend_from_slice(&(key_a.len() as u32).to_be_bytes());
+        sign_a.extend_from_slice(key_a);
+        sign_a.extend_from_slice(&4u32.to_be_bytes());
+        sign_a.extend_from_slice(b"data");
+        sign_a.extend_from_slice(&0u32.to_be_bytes());
+        let sig_resp = rpc(&mut remote_client, &sign_a).await;
+        assert_eq!(sig_resp[0], 14);
+
+        drop(remote_client);
+        let _ = relay_task.await;
+        let _ = agent_task.await;
+
+        assert!(agent_saw_sign_a.load(Ordering::Acquire));
+        assert!(
+            !agent_saw_forbidden.load(Ordering::Acquire),
+            "forbidden opcode or unpinned key reached local mock agent!"
+        );
+    });
+}
+
+#[test]
+fn loopback_ssh_auth_banner_strips_ansi_osc_and_bidi_injection() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("banner");
+    let kh = work.path().join("known_hosts");
+
+    // Adversarial RFC 4252 §5.3 banner containing OSC 52, ANSI CSI, and Unicode Bidi RLO.
+    let evil_banner = "SAFE_BANNER \x1b]52;c;ZXZpbA==\x07\x1b[31mINJECTED\u{202E}BIDI\n";
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions {
+            banner: Some(evil_banner.to_string()),
+            ..Default::default()
+        }))
+        .expect("start banner server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    let output = Arc::new(Mutex::new(String::new()));
+    let out_cb = Arc::clone(&output);
+    let sess = SshSession::spawn_with_hooks(
+        server.ssh_config(kh),
+        false,
+        move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+        || {},
+        |_| {},
+    )
+    .unwrap();
+
+    assert!(wait_until(Duration::from_secs(5), || output.lock().contains("READY")));
+    let captured = output.lock().clone();
+    sess.close();
+
+    assert!(captured.contains("SAFE_BANNER"), "sanitized banner text missing: {captured:?}");
+    assert!(
+        !captured.contains("\x1b]52;"),
+        "adversarial OSC 52 survived banner sanitization: {captured:?}"
+    );
+    assert!(
+        !captured.contains('\u{202E}'),
+        "Unicode Bidi override survived banner sanitization: {captured:?}"
+    );
+}
+
+#[test]
+fn loopback_ssh_hashed_known_hosts_entry_matches_strict() {
+    use base64::Engine as _;
+
+    // RFC-compatible OpenSSH `HashKnownHosts` (`|1|<salt>|<hmac-sha1>`) helper.
+    fn sha1_block(state: &mut [u32; 5], block: &[u8; 64]) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    }
+    fn sha1(data: &[u8]) -> [u8; 20] {
+        let mut state = [0x6745_2301u32, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+        let mut msg = data.to_vec();
+        let bit_len = (data.len() as u64) * 8;
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for block in msg.as_chunks::<64>().0 {
+            sha1_block(&mut state, block);
+        }
+        let mut out = [0u8; 20];
+        for (i, s) in state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&s.to_be_bytes());
+        }
+        out
+    }
+    fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5Cu8; 64];
+        for (i, &b) in key.iter().enumerate() {
+            ipad[i] ^= b;
+            opad[i] ^= b;
+        }
+        let mut inner = Vec::with_capacity(64 + msg.len());
+        inner.extend_from_slice(&ipad);
+        inner.extend_from_slice(msg);
+        let h1 = sha1(&inner);
+        let mut outer = Vec::with_capacity(84);
+        outer.extend_from_slice(&opad);
+        outer.extend_from_slice(&h1);
+        sha1(&outer)
+    }
+
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("hashed-kh");
+    let kh = work.path().join("known_hosts");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions::default()))
+        .expect("start hashed kh server");
+
+    let host_token = format!("[127.0.0.1]:{}", server.port());
+    let salt = [0x3Cu8; 20];
+    let digest = hmac_sha1(&salt, host_token.as_bytes());
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let hashed_line = format!(
+        "|1|{}|{} {}\n",
+        b64.encode(salt),
+        b64.encode(digest),
+        server.host_public_key().to_openssh().unwrap()
+    );
+    fs::write(&kh, hashed_line).unwrap();
+
+    let output = Arc::new(Mutex::new(String::new()));
+    let out_cb = Arc::clone(&output);
+    let sess = SshSession::spawn_with_hooks(
+        server.ssh_config(kh),
+        false,
+        move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+        || {},
+        |_| {},
+    )
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || output.lock().contains("READY")),
+        "Hashed known_hosts entry failed under Strict; output={:?}",
+        *output.lock()
+    );
+    sess.close();
+}

@@ -65,6 +65,8 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked --workspace --no-fail-fast
+      - name: Headless Self-Check
+        run: cargo run --locked -p fjord-app -- --probe --self-check
 
   deps:
     runs-on: ubuntu-24.04
