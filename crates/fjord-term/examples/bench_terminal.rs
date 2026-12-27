@@ -93,7 +93,7 @@ fn bench_vt_six_categories() {
         img_payload.extend_from_slice(b64_row.as_bytes());
         img_payload.extend_from_slice(b"\x1b\\");
     }
-    let tail = "A".repeat(1368);
+    let tail = format!("{}==", "A".repeat(1366));
     img_payload.extend_from_slice(b"\x1b_Gm=0;");
     img_payload.extend_from_slice(tail.as_bytes());
     img_payload.extend_from_slice(b"\x1b\\");

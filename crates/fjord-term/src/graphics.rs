@@ -150,7 +150,52 @@ impl GraphicsParams {
 
 struct PendingChunk {
     params: GraphicsParams,
-    payload_b64: Vec<u8>,
+    /// Streaming decoded bytes (used when chunks arrive as clean 4-byte-aligned base64).
+    decoded: Vec<u8>,
+    /// True when `decoded` has already been swizzled from RGBA to BGRA inline in L1 cache.
+    already_bgra: bool,
+    /// Fallback raw base64 buffer used only if a chunk contains whitespace or misaligned padding.
+    fallback_b64: Option<Vec<u8>>,
+    /// Total base64 bytes accepted across chunks (for `MAX_PENDING_BASE64_BYTES` DoS cap).
+    total_b64_bytes: usize,
+}
+
+#[inline]
+fn swizzle_rgba_to_bgra_in_place(buf: &mut [u8]) {
+    for px in buf.as_chunks_mut::<4>().0 {
+        let v = u32::from_ne_bytes(*px);
+        *px = ((v & 0xFF00_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16))
+            .to_ne_bytes();
+    }
+}
+
+/// Try to base64-decode one clean, 4-byte-aligned chunk directly into `dst`, swizzling RGBA->BGRA
+/// in L1 cache if `swizzle_rgba` is set. Returns `false` if the chunk needs whitespace/alignment fallback.
+#[inline]
+fn try_decode_chunk_streaming(
+    payload_b64: &[u8],
+    dst: &mut Vec<u8>,
+    swizzle_rgba: bool,
+) -> bool {
+    if payload_b64.is_empty() {
+        return true;
+    }
+    if !payload_b64.len().is_multiple_of(4) || payload_b64.ends_with(b"=") {
+        return false;
+    }
+    let start = dst.len();
+    if BASE64.decode_vec(payload_b64, dst).is_err() {
+        dst.truncate(start);
+        return false;
+    }
+    if swizzle_rgba {
+        if !(dst.len() - start).is_multiple_of(4) {
+            dst.truncate(start);
+            return false;
+        }
+        swizzle_rgba_to_bgra_in_place(&mut dst[start..]);
+    }
+    true
 }
 
 /// Outcome of processing one `APC G`, `OSC 1337`, or DEC Sixel graphics command.
@@ -176,6 +221,7 @@ pub(crate) struct GraphicsStore {
     placements: Vec<StoredPlacement>,
     pending: Option<PendingChunk>,
     reusable_b64_buf: Vec<u8>,
+    reusable_decoded_buf: Vec<u8>,
     next_auto_id: u32,
 }
 
@@ -188,6 +234,7 @@ impl Default for GraphicsStore {
 impl GraphicsStore {
     const PER_IMAGE_OVERHEAD_BYTES: usize = 256;
     const MAX_REUSABLE_B64_CAP: usize = 512 * 1024;
+    const MAX_REUSABLE_DECODED_CAP: usize = 512 * 1024;
 
     pub(crate) fn new() -> Self {
         Self {
@@ -198,6 +245,7 @@ impl GraphicsStore {
             placements: Vec::new(),
             pending: None,
             reusable_b64_buf: Vec::new(),
+            reusable_decoded_buf: Vec::new(),
             next_auto_id: 1,
         }
     }
@@ -225,6 +273,14 @@ impl GraphicsStore {
                     .saturating_add(Self::PER_IMAGE_OVERHEAD_BYTES),
             );
             self.lru_order.retain(|&x| x != id);
+            if let Ok(owned) = Arc::try_unwrap(removed)
+                && let Ok(mut recycled) = Arc::try_unwrap(owned.bgra)
+                && recycled.capacity() <= Self::MAX_REUSABLE_DECODED_CAP
+                && recycled.capacity() > self.reusable_decoded_buf.capacity()
+            {
+                recycled.clear();
+                self.reusable_decoded_buf = recycled;
+            }
             true
         } else {
             false
@@ -371,10 +427,60 @@ impl GraphicsStore {
         screen_cols: usize,
         on_alt_screen: bool,
     ) -> GraphicsCommandOutcome {
-        let (control_bytes, payload_bytes) = match raw.iter().position(|&b| b == b';') {
+        let (control_bytes, payload_bytes) = match memchr::memchr(b';', raw) {
             Some(idx) => (&raw[..idx], &raw[idx + 1..]),
             None => (raw, &[][..]),
         };
+
+        // Ultra-fast path for chunked continuation frames (`m=1;...`), avoiding UTF-8/param parsing.
+        if control_bytes == b"m=1"
+            && let Some(pending) = self.pending.as_mut()
+        {
+            if pending.total_b64_bytes.saturating_add(payload_bytes.len())
+                > MAX_PENDING_BASE64_BYTES
+            {
+                let pending = self.pending.take().unwrap();
+                return GraphicsCommandOutcome {
+                    reply: format_reply(
+                        pending.params.image_id,
+                        pending.params.placement_id,
+                        pending.params.quiet,
+                        Err("EFBIG:image payload exceeds limit"),
+                    ),
+                    cursor_advance_rows: 0,
+                    placed_cols: 0,
+                    dirty: false,
+                };
+            }
+            pending.total_b64_bytes += payload_bytes.len();
+            if let Some(fb) = pending.fallback_b64.as_mut() {
+                fb.extend_from_slice(payload_bytes);
+            } else if !try_decode_chunk_streaming(
+                payload_bytes,
+                &mut pending.decoded,
+                pending.already_bgra,
+            ) {
+                // Rare non-aligned or whitespace-containing continuation: fall back cleanly.
+                let mut fb = std::mem::take(&mut self.reusable_b64_buf);
+                fb.clear();
+                if pending.already_bgra {
+                    swizzle_rgba_to_bgra_in_place(&mut pending.decoded);
+                    pending.already_bgra = false;
+                }
+                let re_enc = BASE64.encode(&pending.decoded);
+                fb.extend_from_slice(re_enc.as_bytes());
+                fb.extend_from_slice(payload_bytes);
+                pending.decoded.clear();
+                pending.fallback_b64 = Some(fb);
+            }
+            return GraphicsCommandOutcome {
+                reply: None,
+                cursor_advance_rows: 0,
+                placed_cols: 0,
+                dirty: false,
+            };
+        }
+
         let Ok(control_str) = std::str::from_utf8(control_bytes) else {
             return GraphicsCommandOutcome {
                 reply: None,
@@ -386,10 +492,17 @@ impl GraphicsStore {
 
         let chunk_params = GraphicsParams::parse(control_str);
 
+        enum AssembledPayload<'a> {
+            Base64(std::borrow::Cow<'a, [u8]>),
+            Decoded { bytes: Vec<u8>, already_bgra: bool },
+        }
+
         // If a chunked transfer is already in progress, append payload until `m=0`.
-        let (params, full_b64): (GraphicsParams, std::borrow::Cow<'_, [u8]>) =
+        let (params, assembled): (GraphicsParams, AssembledPayload<'_>) =
             if let Some(mut pending) = self.pending.take() {
-                if pending.payload_b64.len() + payload_bytes.len() > MAX_PENDING_BASE64_BYTES {
+                if pending.total_b64_bytes.saturating_add(payload_bytes.len())
+                    > MAX_PENDING_BASE64_BYTES
+                {
                     return GraphicsCommandOutcome {
                         reply: format_reply(
                             pending.params.image_id,
@@ -402,17 +515,87 @@ impl GraphicsStore {
                         dirty: false,
                     };
                 }
-                pending.payload_b64.extend_from_slice(payload_bytes);
-                if chunk_params.more_chunks {
-                    self.pending = Some(pending);
-                    return GraphicsCommandOutcome {
-                        reply: None,
-                        cursor_advance_rows: 0,
-                        placed_cols: 0,
-                        dirty: false,
+                pending.total_b64_bytes += payload_bytes.len();
+                if let Some(fb) = pending.fallback_b64.as_mut() {
+                    fb.extend_from_slice(payload_bytes);
+                    if chunk_params.more_chunks {
+                        self.pending = Some(pending);
+                        return GraphicsCommandOutcome {
+                            reply: None,
+                            cursor_advance_rows: 0,
+                            placed_cols: 0,
+                            dirty: false,
+                        };
+                    }
+                    let buf = pending.fallback_b64.take().unwrap();
+                    (
+                        pending.params,
+                        AssembledPayload::Base64(std::borrow::Cow::Owned(buf)),
+                    )
+                } else {
+                    let ok = if chunk_params.more_chunks {
+                        try_decode_chunk_streaming(
+                            payload_bytes,
+                            &mut pending.decoded,
+                            pending.already_bgra,
+                        )
+                    } else {
+                        // Final chunk (`m=0`): may end with `=` padding or trailing bytes; decode directly into `pending.decoded`.
+                        let start = pending.decoded.len();
+                        if BASE64.decode_vec(payload_bytes, &mut pending.decoded).is_ok() {
+                            if pending.already_bgra {
+                                swizzle_rgba_to_bgra_in_place(&mut pending.decoded[start..]);
+                            }
+                            true
+                        } else {
+                            pending.decoded.truncate(start);
+                            false
+                        }
                     };
+
+                    if !ok {
+                        let mut fb = std::mem::take(&mut self.reusable_b64_buf);
+                        fb.clear();
+                        if pending.already_bgra {
+                            swizzle_rgba_to_bgra_in_place(&mut pending.decoded);
+                            pending.already_bgra = false;
+                        }
+                        let re_enc = BASE64.encode(&pending.decoded);
+                        fb.extend_from_slice(re_enc.as_bytes());
+                        fb.extend_from_slice(payload_bytes);
+                        pending.decoded.clear();
+                        if chunk_params.more_chunks {
+                            pending.fallback_b64 = Some(fb);
+                            self.pending = Some(pending);
+                            return GraphicsCommandOutcome {
+                                reply: None,
+                                cursor_advance_rows: 0,
+                                placed_cols: 0,
+                                dirty: false,
+                            };
+                        }
+                        (
+                            pending.params,
+                            AssembledPayload::Base64(std::borrow::Cow::Owned(fb)),
+                        )
+                    } else if chunk_params.more_chunks {
+                        self.pending = Some(pending);
+                        return GraphicsCommandOutcome {
+                            reply: None,
+                            cursor_advance_rows: 0,
+                            placed_cols: 0,
+                            dirty: false,
+                        };
+                    } else {
+                        (
+                            pending.params,
+                            AssembledPayload::Decoded {
+                                bytes: pending.decoded,
+                                already_bgra: pending.already_bgra,
+                            },
+                        )
+                    }
                 }
-                (pending.params, std::borrow::Cow::Owned(pending.payload_b64))
             } else if chunk_params.more_chunks {
                 if chunk_params.medium != 'd' {
                     return GraphicsCommandOutcome {
@@ -440,16 +623,40 @@ impl GraphicsStore {
                         dirty: false,
                     };
                 }
-                let mut buf = std::mem::take(&mut self.reusable_b64_buf);
-                buf.clear();
-                if buf.capacity() < payload_bytes.len().max(16 * 1024) {
-                    buf.reserve(payload_bytes.len().max(16 * 1024));
+                let swizzle_rgba = chunk_params.format == 32 && chunk_params.compression == '\0';
+                let prealloc = if swizzle_rgba {
+                    (chunk_params.src_width as usize)
+                        .saturating_mul(chunk_params.src_height as usize)
+                        .saturating_mul(4)
+                        .clamp(16 * 1024, MAX_SINGLE_IMAGE_BYTES)
+                } else {
+                    payload_bytes.len().max(16 * 1024)
+                };
+                let mut decoded = std::mem::take(&mut self.reusable_decoded_buf);
+                decoded.clear();
+                if decoded.capacity() < prealloc {
+                    decoded.reserve(prealloc - decoded.capacity());
                 }
-                buf.extend_from_slice(payload_bytes);
-                self.pending = Some(PendingChunk {
-                    params: chunk_params,
-                    payload_b64: buf,
-                });
+                if try_decode_chunk_streaming(payload_bytes, &mut decoded, swizzle_rgba) {
+                    self.pending = Some(PendingChunk {
+                        params: chunk_params,
+                        decoded,
+                        already_bgra: swizzle_rgba,
+                        fallback_b64: None,
+                        total_b64_bytes: payload_bytes.len(),
+                    });
+                } else {
+                    let mut fb = std::mem::take(&mut self.reusable_b64_buf);
+                    fb.clear();
+                    fb.extend_from_slice(payload_bytes);
+                    self.pending = Some(PendingChunk {
+                        params: chunk_params,
+                        decoded: Vec::new(),
+                        already_bgra: false,
+                        fallback_b64: Some(fb),
+                        total_b64_bytes: payload_bytes.len(),
+                    });
+                }
                 return GraphicsCommandOutcome {
                     reply: None,
                     cursor_advance_rows: 0,
@@ -457,8 +664,42 @@ impl GraphicsStore {
                     dirty: false,
                 };
             } else {
-                (chunk_params, std::borrow::Cow::Borrowed(payload_bytes))
+                (
+                    chunk_params,
+                    AssembledPayload::Base64(std::borrow::Cow::Borrowed(payload_bytes)),
+                )
             };
+
+        let mut recyclable_b64: Option<Vec<u8>> = None;
+        let decode_assembled = |params: &GraphicsParams,
+                                assembled: AssembledPayload<'_>,
+                                recyclable: &mut Option<Vec<u8>>|
+         -> Result<(u32, u32, Vec<u8>), String> {
+            match assembled {
+                AssembledPayload::Base64(cow) => {
+                    let res = decode_image_payload(params, &cow);
+                    if let std::borrow::Cow::Owned(buf) = cow {
+                        *recyclable = Some(buf);
+                    }
+                    res
+                }
+                AssembledPayload::Decoded {
+                    mut bytes,
+                    already_bgra,
+                } => {
+                    if already_bgra {
+                        let expected = validate_dimensions(params.src_width, params.src_height)?;
+                        if bytes.len() < expected {
+                            return Err("EINVAL:truncated RGBA image payload".to_string());
+                        }
+                        bytes.truncate(expected);
+                        Ok((params.src_width, params.src_height, bytes))
+                    } else {
+                        decode_decoded_bytes(params, bytes)
+                    }
+                }
+            }
+        };
 
         let outcome = match params.action {
             // Query graphics support without storing or displaying.
@@ -476,7 +717,8 @@ impl GraphicsStore {
                         dirty: false,
                     };
                 }
-                let res = decode_image_payload(&params, &full_b64).map(|_| ());
+                let res =
+                    decode_assembled(&params, assembled, &mut recyclable_b64).map(|_| ());
                 GraphicsCommandOutcome {
                     reply: format_reply(
                         params.image_id,
@@ -504,22 +746,23 @@ impl GraphicsStore {
                         dirty: false,
                     };
                 }
-                let (width, height, bgra) = match decode_image_payload(&params, &full_b64) {
-                    Ok(decoded) => decoded,
-                    Err(err) => {
-                        return GraphicsCommandOutcome {
-                            reply: format_reply(
-                                params.image_id,
-                                params.placement_id,
-                                params.quiet,
-                                Err(&err),
-                            ),
-                            cursor_advance_rows: 0,
-                            placed_cols: 0,
-                            dirty: false,
-                        };
-                    }
-                };
+                let (width, height, bgra) =
+                    match decode_assembled(&params, assembled, &mut recyclable_b64) {
+                        Ok(decoded) => decoded,
+                        Err(err) => {
+                            return GraphicsCommandOutcome {
+                                reply: format_reply(
+                                    params.image_id,
+                                    params.placement_id,
+                                    params.quiet,
+                                    Err(&err),
+                                ),
+                                cursor_advance_rows: 0,
+                                placed_cols: 0,
+                                dirty: false,
+                            };
+                        }
+                    };
 
                 let (id, is_anonymous) = self.alloc_id(params.image_id);
                 let img = Arc::new(TerminalImage {
@@ -625,7 +868,7 @@ impl GraphicsStore {
                 dirty: false,
             },
         };
-        if let std::borrow::Cow::Owned(mut buf) = full_b64
+        if let Some(mut buf) = recyclable_b64
             && buf.capacity() <= Self::MAX_REUSABLE_B64_CAP
         {
             buf.clear();
@@ -1134,6 +1377,13 @@ fn decode_image_payload(params: &GraphicsParams, b64: &[u8]) -> Result<(u32, u32
         Err(_) => return Err("EINVAL:invalid base64 payload".to_string()),
     };
 
+    decode_decoded_bytes(params, decoded)
+}
+
+fn decode_decoded_bytes(
+    params: &GraphicsParams,
+    decoded: Vec<u8>,
+) -> Result<(u32, u32, Vec<u8>), String> {
     let raw_bytes = if params.compression == 'z' {
         let mut decoder = ZlibDecoder::new(decoded.as_slice());
         let mut out = Vec::new();
@@ -1183,7 +1433,9 @@ fn decode_raw_rgba_to_bgra(
     }
     raw.truncate(expected);
     for px in raw.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
+        let v = u32::from_ne_bytes(*px);
+        *px = ((v & 0xFF00_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16))
+            .to_ne_bytes();
     }
     Ok((width, height, raw))
 }

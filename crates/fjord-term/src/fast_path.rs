@@ -41,16 +41,25 @@ impl UnicodeWidthCache {
     fn width(&mut self, ch: char) -> Option<usize> {
         let cp = ch as u32;
         // Proven fast paths verified exhaustively against `unicode_width::UnicodeWidthChar::width`:
-        // - Latin-1 / Latin Extended (`U+00A1..=U+02FF` except soft hyphen `U+00AD`) & Cyrillic (`U+0400..=U+0482`, `U+048A..=U+04FF`): always width 1.
-        // - CJK Unified Ideographs (`U+4E00..=U+9FFF`) & Hangul Syllables (`U+AC00..=U+D7A3`): always width 2.
-        if ((0x00A1..=0x02FF).contains(&cp) && cp != 0x00AD)
-            || (0x0400..=0x0482).contains(&cp)
-            || (0x048A..=0x04FF).contains(&cp)
+        // - Latin-1 / Latin Extended (`U+00A1..=U+02FF` except `U+00AD`), Cyrillic (`U+0400..=U+0482`,
+        //   `U+048A..=U+04FF`), and common punctuation (`U+2010..=U+2027`): always width 1.
+        // - Hiragana (`U+3041..=U+3096`), Katakana (`U+30A1..=U+30FA`), CJK Unified Ideographs
+        //   (`U+4E00..=U+9FFF`), and Hangul Syllables (`U+AC00..=U+D7A3`): always width 2.
+        if cp < 0x0500 {
+            if ((0x00A1..=0x02FF).contains(&cp) && cp != 0x00AD)
+                || (0x0400..=0x0482).contains(&cp)
+                || (0x048A..=0x04FF).contains(&cp)
+            {
+                return Some(1);
+            }
+        } else if (0x4E00..=0x9FFF).contains(&cp)
+            || (0xAC00..=0xD7A3).contains(&cp)
+            || (0x3041..=0x3096).contains(&cp)
+            || (0x30A1..=0x30FA).contains(&cp)
         {
-            return Some(1);
-        }
-        if (0x4E00..=0x9FFF).contains(&cp) || (0xAC00..=0xD7A3).contains(&cp) {
             return Some(2);
+        } else if (0x2010..=0x2027).contains(&cp) {
+            return Some(1);
         }
         let idx = ((cp ^ (cp >> 8) ^ (cp >> 16)) & 0xFF) as usize;
         let entry = &mut self.entries[idx];
@@ -63,6 +72,30 @@ impl UnicodeWidthCache {
         };
         if w == 255 { None } else { Some(w as usize) }
     }
+}
+
+/// Safe 8-byte SWAR scan returning the prefix length of bytes in printable ASCII (`0x20..=0x7E`).
+#[inline(always)]
+fn scan_printable_ascii_len(slice: &[u8]) -> usize {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const ADD_LOW: u64 = 0x6060_6060_6060_6060;
+    const ADD_DEL: u64 = 0x0101_0101_0101_0101;
+    let mut n = 0usize;
+    for chunk in slice.as_chunks::<8>().0 {
+        let w = u64::from_ne_bytes(*chunk);
+        if (w & HI) == 0
+            && (w.wrapping_add(ADD_LOW) & HI) == HI
+            && (w.wrapping_add(ADD_DEL) & HI) == 0
+        {
+            n += 8;
+        } else {
+            break;
+        }
+    }
+    while n < slice.len() && slice[n].wrapping_sub(0x20) < 0x5f {
+        n += 1;
+    }
+    n
 }
 
 /// Process as much of `bytes` as possible starting from Ground state directly against `term`'s grid.
@@ -163,10 +196,7 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
             let avail = cols - col;
             let limit = (len - pos).min(avail);
             let slice = &bytes[pos..pos + limit];
-            let mut n = 1usize;
-            while n < limit && slice[n].wrapping_sub(0x20) < 0x5f {
-                n += 1;
-            }
+            let n = scan_printable_ascii_len(slice);
 
             if row_is_fresh
                 && fg == AnsiColor::Named(NamedColor::Foreground)
@@ -199,6 +229,28 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
             } else {
                 col = cols - 1;
                 input_needs_wrap = true;
+            }
+
+            // Fuse the ubiquitous `\r\n` line ending directly onto the end of an ASCII line so we
+            // skip 2 outer loop iterations and keep `row_is_fresh` hot without flipping false->true.
+            if pos + 1 < len && bytes[pos] == b'\r' && bytes[pos + 1] == b'\n' {
+                col = 0;
+                input_needs_wrap = false;
+                if line.0 + 1 == scroll_bottom {
+                    grid.cursor.template.fg = fg;
+                    grid.cursor.template.bg = bg;
+                    grid.cursor.template.flags = flags;
+                    grid.scroll_up(&(Line(scroll_top)..Line(scroll_bottom)), 1);
+                    if scroll_top == 0 {
+                        scrolled_top_edge = scrolled_top_edge.saturating_add(1);
+                    }
+                    row_is_fresh = true;
+                    row_fresh_bg = bg;
+                } else if (line.0 as usize) + 1 < screen_lines {
+                    line.0 += 1;
+                    row_is_fresh = false;
+                }
+                pos += 2;
             }
             continue;
         }
@@ -261,17 +313,16 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
             break;
         }
 
-        // 5. Multi-byte UTF-8 text run (`>= 0x80`): SIMD-delimited, chunk-validated row-slice writer.
+        // 5. Multi-byte UTF-8 text run (`>= 0x80`): chunk-validated, single-pass direct row writer.
+        //
+        // Decodes straight across `\r\n`-separated UTF-8 lines in a single `Chars` pass without
+        // per-line `memchr`, intermediate stack copies, or UTF-8 re-slicing. Slices rows in
+        // bounded 64-column spans so `row.occ` stays tight while keeping inner writes branch-light.
         if b0 >= 0x80 {
-            let rem = &bytes[pos..];
-            let end = pos
-                + memchr::memchr3(b'\r', b'\n', 0x1b, rem).unwrap_or(rem.len());
-            let valid_slice = match validated_utf8 {
-                Some((s, base)) if pos >= base && end <= base + s.len() => {
-                    &s[pos - base..end - base]
-                }
+            let valid_str = match validated_utf8 {
+                Some((s, base)) if pos >= base && pos < base + s.len() => &s[pos - base..],
                 _ => {
-                    let valid_str = match std::str::from_utf8(&bytes[pos..]) {
+                    let s = match std::str::from_utf8(&bytes[pos..]) {
                         Ok(s) => s,
                         Err(err) => {
                             let valid_up_to = err.valid_up_to();
@@ -284,19 +335,18 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
                             }
                         }
                     };
-                    validated_utf8 = Some((valid_str, pos));
-                    let slice_len = (end - pos).min(valid_str.len());
-                    &valid_str[..slice_len]
+                    validated_utf8 = Some((s, pos));
+                    s
                 }
             };
 
-            let total_valid_len = valid_slice.len();
-            let mut chars = valid_slice.chars();
+            let total_valid_len = valid_str.len();
+            let mut chars = valid_str.chars();
             let mut bail = false;
             let width_cache = grapheme.width_cache_mut();
             let mut pending_ch: Option<char> = None;
 
-            'row_loop: loop {
+            loop {
                 let first_ch = match pending_ch.take() {
                     Some(c) => c,
                     None => match chars.next() {
@@ -305,10 +355,38 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
                     },
                 };
 
-                // Stop cleanly on any C0 control (`\t`, `\x08`, `\x07`, `\x00`, etc.) or DEL (`0x7f`).
+                // Handle `\r` and `\n` inline so multi-line UTF-8 chunks never bounce out to the outer loop.
+                if first_ch == '\r' {
+                    if col > 0 {
+                        row_is_fresh = false;
+                    }
+                    col = 0;
+                    input_needs_wrap = false;
+                    continue;
+                }
+                if first_ch == '\n' {
+                    input_needs_wrap = false;
+                    if line.0 + 1 == scroll_bottom {
+                        grid.cursor.template.fg = fg;
+                        grid.cursor.template.bg = bg;
+                        grid.cursor.template.flags = flags;
+                        grid.scroll_up(&(Line(scroll_top)..Line(scroll_bottom)), 1);
+                        if scroll_top == 0 {
+                            scrolled_top_edge = scrolled_top_edge.saturating_add(1);
+                        }
+                        row_is_fresh = true;
+                        row_fresh_bg = bg;
+                    } else if (line.0 as usize) + 1 < screen_lines {
+                        line.0 += 1;
+                        row_is_fresh = false;
+                    }
+                    continue;
+                }
+
+                // Exit back to outer loop on `ESC` (handled by hot CSI or `vte`) or other C0/DEL.
                 if first_ch < ' ' || first_ch == '\x7f' {
                     pending_ch = Some(first_ch);
-                    bail = true;
+                    bail = first_ch != '\x1b';
                     break;
                 }
 
@@ -354,19 +432,19 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
                     input_needs_wrap = false;
                 }
 
-                let remaining_bytes = chars.as_str().len() + first_ch.len_utf8();
-                let slice_end = (col + remaining_bytes).min(cols);
                 let start_col = col;
+                let slice_end = (start_col + 64).min(cols);
                 let fast_default_attrs = row_is_fresh
                     && fg == AnsiColor::Named(NamedColor::Foreground)
                     && bg == row_fresh_bg
                     && flags.is_empty();
 
                 if fast_default_attrs {
-                    // Dedicated hot loop for freshly scrolled default-attr rows: zero wide-edge
-                    // checks, zero `extra` drops, zero `fg`/`bg` writes.
+                    // Single-pass direct write into freshly scrolled default-attr row.
                     let mut need_wrap_for_wide = false;
                     let mut wide_ch_to_wrap = '\0';
+                    let mut combining_to_attach: Option<char> = None;
+                    let mut stop_for_crlf = false;
                     {
                         let row = &mut grid[line][Column(start_col)..Column(slice_end)];
                         let mut off = 0usize;
@@ -374,9 +452,14 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
                         let mut cur_ch = Some(first_ch);
 
                         while let Some(ch) = cur_ch {
+                            if ch == '\r' || ch == '\n' {
+                                pending_ch = Some(ch);
+                                stop_for_crlf = true;
+                                break;
+                            }
                             if ch < ' ' || ch == '\x7f' {
                                 pending_ch = Some(ch);
-                                bail = true;
+                                bail = ch != '\x1b';
                                 break;
                             }
                             if ch.is_ascii() {
@@ -411,6 +494,10 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
                                 }
                             } else if w == 2 {
                                 if start_col + off + 1 >= cols {
+                                    if off >= max_off {
+                                        pending_ch = Some(ch);
+                                        break;
+                                    }
                                     row[off].c = ' ';
                                     row[off].flags =
                                         Flags::LEADING_WIDE_CHAR_SPACER | Flags::WRAPLINE;
@@ -431,34 +518,36 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
                                     input_needs_wrap = true;
                                     break;
                                 }
-                            } else {
-                                // `w == 0` combining mark.
-                                if off > 0 {
-                                    let mut tc = off - 1;
-                                    if row[tc].flags.contains(Flags::WIDE_CHAR_SPACER) && tc > 0 {
-                                        tc -= 1;
-                                    }
-                                    row[tc].push_zerowidth(ch);
-                                } else {
-                                    col = start_col;
-                                    let mut target_col = col.saturating_sub(1);
-                                    if grid[line][Column(target_col)]
-                                        .flags
-                                        .contains(Flags::WIDE_CHAR_SPACER)
-                                    {
-                                        target_col = target_col.saturating_sub(1);
-                                    }
-                                    grid[line][Column(target_col)].push_zerowidth(ch);
-                                    continue 'row_loop;
+                            } else if off > 0 {
+                                let mut tc = off - 1;
+                                if row[tc].flags.contains(Flags::WIDE_CHAR_SPACER) && tc > 0 {
+                                    tc -= 1;
                                 }
+                                row[tc].push_zerowidth(ch);
+                            } else {
+                                combining_to_attach = Some(ch);
+                                break;
                             }
                             cur_ch = chars.next();
                         }
+
                         col = if input_needs_wrap {
                             cols - 1
                         } else {
                             start_col + off
                         };
+                    }
+
+                    if let Some(comb) = combining_to_attach {
+                        let mut target_col = col.saturating_sub(1);
+                        if grid[line][Column(target_col)]
+                            .flags
+                            .contains(Flags::WIDE_CHAR_SPACER)
+                        {
+                            target_col = target_col.saturating_sub(1);
+                        }
+                        grid[line][Column(target_col)].push_zerowidth(comb);
+                        continue;
                     }
 
                     if need_wrap_for_wide {
@@ -501,15 +590,41 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
                             col = cols - 1;
                             input_needs_wrap = true;
                         }
+                        continue;
                     }
 
-                    if bail {
+                    if stop_for_crlf {
+                        if pending_ch == Some('\r') && chars.as_str().starts_with('\n') {
+                            pending_ch = None;
+                            let _ = chars.next();
+                            col = 0;
+                            input_needs_wrap = false;
+                            if line.0 + 1 == scroll_bottom {
+                                grid.cursor.template.fg = fg;
+                                grid.cursor.template.bg = bg;
+                                grid.cursor.template.flags = flags;
+                                grid.scroll_up(&(Line(scroll_top)..Line(scroll_bottom)), 1);
+                                if scroll_top == 0 {
+                                    scrolled_top_edge = scrolled_top_edge.saturating_add(1);
+                                }
+                                row_is_fresh = true;
+                                row_fresh_bg = bg;
+                            } else if (line.0 as usize) + 1 < screen_lines {
+                                line.0 += 1;
+                                row_is_fresh = false;
+                            }
+                            continue;
+                        }
+                        continue;
+                    }
+
+                    if bail || pending_ch == Some('\x1b') {
                         break;
                     }
                     continue;
                 }
 
-                // General path (existing row or non-default attributes).
+                // General path (existing row or non-default attributes): single-pass direct write.
                 if !row_is_fresh
                     && col > 0
                     && grid[line][Column(col)]
@@ -523,6 +638,7 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
                 let mut need_wrap_for_wide = false;
                 let mut wide_ch_to_wrap = '\0';
                 let mut right_edge_was_wide = false;
+                let mut combining_to_attach: Option<char> = None;
 
                 {
                     let row = &mut grid[line][Column(start_col)..Column(slice_end)];
@@ -531,9 +647,13 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
                     let mut cur_ch = Some(first_ch);
 
                     while let Some(ch) = cur_ch {
+                        if ch == '\r' || ch == '\n' {
+                            pending_ch = Some(ch);
+                            break;
+                        }
                         if ch < ' ' || ch == '\x7f' {
                             pending_ch = Some(ch);
-                            bail = true;
+                            bail = ch != '\x1b';
                             break;
                         }
                         let w = if ch.is_ascii() {
@@ -548,7 +668,6 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
                                 }
                             }
                         };
-
                         if w == 0 {
                             if off > 0 {
                                 let mut tc = off - 1;
@@ -559,18 +678,9 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
                                 cur_ch = chars.next();
                                 continue;
                             }
-                            col = start_col;
-                            let mut target_col = col.saturating_sub(1);
-                            if grid[line][Column(target_col)]
-                                .flags
-                                .contains(Flags::WIDE_CHAR_SPACER)
-                            {
-                                target_col = target_col.saturating_sub(1);
-                            }
-                            grid[line][Column(target_col)].push_zerowidth(ch);
-                            continue 'row_loop;
+                            combining_to_attach = Some(ch);
+                            break;
                         }
-
                         if w == 1 {
                             if off >= max_off {
                                 pending_ch = Some(ch);
@@ -602,6 +712,10 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
                             }
                         } else {
                             if start_col + off + 1 >= cols {
+                                if off >= max_off {
+                                    pending_ch = Some(ch);
+                                    break;
+                                }
                                 let placeholder = &mut row[off];
                                 if !row_is_fresh
                                     && start_col + off <= 1
@@ -682,6 +796,18 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
                     }
                 }
 
+                if let Some(comb) = combining_to_attach {
+                    let mut target_col = col.saturating_sub(1);
+                    if grid[line][Column(target_col)]
+                        .flags
+                        .contains(Flags::WIDE_CHAR_SPACER)
+                    {
+                        target_col = target_col.saturating_sub(1);
+                    }
+                    grid[line][Column(target_col)].push_zerowidth(comb);
+                    continue;
+                }
+
                 if need_wrap_for_wide {
                     if line.0 + 1 >= scroll_bottom {
                         grid.cursor.template.fg = fg;
@@ -722,17 +848,17 @@ pub(crate) fn advance_ground_bulk<T: EventListener>(
                         col = cols - 1;
                         input_needs_wrap = true;
                     }
+                    continue;
                 }
 
-                if bail {
+                if bail || pending_ch == Some('\x1b') {
                     break;
                 }
             }
 
-            let unconsumed_tail =
-                chars.as_str().len() + pending_ch.map_or(0, char::len_utf8);
+            let unconsumed_tail = chars.as_str().len() + pending_ch.map_or(0, char::len_utf8);
             pos += total_valid_len - unconsumed_tail;
-            if bail || pos < end {
+            if bail {
                 break;
             }
             continue;

@@ -175,6 +175,26 @@ pub(crate) struct SixelCommand {
     pub cursor_right: bool,
 }
 
+/// Complete `APC G` inline graphics command payload (`ESC _ G <payload> ESC \`).
+///
+/// When the entire sequence fits inside the incoming chunk, borrows `(start, end)` directly into
+/// `chunk` with zero heap allocations or byte copies; cross-chunk sequences assemble into `Owned`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApcCommand {
+    Borrowed(usize, usize),
+    Owned(Vec<u8>),
+}
+
+impl ApcCommand {
+    #[inline]
+    pub(crate) fn as_bytes<'a>(&'a self, chunk: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::Borrowed(start, end) => &chunk[*start..*end],
+            Self::Owned(buf) => buf.as_slice(),
+        }
+    }
+}
+
 /// Result produced after scanning one incoming PTY/SSH byte chunk.
 #[derive(Debug, Default)]
 pub(crate) struct ScanOutcome {
@@ -200,8 +220,10 @@ pub(crate) struct ScanOutcome {
     pub(crate) has_osc: bool,
     /// True if this chunk entered/touched an APC/SOS/PM sequence so `OscLengthGuard` can skip its payload before `vte`.
     pub(crate) has_apc: bool,
-    /// True if this chunk started and ended in `Ground` and contained strictly complete `APC G` sequences.
-    pub(crate) only_apc_g: bool,
+    /// True if this chunk started and ended in `Ground` and contained strictly sequences that
+    /// `vte` ignores or aborts (`APC G` graphics and/or oversized ignored OSCs), allowing `vte`
+    /// and `OscLengthGuard` to be skipped in a single SIMD pass.
+    pub(crate) skip_vte_entirely: bool,
     /// True if this chunk contained an inline conformance sequence (`DECSTR`/`DECRQSS`/`DECSCA`/
     /// `DECSEL`/`DECSED`/`DECSLRM`/`DECIC`/`DECDC`/`DECDWL`/`DECDHL`/VT420 rect op)
     /// or ended inside an incomplete control sequence, so `InlineExtState` must inspect it.
@@ -213,7 +235,7 @@ pub(crate) struct ScanOutcome {
     /// Semantic prompt/command events from `OSC 133` observed in this chunk.
     pub prompt_events: Vec<PromptMarkEvent>,
     /// Complete `APC G` inline graphics command payloads (`ESC _ G <payload> ESC \`).
-    pub graphics_commands: Vec<Vec<u8>>,
+    pub graphics_commands: Vec<ApcCommand>,
     /// Complete `OSC 1337;File=...` inline image payloads (`<args>:<base64>`).
     pub inline_image_commands: Vec<Vec<u8>>,
     /// Complete DEC Sixel DCS commands with active `?80`/`?8452` flags.
@@ -522,7 +544,8 @@ impl ProtocolInterceptor {
             outcome.has_apc = true;
         }
 
-        let mut only_apc_g = self.state == ScanState::Ground && !chunk.is_empty();
+        let mut only_skip_vte = self.state == ScanState::Ground && !chunk.is_empty();
+        let mut saw_skip_vte_seq = false;
         let mut saw_ground_cr = false;
         let mut saw_redraw_csi = false;
         let mut idx = 0usize;
@@ -530,51 +553,119 @@ impl ProtocolInterceptor {
             // SIMD fast-skip over plain Ground text between ESC / CR / LF bytes.
             if self.state == ScanState::Ground {
                 let Some(rel) = memchr::memchr3(0x1b, b'\n', b'\r', &chunk[idx..]) else {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                     break;
                 };
                 if rel > 0 {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                 }
                 idx += rel;
                 match chunk[idx] {
                     0x1b => {
-                        // Inline hot CSI fast path: parse complete `ESC [ <params> <final>` in one
-                        // step without bouncing through `Esc -> Csi -> Ground`.
-                        if idx + 2 < chunk.len() && chunk[idx + 1] == b'[' {
-                            only_apc_g = false;
-                            let start = idx + 2;
-                            let mut p = start;
-                            while p < chunk.len() && (0x20..=0x3f).contains(&chunk[p]) {
-                                p += 1;
-                            }
-                            if p < chunk.len() && (0x40..=0x7e).contains(&chunk[p]) {
-                                let params = &chunk[start..p];
-                                let final_byte = chunk[p];
-                                idx = p + 1;
-                                if params.len() <= MAX_CSI_BUF
-                                    && ((!matches!(final_byte, b'm' | b'K' | b'C' | b'D' | b'G'))
-                                        || params.first().is_some_and(|&c| c == b'>' || c == b'?'))
-                                {
-                                    self.handle_csi_slice(
-                                        params,
-                                        final_byte,
-                                        now,
-                                        &mut outcome,
-                                        &mut saw_redraw_csi,
-                                    );
+                        if idx + 2 < chunk.len() {
+                            match chunk[idx + 1] {
+                                // Inline hot CSI fast path: parse complete `ESC [ <params> <final>`
+                                // in one step without bouncing through `Esc -> Csi -> Ground`.
+                                b'[' => {
+                                    only_skip_vte = false;
+                                    let start = idx + 2;
+                                    let mut p = start;
+                                    while p < chunk.len() && (0x20..=0x3f).contains(&chunk[p]) {
+                                        p += 1;
+                                    }
+                                    if p < chunk.len() && (0x40..=0x7e).contains(&chunk[p]) {
+                                        let params = &chunk[start..p];
+                                        let final_byte = chunk[p];
+                                        idx = p + 1;
+                                        if params.len() <= MAX_CSI_BUF
+                                            && ((!matches!(
+                                                final_byte,
+                                                b'm' | b'K' | b'C' | b'D' | b'G'
+                                            )) || params
+                                                .first()
+                                                .is_some_and(|&c| c == b'>' || c == b'?'))
+                                        {
+                                            self.handle_csi_slice(
+                                                params,
+                                                final_byte,
+                                                now,
+                                                &mut outcome,
+                                                &mut saw_redraw_csi,
+                                            );
+                                        }
+                                        continue;
+                                    }
                                 }
-                                continue;
+                                // Inline zero-copy `APC G` fast path: borrow `&chunk[s..e]` directly
+                                // with zero heap allocations or byte copies.
+                                b'_' if chunk[idx + 2] == b'G' => {
+                                    let payload_start = idx + 3;
+                                    let stop = find_st_stop(&chunk[payload_start..]);
+                                    let payload_end = payload_start + stop;
+                                    if payload_end + 1 < chunk.len()
+                                        && chunk[payload_end] == 0x1b
+                                        && chunk[payload_end + 1] == b'\\'
+                                    {
+                                        outcome.has_apc = true;
+                                        saw_skip_vte_seq = true;
+                                        if stop <= MAX_APC_BUF {
+                                            outcome.graphics_commands.push(ApcCommand::Borrowed(
+                                                payload_start,
+                                                payload_end,
+                                            ));
+                                        }
+                                        idx = payload_end + 2;
+                                        continue;
+                                    }
+                                }
+                                // Inline fast path for complete oversized non-clipboard/non-hyperlink
+                                // OSCs (`> 1024` bytes) that neither `ProtocolInterceptor` nor `vte`
+                                // retains (mirroring `OscLengthGuard`'s abort limit in a single SIMD pass).
+                                b']' => {
+                                    let osc_start = idx + 2;
+                                    let prefix = &chunk[osc_start..(osc_start + 6).min(chunk.len())];
+                                    let is_protocol_osc = prefix.starts_with(b"7;")
+                                        || prefix.starts_with(b"9;")
+                                        || prefix.starts_with(b"99;")
+                                        || prefix.starts_with(b"133;")
+                                        || prefix.starts_with(b"777;")
+                                        || prefix.starts_with(b"1337;");
+                                    let is_large_vte_osc =
+                                        prefix.starts_with(b"52;") || prefix.starts_with(b"8;");
+                                    if !is_protocol_osc && !is_large_vte_osc && prefix.contains(&b';')
+                                    {
+                                        let stop = find_osc_stop(&chunk[osc_start..]);
+                                        if stop > crate::MAX_VTE_TITLE_OSC_BYTES {
+                                            let term_pos = osc_start + stop;
+                                            if term_pos < chunk.len() && chunk[term_pos] == 0x07 {
+                                                outcome.has_osc = true;
+                                                saw_skip_vte_seq = true;
+                                                idx = term_pos + 1;
+                                                continue;
+                                            }
+                                            if term_pos + 1 < chunk.len()
+                                                && chunk[term_pos] == 0x1b
+                                                && chunk[term_pos + 1] == b'\\'
+                                            {
+                                                outcome.has_osc = true;
+                                                saw_skip_vte_seq = true;
+                                                idx = term_pos + 2;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         self.state = ScanState::Esc;
                     }
                     b'\n' => {
-                        only_apc_g = false;
+                        only_skip_vte = false;
                         outcome.total_newlines += 1;
                     }
                     _ => {
-                        only_apc_g = false;
+                        only_skip_vte = false;
                         saw_ground_cr = true;
                     }
                 }
@@ -782,7 +873,7 @@ impl ProtocolInterceptor {
                         if self.apc_buf.len() + slice.len() <= MAX_APC_BUF {
                             self.apc_buf.extend_from_slice(slice);
                         } else {
-                            only_apc_g = false;
+                            only_skip_vte = false;
                             self.apc_buf = Vec::new();
                             self.state = ScanState::ApcDrop;
                         }
@@ -807,7 +898,7 @@ impl ProtocolInterceptor {
 
             // Per ECMA-48, CAN (0x18) and SUB (0x1A) abort any in-progress control sequence immediately.
             if b == 0x18 || b == 0x1a {
-                only_apc_g = false;
+                only_skip_vte = false;
                 self.csi_buf.clear();
                 self.csi_overflow = false;
                 self.reset_osc_buf();
@@ -826,7 +917,7 @@ impl ProtocolInterceptor {
                         outcome.has_apc = true;
                         self.state = ScanState::ApcStart;
                     } else if b == b'c' {
-                        only_apc_g = false;
+                        only_skip_vte = false;
                         // RIS (Reset to Initial State): clear sync/DECTCEM/reporting state so the
                         // interceptor stays in lockstep with `alacritty_terminal`.
                         self.sync_active = false;
@@ -858,12 +949,12 @@ impl ProtocolInterceptor {
                         outcome.sync_ended = true;
                         self.state = ScanState::Ground;
                     } else {
-                        only_apc_g = false;
+                        only_skip_vte = false;
                         self.enter_after_esc(b, &mut outcome);
                     }
                 }
                 ScanState::EscHash => {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                     if matches!(b, b'3' | b'4' | b'5' | b'6') {
                         outcome.has_inline_ext = true;
                         self.state = ScanState::Ground;
@@ -876,7 +967,7 @@ impl ProtocolInterceptor {
                     }
                 }
                 ScanState::EscIntermediate => {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                     if b == 0x1b {
                         self.state = ScanState::Esc;
                     } else if (0x30..=0x7e).contains(&b) {
@@ -884,7 +975,7 @@ impl ProtocolInterceptor {
                     }
                 }
                 ScanState::Csi => {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                     if b == 0x1b {
                         self.csi_buf.clear();
                         self.csi_overflow = false;
@@ -913,7 +1004,7 @@ impl ProtocolInterceptor {
                     }
                 }
                 ScanState::Osc => {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                     if b == 0x07 {
                         // BEL terminates OSC.
                         self.handle_osc(&mut outcome);
@@ -924,7 +1015,7 @@ impl ProtocolInterceptor {
                     }
                 }
                 ScanState::OscEsc => {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                     if b == b'\\' {
                         // ST (`ESC \`) terminates OSC.
                         self.handle_osc(&mut outcome);
@@ -936,7 +1027,7 @@ impl ProtocolInterceptor {
                     }
                 }
                 ScanState::OscDrop => {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                     if b == 0x07 {
                         self.state = ScanState::Ground;
                     } else if b == 0x1b {
@@ -944,7 +1035,7 @@ impl ProtocolInterceptor {
                     }
                 }
                 ScanState::OscDropEsc => {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                     if b == b'\\' {
                         self.state = ScanState::Ground;
                     } else {
@@ -952,13 +1043,13 @@ impl ProtocolInterceptor {
                     }
                 }
                 ScanState::Dcs => {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                     if b == 0x1b {
                         self.state = ScanState::DcsEsc;
                     }
                 }
                 ScanState::DcsEsc => {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                     if b == b'\\' {
                         self.handle_dcs(&mut outcome);
                         self.reset_dcs_buf();
@@ -969,13 +1060,13 @@ impl ProtocolInterceptor {
                     }
                 }
                 ScanState::DcsDrop => {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                     if b == 0x1b {
                         self.state = ScanState::DcsDropEsc;
                     }
                 }
                 ScanState::DcsDropEsc => {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                     if b == b'\\' {
                         self.state = ScanState::Ground;
                     } else {
@@ -987,7 +1078,7 @@ impl ProtocolInterceptor {
                         self.apc_buf.clear();
                         self.state = ScanState::ApcG;
                     } else {
-                        only_apc_g = false;
+                        only_skip_vte = false;
                         if b == 0x1b {
                             self.state = ScanState::SosPmEsc;
                         } else {
@@ -1002,22 +1093,25 @@ impl ProtocolInterceptor {
                 }
                 ScanState::ApcEsc => {
                     if b == b'\\' {
-                        outcome.graphics_commands.push(std::mem::take(&mut self.apc_buf));
+                        saw_skip_vte_seq = true;
+                        outcome
+                            .graphics_commands
+                            .push(ApcCommand::Owned(std::mem::take(&mut self.apc_buf)));
                         self.state = ScanState::Ground;
                     } else {
-                        only_apc_g = false;
+                        only_skip_vte = false;
                         self.apc_buf = Vec::new();
                         self.enter_after_esc(b, &mut outcome);
                     }
                 }
                 ScanState::ApcDrop => {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                     if b == 0x1b {
                         self.state = ScanState::ApcDropEsc;
                     }
                 }
                 ScanState::ApcDropEsc => {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                     if b == b'\\' {
                         self.state = ScanState::Ground;
                     } else {
@@ -1025,13 +1119,13 @@ impl ProtocolInterceptor {
                     }
                 }
                 ScanState::SosPm => {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                     if b == 0x1b {
                         self.state = ScanState::SosPmEsc;
                     }
                 }
                 ScanState::SosPmEsc => {
-                    only_apc_g = false;
+                    only_skip_vte = false;
                     if b == b'\\' {
                         self.state = ScanState::Ground;
                     } else {
@@ -1042,7 +1136,7 @@ impl ProtocolInterceptor {
         }
 
         if self.state != ScanState::Ground {
-            only_apc_g = false;
+            only_skip_vte = false;
             // Chunk ended mid-sequence (e.g. split `ESC ]`, `DCS ... ESC`, `APC ... ESC`):
             // ensure both `OscLengthGuard` and `InlineExtState` observe the partial tail.
             outcome.has_inline_ext = true;
@@ -1063,8 +1157,8 @@ impl ProtocolInterceptor {
             }
         }
 
-        outcome.only_apc_g =
-            only_apc_g && self.state == ScanState::Ground && !outcome.graphics_commands.is_empty();
+        outcome.skip_vte_entirely =
+            only_skip_vte && self.state == ScanState::Ground && saw_skip_vte_seq;
 
         if saw_redraw_csi && !outcome.had_full_clear && !outcome.sync_ended {
             self.arm_redraw_coalesce(now, REDRAW_COALESCE_QUIET, REDRAW_COALESCE_MAX);

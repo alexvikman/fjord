@@ -487,7 +487,7 @@ const MAX_REPLIES_PER_CHUNK: usize = 16;
 const MAX_REPLY_BYTES_PER_CHUNK: usize = 4096;
 const MAX_VTE_OSC_BYTES: usize = 128 * 1024;
 const MAX_VTE_HYPERLINK_OSC_BYTES: usize = 4096;
-const MAX_VTE_TITLE_OSC_BYTES: usize = 1024;
+pub(crate) const MAX_VTE_TITLE_OSC_BYTES: usize = 1024;
 
 /// Reassembles valid multi-byte UTF-8 codepoints split across chunk boundaries before feeding
 /// `vte::ansi::Processor`, preventing upstream `vte::Parser::advance_partial_utf8` from dropping
@@ -1714,10 +1714,31 @@ impl IoPipelineState {
                 (reader_on_event)(TerminalEvent::Notification(note));
             }
 
-            let skip_vte = scan.only_apc_g
+            let skip_vte = scan.skip_vte_entirely
                 && !osc_guard.is_active()
                 && !utf8_assembler.has_carry()
                 && ext_state.is_ground();
+
+            // Pure ignored/oversized escape-only chunk with no graphics or protocol side effects:
+            // avoid locking `reader_term` or waking the UI unnecessarily.
+            if skip_vte
+                && scan.graphics_commands.is_empty()
+                && scan.inline_image_commands.is_empty()
+                && scan.sixel_commands.is_empty()
+                && !scan.had_ris_reset
+                && !scan.had_erase_scrollback
+                && scan.prompt_events.is_empty()
+                && !scan.sync_ended
+            {
+                if let Some(t0) = prof_t0 {
+                    fjord_ssh::profiler::record_term_batch(
+                        bytes.len(),
+                        t0.elapsed().as_micros() as u64,
+                        scan.suppress_wakeup,
+                    );
+                }
+                return;
+            }
 
             let (
                 scrolled_lines,
@@ -1881,22 +1902,37 @@ impl IoPipelineState {
                 let cell_h = (sz.pixel_height / sz.rows.max(1)).max(16);
                 let mut cur_line = cursor_line;
                 let mut cur_col = cursor_col;
-                for cmd in &scan.graphics_commands {
-                    let g_out = reader_graphics.lock().handle_apc_command(
-                        cmd,
-                        cur_line,
-                        cur_col,
-                        cell_w,
-                        cell_h,
-                        screen_cols,
-                        is_alt,
-                    );
-                    graphics_dirty |= g_out.dirty;
-                    if let Some(reply) = g_out.reply {
-                        send_budgeted_reply(&reply);
+                // Process consecutive `APC G` commands under a single `reader_graphics` lock,
+                // releasing only when a placement actually advances the terminal cursor.
+                let mut cmd_idx = 0usize;
+                while cmd_idx < scan.graphics_commands.len() {
+                    let mut pending_advance = 0usize;
+                    {
+                        let mut gfx = reader_graphics.lock();
+                        while cmd_idx < scan.graphics_commands.len() {
+                            let cmd_bytes = scan.graphics_commands[cmd_idx].as_bytes(bytes);
+                            cmd_idx += 1;
+                            let g_out = gfx.handle_apc_command(
+                                cmd_bytes,
+                                cur_line,
+                                cur_col,
+                                cell_w,
+                                cell_h,
+                                screen_cols,
+                                is_alt,
+                            );
+                            graphics_dirty |= g_out.dirty;
+                            if let Some(reply) = g_out.reply {
+                                send_budgeted_reply(&reply);
+                            }
+                            if g_out.cursor_advance_rows > 0 {
+                                pending_advance = g_out.cursor_advance_rows;
+                                break;
+                            }
+                        }
                     }
-                    if g_out.cursor_advance_rows > 0 {
-                        let newlines = "\r\n".repeat(g_out.cursor_advance_rows.min(200));
+                    if pending_advance > 0 {
+                        let newlines = "\r\n".repeat(pending_advance.min(200));
                         let (extra_scroll, next_line, next_col, next_min) = {
                             let mut locked = reader_term.lock();
                             let prev_h = locked.history_size();
@@ -1920,7 +1956,8 @@ impl IoPipelineState {
                         };
                         if extra_scroll > 0 {
                             if !is_alt {
-                                extra_primary_scroll = extra_primary_scroll.saturating_add(extra_scroll);
+                                extra_primary_scroll =
+                                    extra_primary_scroll.saturating_add(extra_scroll);
                                 min_history_line = next_min;
                             }
                             grapheme_state.prune_history(next_min);
