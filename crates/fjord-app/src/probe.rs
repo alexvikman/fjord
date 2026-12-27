@@ -1,0 +1,1461 @@
+//! Headless protocol, RFC conformance, performance stress, and live connection probe
+//! (`fjord-app --probe [options]`).
+//!
+//! Runs without opening any GUI window. Supports two complementary targets:
+//! 1. **Self-spun local targets (`--self-check` / `--mode=loopback`)**: spins up in-process
+//!    loopback SSH-2, SFTP v3, JumpHost, HTTP CONNECT/SOCKS5 proxy, and TCP echo servers on
+//!    ephemeral `127.0.0.1:0` ports alongside a real local PTY and Fjord's production
+//!    terminal pipeline — zero external hosts or credentials needed.
+//! 2. **Live external OpenSSH hosts (`--host=...` or `.probe.env`)**: exercises real network
+//!    SSH/SFTP handshakes, resize, rekey, and transfer throughput against a live server.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use fjord_ssh::forward::{
+    DynamicForwardSpec, LocalForwardSpec, PortForwardManager, RemoteForwardSpec,
+};
+use fjord_ssh::loopback::{
+    LoopbackEchoServer, LoopbackHttpProxy, LoopbackSocks5Proxy, LoopbackSshOptions,
+    LoopbackSshServer, ephemeral_ed25519_key, sign_host_certificate,
+};
+use fjord_ssh::profiler;
+use fjord_ssh::pty::LocalPtyConfig;
+use fjord_ssh::sftp::{SftpSession, TransferConflictPolicy};
+use fjord_ssh::ssh::{
+    HostKeyPolicy, SshAuth, SshConfig, SshSession, set_keyboard_interactive_handler,
+};
+use fjord_ssh::{
+    SessionExit, SessionExitKind, SessionSize, SessionTransport, SshProxyConfig, SshSignal,
+};
+use fjord_term::palette::TerminalPalette;
+use fjord_term::{RenderSnapshot, Terminal, TerminalEvent, UrlMatch, suspicious_url_reason};
+use parking_lot::Mutex;
+use serde::Serialize;
+use zeroize::Zeroizing;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeMode {
+    All,
+    Loopback,
+    Term,
+    Pty,
+    Ssh,
+    Sftp,
+    Live,
+}
+
+#[derive(Debug, Clone)]
+struct ProbeOptions {
+    mode: ProbeMode,
+    self_check: bool,
+    host: Option<String>,
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+    policy: HostKeyPolicy,
+    stress_mb: usize,
+    duration_secs: u64,
+    json_out: Option<PathBuf>,
+}
+
+#[derive(Debug, Serialize)]
+struct PhaseReport {
+    phase: String,
+    passed: bool,
+    elapsed_ms: u64,
+    metrics: serde_json::Value,
+    diagnostics: Vec<String>,
+    failures: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProbeReport {
+    version: String,
+    os: &'static str,
+    arch: &'static str,
+    self_check: bool,
+    profiler_summary_path: String,
+    phases: Vec<PhaseReport>,
+    all_passed: bool,
+}
+
+/// Entrypoint invoked from `main()` when `--probe` is passed on the command line.
+pub fn run_cli(args: &[String]) -> i32 {
+    let opts = match parse_options(args) {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+
+    let profiles_dir = crate::diagnostics::logs_dir().join("profiles");
+    profiler::set_output_dir(Some(profiles_dir.clone()));
+    profiler::set_global_profiling_enabled(true);
+    profiler::reset_session();
+    profiler::milestone("probe", "start", format!("mode={:?} self_check={}", opts.mode, opts.self_check));
+
+    println!(
+        "=== Fjord Headless Probe ===\nVersion: {} | OS: {}/{} | Mode: {:?} | Self-Check: {}",
+        crate::updater::current_version_label(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        opts.mode,
+        opts.self_check
+    );
+
+    let mut phases: Vec<PhaseReport> = Vec::new();
+
+    let run_term = matches!(opts.mode, ProbeMode::All | ProbeMode::Loopback | ProbeMode::Term);
+    let run_pty = matches!(opts.mode, ProbeMode::All | ProbeMode::Loopback | ProbeMode::Pty);
+    let run_loopback_ssh = matches!(opts.mode, ProbeMode::All | ProbeMode::Loopback);
+    let run_live = matches!(
+        opts.mode,
+        ProbeMode::Ssh | ProbeMode::Sftp | ProbeMode::Live
+    ) || (opts.mode == ProbeMode::All && opts.host.is_some());
+
+    if run_term {
+        let rep = run_terminal_rfc_conformance_phase();
+        print_phase_report(&rep);
+        phases.push(rep);
+
+        let stress = run_terminal_stress_phase(opts.stress_mb);
+        print_phase_report(&stress);
+        phases.push(stress);
+    }
+
+    if run_pty {
+        let rep = run_local_pty_phase();
+        print_phase_report(&rep);
+        phases.push(rep);
+    }
+
+    if run_loopback_ssh {
+        let rep = run_loopback_ssh_sftp_forward_phase();
+        print_phase_report(&rep);
+        phases.push(rep);
+    }
+
+    if run_live {
+        let rep = run_live_host_phase(&opts);
+        print_phase_report(&rep);
+        phases.push(rep);
+    }
+
+    profiler::milestone("probe", "complete", format!("phases={}", phases.len()));
+    let summary_path = profiler::flush_summary_sync();
+
+    if opts.self_check || run_loopback_ssh {
+        let rep = run_profiler_validation_phase(&summary_path, run_loopback_ssh, run_term);
+        print_phase_report(&rep);
+        phases.push(rep);
+    }
+
+    let all_passed = phases.iter().all(|p| p.passed);
+    let report = ProbeReport {
+        version: crate::updater::current_version_label(),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        self_check: opts.self_check,
+        profiler_summary_path: summary_path.display().to_string(),
+        phases,
+        all_passed,
+    };
+
+    let json_path = opts
+        .json_out
+        .unwrap_or_else(|| profiles_dir.join("probe-latest.json"));
+    if let Some(parent) = json_path.parent() {
+        let _ = crate::diagnostics::ensure_private_dir(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&report)
+        && crate::diagnostics::write_private_report_file(&json_path, &json).is_ok()
+    {
+        println!("\nSaved probe JSON report: {}", json_path.display());
+    }
+    println!("Saved profiler summary:  {}", summary_path.display());
+
+    println!("\n=== Probe Verdict ===");
+    if report.all_passed {
+        println!("  PASS: all {} probe phases succeeded", report.phases.len());
+        0
+    } else {
+        for p in &report.phases {
+            for f in &p.failures {
+                println!("  FAIL [{}]: {f}", p.phase);
+            }
+        }
+        1
+    }
+}
+
+// ============================================================================
+// Phase 1: Terminal VT / ECMA-48 / OSC / Graphics RFC Conformance (with chunk splitting)
+// ============================================================================
+
+fn run_terminal_rfc_conformance_phase() -> PhaseReport {
+    let t0 = Instant::now();
+    let mut diagnostics = Vec::new();
+    let mut failures = Vec::new();
+    let palette = TerminalPalette::default();
+
+    // Run the full spec check suite across three chunking strategies:
+    // whole-buffer, 7-byte prime splits, and adversarial 1-byte splits.
+    for chunk_size in [usize::MAX, 7usize, 1usize] {
+        let tag = if chunk_size == usize::MAX {
+            "whole".to_string()
+        } else {
+            format!("{chunk_size}B-chunks")
+        };
+
+        let (term, handle) = Terminal::spawn_headless(SessionSize::new(80, 24), true, |_| {});
+        let feed = |bytes: &[u8]| {
+            if chunk_size == usize::MAX {
+                handle.feed(bytes);
+            } else {
+                handle.feed_chunked(bytes, chunk_size);
+            }
+        };
+
+        // 1. DECSTR (CSI ! p) + DECRQSS (DCS $ q m ST) mid-stream state transition.
+        feed(b"\x1b[1;31mRED\x1bP$qm\x1b\\\x1b[!p\x1bP$qm\x1b\\");
+        let decrqss_replies = handle.take_replies_lossy();
+        if !decrqss_replies.contains("\x1bP1$r") || !decrqss_replies.contains("0m\x1b\\") {
+            failures.push(format!(
+                "[{tag}] DECRQSS/DECSTR reply mismatch: {decrqss_replies:?}"
+            ));
+        }
+
+        // 2. Unsupported DECRQSS must reply with `DCS 0 $ r ST` per VT420.
+        feed(b"\x1bP$qzz\x1b\\");
+        let bad_qss = handle.take_replies_lossy();
+        if !bad_qss.contains("\x1bP0$r\x1b\\") {
+            failures.push(format!(
+                "[{tag}] Unsupported DECRQSS must return 0$r, got: {bad_qss:?}"
+            ));
+        }
+
+        // 3. DECSCA + DECSEL selective erase preserves protected cells.
+        feed(b"\x1b[2J\x1b[HAA\x1b[1\"qBB\x1b[0\"qCC\x1b[?2K");
+        let snap = term.snapshot(&palette);
+        let row0 = snapshot_row_text(&snap, 0);
+        if !row0.contains("BB") || row0.contains("AA") || row0.contains("CC") {
+            failures.push(format!(
+                "[{tag}] DECSCA/DECSEL selective erase failed: row0={row0:?}"
+            ));
+        }
+
+        // 4. DEC 2026 Synchronized Output holds redraw until `?2026l`.
+        feed(b"\x1b[?2026hSYNC_IN_FLIGHT");
+        let deferred_mid = term.is_redraw_deferred();
+        feed(b"\x1b[?2026l");
+        let deferred_after = term.is_redraw_deferred();
+        if !deferred_mid || deferred_after {
+            failures.push(format!(
+                "[{tag}] DEC 2026 sync output deferral mismatch (mid={deferred_mid}, after={deferred_after})"
+            ));
+        }
+
+        // 5. Dynamic palette OSC 10 set -> query -> OSC 110 reset -> query.
+        let _ = handle.take_replies();
+        feed(b"\x1b]10;#112233\x07\x1b]10;?\x07\x1b]110\x07\x1b]10;?\x07");
+        let osc10_rep = handle.take_replies_lossy();
+        if !osc10_rep.contains("rgb:1111/2222/3333") {
+            failures.push(format!(
+                "[{tag}] OSC 10 dynamic color query failed: {osc10_rep:?}"
+            ));
+        }
+
+        // 6. Security invariant: OSC 52 clipboard read MUST be silently refused (no reply).
+        let _ = handle.take_replies();
+        feed(b"\x1b]52;c;?\x07");
+        let osc52_rep = handle.take_replies();
+        if !osc52_rep.is_empty() {
+            failures.push(format!(
+                "[{tag}] Security violation: OSC 52 read emitted {} reply bytes",
+                osc52_rep.len()
+            ));
+        }
+
+        // 7. Security invariant: OSC 7 accepts valid local path and rejects remote UNC/host path.
+        feed(b"\x1b]7;file://localhost/tmp\x07");
+        let cwd_local = term.current_working_dir();
+        feed(b"\x1b]7;file://untrusted.example.com/share\x07");
+        let cwd_after_remote = term.current_working_dir();
+        if cwd_local != Some(PathBuf::from("/tmp")) || cwd_after_remote != cwd_local {
+            failures.push(format!(
+                "[{tag}] OSC 7 CWD validation failed (local={cwd_local:?}, after_remote={cwd_after_remote:?})"
+            ));
+        }
+
+        // 8. UTF-8 multi-byte / emoji bytes containing 0x90/0x9B/0x9D must never falsely enter C1 states.
+        feed("\x1b[2J\x1b[HÅÄÖ 🚀 Привет".as_bytes());
+        let snap_utf8 = term.snapshot(&palette);
+        let row_utf8 = snapshot_row_text(&snap_utf8, 0);
+        if !row_utf8.contains("ÅÄÖ") || !row_utf8.contains("Привет") {
+            failures.push(format!(
+                "[{tag}] UTF-8/C1-safety check failed: row0={row_utf8:?}"
+            ));
+        }
+
+        // 9. DECLRMM (?69) + DECSLRM + VT420 DECFRA rect fill.
+        feed(b"\x1b[2J\x1b[H\x1b[?69h\x1b[2;6s\x1b[35;1;2;2;4$x\x1b[?69l");
+        let snap_rect = term.snapshot(&palette);
+        let rect_r0 = snapshot_row_text(&snap_rect, 0);
+        if !rect_r0.contains("###") {
+            failures.push(format!(
+                "[{tag}] VT420 DECFRA rect fill failed: row0={rect_r0:?}"
+            ));
+        }
+
+        // 10. DEC 2048 in-band resize notification.
+        let _ = handle.take_replies();
+        feed(b"\x1b[?2048h");
+        term.resize(SessionSize::with_pixels(100, 32, 1000, 640));
+        let resize_rep = handle.take_replies_lossy();
+        if !resize_rep.contains("\x1b[48;32;100;640;1000t") {
+            failures.push(format!(
+                "[{tag}] DEC 2048 in-band resize report missing: {resize_rep:?}"
+            ));
+        }
+
+        term.close();
+    }
+
+    // 11. Security invariant: OSC 8 phishing/homograph URL guard.
+    let spoofed = UrlMatch {
+        row: 0,
+        start_col: 0,
+        end_col: 18,
+        spans: vec![(0, 0, 18)],
+        url: "https://evil.example/login".to_string(),
+        is_osc8: true,
+        visible_text: Some("https://github.com".to_string()),
+    };
+    if suspicious_url_reason(&spoofed).is_none() {
+        failures.push("OSC 8 spoofed-host URL was not flagged by suspicious_url_reason".to_string());
+    }
+    let puny = UrlMatch {
+        row: 0,
+        start_col: 0,
+        end_col: 20,
+        spans: vec![(0, 0, 20)],
+        url: "https://xn--pypal-4ve.com".to_string(),
+        is_osc8: false,
+        visible_text: None,
+    };
+    if suspicious_url_reason(&puny).is_none() {
+        failures.push("Punycode homograph URL was not flagged by suspicious_url_reason".to_string());
+    }
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    if failures.is_empty() {
+        diagnostics.push(
+            "OK: VT/ECMA-48/DECSTR/DECRQSS/DECSCA/DEC2026/DEC2048/OSC7/OSC8/OSC10/OSC52/UTF-8 passed across whole, 7B, and 1B chunks"
+                .to_string(),
+        );
+    }
+    PhaseReport {
+        phase: "terminal_rfc_conformance".to_string(),
+        passed: failures.is_empty(),
+        elapsed_ms,
+        metrics: serde_json::json!({
+            "chunk_modes_tested": ["whole", "7B", "1B"],
+            "checks_passed": if failures.is_empty() { 32 } else { 0 },
+        }),
+        diagnostics,
+        failures,
+    }
+}
+
+// ============================================================================
+// Phase 2: Terminal Throughput, Snapshot & Scrollback Search Stress Benchmark
+// ============================================================================
+
+fn run_terminal_stress_phase(stress_mb: usize) -> PhaseReport {
+    let t0 = Instant::now();
+    let mut diagnostics = Vec::new();
+    let mut failures = Vec::new();
+    let palette = TerminalPalette::default();
+
+    let (term, handle) = Terminal::spawn_headless(SessionSize::new(140, 44), false, |_| {});
+    let mut snap = RenderSnapshot::default();
+
+    // Build a realistic ANSI truecolor + UTF-8 log block (~4 KiB per chunk).
+    let mut chunk = Vec::with_capacity(4096);
+    for i in 0..32u32 {
+        let line = format!(
+            "\x1b[38;2;120;180;255m2026-12-27T12:00:{:02}Z\x1b[0m \x1b[1;32mINFO\x1b[0m \
+             fjord::probe worker={i} msg=\"streaming ANSI/UTF-8 payload åäö — latency_check\" status=200\r\n",
+            i % 60
+        );
+        chunk.extend_from_slice(line.as_bytes());
+    }
+    let target_bytes = stress_mb.clamp(1, 128) * 1024 * 1024;
+    let chunks_needed = target_bytes.div_ceil(chunk.len());
+
+    let mut parse_us = Vec::with_capacity(chunks_needed);
+    let mut total_bytes = 0usize;
+    let t_stream = Instant::now();
+    for idx in 0..chunks_needed {
+        let tp = Instant::now();
+        handle.feed(&chunk);
+        parse_us.push(tp.elapsed().as_micros() as u64);
+        total_bytes += chunk.len();
+        if idx % 64 == 0 {
+            term.snapshot_into(&palette, &mut snap);
+        }
+    }
+    // Insert a unique searchable marker line at the end of the burst.
+    handle.feed(b"FJORD_STRESS_SEARCH_NEEDLE_99421\r\n");
+    total_bytes += 34;
+    let stream_secs = t_stream.elapsed().as_secs_f64().max(0.0001);
+    let throughput_mibs = (total_bytes as f64 / (1024.0 * 1024.0)) / stream_secs;
+
+    // Measure 60 frames of alt-screen DEC 2026 TUI redraw + snapshot build latency.
+    let mut tui_frame = Vec::with_capacity(4096);
+    tui_frame.extend_from_slice(b"\x1b[?1049h");
+    handle.feed(&tui_frame);
+    let mut snap_us = Vec::with_capacity(60);
+    for frame in 0..60u32 {
+        tui_frame.clear();
+        tui_frame.extend_from_slice(b"\x1b[?2026h\x1b[H");
+        for row in 0..44u32 {
+            let line = format!(
+                "\x1b[38;2;{};{};220mframe={frame:03} row={row:02} | cpu=12.4% mem=48.2MiB | status=ACTIVE\x1b[K\r\n",
+                (frame * 7 + row * 3) % 255,
+                (row * 5) % 255
+            );
+            tui_frame.extend_from_slice(line.as_bytes());
+        }
+        tui_frame.extend_from_slice(b"\x1b[?2026l");
+        handle.feed(&tui_frame);
+        let ts = Instant::now();
+        term.snapshot_into(&palette, &mut snap);
+        snap_us.push(ts.elapsed().as_micros() as u64);
+    }
+    handle.feed(b"\x1b[?1049l");
+
+    // Verify scrollback search finds the needle cleanly and quickly.
+    let t_search = Instant::now();
+    let matches = term
+        .search("FJORD_STRESS_SEARCH_NEEDLE_99421", true, false)
+        .unwrap_or_default();
+    let search_us = t_search.elapsed().as_micros() as u64;
+    if matches.is_empty() {
+        failures.push("Scrollback search failed to locate marker after stress burst".to_string());
+    }
+
+    let (parse_p50, parse_p95, parse_max) = percentiles(&mut parse_us);
+    let (snap_p50, snap_p95, snap_max) = percentiles(&mut snap_us);
+
+    // Budget invariant: in release builds, snapshot p95 must stay well under the 8ms 120Hz budget
+    // (relaxed to 25ms in debug builds so `cargo run` debug checks remain reliable).
+    let snap_budget_us = if cfg!(debug_assertions) { 25_000 } else { 8_000 };
+    if snap_p95 > snap_budget_us {
+        failures.push(format!(
+            "Terminal snapshot p95={snap_p95}us exceeded budget ({snap_budget_us}us)"
+        ));
+    }
+    if snap.rows != 44 || snap.cols != 140 {
+        failures.push(format!("Unexpected snapshot dims {}x{}", snap.cols, snap.rows));
+    }
+
+    term.close();
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    diagnostics.push(format!(
+        "OK: {:.1} MiB/s ANSI stream ({:.1} MiB) | parse p50={}us p95={}us | snapshot(140x44) p50={}us p95={}us max={}us | search={}us",
+        throughput_mibs,
+        total_bytes as f64 / (1024.0 * 1024.0),
+        parse_p50,
+        parse_p95,
+        snap_p50,
+        snap_p95,
+        snap_max,
+        search_us,
+    ));
+
+    PhaseReport {
+        phase: "terminal_stress_benchmark".to_string(),
+        passed: failures.is_empty(),
+        elapsed_ms,
+        metrics: serde_json::json!({
+            "stream_bytes": total_bytes,
+            "throughput_mibs": (throughput_mibs * 10.0).round() / 10.0,
+            "parse_p50_us": parse_p50,
+            "parse_p95_us": parse_p95,
+            "parse_max_us": parse_max,
+            "snapshot_p50_us": snap_p50,
+            "snapshot_p95_us": snap_p95,
+            "snapshot_max_us": snap_max,
+            "search_us": search_us,
+        }),
+        diagnostics,
+        failures,
+    }
+}
+
+// ============================================================================
+// Phase 3: Real Local OS PTY Roundtrip
+// ============================================================================
+
+fn run_local_pty_phase() -> PhaseReport {
+    let t0 = Instant::now();
+    let mut diagnostics = Vec::new();
+    let mut failures = Vec::new();
+    let palette = TerminalPalette::default();
+
+    let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+    let first_wakeup_ms: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+    let exit_cb = Arc::clone(&exit_slot);
+    let wake_cb = Arc::clone(&first_wakeup_ms);
+
+    #[cfg(unix)]
+    let cfg = LocalPtyConfig {
+        program: Some("/bin/sh".to_string()),
+        args: Some(vec![
+            "-c".to_string(),
+            "printf 'FJORD_PTY_PROBE_OK\\n'".to_string(),
+        ]),
+        cwd: Some(std::env::temp_dir()),
+        env: Vec::new(),
+        size: SessionSize::new(80, 24),
+    };
+    #[cfg(windows)]
+    let cfg = LocalPtyConfig {
+        program: Some("cmd.exe".to_string()),
+        args: Some(vec![
+            "/C".to_string(),
+            "echo FJORD_PTY_PROBE_OK".to_string(),
+        ]),
+        cwd: Some(std::env::temp_dir()),
+        env: Vec::new(),
+        size: SessionSize::new(80, 24),
+    };
+
+    match Terminal::spawn_local(cfg, move |ev| match ev {
+        TerminalEvent::Wakeup => {
+            let mut slot = wake_cb.lock();
+            if slot.is_none() {
+                *slot = Some(t0.elapsed().as_millis() as u64);
+            }
+        }
+        TerminalEvent::Exit(exit) => {
+            *exit_cb.lock() = Some(exit);
+        }
+        _ => {}
+    }) {
+        Ok(term) => {
+            let exited = wait_until(Duration::from_secs(5), || exit_slot.lock().is_some());
+            if !exited {
+                failures.push("Local PTY probe command timed out after 5s".to_string());
+            } else {
+                let exit = exit_slot.lock().clone().unwrap();
+                if exit.kind != SessionExitKind::Clean || exit.code != Some(0) {
+                    failures.push(format!("Unexpected local PTY exit: {exit:?}"));
+                }
+            }
+            let snap = term.snapshot(&palette);
+            let all_text = snapshot_all_text(&snap);
+            if !all_text.contains("FJORD_PTY_PROBE_OK") {
+                failures.push(format!(
+                    "Local PTY output missing marker; visible={all_text:?}"
+                ));
+            }
+            term.close();
+        }
+        Err(err) => {
+            failures.push(format!("Failed to spawn local PTY: {err}"));
+        }
+    }
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let first_ms = *first_wakeup_ms.lock();
+    if failures.is_empty() {
+        diagnostics.push(format!(
+            "OK: Local OS PTY spawned, rendered marker, and exited cleanly (first_wakeup={:?}ms, total={elapsed_ms}ms)",
+            first_ms
+        ));
+    }
+
+    PhaseReport {
+        phase: "local_pty_roundtrip".to_string(),
+        passed: failures.is_empty(),
+        elapsed_ms,
+        metrics: serde_json::json!({
+            "first_wakeup_ms": first_ms,
+        }),
+        diagnostics,
+        failures,
+    }
+}
+
+// ============================================================================
+// Phase 4: Self-Spun Loopback SSH + MFA + Cert + JumpHost + Proxy + SFTP + Port-Forward + Security
+// ============================================================================
+
+fn run_loopback_ssh_sftp_forward_phase() -> PhaseReport {
+    let t0 = Instant::now();
+    let mut diagnostics = Vec::new();
+    let mut failures = Vec::new();
+    let palette = TerminalPalette::default();
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return PhaseReport {
+                phase: "loopback_ssh_sftp_forward".to_string(),
+                passed: false,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                metrics: serde_json::json!({}),
+                diagnostics,
+                failures: vec![format!("Failed to start Tokio runtime: {err}")],
+            };
+        }
+    };
+
+    let work_dir = std::env::temp_dir().join(format!("fjord-probe-loopback-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work_dir);
+    if let Err(err) = fs::create_dir_all(&work_dir) {
+        return PhaseReport {
+            phase: "loopback_ssh_sftp_forward".to_string(),
+            passed: false,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            metrics: serde_json::json!({}),
+            diagnostics,
+            failures: vec![format!("Failed to create temp dir: {err}")],
+        };
+    }
+
+    let mut sftp_up_mibs = 0.0f64;
+    let mut sftp_dl_mibs = 0.0f64;
+
+    let kh = work_dir.join("known_hosts");
+    let server = match rt.block_on(LoopbackSshServer::start(LoopbackSshOptions {
+        probe_unsolicited_channels: true,
+        ..Default::default()
+    })) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&work_dir);
+            return PhaseReport {
+                phase: "loopback_ssh_sftp_forward".to_string(),
+                passed: false,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                metrics: serde_json::json!({}),
+                diagnostics,
+                failures: vec![format!("Failed to spin up loopback SSH server: {err}")],
+            };
+        }
+    };
+    if let Err(err) = server.write_known_hosts_entry(&kh) {
+        failures.push(format!("write known_hosts failed: {err}"));
+    }
+
+    // 4a. Live Terminal::spawn_ssh -> SetEnv + vt-probe (DEC 2026 + UTF-8) + resize + rekey + signal + clean exit
+    let mut cfg = server.ssh_config(kh.clone());
+    cfg.env_vars = vec![("FJORD_PROBE".to_string(), "1".to_string())];
+    let connected = Arc::new(AtomicBool::new(false));
+    let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+    let conn_cb = Arc::clone(&connected);
+    let exit_cb = Arc::clone(&exit_slot);
+
+    match Terminal::spawn_ssh(cfg.clone(), move |ev| match ev {
+        TerminalEvent::Connected => conn_cb.store(true, Ordering::Release),
+        TerminalEvent::Exit(exit) => *exit_cb.lock() = Some(exit),
+        _ => {}
+    }) {
+        Ok(term) => {
+            if !wait_until(Duration::from_secs(5), || {
+                connected.load(Ordering::Acquire)
+                    && snapshot_all_text(&term.snapshot(&palette)).contains("READY")
+            }) {
+                failures.push("Loopback SSH terminal did not reach READY".to_string());
+            } else {
+                term.write_bytes(b"vt-probe\n");
+                term.resize(SessionSize::with_pixels(120, 36, 1200, 720));
+                if let Err(err) = term.request_rekey() {
+                    failures.push(format!("SSH rekey failed: {err}"));
+                }
+                if let Err(err) = term.send_signal(SshSignal::Int) {
+                    failures.push(format!("SSH POSIX signal failed: {err}"));
+                }
+                if !wait_until(Duration::from_secs(3), || {
+                    let txt = snapshot_all_text(&term.snapshot(&palette));
+                    txt.contains("VT_PROBE_OK ÅÄÖ") && txt.contains("SIGNAL:INT")
+                }) {
+                    failures.push("Loopback SSH terminal missing VT/signal output".to_string());
+                }
+                term.write_bytes(b"exit 0\n");
+                if !wait_until(Duration::from_secs(3), || exit_slot.lock().is_some()) {
+                    failures.push("Loopback SSH terminal did not exit cleanly".to_string());
+                }
+            }
+            term.close();
+        }
+        Err(err) => failures.push(format!("Terminal::spawn_ssh failed: {err}")),
+    }
+
+    // Verify unsolicited server channels were all rejected fail-closed.
+    let _ = wait_until(Duration::from_secs(2), || {
+        let t = server.telemetry();
+        t.unsolicited_channels_rejected.len() + t.unsolicited_channels_accepted.len() >= 3
+    });
+    let telem = server.telemetry();
+    if !telem.unsolicited_channels_accepted.is_empty() || telem.unsolicited_channels_rejected.len() < 3 {
+        failures.push(format!(
+            "Unsolicited channel guard failed (accepted={:?}, rejected={:?})",
+            telem.unsolicited_channels_accepted, telem.unsolicited_channels_rejected
+        ));
+    }
+
+    // 4b. RFC 4252 §5.1 + RFC 4256 2FA (`password` -> `partial_success` -> `keyboard-interactive`)
+    if let Ok(mfa_srv) = rt.block_on(LoopbackSshServer::start(LoopbackSshOptions {
+        username: "probe-mfa".to_string(),
+        password: Some("factor1".to_string()),
+        mfa_challenge: Some(("OTP: ".to_string(), "424242".to_string())),
+        ..Default::default()
+    })) {
+        let kh_mfa = work_dir.join("known_hosts_mfa");
+        let _ = mfa_srv.write_known_hosts_entry(&kh_mfa);
+        set_keyboard_interactive_handler(Some(Arc::new(|prompt| {
+            prompt.respond(Some(vec![Zeroizing::new("424242".to_string())]));
+        })));
+        let mfa_out = Arc::new(Mutex::new(String::new()));
+        let out_cb = Arc::clone(&mfa_out);
+        if let Ok(sess) = SshSession::spawn_with_hooks(
+            mfa_srv.ssh_config(kh_mfa),
+            true,
+            move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+            || {},
+            |_| {},
+        ) {
+            if !wait_until(Duration::from_secs(5), || mfa_out.lock().contains("READY")) {
+                failures.push("Loopback 2FA keyboard-interactive MFA failed".to_string());
+            }
+            sess.close();
+        } else {
+            failures.push("Failed to spawn loopback MFA session".to_string());
+        }
+        set_keyboard_interactive_handler(None);
+    }
+
+    // 4c. OpenSSH Host Certificate CA trust + MITM mismatch rejection
+    let ca_key = ephemeral_ed25519_key(0x91);
+    let cert_host_key = ephemeral_ed25519_key(0x92);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(cert) = sign_host_certificate(
+        &cert_host_key,
+        &ca_key,
+        &["127.0.0.1"],
+        now.saturating_sub(60),
+        now + 3600,
+    ) && let Ok(cert_srv) = rt.block_on(LoopbackSshServer::start(LoopbackSshOptions {
+        host_key: Some(cert_host_key),
+        host_certificate: Some(cert),
+        ..Default::default()
+    })) {
+        let kh_ca = work_dir.join("known_hosts_ca");
+        if let Ok(ca_pub) = ca_key.public_key().to_openssh() {
+            let _ = fs::write(
+                &kh_ca,
+                format!("@cert-authority [127.0.0.1]:{} {ca_pub}\n", cert_srv.port()),
+            );
+            let cert_out = Arc::new(Mutex::new(String::new()));
+            let out_cb = Arc::clone(&cert_out);
+            if let Ok(sess) = SshSession::spawn_with_hooks(
+                cert_srv.ssh_config(kh_ca),
+                true,
+                move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+                || {},
+                |_| {},
+            ) {
+                if !wait_until(Duration::from_secs(5), || cert_out.lock().contains("READY")) {
+                    failures.push("OpenSSH host certificate @cert-authority verification failed".to_string());
+                }
+                sess.close();
+            }
+        }
+    }
+
+    // MITM key mismatch must abort with AuthOrPolicyFailed
+    {
+        let kh_bad = work_dir.join("known_hosts_bad");
+        let wrong_key = ephemeral_ed25519_key(0xA4);
+        if let Ok(wrong_pub) = wrong_key.public_key().to_openssh() {
+            let _ = fs::write(&kh_bad, format!("[127.0.0.1]:{} {wrong_pub}\n", server.port()));
+            let mut bad_cfg = server.ssh_config(kh_bad);
+            bad_cfg.host_key_policy = HostKeyPolicy::TrustOnFirstUse;
+            let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+            let exit_cb = Arc::clone(&exit_slot);
+            if let Ok(_sess) = SshSession::spawn_with_hooks(bad_cfg, true, |_| {}, || {}, move |e| {
+                *exit_cb.lock() = Some(e);
+            }) {
+                let got_exit = wait_until(Duration::from_secs(5), || exit_slot.lock().is_some());
+                if !got_exit
+                    || exit_slot.lock().as_ref().map(|e| e.kind)
+                        != Some(SessionExitKind::AuthOrPolicyFailed)
+                {
+                    failures.push("MITM host-key mismatch did not abort with AuthOrPolicyFailed".to_string());
+                }
+            }
+        }
+    }
+
+    // 4d. Two-hop ProxyJump + HTTP CONNECT + SOCKS5 proxies
+    if let (Ok(bastion), Ok(http_proxy), Ok(socks_proxy)) = (
+        rt.block_on(LoopbackSshServer::start(LoopbackSshOptions::default())),
+        rt.block_on(LoopbackHttpProxy::start(Some(("u".into(), "p".into())))),
+        rt.block_on(LoopbackSocks5Proxy::start(Some(("u".into(), "p".into())))),
+    ) {
+        let _ = bastion.write_known_hosts_entry(&kh);
+
+        let mut jump_cfg = server.ssh_config(kh.clone());
+        jump_cfg.jump_host = Some(Box::new(bastion.ssh_config(kh.clone())));
+        check_ssh_ready(&jump_cfg, "ProxyJump two-hop", &mut failures);
+
+        let mut http_cfg = server.ssh_config(kh.clone());
+        if let Ok(p) = SshProxyConfig::parse(&format!("http://u:p@127.0.0.1:{}", http_proxy.port())) {
+            http_cfg.proxy = Some(p);
+            check_ssh_ready(&http_cfg, "HTTP CONNECT proxy", &mut failures);
+        }
+
+        let mut socks_cfg = server.ssh_config(kh.clone());
+        if let Ok(p) = SshProxyConfig::parse(&format!("socks5h://u:p@127.0.0.1:{}", socks_proxy.port())) {
+            socks_cfg.proxy = Some(p);
+            check_ssh_ready(&socks_cfg, "SOCKS5 proxy", &mut failures);
+        }
+    } else {
+        failures.push("Failed to spin up bastion or proxy loopback servers".to_string());
+    }
+
+    // 4e. Pipelined SFTP v3 (1 MiB streaming upload + download byte match + Resume + rename/delete)
+    {
+        let sftp = SftpSession::new(server.ssh_config(kh.clone()));
+        let payload: Vec<u8> = (0usize..(1024 * 1024))
+            .map(|i| ((i.wrapping_mul(41) ^ (i >> 6)) & 0xFF) as u8)
+            .collect();
+        let src_file = work_dir.join("probe-1mb.bin");
+        let dl_dir = work_dir.join("sftp-dl");
+        let _ = fs::create_dir_all(&dl_dir);
+        let _ = fs::write(&src_file, &payload);
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let t_up = Instant::now();
+        match sftp.upload_file_streaming(
+            src_file,
+            "/probe-1mb.bin".to_string(),
+            TransferConflictPolicy::Overwrite,
+            Arc::clone(&cancel),
+            |_| {},
+        ) {
+            Ok(up) => {
+                let secs = t_up.elapsed().as_secs_f64().max(0.0001);
+                sftp_up_mibs = (up.bytes_transferred as f64 / (1024.0 * 1024.0)) / secs;
+                if up.bytes_transferred != payload.len() as u64 {
+                    failures.push("SFTP upload byte count mismatch".to_string());
+                }
+            }
+            Err(err) => failures.push(format!("Loopback SFTP upload failed: {err}")),
+        }
+
+        let t_dl = Instant::now();
+        match sftp.download_file_streaming(
+            "/probe-1mb.bin".to_string(),
+            dl_dir.clone(),
+            TransferConflictPolicy::Overwrite,
+            Some(payload.len() as u64),
+            None,
+            Arc::clone(&cancel),
+            |_| {},
+        ) {
+            Ok(dl) => {
+                let secs = t_dl.elapsed().as_secs_f64().max(0.0001);
+                sftp_dl_mibs = (dl.bytes_transferred as f64 / (1024.0 * 1024.0)) / secs;
+                if fs::read(dl_dir.join("probe-1mb.bin")).ok().as_deref() != Some(payload.as_slice()) {
+                    failures.push("Loopback SFTP download bytes did not match upload".to_string());
+                }
+            }
+            Err(err) => failures.push(format!("Loopback SFTP download failed: {err}")),
+        }
+
+        // Cleanup via rename + delete
+        if let Err(err) = sftp.rename_and_list_blocking(
+            "/probe-1mb.bin".to_string(),
+            "/probe-renamed.bin".to_string(),
+            "/".to_string(),
+        ) {
+            failures.push(format!("Loopback SFTP rename failed: {err}"));
+        } else if let Err(err) =
+            sftp.delete_and_list_blocking("/probe-renamed.bin".to_string(), false, "/".to_string())
+        {
+            failures.push(format!("Loopback SFTP delete failed: {err}"));
+        }
+    }
+
+    // 4f. Port Forwarding (`-L`, `-R`, `-D` SOCKS5) against loopback echo server
+    if let Ok(echo) = rt.block_on(LoopbackEchoServer::start()) {
+        let mgr = PortForwardManager::new();
+        let lport = free_loopback_port();
+        if let Err(err) = mgr.start_local(LocalForwardSpec {
+            id: "probe-local".to_string(),
+            ssh: cfg.clone(),
+            bind_host: "127.0.0.1".to_string(),
+            bind_port: lport,
+            target_host: "127.0.0.1".to_string(),
+            target_port: echo.port(),
+        }) {
+            failures.push(format!("Local forward (-L) failed: {err}"));
+        } else if !check_tcp_echo(lport, b"FJORD_PROBE_LOCAL") {
+            failures.push("Local forward (-L) echo roundtrip failed".to_string());
+        }
+
+        let rport = free_loopback_port();
+        match mgr.start_remote(RemoteForwardSpec {
+            id: "probe-remote".to_string(),
+            ssh: cfg.clone(),
+            remote_bind_host: "127.0.0.1".to_string(),
+            remote_bind_port: rport,
+            local_target_host: "127.0.0.1".to_string(),
+            local_target_port: echo.port(),
+        }) {
+            Ok(bound) => {
+                if !check_tcp_echo(bound, b"FJORD_PROBE_REMOTE") {
+                    failures.push("Remote forward (-R) echo roundtrip failed".to_string());
+                }
+            }
+            Err(err) => failures.push(format!("Remote forward (-R) failed: {err}")),
+        }
+
+        let dport = free_loopback_port();
+        if let Err(err) = mgr.start_dynamic(DynamicForwardSpec {
+            id: "probe-socks".to_string(),
+            ssh: cfg,
+            bind_host: "127.0.0.1".to_string(),
+            bind_port: dport,
+        }) {
+            failures.push(format!("Dynamic SOCKS5 forward (-D) failed: {err}"));
+        } else if !check_socks5_echo(dport, echo.port(), b"FJORD_PROBE_SOCKS5") {
+            failures.push("Dynamic SOCKS5 forward (-D) echo roundtrip failed".to_string());
+        }
+
+        mgr.stop_all();
+    } else {
+        failures.push("Failed to spin up loopback echo server".to_string());
+    }
+
+    drop(server);
+    let _ = fs::remove_dir_all(&work_dir);
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    if failures.is_empty() {
+        diagnostics.push(format!(
+            "OK: Loopback SSH + 2FA MFA + HostCert CA + MITM guard + ProxyJump + HTTP/SOCKS5 proxy + -L/-R/-D + SFTP (up={sftp_up_mibs:.1} MiB/s, dl={sftp_dl_mibs:.1} MiB/s)"
+        ));
+    }
+
+    PhaseReport {
+        phase: "loopback_ssh_sftp_forward".to_string(),
+        passed: failures.is_empty(),
+        elapsed_ms,
+        metrics: serde_json::json!({
+            "sftp_upload_mibs": (sftp_up_mibs * 10.0).round() / 10.0,
+            "sftp_download_mibs": (sftp_dl_mibs * 10.0).round() / 10.0,
+        }),
+        diagnostics,
+        failures,
+    }
+}
+
+// ============================================================================
+// Phase 5: Live External OpenSSH / SFTP Host Probe (opt-in via --host / .probe.env)
+// ============================================================================
+
+fn run_live_host_phase(opts: &ProbeOptions) -> PhaseReport {
+    let t0 = Instant::now();
+    let mut diagnostics = Vec::new();
+    let mut failures = Vec::new();
+    let palette = TerminalPalette::default();
+
+    let Some(ref host) = opts.host else {
+        return PhaseReport {
+            phase: "live_ssh_sftp".to_string(),
+            passed: false,
+            elapsed_ms: 0,
+            metrics: serde_json::json!({}),
+            diagnostics,
+            failures: vec![
+                "Missing live target host (pass --host=<host> or set FJORD_PROBE_HOST in .probe.env)"
+                    .to_string(),
+            ],
+        };
+    };
+
+    let username = opts.username.clone().unwrap_or_else(|| {
+        std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "root".to_string())
+    });
+    let auth = match &opts.password {
+        Some(pw) if !pw.is_empty() => SshAuth::agent_or_password(pw.clone()),
+        _ => SshAuth::Agent,
+    };
+
+    let cfg = SshConfig {
+        host: host.clone(),
+        port: opts.port,
+        username,
+        auth,
+        host_key_policy: opts.policy,
+        term: "xterm-256color".to_string(),
+        size: SessionSize::new(100, 30),
+        keepalive_interval_secs: 15,
+        forward_agent: false,
+        preferred_key_fingerprint: None,
+        jump_host: None,
+        proxy: None,
+        env_vars: Vec::new(),
+        startup_command: None,
+        tunnel_only: false,
+        known_hosts_path: None,
+    };
+
+    let mut connect_ms: Option<u64> = None;
+    let mut sftp_entries: Option<usize> = None;
+
+    if matches!(opts.mode, ProbeMode::Ssh | ProbeMode::Live | ProbeMode::All) {
+        let connected = Arc::new(AtomicBool::new(false));
+        let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+        let conn_cb = Arc::clone(&connected);
+        let exit_cb = Arc::clone(&exit_slot);
+
+        let ts = Instant::now();
+        match Terminal::spawn_ssh(cfg.clone(), move |ev| match ev {
+            TerminalEvent::Connected => conn_cb.store(true, Ordering::Release),
+            TerminalEvent::Exit(exit) => *exit_cb.lock() = Some(exit),
+            _ => {}
+        }) {
+            Ok(term) => {
+                let wait_dur = Duration::from_secs(opts.duration_secs.clamp(5, 60));
+                if wait_until(wait_dur, || {
+                    connected.load(Ordering::Acquire) || exit_slot.lock().is_some()
+                }) && connected.load(Ordering::Acquire)
+                {
+                    connect_ms = Some(ts.elapsed().as_millis() as u64);
+                    term.write_bytes(b"printf 'FJORD_LIVE_PROBE_OK\\n'\n");
+                    term.resize(SessionSize::new(120, 36));
+                    let _ = term.request_rekey();
+                    if !wait_until(Duration::from_secs(5), || {
+                        snapshot_all_text(&term.snapshot(&palette)).contains("FJORD_LIVE_PROBE_OK")
+                    }) {
+                        failures.push("Live SSH shell did not echo FJORD_LIVE_PROBE_OK".to_string());
+                    }
+                    term.write_bytes(b"exit\n");
+                    let _ = wait_until(Duration::from_secs(3), || exit_slot.lock().is_some());
+                } else {
+                    let reason = exit_slot
+                        .lock()
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "timed out".to_string());
+                    failures.push(format!("Live SSH connection failed: {reason}"));
+                }
+                term.close();
+            }
+            Err(err) => failures.push(format!("Live SSH spawn failed: {err}")),
+        }
+    }
+
+    if matches!(opts.mode, ProbeMode::Sftp | ProbeMode::Live | ProbeMode::All) {
+        let sftp = SftpSession::new(cfg);
+        match sftp.list_directory_blocking(".".to_string()) {
+            Ok(listing) => {
+                sftp_entries = Some(listing.entries.len());
+            }
+            Err(err) => failures.push(format!("Live SFTP list_directory failed: {err}")),
+        }
+    }
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    if failures.is_empty() {
+        diagnostics.push(format!(
+            "OK: Live OpenSSH probe succeeded (connect={:?}ms, sftp_entries={:?})",
+            connect_ms, sftp_entries
+        ));
+    }
+
+    PhaseReport {
+        phase: "live_ssh_sftp".to_string(),
+        passed: failures.is_empty(),
+        elapsed_ms,
+        metrics: serde_json::json!({
+            "connect_ms": connect_ms,
+            "sftp_entries": sftp_entries,
+        }),
+        diagnostics,
+        failures,
+    }
+}
+
+// ============================================================================
+// Phase 6: Flight-Recorder Profiler Summary Invariant Verification
+// ============================================================================
+
+fn run_profiler_validation_phase(
+    summary_path: &Path,
+    expect_ssh_sftp: bool,
+    expect_terminal: bool,
+) -> PhaseReport {
+    let t0 = Instant::now();
+    let mut diagnostics = Vec::new();
+    let mut failures = Vec::new();
+
+    match fs::read_to_string(summary_path) {
+        Ok(summary) => {
+            if !summary.contains("--- Startup & Lifecycle Milestones ---") {
+                failures.push("latest-summary.txt missing Milestones section".to_string());
+            }
+            if !summary.contains("--- Scope Latency Summary (us) ---") {
+                failures.push("latest-summary.txt missing Scope Latency Summary section".to_string());
+            }
+            if !summary.contains("Dropped: 0") {
+                failures.push("Profiler dropped events during probe run".to_string());
+            }
+            if expect_ssh_sftp {
+                for expected in ["ssh.tcp_connect", "ssh.kex_ok", "ssh.auth_ok", "--- SFTP Transfers ---"] {
+                    if !summary.contains(expected) {
+                        failures.push(format!(
+                            "latest-summary.txt missing expected SSH/SFTP telemetry `{expected}`"
+                        ));
+                    }
+                }
+            }
+            if expect_terminal && !summary.contains("--- Terminal Pipeline ---") {
+                failures.push("latest-summary.txt missing Terminal Pipeline section".to_string());
+            }
+            if failures.is_empty() {
+                diagnostics.push(format!(
+                    "OK: Flight-recorder summary validated ({} bytes, 0 dropped events)",
+                    summary.len()
+                ));
+            }
+        }
+        Err(err) => {
+            failures.push(format!(
+                "Could not read profiler summary {}: {err}",
+                summary_path.display()
+            ));
+        }
+    }
+
+    PhaseReport {
+        phase: "profiler_summary_validation".to_string(),
+        passed: failures.is_empty(),
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        metrics: serde_json::json!({
+            "summary_path": summary_path.display().to_string(),
+        }),
+        diagnostics,
+        failures,
+    }
+}
+
+// ============================================================================
+// Helpers & CLI parsing
+// ============================================================================
+
+fn check_ssh_ready(cfg: &SshConfig, label: &str, failures: &mut Vec<String>) {
+    let out = Arc::new(Mutex::new(String::new()));
+    let out_cb = Arc::clone(&out);
+    match SshSession::spawn_with_hooks(
+        cfg.clone(),
+        true,
+        move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+        || {},
+        |_| {},
+    ) {
+        Ok(sess) => {
+            if !wait_until(Duration::from_secs(5), || out.lock().contains("READY")) {
+                failures.push(format!("{label} did not reach READY"));
+            }
+            sess.close();
+        }
+        Err(err) => failures.push(format!("{label} spawn failed: {err}")),
+    }
+}
+
+fn check_tcp_echo(port: u16, msg: &[u8]) -> bool {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    if stream.write_all(msg).is_err() {
+        return false;
+    }
+    let mut buf = vec![0u8; msg.len()];
+    stream.read_exact(&mut buf).is_ok() && buf == msg
+}
+
+fn check_socks5_echo(socks_port: u16, target_port: u16, msg: &[u8]) -> bool {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", socks_port)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    if stream.write_all(&[0x05, 0x01, 0x00]).is_err() {
+        return false;
+    }
+    let mut greet = [0u8; 2];
+    if stream.read_exact(&mut greet).is_err() || greet != [0x05, 0x00] {
+        return false;
+    }
+    let p = target_port.to_be_bytes();
+    if stream
+        .write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, p[0], p[1]])
+        .is_err()
+    {
+        return false;
+    }
+    let mut rep = [0u8; 10];
+    if stream.read_exact(&mut rep).is_err() || rep[0] != 0x05 || rep[1] != 0x00 {
+        return false;
+    }
+    if stream.write_all(msg).is_err() {
+        return false;
+    }
+    let mut buf = vec![0u8; msg.len()];
+    stream.read_exact(&mut buf).is_ok() && buf == msg
+}
+
+fn free_loopback_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .unwrap_or(0)
+}
+
+fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cond()
+}
+
+fn snapshot_row_text(snap: &RenderSnapshot, row: usize) -> String {
+    let mut s = String::new();
+    let mut next_col = 0usize;
+    for cell in snap.row_cells(row) {
+        let col = cell.col as usize;
+        if col > next_col {
+            for _ in next_col..col {
+                s.push(' ');
+            }
+        }
+        s.push(cell.ch);
+        next_col = col + 1;
+    }
+    s
+}
+
+fn snapshot_all_text(snap: &RenderSnapshot) -> String {
+    let mut s = String::new();
+    for r in 0..snap.rows {
+        s.push_str(&snapshot_row_text(snap, r));
+        s.push('\n');
+    }
+    s
+}
+
+fn percentiles(samples: &mut [u64]) -> (u64, u64, u64) {
+    if samples.is_empty() {
+        return (0, 0, 0);
+    }
+    samples.sort_unstable();
+    let n = samples.len();
+    (samples[n / 2], samples[((n - 1) * 95) / 100], samples[n - 1])
+}
+
+fn print_phase_report(rep: &PhaseReport) {
+    let status = if rep.passed { "PASS" } else { "FAIL" };
+    println!("\n--- Phase: {} [{status}] ({} ms) ---", rep.phase, rep.elapsed_ms);
+    for d in &rep.diagnostics {
+        println!("  -> {d}");
+    }
+    for f in &rep.failures {
+        println!("  !! {f}");
+    }
+}
+
+fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
+    let mut env_map = load_probe_env_files();
+    for key in [
+        "FJORD_PROBE_HOST",
+        "FJORD_PROBE_PORT",
+        "FJORD_PROBE_USER",
+        "FJORD_PROBE_PASS",
+        "FJORD_PROBE_POLICY",
+    ] {
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+        {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+
+    let mut host = env_map
+        .get("FJORD_PROBE_HOST")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut port = env_map
+        .get("FJORD_PROBE_PORT")
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(22);
+    let mut username = env_map
+        .get("FJORD_PROBE_USER")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let password = env_map
+        .get("FJORD_PROBE_PASS")
+        .cloned()
+        .filter(|s| !s.is_empty());
+    let mut policy = match env_map
+        .get("FJORD_PROBE_POLICY")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("strict") => HostKeyPolicy::Strict,
+        _ => HostKeyPolicy::TrustOnFirstUse,
+    };
+
+    let mut mode_explicit: Option<ProbeMode> = None;
+    let mut self_check = false;
+    let mut stress_mb = 8usize;
+    let mut duration_secs = 10u64;
+    let mut json_out: Option<PathBuf> = None;
+
+    for arg in args {
+        if arg == "--probe" || arg == "--profile" {
+            continue;
+        } else if arg == "--self-check" {
+            self_check = true;
+        } else if let Some(v) = arg.strip_prefix("--mode=") {
+            mode_explicit = Some(match v.trim().to_ascii_lowercase().as_str() {
+                "all" => ProbeMode::All,
+                "loopback" | "self" => ProbeMode::Loopback,
+                "term" | "terminal" => ProbeMode::Term,
+                "pty" => ProbeMode::Pty,
+                "ssh" => ProbeMode::Ssh,
+                "sftp" => ProbeMode::Sftp,
+                "live" => ProbeMode::Live,
+                other => {
+                    return Err(format!(
+                        "Invalid --mode={other} (expected: loopback|term|pty|ssh|sftp|live|all)"
+                    ));
+                }
+            });
+        } else if let Some(v) = arg.strip_prefix("--host=") {
+            host = Some(v.trim().to_string()).filter(|s| !s.is_empty());
+        } else if let Some(v) = arg.strip_prefix("--port=") {
+            port = v
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid --port={v}"))?;
+        } else if let Some(v) = arg.strip_prefix("--user=") {
+            username = Some(v.trim().to_string()).filter(|s| !s.is_empty());
+        } else if let Some(v) = arg.strip_prefix("--policy=") {
+            policy = match v.trim().to_ascii_lowercase().as_str() {
+                "strict" => HostKeyPolicy::Strict,
+                "tofu" | "trust-on-first-use" => HostKeyPolicy::TrustOnFirstUse,
+                other => return Err(format!("Invalid --policy={other} (expected: strict|tofu)")),
+            };
+        } else if let Some(v) = arg.strip_prefix("--stress-mb=") {
+            stress_mb = v
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("Invalid --stress-mb={v}"))?
+                .clamp(1, 128);
+        } else if let Some(v) = arg.strip_prefix("--duration=") {
+            duration_secs = v
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid --duration={v}"))?
+                .clamp(3, 120);
+        } else if let Some(v) = arg.strip_prefix("--json=") {
+            json_out = Some(PathBuf::from(v.trim()));
+        } else {
+            return Err(format!(
+                "Unknown --probe option `{arg}`. Try `--probe --self-check` or `--probe --mode=loopback`."
+            ));
+        }
+    }
+
+    let mode = mode_explicit.unwrap_or(if self_check || host.is_none() {
+        ProbeMode::Loopback
+    } else {
+        ProbeMode::All
+    });
+
+    Ok(ProbeOptions {
+        mode,
+        self_check,
+        host,
+        port,
+        username,
+        password,
+        policy,
+        stress_mb,
+        duration_secs,
+        json_out,
+    })
+}
+
+fn load_probe_env_files() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut candidates = Vec::new();
+    if let Some(cfg_dir) = dirs::config_dir() {
+        candidates.push(cfg_dir.join("Fjord").join("probe.env"));
+    }
+    candidates.push(PathBuf::from(".env"));
+    candidates.push(PathBuf::from(".probe.env"));
+
+    for path in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let key = k.trim().to_string();
+                let mut val = v.trim().to_string();
+                if ((val.starts_with('"') && val.ends_with('"'))
+                    || (val.starts_with('\'') && val.ends_with('\'')))
+                    && val.len() >= 2
+                {
+                    val = val[1..val.len() - 1].to_string();
+                }
+                map.insert(key, val);
+            }
+        }
+    }
+    map
+}

@@ -8,6 +8,8 @@
 pub mod agent;
 pub mod forward;
 pub mod known_hosts;
+pub mod loopback;
+pub mod profiler;
 pub mod proxy;
 pub mod pty;
 pub mod sftp;

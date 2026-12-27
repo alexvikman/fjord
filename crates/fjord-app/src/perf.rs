@@ -325,12 +325,14 @@ pub fn init() {
     };
     if ensure_worker_started(path) {
         ENABLED.store(true, Ordering::Release);
+        fjord_ssh::profiler::set_global_profiling_enabled(true);
     }
 }
 
 /// Enable or disable performance profiling live at runtime (used by Settings → Updates → Diagnostics).
 pub fn set_enabled(enabled: bool) {
     let was_enabled = ENABLED.load(Ordering::Acquire);
+    fjord_ssh::profiler::set_global_profiling_enabled(enabled);
     if enabled {
         let path = display_log_path();
         if ensure_worker_started(path) {

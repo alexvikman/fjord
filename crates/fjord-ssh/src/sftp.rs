@@ -2150,6 +2150,13 @@ where
 
     let elapsed_ms = staging.active_elapsed.as_millis() as u64;
     let session_bytes = written_offset.saturating_sub(staging.initial_start_offset);
+    crate::profiler::record_sftp_transfer(
+        "download",
+        session_bytes,
+        elapsed_ms,
+        SFTP_PIPELINE_DEPTH,
+        attempt,
+    );
     on_progress(TransferProgress {
         transferred: written_offset,
         total: Some(written_offset),
@@ -2600,6 +2607,13 @@ where
 
     let elapsed_ms = staging.active_elapsed.as_millis() as u64;
     let session_bytes = acked_offset.saturating_sub(staging.initial_start_offset);
+    crate::profiler::record_sftp_transfer(
+        "upload",
+        session_bytes,
+        elapsed_ms,
+        SFTP_PIPELINE_DEPTH,
+        attempt,
+    );
     on_progress(TransferProgress {
         transferred: acked_offset,
         total: Some(local_size),

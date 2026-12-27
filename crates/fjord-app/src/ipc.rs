@@ -144,6 +144,12 @@ COMMANDS:
     sftp <TARGET>                           Open the SFTP browser for a host
     focus                                   Bring the running Fjord window to the front
     open <URL>                              Handle a fjord:// URL
+    --profile                               Launch with flight-recorder profiler enabled
+    --probe [OPTIONS]                       Run headless protocol/RFC/stress probe (no GUI)
+      --self-check                          Spin up local loopback servers + PTY + VT/RFC suite
+      --mode=loopback|term|pty|ssh|sftp|all Select probe phases (default: loopback or all)
+      --host=<HOST> [--port=22] [--user=U]  Live external SSH/SFTP target (or use .probe.env)
+      --stress-mb=<N>                       Terminal throughput stress size in MiB (default: 8)
     help, -h, --help                        Show this help message
     -V, --version                           Show version information
 

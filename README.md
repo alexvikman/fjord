@@ -146,6 +146,18 @@ Fjord is organized as a Cargo workspace with `#![forbid(unsafe_code)]` across `f
 # Run locally (add `--features runtime-shaders` on macOS without full Xcode)
 cargo run -p fjord-app
 
+# Run with the flight-recorder profiler enabled (`profiles/latest*.{jsonl,txt}` + `perf.jsonl`)
+cargo run --release -p fjord-app -- --profile
+
+# Run headless self-check (spins up in-process loopback SSH/SFTP/Proxy/Forward servers + local PTY + VT/ECMA-48 RFC & stress checks)
+cargo run --release -p fjord-app -- --probe --self-check
+
+# Probe a live OpenSSH host (or configure FJORD_PROBE_HOST in git-ignored `.probe.env`)
+cargo run --release -p fjord-app -- --probe --mode=live --host=example.local --user=alice
+
+# Run local terminal pipeline microbenchmark
+cargo run --release -p fjord-term --example bench_terminal
+
 # Enable local pre-commit secret scanning (gitleaks)
 git config core.hooksPath .githooks
 

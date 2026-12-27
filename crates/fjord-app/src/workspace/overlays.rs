@@ -1250,6 +1250,7 @@ impl Workspace {
             env_vars: profile.env_vars.clone(),
             startup_command: profile.startup_command.clone(),
             tunnel_only: profile.tunnel_only,
+            known_hosts_path: None,
         }
     }
 
@@ -1594,6 +1595,7 @@ impl Workspace {
             env_vars: entry.env_vars.clone(),
             startup_command: None,
             tunnel_only: false,
+            known_hosts_path: None,
         };
         cfg.validate()?;
         Ok(cfg)

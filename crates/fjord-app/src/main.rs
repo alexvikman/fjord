@@ -12,6 +12,7 @@ mod mfa_modal;
 mod native_menu;
 mod pane_tree;
 mod perf;
+mod probe;
 mod quick_connect;
 mod security;
 mod session_state;
@@ -63,13 +64,30 @@ fn target_workspace_window(cx: &App) -> Option<WindowHandle<Workspace>> {
 }
 
 fn main() {
+    let raw_cli_args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Headless probe / self-check mode (`fjord-app --probe [options]`), short-circuiting before GUI init.
+    if raw_cli_args.iter().any(|a| a == "--probe") {
+        let code = probe::run_cli(&raw_cli_args);
+        std::process::exit(code);
+    }
+
     diagnostics::init_logging();
     diagnostics::install_panic_hook();
 
     perf::init();
+    let profile_flag = raw_cli_args.iter().any(|a| a == "--profile");
+    if profile_flag {
+        perf::set_enabled(true);
+    }
     let startup_t0 = std::time::Instant::now();
 
-    let initial_command = match ipc::parse_cli_args(std::env::args().skip(1)) {
+    let filtered_cli_args: Vec<String> = raw_cli_args
+        .into_iter()
+        .filter(|a| a != "--profile")
+        .collect();
+
+    let initial_command = match ipc::parse_cli_args(filtered_cli_args) {
         Ok(CliAction::LaunchGui) => None,
         Ok(CliAction::ShowHelp) => {
             print!("{}", ipc::cli_help_text());

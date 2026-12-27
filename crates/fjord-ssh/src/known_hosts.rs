@@ -94,7 +94,11 @@ pub fn known_algorithms_for_host(host: &str, port: u16) -> Vec<Algorithm> {
     let Some(path) = default_known_hosts_path() else {
         return Vec::new();
     };
-    let Ok(entries) = load_known_hosts_entries(&path) else {
+    known_algorithms_for_host_in_path(host, port, &path)
+}
+
+pub fn known_algorithms_for_host_in_path(host: &str, port: u16, path: &Path) -> Vec<Algorithm> {
+    let Ok(entries) = load_known_hosts_entries(path) else {
         return Vec::new();
     };
     let mut algs = Vec::new();

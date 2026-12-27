@@ -1,0 +1,830 @@
+//! End-to-end loopback SSH-2, SFTP v3, JumpHost, Proxy (HTTP CONNECT / SOCKS5),
+//! Port Forwarding (`-L` / `-R` / `-D`), Host Certificate / TOFU / Strict / Revoked,
+//! MFA (`keyboard-interactive`), and Security Policy integration tests.
+//!
+//! Runs completely offline with zero external hosts, zero credentials, and zero modifications
+//! to `~/.ssh/known_hosts`.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use fjord_ssh::forward::{
+    DynamicForwardSpec, LocalForwardSpec, PortForwardManager, RemoteForwardSpec,
+};
+use fjord_ssh::loopback::{
+    LoopbackEchoServer, LoopbackHttpProxy, LoopbackSocks5Proxy, LoopbackSshOptions,
+    LoopbackSshServer, ephemeral_ed25519_key, sign_host_certificate,
+};
+use fjord_ssh::sftp::{SftpSession, TransferConflictPolicy};
+use fjord_ssh::ssh::{
+    HostKeyPolicy, SshSession, set_host_key_prompt_handler, set_keyboard_interactive_handler,
+};
+use fjord_ssh::{
+    SessionExit, SessionExitKind, SessionSize, SessionTransport, SshProxyConfig, SshSignal,
+};
+use parking_lot::Mutex;
+use zeroize::Zeroizing;
+
+/// Serializes tests that install process-global interactive UI callbacks (host-key / MFA prompts).
+static GLOBAL_HANDLER_LOCK: Mutex<()> = Mutex::new(());
+
+fn build_server_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio test runtime")
+}
+
+struct TempWorkDir(PathBuf);
+
+impl TempWorkDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicUsize = AtomicUsize::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fjord-loopback-test-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp work dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempWorkDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    cond()
+}
+
+fn free_loopback_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().unwrap().port()
+}
+
+#[test]
+fn loopback_ssh_shell_env_resize_rekey_signal_and_clean_exit() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("shell");
+    let kh = work.path().join("known_hosts");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions::default()))
+        .expect("start loopback SSH server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    let mut cfg = server.ssh_config(kh);
+    cfg.env_vars = vec![("FJORD_TEST_ENV".to_string(), "ok42".to_string())];
+
+    let output = Arc::new(Mutex::new(String::new()));
+    let connected = Arc::new(AtomicBool::new(false));
+    let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+
+    let out_cb = Arc::clone(&output);
+    let conn_cb = Arc::clone(&connected);
+    let exit_cb = Arc::clone(&exit_slot);
+
+    let session = SshSession::spawn_with_hooks(
+        cfg,
+        true,
+        move |bytes| {
+            out_cb.lock().push_str(&String::from_utf8_lossy(bytes));
+        },
+        move || {
+            conn_cb.store(true, Ordering::Release);
+        },
+        move |exit| {
+            *exit_cb.lock() = Some(exit);
+        },
+    )
+    .expect("spawn ssh session");
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            connected.load(Ordering::Acquire) && output.lock().contains("READY")
+        }),
+        "SSH shell did not become ready; output={:?}",
+        *output.lock()
+    );
+
+    // 1. Roundtrip ping -> PONG
+    session.write(b"ping\n").unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || output.lock().contains("PONG")),
+        "missing PONG; output={:?}",
+        *output.lock()
+    );
+
+    // 2. Verify SetEnv (RFC 4254 §6.4) arrived on server
+    session.write(b"env\n").unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            output.lock().contains("FJORD_TEST_ENV=ok42")
+        }),
+        "missing SetEnv echo; output={:?}",
+        *output.lock()
+    );
+
+    // 3. Verify window-change resize
+    session
+        .resize(SessionSize::with_pixels(132, 43, 1320, 860))
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            server
+                .telemetry()
+                .received_resizes
+                .iter()
+                .any(|&(c, r, pw, ph)| c == 132 && r == 43 && pw == 1320 && ph == 860)
+        }),
+        "server did not observe window-change resize"
+    );
+
+    // 4. Verify RFC 4253 §9 transport rekey succeeds and traffic continues afterward
+    session.request_rekey().unwrap();
+    session.write(b"echo AFTER_REKEY\n").unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            output.lock().contains("AFTER_REKEY")
+        }),
+        "missing post-rekey output; output={:?}",
+        *output.lock()
+    );
+
+    // 5. Verify RFC 4254 §6.9 POSIX signal delivery
+    session.send_signal(SshSignal::Int).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            output.lock().contains("SIGNAL:INT")
+        }),
+        "missing server signal ack; output={:?}",
+        *output.lock()
+    );
+
+    // 6. Clean exit with explicit exit code 7
+    session.write(b"exit 7\n").unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || exit_slot.lock().is_some()),
+        "session did not exit cleanly"
+    );
+    let exit = exit_slot.lock().clone().unwrap();
+    assert_eq!(exit.kind, SessionExitKind::Clean);
+    assert_eq!(exit.code, Some(7));
+}
+
+#[test]
+fn loopback_ssh_keyboard_interactive_mfa_roundtrip() {
+    let _guard = GLOBAL_HANDLER_LOCK.lock();
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("mfa");
+    let kh = work.path().join("known_hosts");
+
+    let opts = LoopbackSshOptions {
+        username: "mfa-user".to_string(),
+        password: Some("first-factor-pw".to_string()),
+        mfa_challenge: Some(("Verification code: ".to_string(), "918273".to_string())),
+        ..Default::default()
+    };
+    let server = rt
+        .block_on(LoopbackSshServer::start(opts))
+        .expect("start MFA server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    let saw_prompt = Arc::new(AtomicBool::new(false));
+    let saw_prompt_cb = Arc::clone(&saw_prompt);
+    set_keyboard_interactive_handler(Some(Arc::new(move |prompt| {
+        if prompt
+            .fields
+            .first()
+            .is_some_and(|f| f.prompt.contains("Verification code"))
+        {
+            saw_prompt_cb.store(true, Ordering::Release);
+            prompt.respond(Some(vec![Zeroizing::new("918273".to_string())]));
+        } else {
+            prompt.respond(None);
+        }
+    })));
+
+    let cfg = server.ssh_config(kh);
+
+    let output = Arc::new(Mutex::new(String::new()));
+    let out_cb = Arc::clone(&output);
+    let session = SshSession::spawn_with_hooks(
+        cfg,
+        true,
+        move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+        || {},
+        |_| {},
+    )
+    .expect("spawn MFA ssh");
+
+    let ready = wait_until(Duration::from_secs(5), || output.lock().contains("READY"));
+    set_keyboard_interactive_handler(None);
+    session.close();
+
+    assert!(saw_prompt.load(Ordering::Acquire), "MFA prompt handler was not invoked");
+    assert!(ready, "MFA session did not reach READY; output={:?}", *output.lock());
+}
+
+#[test]
+fn loopback_ssh_host_key_strict_tofu_mismatch_and_revoked() {
+    let _guard = GLOBAL_HANDLER_LOCK.lock();
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("hostkey");
+    let kh = work.path().join("known_hosts");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions::default()))
+        .expect("start hostkey server");
+
+    // 1. Strict policy rejects unknown host key before auth.
+    {
+        let cfg = server.ssh_config(kh.clone());
+        let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+        let exit_cb = Arc::clone(&exit_slot);
+        let _s = SshSession::spawn_with_hooks(cfg, true, |_| {}, || {}, move |e| {
+            *exit_cb.lock() = Some(e);
+        })
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || exit_slot.lock().is_some()));
+        let exit = exit_slot.lock().clone().unwrap();
+        assert_eq!(exit.kind, SessionExitKind::AuthOrPolicyFailed);
+    }
+
+    // 2. TOFU prompts user, learns key into isolated known_hosts, and connects.
+    {
+        let prompted = Arc::new(AtomicBool::new(false));
+        let prompted_cb = Arc::clone(&prompted);
+        set_host_key_prompt_handler(Some(Arc::new(move |prompt| {
+            prompted_cb.store(true, Ordering::Release);
+            prompt.respond(true);
+        })));
+
+        let mut cfg = server.ssh_config(kh.clone());
+        cfg.host_key_policy = HostKeyPolicy::TrustOnFirstUse;
+
+        let output = Arc::new(Mutex::new(String::new()));
+        let out_cb = Arc::clone(&output);
+        let session = SshSession::spawn_with_hooks(
+            cfg,
+            true,
+            move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+            || {},
+            |_| {},
+        )
+        .unwrap();
+        let ready = wait_until(Duration::from_secs(5), || output.lock().contains("READY"));
+        set_host_key_prompt_handler(None);
+        session.close();
+
+        assert!(prompted.load(Ordering::Acquire), "TOFU host-key prompt was not invoked");
+        assert!(ready, "TOFU session did not connect");
+        assert!(kh.exists(), "TOFU must persist learned host key to isolated known_hosts");
+    }
+
+    // 3. Reconnecting with Strict now succeeds using the learned key.
+    {
+        let cfg = server.ssh_config(kh.clone());
+        let output = Arc::new(Mutex::new(String::new()));
+        let out_cb = Arc::clone(&output);
+        let session = SshSession::spawn_with_hooks(
+            cfg,
+            true,
+            move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+            || {},
+            |_| {},
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || output.lock().contains("READY")));
+        session.close();
+    }
+
+    // 4. Key mismatch (MITM) is rejected even under TOFU!
+    {
+        let wrong_key = ephemeral_ed25519_key(0x77);
+        let kh_mismatch = work.path().join("known_hosts_mismatch");
+        let line = format!(
+            "[127.0.0.1]:{} {}\n",
+            server.port(),
+            wrong_key.public_key().to_openssh().unwrap()
+        );
+        fs::write(&kh_mismatch, line).unwrap();
+
+        let mut cfg = server.ssh_config(kh_mismatch);
+        cfg.host_key_policy = HostKeyPolicy::TrustOnFirstUse;
+        let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+        let exit_cb = Arc::clone(&exit_slot);
+        let _s = SshSession::spawn_with_hooks(cfg, true, |_| {}, || {}, move |e| {
+            *exit_cb.lock() = Some(e);
+        })
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || exit_slot.lock().is_some()));
+        let exit = exit_slot.lock().clone().unwrap();
+        assert_eq!(exit.kind, SessionExitKind::AuthOrPolicyFailed);
+    }
+
+    // 5. `@revoked` entry rejects the exact server key before auth.
+    {
+        let kh_revoked = work.path().join("known_hosts_revoked");
+        let line = format!(
+            "@revoked [127.0.0.1]:{} {}\n",
+            server.port(),
+            server.host_public_key().to_openssh().unwrap()
+        );
+        fs::write(&kh_revoked, line).unwrap();
+
+        let mut cfg = server.ssh_config(kh_revoked);
+        cfg.host_key_policy = HostKeyPolicy::TrustOnFirstUse;
+        let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+        let exit_cb = Arc::clone(&exit_slot);
+        let _s = SshSession::spawn_with_hooks(cfg, true, |_| {}, || {}, move |e| {
+            *exit_cb.lock() = Some(e);
+        })
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || exit_slot.lock().is_some()));
+        let exit = exit_slot.lock().clone().unwrap();
+        assert_eq!(exit.kind, SessionExitKind::AuthOrPolicyFailed);
+    }
+}
+
+#[test]
+fn loopback_ssh_host_certificate_ca_trust_and_revocation() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("cert");
+    let kh_ca = work.path().join("known_hosts_ca");
+    let kh_revoked = work.path().join("known_hosts_ca_revoked");
+
+    let ca_key = ephemeral_ed25519_key(0x55);
+    let host_key = ephemeral_ed25519_key(0x66);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let cert = sign_host_certificate(
+        &host_key,
+        &ca_key,
+        &["127.0.0.1"],
+        now.saturating_sub(60),
+        now + 3600,
+    )
+    .expect("sign host cert");
+
+    let opts = LoopbackSshOptions {
+        host_key: Some(host_key),
+        host_certificate: Some(cert),
+        ..Default::default()
+    };
+    let server = rt
+        .block_on(LoopbackSshServer::start(opts))
+        .expect("start cert server");
+
+    // 1. Trust via `@cert-authority` under Strict (no bare host key entry needed).
+    let ca_line = format!(
+        "@cert-authority [127.0.0.1]:{} {}\n",
+        server.port(),
+        ca_key.public_key().to_openssh().unwrap()
+    );
+    fs::write(&kh_ca, &ca_line).unwrap();
+    {
+        let cfg = server.ssh_config(kh_ca);
+        let output = Arc::new(Mutex::new(String::new()));
+        let out_cb = Arc::clone(&output);
+        let session = SshSession::spawn_with_hooks(
+            cfg,
+            true,
+            move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+            || {},
+            |_| {},
+        )
+        .unwrap();
+        assert!(
+            wait_until(Duration::from_secs(5), || output.lock().contains("READY")),
+            "CA-signed host certificate failed under Strict; output={:?}",
+            *output.lock()
+        );
+        session.close();
+    }
+
+    // 2. Revoking the CA rejects the host certificate.
+    let revoked_ca = format!(
+        "{ca_line}@revoked * {}\n",
+        ca_key.public_key().to_openssh().unwrap()
+    );
+    fs::write(&kh_revoked, revoked_ca).unwrap();
+    {
+        let cfg = server.ssh_config(kh_revoked);
+        let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+        let exit_cb = Arc::clone(&exit_slot);
+        let _s = SshSession::spawn_with_hooks(cfg, true, |_| {}, || {}, move |e| {
+            *exit_cb.lock() = Some(e);
+        })
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || exit_slot.lock().is_some()));
+        let exit = exit_slot.lock().clone().unwrap();
+        assert_eq!(exit.kind, SessionExitKind::AuthOrPolicyFailed);
+    }
+}
+
+#[test]
+fn loopback_ssh_proxy_jump_two_hop_roundtrip() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("jump");
+    let kh = work.path().join("known_hosts");
+
+    let bastion = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions {
+            username: "bastion-user".to_string(),
+            password: Some("bastion-pw".to_string()),
+            ..Default::default()
+        }))
+        .expect("start bastion");
+    let target = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions {
+            username: "target-user".to_string(),
+            password: Some("target-pw".to_string()),
+            ..Default::default()
+        }))
+        .expect("start target");
+
+    bastion.write_known_hosts_entry(&kh).unwrap();
+    target.write_known_hosts_entry(&kh).unwrap();
+
+    let bastion_cfg = bastion.ssh_config(kh.clone());
+    let mut target_cfg = target.ssh_config(kh);
+    target_cfg.jump_host = Some(Box::new(bastion_cfg));
+
+    let output = Arc::new(Mutex::new(String::new()));
+    let out_cb = Arc::clone(&output);
+    let session = SshSession::spawn_with_hooks(
+        target_cfg,
+        true,
+        move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+        || {},
+        |_| {},
+    )
+    .unwrap();
+
+    assert!(wait_until(Duration::from_secs(5), || output.lock().contains("READY")));
+    session.write(b"ping\n").unwrap();
+    assert!(wait_until(Duration::from_secs(3), || output.lock().contains("PONG")));
+    assert!(
+        bastion.telemetry().direct_tcpip_opens >= 1,
+        "bastion must record direct-tcpip tunnel open for ProxyJump"
+    );
+    session.close();
+}
+
+#[test]
+fn loopback_ssh_via_http_connect_and_socks5_proxy() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("proxy");
+    let kh = work.path().join("known_hosts");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions::default()))
+        .expect("start ssh server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    let http_proxy = rt
+        .block_on(LoopbackHttpProxy::start(Some((
+            "proxyu".to_string(),
+            "proxyp".to_string(),
+        ))))
+        .expect("start http proxy");
+    let socks_proxy = rt
+        .block_on(LoopbackSocks5Proxy::start(Some((
+            "socksu".to_string(),
+            "socksp".to_string(),
+        ))))
+        .expect("start socks5 proxy");
+
+    // 1. SSH over authenticated HTTP CONNECT (RFC 9110 §9.3.6)
+    {
+        let mut cfg = server.ssh_config(kh.clone());
+        cfg.proxy = Some(
+            SshProxyConfig::parse(&format!("http://proxyu:proxyp@127.0.0.1:{}", http_proxy.port()))
+                .unwrap(),
+        );
+        let output = Arc::new(Mutex::new(String::new()));
+        let out_cb = Arc::clone(&output);
+        let session = SshSession::spawn_with_hooks(
+            cfg,
+            true,
+            move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+            || {},
+            |_| {},
+        )
+        .unwrap();
+        assert!(
+            wait_until(Duration::from_secs(5), || output.lock().contains("READY")),
+            "HTTP CONNECT proxy SSH failed; output={:?}",
+            *output.lock()
+        );
+        session.close();
+    }
+
+    // 2. SSH over authenticated SOCKS5 (RFC 1928 + RFC 1929)
+    {
+        let mut cfg = server.ssh_config(kh);
+        cfg.proxy = Some(
+            SshProxyConfig::parse(&format!(
+                "socks5h://socksu:socksp@127.0.0.1:{}",
+                socks_proxy.port()
+            ))
+            .unwrap(),
+        );
+        let output = Arc::new(Mutex::new(String::new()));
+        let out_cb = Arc::clone(&output);
+        let session = SshSession::spawn_with_hooks(
+            cfg,
+            true,
+            move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+            || {},
+            |_| {},
+        )
+        .unwrap();
+        assert!(
+            wait_until(Duration::from_secs(5), || output.lock().contains("READY")),
+            "SOCKS5 proxy SSH failed; output={:?}",
+            *output.lock()
+        );
+        session.close();
+    }
+}
+
+#[test]
+fn loopback_sftp_pipelined_upload_download_mkdir_rename_delete_and_resume() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("sftp");
+    let kh = work.path().join("known_hosts");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions::default()))
+        .expect("start sftp server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    let cfg = server.ssh_config(kh);
+    let sftp = SftpSession::new(cfg);
+
+    // 1. Create directory & list root
+    let listing = sftp
+        .mkdir_and_list_blocking("/sub".to_string(), "/".to_string())
+        .expect("mkdir /sub");
+    assert!(listing.entries.iter().any(|e| e.name == "sub" && e.is_dir));
+
+    // 2. Pipelined 512 KiB upload (exercises 16x 32 KiB chunks + atomic staging + posix-rename)
+    let payload: Vec<u8> = (0usize..(512 * 1024))
+        .map(|i| ((i.wrapping_mul(37) ^ (i >> 7)) & 0xFF) as u8)
+        .collect();
+    let src_file = work.path().join("payload.bin");
+    fs::write(&src_file, &payload).unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut progress_updates = 0usize;
+    let up = sftp
+        .upload_file_streaming(
+            src_file.clone(),
+            "/sub/payload.bin".to_string(),
+            TransferConflictPolicy::Overwrite,
+            Arc::clone(&cancel),
+            |_| progress_updates += 1,
+        )
+        .expect("streaming upload");
+    assert_eq!(up.bytes_transferred, payload.len() as u64);
+    assert!(progress_updates > 0);
+
+    // 3. Stat verifies remote size
+    let st = sftp
+        .stat_blocking("/sub/payload.bin".to_string())
+        .expect("stat")
+        .expect("file exists");
+    assert_eq!(st.size, payload.len() as u64);
+
+    // 4. Pipelined streaming download & exact byte match
+    let dl_dir = work.path().join("dl");
+    fs::create_dir_all(&dl_dir).unwrap();
+    let dl = sftp
+        .download_file_streaming(
+            "/sub/payload.bin".to_string(),
+            dl_dir.clone(),
+            TransferConflictPolicy::Overwrite,
+            Some(st.size),
+            st.mtime,
+            Arc::clone(&cancel),
+            |_| {},
+        )
+        .expect("streaming download");
+    assert_eq!(dl.bytes_transferred, payload.len() as u64);
+    assert_eq!(fs::read(dl_dir.join("payload.bin")).unwrap(), payload);
+
+    // 5. Conflict policy Skip leaves existing file untouched
+    let skipped = sftp
+        .download_file_streaming(
+            "/sub/payload.bin".to_string(),
+            dl_dir.clone(),
+            TransferConflictPolicy::Skip,
+            Some(st.size),
+            st.mtime,
+            Arc::clone(&cancel),
+            |_| {},
+        )
+        .expect("skip download");
+    assert!(skipped.skipped);
+
+    // 6. Conflict policy Resume completes a truncated partial local file byte-for-byte
+    let partial_len = 131_072usize;
+    fs::write(dl_dir.join("payload.bin"), &payload[..partial_len]).unwrap();
+    let resumed = sftp
+        .download_file_streaming(
+            "/sub/payload.bin".to_string(),
+            dl_dir.clone(),
+            TransferConflictPolicy::Resume,
+            None,
+            None,
+            Arc::clone(&cancel),
+            |_| {},
+        )
+        .expect("resume download");
+    assert_eq!(resumed.resumed_from, partial_len as u64);
+    assert_eq!(resumed.bytes_transferred, (payload.len() - partial_len) as u64);
+    assert_eq!(fs::read(dl_dir.join("payload.bin")).unwrap(), payload);
+
+    // 7. Rename & delete
+    let renamed_list = sftp
+        .rename_and_list_blocking(
+            "/sub/payload.bin".to_string(),
+            "/sub/renamed.bin".to_string(),
+            "/sub".to_string(),
+        )
+        .expect("rename");
+    assert!(renamed_list.entries.iter().any(|e| e.name == "renamed.bin"));
+
+    let after_del = sftp
+        .delete_and_list_blocking("/sub/renamed.bin".to_string(), false, "/sub".to_string())
+        .expect("delete");
+    assert!(after_del.entries.is_empty());
+    assert!(server.telemetry().sftp_requests > 20);
+}
+
+#[test]
+fn loopback_port_forward_local_remote_and_socks5_dynamic() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("forward");
+    let kh = work.path().join("known_hosts");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions::default()))
+        .expect("start forward ssh server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    let echo = rt
+        .block_on(LoopbackEchoServer::start())
+        .expect("start echo server");
+
+    let cfg = server.ssh_config(kh);
+    let mgr = PortForwardManager::new();
+
+    // 1. Local port forward (`-L`) -> echo server
+    let local_port = free_loopback_port();
+    mgr.start_local(LocalForwardSpec {
+        id: "fwd-local".to_string(),
+        ssh: cfg.clone(),
+        bind_host: "127.0.0.1".to_string(),
+        bind_port: local_port,
+        target_host: "127.0.0.1".to_string(),
+        target_port: echo.port(),
+    })
+    .expect("start -L forward");
+    {
+        let mut stream = TcpStream::connect(("127.0.0.1", local_port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.write_all(b"HELLO_LOCAL_FORWARD").unwrap();
+        let mut buf = [0u8; 19];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"HELLO_LOCAL_FORWARD");
+    }
+
+    // 2. Remote port forward (`-R`, RFC 4254 §7.2) -> echo server
+    let remote_port = free_loopback_port();
+    let bound_remote = mgr
+        .start_remote(RemoteForwardSpec {
+            id: "fwd-remote".to_string(),
+            ssh: cfg.clone(),
+            remote_bind_host: "127.0.0.1".to_string(),
+            remote_bind_port: remote_port,
+            local_target_host: "127.0.0.1".to_string(),
+            local_target_port: echo.port(),
+        })
+        .expect("start -R forward");
+    {
+        let mut stream = TcpStream::connect(("127.0.0.1", bound_remote)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.write_all(b"HELLO_REMOTE_FORWARD").unwrap();
+        let mut buf = [0u8; 20];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"HELLO_REMOTE_FORWARD");
+    }
+
+    // 3. Dynamic SOCKS5 forward (`-D`, RFC 1928) -> echo server
+    let socks_port = free_loopback_port();
+    mgr.start_dynamic(DynamicForwardSpec {
+        id: "fwd-socks".to_string(),
+        ssh: cfg,
+        bind_host: "127.0.0.1".to_string(),
+        bind_port: socks_port,
+    })
+    .expect("start -D forward");
+    {
+        let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        // Greeting: SOCKS5, 1 method = NO AUTH (0x00)
+        stream.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut greet_resp = [0u8; 2];
+        stream.read_exact(&mut greet_resp).unwrap();
+        assert_eq!(greet_resp, [0x05, 0x00]);
+        // CONNECT 127.0.0.1:<echo.port()>
+        let p = echo.port().to_be_bytes();
+        stream
+            .write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, p[0], p[1]])
+            .unwrap();
+        let mut conn_resp = [0u8; 10];
+        stream.read_exact(&mut conn_resp).unwrap();
+        assert_eq!(conn_resp[0], 0x05);
+        assert_eq!(conn_resp[1], 0x00);
+
+        stream.write_all(b"HELLO_SOCKS5_DYNAMIC").unwrap();
+        let mut buf = [0u8; 20];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"HELLO_SOCKS5_DYNAMIC");
+    }
+
+    mgr.stop_all();
+}
+
+#[test]
+fn loopback_ssh_rejects_unsolicited_server_channels() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("unsolicited");
+    let kh = work.path().join("known_hosts");
+
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions {
+            probe_unsolicited_channels: true,
+            ..Default::default()
+        }))
+        .expect("start security probe server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    let cfg = server.ssh_config(kh);
+    let output = Arc::new(Mutex::new(String::new()));
+    let out_cb = Arc::clone(&output);
+    let session = SshSession::spawn_with_hooks(
+        cfg,
+        true,
+        move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+        || {},
+        |_| {},
+    )
+    .unwrap();
+
+    assert!(wait_until(Duration::from_secs(5), || {
+        let t = server.telemetry();
+        t.unsolicited_channels_rejected.len() + t.unsolicited_channels_accepted.len() >= 3
+    }));
+    let telem = server.telemetry();
+    session.close();
+
+    assert!(
+        telem.unsolicited_channels_accepted.is_empty(),
+        "Fjord MUST reject all unsolicited server channels, accepted={:?}",
+        telem.unsolicited_channels_accepted
+    );
+    assert_eq!(
+        telem.unsolicited_channels_rejected.len(),
+        3,
+        "expected x11, direct-tcpip, and forwarded-streamlocal to be rejected"
+    );
+}

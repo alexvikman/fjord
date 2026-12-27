@@ -486,9 +486,14 @@ const MAX_REPLIES_PER_CHUNK: usize = 16;
 const MAX_REPLY_BYTES_PER_CHUNK: usize = 4096;
 const MAX_VTE_OSC_BYTES: usize = 128 * 1024;
 
+enum ReplyMsg {
+    Write(Vec<u8>),
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
 #[derive(Default)]
 struct TransportSlot {
-    reply_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    reply_tx: Option<std::sync::mpsc::SyncSender<ReplyMsg>>,
     pending_replies: Vec<Vec<u8>>,
 }
 
@@ -507,27 +512,44 @@ impl TransportSlot {
         };
         if let Some(tx) = tx {
             // Non-blocking try_send prevents PTY reader/UI deadlocks when a child stops reading stdin.
-            let _ = tx.try_send(bytes.to_vec());
+            let _ = tx.try_send(ReplyMsg::Write(bytes.to_vec()));
+        }
+    }
+
+    fn flush(slot: &Mutex<Self>) {
+        let tx = slot.lock().reply_tx.clone();
+        if let Some(tx) = tx {
+            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+            if tx.send(ReplyMsg::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+            }
         }
     }
 
     fn attach(slot: &Mutex<Self>, transport: Arc<dyn SessionTransport>) {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ReplyMsg>(64);
         let pending = {
             let mut guard = slot.lock();
             guard.reply_tx = Some(tx.clone());
             std::mem::take(&mut guard.pending_replies)
         };
         for reply in pending {
-            let _ = tx.try_send(reply);
+            let _ = tx.try_send(ReplyMsg::Write(reply));
         }
         let _ = std::thread::Builder::new()
             .name("fjord-pty-reply".to_string())
             .spawn(move || {
-                while let Ok(reply) = rx.recv() {
-                    if let Err(err) = transport.write(&reply) {
-                        debug!("failed to reply to PTY query: {err}");
-                        break;
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        ReplyMsg::Write(reply) => {
+                            if let Err(err) = transport.write(&reply) {
+                                debug!("failed to reply to PTY query: {err}");
+                                break;
+                            }
+                        }
+                        ReplyMsg::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
                     }
                 }
             });
@@ -876,7 +898,141 @@ pub struct Terminal {
     on_event: Arc<dyn Fn(TerminalEvent) + Send + Sync>,
 }
 
+type HeadlessOutputSlot = Arc<Mutex<Option<OutputCallback>>>;
+
+/// In-memory headless transport handle paired with [`Terminal::spawn_headless`].
+///
+/// Feeds raw byte streams directly through Fjord's production VTE/ECMA-48/OSC/graphics pipeline
+/// and captures every reply written back to the transport (such as `DECRQSS`, `DECRQM`,
+/// `OSC 10/11/12`, `DEC 2048` resize reports, and Kitty graphics responses).
+pub struct HeadlessTransportHandle {
+    on_output: HeadlessOutputSlot,
+    transport_slot: Arc<Mutex<TransportSlot>>,
+    replies: Arc<Mutex<Vec<u8>>>,
+    last_resize: Arc<Mutex<Option<SessionSize>>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl HeadlessTransportHandle {
+    /// Feed a chunk of bytes into the terminal as if received from a PTY or SSH channel.
+    pub fn feed(&self, bytes: &[u8]) {
+        if let Some(cb) = self.on_output.lock().as_mut() {
+            cb(bytes);
+        }
+    }
+
+    /// Feed `bytes` split into slices of at most `chunk_len` bytes to stress state-machine
+    /// transitions across arbitrary PTY/TCP read boundaries.
+    pub fn feed_chunked(&self, bytes: &[u8], chunk_len: usize) {
+        let step = chunk_len.max(1);
+        for chunk in bytes.chunks(step) {
+            self.feed(chunk);
+        }
+    }
+
+    /// Synchronously flush the reply writer thread and return all reply bytes written back
+    /// by the terminal since the last call.
+    pub fn take_replies(&self) -> Vec<u8> {
+        TransportSlot::flush(&self.transport_slot);
+        std::mem::take(&mut *self.replies.lock())
+    }
+
+    /// Drain and return replies as lossy UTF-8 string.
+    pub fn take_replies_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.take_replies()).into_owned()
+    }
+
+    /// Return the most recent `SessionSize` sent to the transport via `resize()`.
+    pub fn last_resize(&self) -> Option<SessionSize> {
+        *self.last_resize.lock()
+    }
+
+    /// Return `true` after `Terminal::close()` has been called.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
+struct HeadlessSessionTransport {
+    replies: Arc<Mutex<Vec<u8>>>,
+    last_resize: Arc<Mutex<Option<SessionSize>>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl SessionTransport for HeadlessSessionTransport {
+    fn write(&self, data: &[u8]) -> Result<(), SessionError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(SessionError::Closed);
+        }
+        self.replies.lock().extend_from_slice(data);
+        Ok(())
+    }
+
+    fn resize(&self, size: SessionSize) -> Result<(), SessionError> {
+        *self.last_resize.lock() = Some(size);
+        Ok(())
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    fn label(&self) -> String {
+        "headless".to_string()
+    }
+}
+
 impl Terminal {
+    /// Spawn an in-memory headless terminal backed by [`HeadlessTransportHandle`].
+    ///
+    /// Exercises the exact same parser, protocol interceptor, conformance state machine,
+    /// grapheme handler, graphics store, and snapshot builder as live PTY/SSH sessions.
+    pub fn spawn_headless<F>(
+        size: SessionSize,
+        allow_local_cwd: bool,
+        on_event: F,
+    ) -> (Self, HeadlessTransportHandle)
+    where
+        F: Fn(TerminalEvent) + Send + Sync + 'static,
+    {
+        let on_output_slot: HeadlessOutputSlot = Arc::new(Mutex::new(None));
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let last_resize = Arc::new(Mutex::new(None));
+        let closed = Arc::new(AtomicBool::new(false));
+
+        let slot_for_spawn = Arc::clone(&on_output_slot);
+        let replies_for_transport = Arc::clone(&replies);
+        let resize_for_transport = Arc::clone(&last_resize);
+        let closed_for_transport = Arc::clone(&closed);
+
+        let term = Self::spawn_with_options(
+            size,
+            None,
+            allow_local_cwd,
+            on_event,
+            move |on_output, _on_connected, _on_exit| {
+                *slot_for_spawn.lock() = Some(on_output);
+                let transport: Arc<dyn SessionTransport> = Arc::new(HeadlessSessionTransport {
+                    replies: replies_for_transport,
+                    last_resize: resize_for_transport,
+                    closed: closed_for_transport,
+                });
+                Ok((transport, "headless".to_string()))
+            },
+        )
+        .expect("headless transport spawn is infallible");
+
+        let transport_slot = Arc::clone(&term.io_state.transport_slot);
+        let handle = HeadlessTransportHandle {
+            on_output: on_output_slot,
+            transport_slot,
+            replies,
+            last_resize,
+            closed,
+        };
+        (term, handle)
+    }
+
     /// Spawn a new local PTY terminal session.
     pub fn spawn_local<F>(config: LocalPtyConfig, on_event: F) -> Result<Self, SessionError>
     where
@@ -1210,6 +1366,8 @@ impl IoPipelineState {
             if reader_session_gen.load(Ordering::Acquire) != expected_gen {
                 return;
             }
+            let prof_t0 = fjord_ssh::profiler::is_global_profiling_enabled()
+                .then(std::time::Instant::now);
             if let Some(logger) = reader_logger.lock().as_mut() {
                 logger.write_chunk(bytes);
             }
@@ -1753,6 +1911,13 @@ impl IoPipelineState {
                         (reader_on_event)(TerminalEvent::DeferredWakeup(delay));
                     }
                 }
+            }
+            if let Some(t0) = prof_t0 {
+                fjord_ssh::profiler::record_term_batch(
+                    bytes.len(),
+                    t0.elapsed().as_micros() as u64,
+                    scan.suppress_wakeup,
+                );
             }
         });
 
@@ -2741,6 +2906,8 @@ impl Terminal {
 
     /// Populate `out` in place, reusing its existing `Vec` capacities for zero heap allocations per frame.
     pub fn snapshot_into(&self, palette: &TerminalPalette, out: &mut RenderSnapshot) {
+        let prof_t0 = fjord_ssh::profiler::is_global_profiling_enabled()
+            .then(std::time::Instant::now);
         // Clear coalesced wakeup flags before locking so any concurrent output arriving during
         // snapshot capture will schedule a fresh wakeup frame. Preserve `deferred_wakeup_pending`
         // if an active redraw deadline is still holding a newer mid-redraw frame.
@@ -2776,6 +2943,14 @@ impl Terminal {
         self.graphics
             .lock()
             .visible_placements(display_offset, rows, in_alt_screen, &mut out.images);
+        if let Some(t0) = prof_t0 {
+            let dirty_rows = out.rows;
+            fjord_ssh::profiler::record_term_snapshot(
+                t0.elapsed().as_micros() as u64,
+                dirty_rows,
+                rows,
+            );
+        }
     }
 
     /// Snapshot into `out` while controlling whether a focused blinking cursor is currently in its
@@ -2786,6 +2961,8 @@ impl Terminal {
         cursor_visible: bool,
         out: &mut RenderSnapshot,
     ) {
+        let prof_t0 = fjord_ssh::profiler::is_global_profiling_enabled()
+            .then(std::time::Instant::now);
         self.wakeup_pending.store(false, Ordering::Release);
         if self.deferred_until.lock().is_none() {
             self.deferred_wakeup_pending.store(false, Ordering::Release);
@@ -2818,6 +2995,14 @@ impl Terminal {
         self.graphics
             .lock()
             .visible_placements(display_offset, rows, in_alt_screen, &mut out.images);
+        if let Some(t0) = prof_t0 {
+            let dirty_rows = out.rows;
+            fjord_ssh::profiler::record_term_snapshot(
+                t0.elapsed().as_micros() as u64,
+                dirty_rows,
+                rows,
+            );
+        }
     }
 
     /// Close the underlying session transport cleanly.

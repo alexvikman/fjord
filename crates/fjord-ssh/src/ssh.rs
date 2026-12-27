@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -25,9 +26,12 @@ use zeroize::Zeroizing;
 
 use crate::agent::{connect_agent, connect_raw_agent_stream, discover_agent_endpoints};
 use crate::known_hosts::{
-    CertCheckOutcome, KnownHostCheck, check_known_host_key, has_cert_authority_for_host,
-    known_algorithms_for_host, learn_known_hosts_safe, verify_server_certificate,
+    CertCheckOutcome, KnownHostCheck, check_known_host_key, check_known_host_key_in_path,
+    has_cert_authority_for_host, has_cert_authority_for_host_in_path, known_algorithms_for_host,
+    known_algorithms_for_host_in_path, learn_known_hosts_in_path, learn_known_hosts_safe,
+    verify_server_certificate, verify_server_certificate_in_path,
 };
+use crate::profiler;
 use crate::proxy::{SshProxyConfig, SshProxyKind, connect_via_proxy};
 use crate::{SessionError, SessionExit, SessionExitKind, SessionSize, SessionTransport, SshSignal};
 
@@ -86,6 +90,7 @@ type JumpHopPoolKey = (
     String,
     u16,
     HostKeyPolicy,
+    Option<PathBuf>,
     Option<String>,
     Option<ProxyPoolIdentity>,
 );
@@ -96,6 +101,7 @@ pub(crate) struct PoolKey {
     port: u16,
     username: String,
     host_key_policy: HostKeyPolicy,
+    known_hosts_path: Option<PathBuf>,
     preferred_key_fingerprint: Option<String>,
     proxy: Option<ProxyPoolIdentity>,
     jump_chain: Vec<JumpHopPoolKey>,
@@ -447,6 +453,7 @@ fn pool_key_for(config: &SshConfig) -> Option<PoolKey> {
         port: config.port,
         username: config.username.clone(),
         host_key_policy: config.host_key_policy,
+        known_hosts_path: config.known_hosts_path.clone(),
         preferred_key_fingerprint: config
             .preferred_key_fingerprint
             .as_deref()
@@ -634,6 +641,9 @@ pub struct SshConfig {
     pub startup_command: Option<String>,
     /// Connect in tunnel-only mode (`-N`, keep transport alive without starting a remote shell).
     pub tunnel_only: bool,
+    /// Optional explicit `known_hosts` file path (defaults to `~/.ssh/known_hosts` when `None`).
+    /// Used by headless probes and loopback tests to isolate host-key state cleanly.
+    pub known_hosts_path: Option<PathBuf>,
 }
 
 /// Strip control characters (including ANSI/OSC escapes) and Unicode Bidi overrides
@@ -845,6 +855,7 @@ impl SshConfig {
                 jump.host.to_ascii_lowercase(),
                 jump.port,
                 jump.host_key_policy,
+                jump.known_hosts_path.clone(),
                 jump.preferred_key_fingerprint
                     .as_deref()
                     .map(str::trim)
@@ -882,6 +893,7 @@ impl SshConfig {
             env_vars: self.env_vars.clone(),
             startup_command: self.startup_command.clone(),
             tunnel_only: self.tunnel_only,
+            known_hosts_path: self.known_hosts_path.clone(),
         }
     }
 
@@ -921,6 +933,7 @@ impl SshConfig {
             env_vars: Vec::new(),
             startup_command: None,
             tunnel_only: false,
+            known_hosts_path: None,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1176,6 +1189,7 @@ pub(crate) struct FjordClientHandler {
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) policy: HostKeyPolicy,
+    pub(crate) known_hosts_path: Option<PathBuf>,
     pub(crate) status_tx: mpsc::Sender<String>,
     pub(crate) event_log: Option<Arc<Mutex<Vec<String>>>>,
     pub(crate) banner_count: u8,
@@ -1231,8 +1245,10 @@ impl FjordClientHandler {
         let learn_host = self.host.clone();
         let learn_port = self.port;
         let learn_key = pubkey.clone();
-        let learn_res = tokio::task::spawn_blocking(move || {
-            learn_known_hosts_safe(&learn_host, learn_port, &learn_key)
+        let learn_kh_path = self.known_hosts_path.clone();
+        let learn_res = tokio::task::spawn_blocking(move || match learn_kh_path {
+            Some(ref path) => learn_known_hosts_in_path(&learn_host, learn_port, &learn_key, path),
+            None => learn_known_hosts_safe(&learn_host, learn_port, &learn_key),
         })
         .await;
         match learn_res {
@@ -1536,14 +1552,23 @@ impl Handler for FjordClientHandler {
     ) -> Result<bool, Self::Error> {
         let safe_host = sanitize_terminal_text(&self.host);
 
+        let _hk_span = profiler::span("ssh.host_key_check");
         // If the server presented an OpenSSH host certificate, validate it against `@cert-authority`
-        // and `@revoked` entries in `~/.ssh/known_hosts` first.
+        // and `@revoked` entries in `known_hosts` first.
         if let PublicKeyOrCertificate::Certificate(cert) = server_public_key {
             let check_host = self.host.clone();
             let check_port = self.port;
             let check_cert = cert.clone();
-            let cert_outcome = tokio::task::spawn_blocking(move || {
-                verify_server_certificate(&check_host, check_port, &check_cert)
+            let check_kh_path = self.known_hosts_path.clone();
+            let cert_outcome = tokio::task::spawn_blocking(move || match check_kh_path {
+                Some(ref path) => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    verify_server_certificate_in_path(&check_host, check_port, &check_cert, now, path)
+                }
+                None => verify_server_certificate(&check_host, check_port, &check_cert),
             })
             .await
             .map_err(|err| SshClientError(format!("certificate check task failed: {err}")))?;
@@ -1608,8 +1633,10 @@ impl Handler for FjordClientHandler {
         let check_host = self.host.clone();
         let check_port = self.port;
         let check_key = pubkey.clone();
-        let check_res = tokio::task::spawn_blocking(move || {
-            check_known_host_key(&check_host, check_port, &check_key)
+        let check_kh_path = self.known_hosts_path.clone();
+        let check_res = tokio::task::spawn_blocking(move || match check_kh_path {
+            Some(ref path) => check_known_host_key_in_path(&check_host, check_port, &check_key, path),
+            None => check_known_host_key(&check_host, check_port, &check_key),
         })
         .await
         .map_err(|err| SshClientError(format!("known_hosts task failed: {err}")))?;
@@ -2172,11 +2199,16 @@ where
         let (status_tx, mut status_rx) = mpsc::channel::<String>(64);
         let hop_host = hop.host.clone();
         let hop_port = hop.port;
-        let (advertise_certs, known_algs) = tokio::task::spawn_blocking(move || {
-            (
+        let hop_kh_path = hop.known_hosts_path.clone();
+        let (advertise_certs, known_algs) = tokio::task::spawn_blocking(move || match hop_kh_path {
+            Some(ref path) => (
+                has_cert_authority_for_host_in_path(&hop_host, hop_port, path),
+                known_algorithms_for_host_in_path(&hop_host, hop_port, path),
+            ),
+            None => (
                 has_cert_authority_for_host(&hop_host, hop_port),
                 known_algorithms_for_host(&hop_host, hop_port),
-            )
+            ),
         })
         .await
         .unwrap_or((false, Vec::new()));
@@ -2194,6 +2226,7 @@ where
                     host: hop.host.clone(),
                     port: hop.port,
                     policy: hop.host_key_policy,
+                    known_hosts_path: hop.known_hosts_path.clone(),
                     status_tx,
                     event_log: event_log.clone(),
                     banner_count: 0,
@@ -2206,6 +2239,7 @@ where
                     remote_forward: hop_remote_forward,
                     _jump_session: None,
                 };
+                let t_tcp = Instant::now();
                 let tcp = if let Some(ref proxy) = hop.proxy {
                     let proxy_label = sanitize_terminal_text(&proxy.display_redacted());
                     emit_line(
@@ -2238,11 +2272,19 @@ where
                         Err(_) => return Err("Connection timed out after 15 seconds.".to_string()),
                     }
                 };
+                let tcp_us = t_tcp.elapsed().as_micros() as u64;
+                profiler::record_scope("ssh.tcp_connect", tcp_us, None);
+                profiler::milestone(
+                    "ssh",
+                    "tcp_connect",
+                    format!("hop={idx} proxy={} us={tcp_us}", hop.proxy.is_some()),
+                );
                 if let Some(ref log) = event_log
                     && let Ok(peer) = tcp.peer_addr()
                 {
                     record_ssh_event(log, format!("TCP transport connected to peer {peer}"));
                 }
+                let t_kex = Instant::now();
                 match tokio::time::timeout(SSH_HANDSHAKE_TIMEOUT, async {
                     client::connect_stream(client_cfg, tcp, handler)
                         .await
@@ -2250,7 +2292,12 @@ where
                 })
                 .await
                 {
-                    Ok(Ok(handle)) => Ok(handle),
+                    Ok(Ok(handle)) => {
+                        let kex_us = t_kex.elapsed().as_micros() as u64;
+                        profiler::record_scope("ssh.kex_handshake", kex_us, None);
+                        profiler::milestone("ssh", "kex_ok", format!("hop={idx} us={kex_us}"));
+                        Ok(handle)
+                    }
                     Ok(Err(err)) => Err(format!("Connection failed: {err}")),
                     Err(_) => Err("SSH handshake timed out.".to_string()),
                 }
@@ -2272,6 +2319,7 @@ where
                             host: hop.host.clone(),
                             port: hop.port,
                             policy: hop.host_key_policy,
+                            known_hosts_path: hop.known_hosts_path.clone(),
                             status_tx,
                             event_log: event_log.clone(),
                             banner_count: 0,
@@ -2327,14 +2375,25 @@ where
 
         let mut session = connect_result?;
 
+        let t_auth = Instant::now();
         let auth_result = authenticate(&mut session, hop, &mut status_rx, on_output).await;
         while let Ok(msg) = status_rx.try_recv() {
             emit_line(on_output, &msg);
         }
 
         let (used_agent, hop_password) = match auth_result {
-            Ok(res) => res,
+            Ok(res) => {
+                let auth_us = t_auth.elapsed().as_micros() as u64;
+                profiler::record_scope("ssh.auth", auth_us, None);
+                profiler::milestone(
+                    "ssh",
+                    "auth_ok",
+                    format!("hop={idx} agent={} us={auth_us}", res.0),
+                );
+                res
+            }
             Err(err) => {
+                profiler::milestone("ssh", "auth_failed", format!("hop={idx}"));
                 let _ = session
                     .disconnect(Disconnect::ByApplication, "", "en")
                     .await;
@@ -2574,6 +2633,8 @@ pub(crate) fn is_non_retryable_ssh_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("authentication failed")
         || lower.contains("host key")
+        || lower.contains("unknown server key")
+        || lower.contains("revoked")
         || lower.contains("verification failed")
         || lower.contains("invalid ssh")
         || lower.contains("permission denied")

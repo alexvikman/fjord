@@ -406,7 +406,9 @@ impl PortForwardManager {
         });
 
         // Wait with a bounded timeout for bind + SSH handshake outcome.
-        match runtime().block_on(tokio::time::timeout(FORWARD_START_TIMEOUT, ready_rx)) {
+        match runtime().block_on(async {
+            tokio::time::timeout(FORWARD_START_TIMEOUT, ready_rx).await
+        }) {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(err))) => Err(err),
             Ok(Err(_)) => {
@@ -682,7 +684,9 @@ impl PortForwardManager {
             }
         });
 
-        match runtime().block_on(tokio::time::timeout(FORWARD_START_TIMEOUT, ready_rx)) {
+        match runtime().block_on(async {
+            tokio::time::timeout(FORWARD_START_TIMEOUT, ready_rx).await
+        }) {
             Ok(Ok(Ok(bound_port))) => Ok(bound_port),
             Ok(Ok(Err(err))) => Err(err),
             Ok(Err(_)) => {
@@ -861,7 +865,9 @@ impl PortForwardManager {
             acquired.release().await;
         });
 
-        match runtime().block_on(tokio::time::timeout(FORWARD_START_TIMEOUT, ready_rx)) {
+        match runtime().block_on(async {
+            tokio::time::timeout(FORWARD_START_TIMEOUT, ready_rx).await
+        }) {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(err))) => Err(err),
             Ok(Err(_)) => {

@@ -1,0 +1,1554 @@
+//! Self-contained in-process loopback SSH-2, SFTP v3, JumpHost, port-forwarding,
+//! HTTP CONNECT proxy, SOCKS5 proxy, and TCP echo servers for headless probes and integration tests.
+//!
+//! Binds exclusively to `127.0.0.1:0` (ephemeral loopback ports), generates ephemeral Ed25519
+//! keys/certificates in memory, uses isolated temporary directories, and never touches
+//! `~/.ssh/known_hosts` or external networks.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
+
+use base64::Engine as _;
+use parking_lot::Mutex;
+use russh::keys::ssh_key::certificate::{self, CertType};
+use russh::keys::{Certificate, PrivateKey, PublicKey};
+use russh::server::{self, Auth, ChannelOpenHandle, Handler, Msg, Response, RunningServerHandle, Server, Session};
+use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Pty, Sig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+use crate::SessionSize;
+use crate::ssh::{HostKeyPolicy, SshAuth, SshConfig};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Generate a deterministic or fresh ephemeral Ed25519 private key in memory.
+pub fn ephemeral_ed25519_key(seed: u8) -> PrivateKey {
+    let mut bytes = [seed; 32];
+    let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed).to_le_bytes();
+    for (i, b) in seq.iter().enumerate() {
+        bytes[i] ^= *b;
+    }
+    let kp = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&bytes);
+    PrivateKey::from(kp)
+}
+
+/// Sign an OpenSSH host certificate for `host_key` using `ca_key`.
+pub fn sign_host_certificate(
+    host_key: &PrivateKey,
+    ca_key: &PrivateKey,
+    principals: &[&str],
+    valid_after: u64,
+    valid_before: u64,
+) -> Result<Certificate, String> {
+    let nonce = [0x5Au8; 32];
+    let mut builder = certificate::Builder::new(
+        nonce,
+        host_key.public_key(),
+        valid_after,
+        valid_before,
+    )
+    .map_err(|e| format!("cert builder init failed: {e}"))?;
+    builder
+        .serial(1)
+        .map_err(|e| format!("cert serial failed: {e}"))?;
+    builder
+        .key_id("fjord-loopback-host-cert")
+        .map_err(|e| format!("cert key_id failed: {e}"))?;
+    builder
+        .cert_type(CertType::Host)
+        .map_err(|e| format!("cert type failed: {e}"))?;
+    for p in principals {
+        builder
+            .valid_principal(*p)
+            .map_err(|e| format!("cert principal failed: {e}"))?;
+    }
+    builder
+        .sign(ca_key)
+        .map_err(|e| format!("cert sign failed: {e}"))
+}
+
+/// Configuration for [`LoopbackSshServer`].
+#[derive(Clone)]
+pub struct LoopbackSshOptions {
+    pub username: String,
+    pub password: Option<String>,
+    /// Optional RFC 4256 `keyboard-interactive` prompt + expected answer.
+    pub mfa_challenge: Option<(String, String)>,
+    pub host_key: Option<PrivateKey>,
+    pub host_certificate: Option<Certificate>,
+    pub sftp_root: Option<PathBuf>,
+    pub allow_direct_tcpip: bool,
+    pub allow_tcpip_forward: bool,
+    /// When true, after authentication succeeds the server proactively attempts unsolicited
+    /// `x11`, `direct-tcpip`, and `forwarded-streamlocal` channel opens to verify the client
+    /// rejects them fail-closed.
+    pub probe_unsolicited_channels: bool,
+    pub banner: Option<String>,
+}
+
+impl Default for LoopbackSshOptions {
+    fn default() -> Self {
+        Self {
+            username: "fjord-probe".to_string(),
+            password: Some("loopback-secret".to_string()),
+            mfa_challenge: None,
+            host_key: None,
+            host_certificate: None,
+            sftp_root: None,
+            allow_direct_tcpip: true,
+            allow_tcpip_forward: true,
+            probe_unsolicited_channels: false,
+            banner: None,
+        }
+    }
+}
+
+/// Live server-side telemetry captured by [`LoopbackSshServer`] for assertions.
+#[derive(Debug, Default, Clone)]
+pub struct LoopbackServerTelemetry {
+    pub received_env: Vec<(String, String)>,
+    pub received_resizes: Vec<(u32, u32, u32, u32)>,
+    pub received_signals: Vec<String>,
+    pub exec_commands: Vec<String>,
+    pub sftp_requests: u64,
+    pub direct_tcpip_opens: u64,
+    pub tcpip_forwards: Vec<(String, u32)>,
+    pub unsolicited_channels_rejected: Vec<&'static str>,
+    pub unsolicited_channels_accepted: Vec<&'static str>,
+}
+
+/// Running in-process SSH-2 + SFTP v3 loopback server. Shuts down cleanly on drop.
+pub struct LoopbackSshServer {
+    addr: SocketAddr,
+    host_public_key: PublicKey,
+    sftp_root: PathBuf,
+    owns_sftp_root: bool,
+    username: String,
+    password: Option<String>,
+    telemetry: Arc<Mutex<LoopbackServerTelemetry>>,
+    handle: RunningServerHandle,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LoopbackSshServer {
+    /// Start an in-process loopback SSH/SFTP server on `127.0.0.1:0`.
+    pub async fn start(opts: LoopbackSshOptions) -> Result<Self, String> {
+        let host_key = opts.host_key.unwrap_or_else(|| ephemeral_ed25519_key(0x31));
+        let host_public_key = host_key.public_key().clone();
+
+        let (sftp_root, owns_sftp_root) = match opts.sftp_root {
+            Some(dir) => {
+                fs::create_dir_all(&dir)
+                    .map_err(|e| format!("create sftp_root failed: {e}"))?;
+                (dir, false)
+            }
+            None => {
+                let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir()
+                    .join(format!("fjord-loopback-sftp-{}-{id}", std::process::id()));
+                let _ = fs::remove_dir_all(&dir);
+                fs::create_dir_all(&dir)
+                    .map_err(|e| format!("create temp sftp_root failed: {e}"))?;
+                (dir, true)
+            }
+        };
+
+        let mut methods = MethodSet::empty();
+        if opts.password.is_some() {
+            methods.push(MethodKind::Password);
+        }
+        if opts.mfa_challenge.is_some() {
+            methods.push(MethodKind::KeyboardInteractive);
+        }
+
+        let mut cfg = server::Config {
+            methods,
+            auth_rejection_time: Duration::from_millis(5),
+            auth_rejection_time_initial: Some(Duration::from_millis(0)),
+            nodelay: true,
+            ..Default::default()
+        };
+        cfg.keys.push(host_key);
+        if let Some(cert) = opts.host_certificate {
+            cfg.certificates.push(cert);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind loopback SSH listener failed: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr failed: {e}"))?;
+
+        let telemetry = Arc::new(Mutex::new(LoopbackServerTelemetry::default()));
+        let shared = Arc::new(SharedServerState {
+            username: opts.username.clone(),
+            password: opts.password.clone(),
+            mfa_challenge: opts.mfa_challenge,
+            sftp_root: sftp_root.clone(),
+            allow_direct_tcpip: opts.allow_direct_tcpip,
+            allow_tcpip_forward: opts.allow_tcpip_forward,
+            probe_unsolicited_channels: opts.probe_unsolicited_channels,
+            banner: opts.banner,
+            telemetry: Arc::clone(&telemetry),
+        });
+
+        let mut factory = LoopbackServerFactory { shared };
+        let cfg = Arc::new(cfg);
+
+        // Spawn the accept loop on the current Tokio runtime.
+        let (handle_tx, handle_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let running = factory.run_on_socket(cfg, &listener);
+            let _ = handle_tx.send(running.handle());
+            let _ = running.await;
+        });
+
+        let handle = handle_rx
+            .await
+            .map_err(|_| "loopback SSH server failed to start".to_string())?;
+
+        Ok(Self {
+            addr,
+            host_public_key,
+            sftp_root,
+            owns_sftp_root,
+            username: opts.username,
+            password: opts.password,
+            telemetry,
+            handle,
+            task,
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    pub fn host_public_key(&self) -> &PublicKey {
+        &self.host_public_key
+    }
+
+    pub fn sftp_root(&self) -> &Path {
+        &self.sftp_root
+    }
+
+    pub fn telemetry(&self) -> LoopbackServerTelemetry {
+        self.telemetry.lock().clone()
+    }
+
+    /// Write a valid OpenSSH `known_hosts` entry for this loopback server into `path`.
+    pub fn write_known_hosts_entry(&self, path: &Path) -> Result<(), String> {
+        let key_str = self
+            .host_public_key
+            .to_openssh()
+            .map_err(|e| format!("format openssh pubkey failed: {e}"))?;
+        let line = format!("[127.0.0.1]:{} {key_str}\n", self.addr.port());
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| format!("open known_hosts failed: {e}"))?;
+        f.write_all(line.as_bytes())
+            .map_err(|e| format!("write known_hosts failed: {e}"))
+    }
+
+    /// Build a ready-to-connect [`SshConfig`] targeting this loopback server using an isolated
+    /// `known_hosts` file so `~/.ssh/known_hosts` is never touched.
+    pub fn ssh_config(&self, known_hosts_path: PathBuf) -> SshConfig {
+        let auth = match &self.password {
+            Some(pw) => SshAuth::password(pw.clone()),
+            None => SshAuth::Agent,
+        };
+        SshConfig {
+            host: "127.0.0.1".to_string(),
+            port: self.addr.port(),
+            username: self.username.clone(),
+            auth,
+            host_key_policy: HostKeyPolicy::Strict,
+            term: "xterm-256color".to_string(),
+            size: SessionSize::new(100, 30),
+            keepalive_interval_secs: 0,
+            forward_agent: false,
+            preferred_key_fingerprint: None,
+            jump_host: None,
+            proxy: None,
+            env_vars: Vec::new(),
+            startup_command: None,
+            tunnel_only: false,
+            known_hosts_path: Some(known_hosts_path),
+        }
+    }
+
+    /// Stop the server cleanly.
+    pub fn shutdown(&self) {
+        self.handle.shutdown("loopback shutdown".to_string());
+    }
+}
+
+impl Drop for LoopbackSshServer {
+    fn drop(&mut self) {
+        self.handle.shutdown("loopback dropped".to_string());
+        self.task.abort();
+        if self.owns_sftp_root {
+            let _ = fs::remove_dir_all(&self.sftp_root);
+        }
+    }
+}
+
+struct SharedServerState {
+    username: String,
+    password: Option<String>,
+    mfa_challenge: Option<(String, String)>,
+    sftp_root: PathBuf,
+    allow_direct_tcpip: bool,
+    allow_tcpip_forward: bool,
+    probe_unsolicited_channels: bool,
+    banner: Option<String>,
+    telemetry: Arc<Mutex<LoopbackServerTelemetry>>,
+}
+
+struct LoopbackServerFactory {
+    shared: Arc<SharedServerState>,
+}
+
+impl Server for LoopbackServerFactory {
+    type Handler = LoopbackClientHandler;
+
+    fn new_client(&mut self, _peer_addr: Option<SocketAddr>) -> Self::Handler {
+        LoopbackClientHandler {
+            shared: Arc::clone(&self.shared),
+            mfa_prompt_sent: false,
+            shell_lines: HashMap::new(),
+            sftp_channels: HashMap::new(),
+            remote_forwards: HashMap::new(),
+        }
+    }
+}
+
+struct LoopbackClientHandler {
+    shared: Arc<SharedServerState>,
+    mfa_prompt_sent: bool,
+    shell_lines: HashMap<ChannelId, Vec<u8>>,
+    sftp_channels: HashMap<ChannelId, SftpConnectionState>,
+    remote_forwards: HashMap<(String, u32), tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for LoopbackClientHandler {
+    fn drop(&mut self) {
+        for (_, task) in self.remote_forwards.drain() {
+            task.abort();
+        }
+    }
+}
+
+impl Handler for LoopbackClientHandler {
+    type Error = russh::Error;
+
+    async fn authentication_banner(&mut self) -> Result<Option<String>, Self::Error> {
+        Ok(self.shared.banner.clone())
+    }
+
+    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+        let mut methods = MethodSet::empty();
+        if self.shared.password.is_some() {
+            methods.push(MethodKind::Password);
+        }
+        if self.shared.mfa_challenge.is_some() {
+            methods.push(MethodKind::KeyboardInteractive);
+        }
+        Ok(Auth::Reject {
+            proceed_with_methods: Some(methods),
+            partial_success: false,
+        })
+    }
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if user == self.shared.username
+            && self.shared.password.as_deref() == Some(password)
+        {
+            if self.shared.mfa_challenge.is_some() {
+                let mut next = MethodSet::empty();
+                next.push(MethodKind::KeyboardInteractive);
+                Ok(Auth::Reject {
+                    proceed_with_methods: Some(next),
+                    partial_success: true,
+                })
+            } else {
+                Ok(Auth::Accept)
+            }
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        _submethods: &str,
+        response: Option<Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        let Some((ref prompt_text, ref expected_answer)) = self.shared.mfa_challenge else {
+            return Ok(Auth::UnsupportedMethod);
+        };
+        if user != self.shared.username {
+            return Ok(Auth::reject());
+        }
+        if !self.mfa_prompt_sent {
+            self.mfa_prompt_sent = true;
+            return Ok(Auth::Partial {
+                name: Cow::Borrowed("Loopback MFA"),
+                instructions: Cow::Borrowed("Enter the test verification code"),
+                prompts: Cow::Owned(vec![(Cow::Owned(prompt_text.clone()), false)]),
+            });
+        }
+        if let Some(mut resp) = response {
+            let first = resp
+                .next()
+                .map(|b| String::from_utf8_lossy(b.as_ref()).into_owned())
+                .unwrap_or_default();
+            if first == *expected_answer {
+                return Ok(Auth::Accept);
+            }
+        }
+        Ok(Auth::reject())
+    }
+
+    async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        if self.shared.probe_unsolicited_channels {
+            let handle = session.handle();
+            let telemetry = Arc::clone(&self.shared.telemetry);
+            tokio::spawn(async move {
+                // Attempt unsolicited server-initiated channels; Fjord must reject all of them.
+                let x11_res = handle.channel_open_x11("127.0.0.1", 6000).await;
+                record_unsolicited(&telemetry, "x11", x11_res.is_ok());
+
+                let dt_res = handle
+                    .channel_open_direct_tcpip("127.0.0.1", 80, "127.0.0.1", 12345)
+                    .await;
+                record_unsolicited(&telemetry, "direct-tcpip", dt_res.is_ok());
+
+                let sl_res = handle
+                    .channel_open_forwarded_streamlocal("/tmp/unsolicited.sock")
+                    .await;
+                record_unsolicited(&telemetry, "forwarded-streamlocal", sl_res.is_ok());
+            });
+        }
+        Ok(())
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        // Drop `Channel<Msg>` immediately because session I/O is handled via `Handler::data`.
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if !self.shared.allow_direct_tcpip || !is_loopback_target(host_to_connect) {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        let target = format!("{host_to_connect}:{port_to_connect}");
+        let Ok(mut upstream) = TcpStream::connect(&target).await else {
+            reply.reject(ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        };
+        let _ = upstream.set_nodelay(true);
+        self.shared.telemetry.lock().direct_tcpip_opens += 1;
+        reply.accept().await;
+        let mut ssh_stream = channel.into_stream();
+        tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut ssh_stream, &mut upstream).await;
+        });
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        col_width: u32,
+        row_height: u32,
+        pix_width: u32,
+        pix_height: u32,
+        _modes: &[(Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.shared
+            .telemetry
+            .lock()
+            .received_resizes
+            .push((col_width, row_height, pix_width, pix_height));
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn env_request(
+        &mut self,
+        channel: ChannelId,
+        variable_name: &str,
+        variable_value: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.shared
+            .telemetry
+            .lock()
+            .received_env
+            .push((variable_name.to_string(), variable_value.to_string()));
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn window_change_request(
+        &mut self,
+        channel: ChannelId,
+        col_width: u32,
+        row_height: u32,
+        pix_width: u32,
+        pix_height: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.shared
+            .telemetry
+            .lock()
+            .received_resizes
+            .push((col_width, row_height, pix_width, pix_height));
+        let _ = session.channel_success(channel);
+        Ok(())
+    }
+
+    async fn signal(
+        &mut self,
+        channel: ChannelId,
+        signal: Sig,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let name = format!("{signal:?}");
+        self.shared.telemetry.lock().received_signals.push(name.clone());
+        let _ = session.data(channel, format!("SIGNAL:{name}\r\n"));
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        self.shell_lines.insert(channel, Vec::new());
+        session.data(channel, "READY\r\n")?;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let cmd = String::from_utf8_lossy(data).trim().to_string();
+        self.shared.telemetry.lock().exec_commands.push(cmd.clone());
+        session.channel_success(channel)?;
+        let (output, code) = self.eval_shell_command(&cmd);
+        if !output.is_empty() {
+            session.data(channel, output)?;
+        }
+        session.exit_status_request(channel, code)?;
+        session.eof(channel)?;
+        session.close(channel)?;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if name != "sftp" {
+            session.channel_failure(channel)?;
+            return Ok(());
+        }
+        self.sftp_channels.insert(
+            channel,
+            SftpConnectionState::new(self.shared.sftp_root.clone()),
+        );
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(sftp) = self.sftp_channels.get_mut(&channel) {
+            sftp.rx_buf.extend_from_slice(data);
+            let mut responses = Vec::new();
+            let mut processed = 0u64;
+            while sftp.rx_buf.len() >= 4 {
+                let pkt_len = u32::from_be_bytes([
+                    sftp.rx_buf[0],
+                    sftp.rx_buf[1],
+                    sftp.rx_buf[2],
+                    sftp.rx_buf[3],
+                ]) as usize;
+                if sftp.rx_buf.len() < 4 + pkt_len {
+                    break;
+                }
+                let packet: Vec<u8> = sftp.rx_buf.drain(..4 + pkt_len).skip(4).collect();
+                processed += 1;
+                if let Some(resp) = sftp.handle_packet(&packet) {
+                    responses.push(resp);
+                }
+            }
+            if processed > 0 {
+                self.shared.telemetry.lock().sftp_requests += processed;
+            }
+            for resp in responses {
+                let mut framed = Vec::with_capacity(4 + resp.len());
+                framed.extend_from_slice(&(resp.len() as u32).to_be_bytes());
+                framed.extend_from_slice(&resp);
+                session.data(channel, framed)?;
+            }
+            return Ok(());
+        }
+
+        if let Some(buf) = self.shell_lines.get_mut(&channel) {
+            buf.extend_from_slice(data);
+            let mut pending_lines = Vec::new();
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n' || b == b'\r') {
+                let line = String::from_utf8_lossy(&buf[..pos]).trim().to_string();
+                let mut drain_to = pos + 1;
+                if drain_to < buf.len() && buf[pos] == b'\r' && buf[drain_to] == b'\n' {
+                    drain_to += 1;
+                }
+                buf.drain(..drain_to);
+                if !line.is_empty() {
+                    pending_lines.push(line);
+                }
+            }
+            for line in pending_lines {
+                if let Some(rest) = line.strip_prefix("exit") {
+                    let code = rest.trim().parse::<u32>().unwrap_or(0);
+                    session.exit_status_request(channel, code)?;
+                    session.eof(channel)?;
+                    session.close(channel)?;
+                    return Ok(());
+                }
+                let (out, _) = self.eval_shell_command(&line);
+                if !out.is_empty() {
+                    session.data(channel, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.shell_lines.remove(&channel);
+        self.sftp_channels.remove(&channel);
+        Ok(())
+    }
+
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        if !self.shared.allow_tcpip_forward || !is_loopback_target(address) {
+            return Ok(false);
+        }
+        let bind_addr = format!("127.0.0.1:{}", *port);
+        let Ok(listener) = TcpListener::bind(&bind_addr).await else {
+            return Ok(false);
+        };
+        let Ok(actual) = listener.local_addr() else {
+            return Ok(false);
+        };
+        let actual_port = actual.port() as u32;
+        *port = actual_port;
+
+        let bind_host = address.to_string();
+        self.shared
+            .telemetry
+            .lock()
+            .tcpip_forwards
+            .push((bind_host.clone(), actual_port));
+
+        let handle = session.handle();
+        let connected_address = bind_host.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut tcp, peer)) = listener.accept().await else {
+                    break;
+                };
+                let _ = tcp.set_nodelay(true);
+                let h = handle.clone();
+                let addr = connected_address.clone();
+                tokio::spawn(async move {
+                    if let Ok(ch) = h
+                        .channel_open_forwarded_tcpip(
+                            addr,
+                            actual_port,
+                            peer.ip().to_string(),
+                            peer.port() as u32,
+                        )
+                        .await
+                    {
+                        let mut ssh_stream = ch.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut ssh_stream).await;
+                    }
+                });
+            }
+        });
+        self.remote_forwards.insert((bind_host, actual_port), task);
+        Ok(true)
+    }
+
+    async fn cancel_tcpip_forward(
+        &mut self,
+        address: &str,
+        port: u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        if let Some(task) = self.remote_forwards.remove(&(address.to_string(), port)) {
+            task.abort();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+impl LoopbackClientHandler {
+    fn eval_shell_command(&self, cmd: &str) -> (String, u32) {
+        if cmd == "ping" {
+            return ("PONG\r\n".to_string(), 0);
+        }
+        if cmd == "env" {
+            let envs = self.shared.telemetry.lock().received_env.clone();
+            let mut out = String::new();
+            for (k, v) in envs {
+                out.push_str(&format!("{k}={v}\r\n"));
+            }
+            out.push_str("ENV_DONE\r\n");
+            return (out, 0);
+        }
+        if cmd == "vt-probe" {
+            // Exercises DEC 2026 sync output, OSC 133 prompt marks, SGR truecolor, and UTF-8.
+            let payload = "\x1b[?2026h\x1b]133;A\x07\x1b[38;2;80;200;120mVT_PROBE_OK ÅÄÖ\x1b[0m\x1b]133;D;0\x07\x1b[?2026l\r\n";
+            return (payload.to_string(), 0);
+        }
+        if let Some(rest) = cmd.strip_prefix("echo ") {
+            return (format!("{rest}\r\n"), 0);
+        }
+        (format!("UNKNOWN:{cmd}\r\n"), 0)
+    }
+}
+
+fn record_unsolicited(
+    telemetry: &Arc<Mutex<LoopbackServerTelemetry>>,
+    kind: &'static str,
+    accepted: bool,
+) {
+    let mut guard = telemetry.lock();
+    if accepted {
+        guard.unsolicited_channels_accepted.push(kind);
+    } else {
+        guard.unsolicited_channels_rejected.push(kind);
+    }
+}
+
+fn is_loopback_target(host: &str) -> bool {
+    let trimmed = host.trim();
+    trimmed == "127.0.0.1" || trimmed == "::1" || trimmed.eq_ignore_ascii_case("localhost")
+}
+
+// ============================================================================
+// Minimal RFC-compliant SFTP v3 server (draft-ietf-secsh-filexfer-02 + posix-rename)
+// ============================================================================
+
+const SSH_FXP_INIT: u8 = 1;
+const SSH_FXP_VERSION: u8 = 2;
+const SSH_FXP_OPEN: u8 = 3;
+const SSH_FXP_CLOSE: u8 = 4;
+const SSH_FXP_READ: u8 = 5;
+const SSH_FXP_WRITE: u8 = 6;
+const SSH_FXP_LSTAT: u8 = 7;
+const SSH_FXP_SETSTAT: u8 = 9;
+const SSH_FXP_OPENDIR: u8 = 11;
+const SSH_FXP_READDIR: u8 = 12;
+const SSH_FXP_REMOVE: u8 = 13;
+const SSH_FXP_MKDIR: u8 = 14;
+const SSH_FXP_RMDIR: u8 = 15;
+const SSH_FXP_REALPATH: u8 = 16;
+const SSH_FXP_STAT: u8 = 17;
+const SSH_FXP_RENAME: u8 = 18;
+const SSH_FXP_STATUS: u8 = 101;
+const SSH_FXP_HANDLE: u8 = 102;
+const SSH_FXP_DATA: u8 = 103;
+const SSH_FXP_NAME: u8 = 104;
+const SSH_FXP_ATTRS: u8 = 105;
+const SSH_FXP_EXTENDED: u8 = 200;
+
+const SSH_FX_OK: u32 = 0;
+const SSH_FX_EOF: u32 = 1;
+const SSH_FX_NO_SUCH_FILE: u32 = 2;
+const SSH_FX_FAILURE: u32 = 4;
+const SSH_FX_OP_UNSUPPORTED: u32 = 8;
+
+const SSH_FXF_READ: u32 = 0x0000_0001;
+const SSH_FXF_WRITE: u32 = 0x0000_0002;
+const SSH_FXF_CREAT: u32 = 0x0000_0008;
+const SSH_FXF_TRUNC: u32 = 0x0000_0010;
+const SSH_FXF_EXCL: u32 = 0x0000_0020;
+
+const SSH_FILEXFER_ATTR_SIZE: u32 = 0x0000_0001;
+const SSH_FILEXFER_ATTR_PERMISSIONS: u32 = 0x0000_0004;
+const SSH_FILEXFER_ATTR_ACMODTIME: u32 = 0x0000_0008;
+
+enum SftpHandle {
+    File(File),
+    Dir {
+        entries: Vec<(String, PathBuf)>,
+        sent: bool,
+    },
+}
+
+struct SftpConnectionState {
+    root: PathBuf,
+    rx_buf: Vec<u8>,
+    next_handle: u64,
+    handles: HashMap<String, SftpHandle>,
+}
+
+impl SftpConnectionState {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            rx_buf: Vec::new(),
+            next_handle: 1,
+            handles: HashMap::new(),
+        }
+    }
+
+    fn alloc_handle(&mut self, handle: SftpHandle) -> String {
+        let id = format!("h{}", self.next_handle);
+        self.next_handle += 1;
+        self.handles.insert(id.clone(), handle);
+        id
+    }
+
+    fn resolve_path(&self, raw: &str) -> Result<(String, PathBuf), u32> {
+        let trimmed = raw.trim();
+        let mut rel = PathBuf::new();
+        for comp in Path::new(trimmed).components() {
+            match comp {
+                Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => {
+                    rel.pop();
+                }
+                Component::Normal(seg) => rel.push(seg),
+                Component::Prefix(_) => return Err(SSH_FX_FAILURE),
+            }
+        }
+        let mut virtual_path = String::from("/");
+        let mut first = true;
+        for seg in rel.iter() {
+            if !first {
+                virtual_path.push('/');
+            }
+            virtual_path.push_str(&seg.to_string_lossy());
+            first = false;
+        }
+        Ok((virtual_path, self.root.join(&rel)))
+    }
+
+    fn handle_packet(&mut self, pkt: &[u8]) -> Option<Vec<u8>> {
+        let mut r = PacketReader::new(pkt);
+        let op = r.read_u8()?;
+        if op == SSH_FXP_INIT {
+            let mut w = PacketWriter::new(SSH_FXP_VERSION);
+            w.write_u32(3);
+            w.write_str("posix-rename@openssh.com");
+            w.write_str("1");
+            return Some(w.into_bytes());
+        }
+        let id = r.read_u32()?;
+        match op {
+            SSH_FXP_REALPATH => {
+                let raw = r.read_string().unwrap_or_default();
+                match self.resolve_path(&raw) {
+                    Ok((vpath, real)) => {
+                        let mut w = PacketWriter::new(SSH_FXP_NAME);
+                        w.write_u32(id);
+                        w.write_u32(1);
+                        w.write_str(&vpath);
+                        w.write_str(&vpath);
+                        write_attrs_for_path(&mut w, &real, true);
+                        Some(w.into_bytes())
+                    }
+                    Err(code) => Some(status_packet(id, code, "invalid path")),
+                }
+            }
+            SSH_FXP_STAT | SSH_FXP_LSTAT => {
+                let raw = r.read_string().unwrap_or_default();
+                let follow = op == SSH_FXP_STAT;
+                match self.resolve_path(&raw) {
+                    Ok((_, real)) => {
+                        let meta = if follow {
+                            fs::metadata(&real)
+                        } else {
+                            fs::symlink_metadata(&real)
+                        };
+                        match meta {
+                            Ok(m) => {
+                                let mut w = PacketWriter::new(SSH_FXP_ATTRS);
+                                w.write_u32(id);
+                                write_attrs_from_meta(&mut w, &m);
+                                Some(w.into_bytes())
+                            }
+                            Err(_) => Some(status_packet(id, SSH_FX_NO_SUCH_FILE, "not found")),
+                        }
+                    }
+                    Err(code) => Some(status_packet(id, code, "invalid path")),
+                }
+            }
+            SSH_FXP_OPENDIR => {
+                let raw = r.read_string().unwrap_or_default();
+                let Ok((_, real)) = self.resolve_path(&raw) else {
+                    return Some(status_packet(id, SSH_FX_FAILURE, "invalid path"));
+                };
+                let Ok(rd) = fs::read_dir(&real) else {
+                    return Some(status_packet(id, SSH_FX_NO_SUCH_FILE, "opendir failed"));
+                };
+                let mut entries = Vec::new();
+                for entry in rd.flatten() {
+                    entries.push((
+                        entry.file_name().to_string_lossy().into_owned(),
+                        entry.path(),
+                    ));
+                }
+                let hid = self.alloc_handle(SftpHandle::Dir {
+                    entries,
+                    sent: false,
+                });
+                let mut w = PacketWriter::new(SSH_FXP_HANDLE);
+                w.write_u32(id);
+                w.write_str(&hid);
+                Some(w.into_bytes())
+            }
+            SSH_FXP_READDIR => {
+                let hid = r.read_string().unwrap_or_default();
+                let Some(SftpHandle::Dir { entries, sent }) = self.handles.get_mut(&hid) else {
+                    return Some(status_packet(id, SSH_FX_FAILURE, "bad dir handle"));
+                };
+                if *sent || entries.is_empty() {
+                    *sent = true;
+                    return Some(status_packet(id, SSH_FX_EOF, "eof"));
+                }
+                *sent = true;
+                let mut w = PacketWriter::new(SSH_FXP_NAME);
+                w.write_u32(id);
+                w.write_u32(entries.len() as u32);
+                for (name, path) in entries.iter() {
+                    w.write_str(name);
+                    w.write_str(name);
+                    write_attrs_for_path(&mut w, path, false);
+                }
+                Some(w.into_bytes())
+            }
+            SSH_FXP_OPEN => {
+                let raw = r.read_string().unwrap_or_default();
+                let pflags = r.read_u32().unwrap_or(0);
+                let Ok((_, real)) = self.resolve_path(&raw) else {
+                    return Some(status_packet(id, SSH_FX_FAILURE, "invalid path"));
+                };
+                let mut opts = OpenOptions::new();
+                opts.read((pflags & SSH_FXF_READ) != 0 || (pflags & SSH_FXF_WRITE) == 0);
+                opts.write((pflags & SSH_FXF_WRITE) != 0);
+                if (pflags & SSH_FXF_EXCL) != 0 && (pflags & SSH_FXF_CREAT) != 0 {
+                    opts.create_new(true);
+                } else {
+                    opts.create((pflags & SSH_FXF_CREAT) != 0);
+                }
+                opts.truncate((pflags & SSH_FXF_TRUNC) != 0);
+                match opts.open(&real) {
+                    Ok(file) => {
+                        let hid = self.alloc_handle(SftpHandle::File(file));
+                        let mut w = PacketWriter::new(SSH_FXP_HANDLE);
+                        w.write_u32(id);
+                        w.write_str(&hid);
+                        Some(w.into_bytes())
+                    }
+                    Err(e) => {
+                        let code = if e.kind() == std::io::ErrorKind::NotFound {
+                            SSH_FX_NO_SUCH_FILE
+                        } else {
+                            SSH_FX_FAILURE
+                        };
+                        Some(status_packet(id, code, &e.to_string()))
+                    }
+                }
+            }
+            SSH_FXP_READ => {
+                let hid = r.read_string().unwrap_or_default();
+                let offset = r.read_u64().unwrap_or(0);
+                let len = r.read_u32().unwrap_or(0).min(256 * 1024) as usize;
+                let Some(SftpHandle::File(file)) = self.handles.get_mut(&hid) else {
+                    return Some(status_packet(id, SSH_FX_FAILURE, "bad file handle"));
+                };
+                if file.seek(SeekFrom::Start(offset)).is_err() {
+                    return Some(status_packet(id, SSH_FX_FAILURE, "seek failed"));
+                }
+                let mut buf = vec![0u8; len];
+                match file.read(&mut buf) {
+                    Ok(0) => Some(status_packet(id, SSH_FX_EOF, "eof")),
+                    Ok(n) => {
+                        let mut w = PacketWriter::new(SSH_FXP_DATA);
+                        w.write_u32(id);
+                        w.write_bytes(&buf[..n]);
+                        Some(w.into_bytes())
+                    }
+                    Err(e) => Some(status_packet(id, SSH_FX_FAILURE, &e.to_string())),
+                }
+            }
+            SSH_FXP_WRITE => {
+                let hid = r.read_string().unwrap_or_default();
+                let offset = r.read_u64().unwrap_or(0);
+                let data = r.read_bytes().unwrap_or_default();
+                let Some(SftpHandle::File(file)) = self.handles.get_mut(&hid) else {
+                    return Some(status_packet(id, SSH_FX_FAILURE, "bad file handle"));
+                };
+                if file.seek(SeekFrom::Start(offset)).is_err() {
+                    return Some(status_packet(id, SSH_FX_FAILURE, "seek failed"));
+                }
+                match file.write_all(&data) {
+                    Ok(()) => Some(status_packet(id, SSH_FX_OK, "ok")),
+                    Err(e) => Some(status_packet(id, SSH_FX_FAILURE, &e.to_string())),
+                }
+            }
+            SSH_FXP_CLOSE => {
+                let hid = r.read_string().unwrap_or_default();
+                self.handles.remove(&hid);
+                Some(status_packet(id, SSH_FX_OK, "ok"))
+            }
+            SSH_FXP_SETSTAT => Some(status_packet(id, SSH_FX_OK, "ok")),
+            SSH_FXP_MKDIR => {
+                let raw = r.read_string().unwrap_or_default();
+                let Ok((_, real)) = self.resolve_path(&raw) else {
+                    return Some(status_packet(id, SSH_FX_FAILURE, "invalid path"));
+                };
+                match fs::create_dir(&real) {
+                    Ok(()) => Some(status_packet(id, SSH_FX_OK, "ok")),
+                    Err(e) => Some(status_packet(id, SSH_FX_FAILURE, &e.to_string())),
+                }
+            }
+            SSH_FXP_RMDIR => {
+                let raw = r.read_string().unwrap_or_default();
+                let Ok((_, real)) = self.resolve_path(&raw) else {
+                    return Some(status_packet(id, SSH_FX_FAILURE, "invalid path"));
+                };
+                match fs::remove_dir(&real) {
+                    Ok(()) => Some(status_packet(id, SSH_FX_OK, "ok")),
+                    Err(e) => Some(status_packet(id, SSH_FX_FAILURE, &e.to_string())),
+                }
+            }
+            SSH_FXP_REMOVE => {
+                let raw = r.read_string().unwrap_or_default();
+                let Ok((_, real)) = self.resolve_path(&raw) else {
+                    return Some(status_packet(id, SSH_FX_FAILURE, "invalid path"));
+                };
+                match fs::remove_file(&real) {
+                    Ok(()) => Some(status_packet(id, SSH_FX_OK, "ok")),
+                    Err(e) => Some(status_packet(id, SSH_FX_FAILURE, &e.to_string())),
+                }
+            }
+            SSH_FXP_RENAME => {
+                let old_raw = r.read_string().unwrap_or_default();
+                let new_raw = r.read_string().unwrap_or_default();
+                let (Ok((_, old_real)), Ok((_, new_real))) =
+                    (self.resolve_path(&old_raw), self.resolve_path(&new_raw))
+                else {
+                    return Some(status_packet(id, SSH_FX_FAILURE, "invalid path"));
+                };
+                if new_real.exists() {
+                    return Some(status_packet(id, SSH_FX_FAILURE, "target exists"));
+                }
+                match fs::rename(&old_real, &new_real) {
+                    Ok(()) => Some(status_packet(id, SSH_FX_OK, "ok")),
+                    Err(e) => Some(status_packet(id, SSH_FX_FAILURE, &e.to_string())),
+                }
+            }
+            SSH_FXP_EXTENDED => {
+                let ext = r.read_string().unwrap_or_default();
+                if ext == "posix-rename@openssh.com" {
+                    let old_raw = r.read_string().unwrap_or_default();
+                    let new_raw = r.read_string().unwrap_or_default();
+                    let (Ok((_, old_real)), Ok((_, new_real))) =
+                        (self.resolve_path(&old_raw), self.resolve_path(&new_raw))
+                    else {
+                        return Some(status_packet(id, SSH_FX_FAILURE, "invalid path"));
+                    };
+                    match fs::rename(&old_real, &new_real) {
+                        Ok(()) => Some(status_packet(id, SSH_FX_OK, "ok")),
+                        Err(e) => Some(status_packet(id, SSH_FX_FAILURE, &e.to_string())),
+                    }
+                } else {
+                    Some(status_packet(id, SSH_FX_OP_UNSUPPORTED, "unsupported ext"))
+                }
+            }
+            _ => Some(status_packet(id, SSH_FX_OP_UNSUPPORTED, "unsupported op")),
+        }
+    }
+}
+
+fn write_attrs_for_path(w: &mut PacketWriter, path: &Path, follow: bool) {
+    let meta = if follow {
+        fs::metadata(path)
+    } else {
+        fs::symlink_metadata(path)
+    };
+    if let Ok(m) = meta {
+        write_attrs_from_meta(w, &m);
+    } else {
+        w.write_u32(0);
+    }
+}
+
+fn write_attrs_from_meta(w: &mut PacketWriter, m: &fs::Metadata) {
+    let flags = SSH_FILEXFER_ATTR_SIZE | SSH_FILEXFER_ATTR_PERMISSIONS | SSH_FILEXFER_ATTR_ACMODTIME;
+    w.write_u32(flags);
+    w.write_u64(m.len());
+    let mode: u32 = if m.file_type().is_symlink() {
+        0o120_777
+    } else if m.is_dir() {
+        0o040_755
+    } else {
+        0o100_644
+    };
+    w.write_u32(mode);
+    let mtime = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
+    w.write_u32(mtime);
+    w.write_u32(mtime);
+}
+
+fn status_packet(id: u32, code: u32, msg: &str) -> Vec<u8> {
+    let mut w = PacketWriter::new(SSH_FXP_STATUS);
+    w.write_u32(id);
+    w.write_u32(code);
+    w.write_str(msg);
+    w.write_str("en");
+    w.into_bytes()
+}
+
+struct PacketReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> PacketReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        let b = *self.buf.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let s = self.buf.get(self.pos..self.pos + 4)?;
+        self.pos += 4;
+        Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        let s = self.buf.get(self.pos..self.pos + 8)?;
+        self.pos += 8;
+        Some(u64::from_be_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn read_bytes(&mut self) -> Option<Vec<u8>> {
+        let len = self.read_u32()? as usize;
+        let s = self.buf.get(self.pos..self.pos + len)?;
+        self.pos += len;
+        Some(s.to_vec())
+    }
+
+    fn read_string(&mut self) -> Option<String> {
+        let bytes = self.read_bytes()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+struct PacketWriter {
+    buf: Vec<u8>,
+}
+
+impl PacketWriter {
+    fn new(op: u8) -> Self {
+        Self { buf: vec![op] }
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn write_bytes(&mut self, b: &[u8]) {
+        self.write_u32(b.len() as u32);
+        self.buf.extend_from_slice(b);
+    }
+
+    fn write_str(&mut self, s: &str) {
+        self.write_bytes(s.as_bytes());
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+// ============================================================================
+// Loopback TCP Echo Server, HTTP CONNECT Proxy (RFC 9110), SOCKS5 Proxy (RFC 1928)
+// ============================================================================
+
+/// Ephemeral loopback TCP echo server (`127.0.0.1:0`) for port-forwarding tests.
+pub struct LoopbackEchoServer {
+    addr: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LoopbackEchoServer {
+    pub async fn start() -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind echo server failed: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("echo local_addr failed: {e}"))?;
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Ok(Self { addr, task })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+}
+
+impl Drop for LoopbackEchoServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Ephemeral loopback HTTP CONNECT proxy (RFC 9110 §9.3.6) for testing `SshProxyKind::HttpConnect`.
+pub struct LoopbackHttpProxy {
+    addr: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LoopbackHttpProxy {
+    pub async fn start(expected_auth: Option<(String, String)>) -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind HTTP proxy failed: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("HTTP proxy local_addr failed: {e}"))?;
+        let expected_header = expected_auth.map(|(u, p)| {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
+            format!("Basic {encoded}")
+        });
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
+                };
+                let expected = expected_header.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::with_capacity(512);
+                    let mut byte = [0u8; 1];
+                    while req_buf.len() < 8192 {
+                        match client.read(&mut byte).await {
+                            Ok(1) => {
+                                req_buf.push(byte[0]);
+                                if req_buf.ends_with(b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            _ => return,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req_buf);
+                    let mut lines = req.lines();
+                    let Some(first) = lines.next() else {
+                        return;
+                    };
+                    let parts: Vec<&str> = first.split_whitespace().collect();
+                    if parts.len() < 2 || parts[0] != "CONNECT" {
+                        let _ = client
+                            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    if let Some(ref want) = expected {
+                        let authed = lines.any(|l| {
+                            l.split_once(':').is_some_and(|(k, v)| {
+                                k.eq_ignore_ascii_case("Proxy-Authorization") && v.trim() == want
+                            })
+                        });
+                        if !authed {
+                            let _ = client
+                                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                    }
+                    let authority = parts[1];
+                    let host = authority
+                        .rsplit_once(':')
+                        .map(|(h, _)| h.trim_matches(['[', ']']))
+                        .unwrap_or("");
+                    if !is_loopback_target(host) {
+                        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
+                        return;
+                    }
+                    let Ok(mut upstream) = TcpStream::connect(authority).await else {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                        return;
+                    };
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        Ok(Self { addr, task })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+}
+
+impl Drop for LoopbackHttpProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Ephemeral loopback SOCKS5 proxy (RFC 1928 + RFC 1929) for testing `SshProxyKind::Socks5`.
+pub struct LoopbackSocks5Proxy {
+    addr: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LoopbackSocks5Proxy {
+    pub async fn start(expected_auth: Option<(String, String)>) -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind SOCKS5 proxy failed: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("SOCKS5 proxy local_addr failed: {e}"))?;
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
+                };
+                let expected = expected_auth.clone();
+                tokio::spawn(async move {
+                    let mut hdr = [0u8; 2];
+                    if client.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
+                        return;
+                    }
+                    let mut methods = vec![0u8; hdr[1] as usize];
+                    if client.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    if let Some((ref want_u, ref want_p)) = expected {
+                        if !methods.contains(&0x02) {
+                            let _ = client.write_all(&[0x05, 0xFF]).await;
+                            return;
+                        }
+                        if client.write_all(&[0x05, 0x02]).await.is_err() {
+                            return;
+                        }
+                        let mut ver_ulen = [0u8; 2];
+                        if client.read_exact(&mut ver_ulen).await.is_err() || ver_ulen[0] != 0x01 {
+                            return;
+                        }
+                        let mut ubuf = vec![0u8; ver_ulen[1] as usize];
+                        if client.read_exact(&mut ubuf).await.is_err() {
+                            return;
+                        }
+                        let mut plen = [0u8; 1];
+                        if client.read_exact(&mut plen).await.is_err() {
+                            return;
+                        }
+                        let mut pbuf = vec![0u8; plen[0] as usize];
+                        if client.read_exact(&mut pbuf).await.is_err() {
+                            return;
+                        }
+                        let ok = ubuf == want_u.as_bytes() && pbuf == want_p.as_bytes();
+                        let _ = client.write_all(&[0x01, if ok { 0x00 } else { 0x01 }]).await;
+                        if !ok {
+                            return;
+                        }
+                    } else {
+                        if !methods.contains(&0x00) {
+                            let _ = client.write_all(&[0x05, 0xFF]).await;
+                            return;
+                        }
+                        if client.write_all(&[0x05, 0x00]).await.is_err() {
+                            return;
+                        }
+                    }
+
+                    let mut req = [0u8; 4];
+                    if client.read_exact(&mut req).await.is_err() || req[0] != 0x05 || req[1] != 0x01 {
+                        return;
+                    }
+                    let host = match req[3] {
+                        0x01 => {
+                            let mut ip = [0u8; 4];
+                            if client.read_exact(&mut ip).await.is_err() {
+                                return;
+                            }
+                            std::net::Ipv4Addr::from(ip).to_string()
+                        }
+                        0x03 => {
+                            let mut len = [0u8; 1];
+                            if client.read_exact(&mut len).await.is_err() {
+                                return;
+                            }
+                            let mut name = vec![0u8; len[0] as usize];
+                            if client.read_exact(&mut name).await.is_err() {
+                                return;
+                            }
+                            String::from_utf8_lossy(&name).into_owned()
+                        }
+                        0x04 => {
+                            let mut ip = [0u8; 16];
+                            if client.read_exact(&mut ip).await.is_err() {
+                                return;
+                            }
+                            std::net::Ipv6Addr::from(ip).to_string()
+                        }
+                        _ => return,
+                    };
+                    let mut port_b = [0u8; 2];
+                    if client.read_exact(&mut port_b).await.is_err() {
+                        return;
+                    }
+                    let port = u16::from_be_bytes(port_b);
+                    if !is_loopback_target(&host) {
+                        let _ = client
+                            .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await;
+                        return;
+                    }
+                    let Ok(mut upstream) = TcpStream::connect((host.as_str(), port)).await else {
+                        let _ = client
+                            .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await;
+                        return;
+                    };
+                    let _ = client
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                        .await;
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        Ok(Self { addr, task })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+}
+
+impl Drop for LoopbackSocks5Proxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
