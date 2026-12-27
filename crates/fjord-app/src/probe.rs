@@ -3140,6 +3140,7 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
 
         #[cfg(unix)]
         let mut agent_guard: Option<fjord_ssh::loopback::LoopbackSshAgent> = None;
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut base_cfg = mk_cfg("127.0.0.1", openssh_port, SshAuth::password(pass.clone()));
 
         #[cfg(unix)]
