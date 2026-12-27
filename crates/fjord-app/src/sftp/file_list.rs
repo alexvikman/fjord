@@ -423,50 +423,47 @@ impl SftpFileListView {
             cx.notify();
         }
     }
+}
 
-    fn on_left_mouse_down(
-        &mut self,
-        ev: &gpui::MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (local_y, scroll_y, count) = {
-            let st = self.state.borrow();
-            (f32::from(ev.position.y - st.origin.y), st.scroll_y, st.last_count)
-        };
-        let Some(idx) = row_index_at_y(local_y, scroll_y, count) else {
-            return;
-        };
-        let side = self.side;
-        if let Some(parent) = self.parent.upgrade() {
-            parent.update(cx, |sftp, cx| {
-                sftp.handle_file_row_left_click(side, idx, ev, window, cx);
-            });
-            cx.stop_propagation();
-        }
-    }
+/// Hit-test a pointer position against the list's scroll state without retaining the `RefCell`
+/// borrow across any parent update.
+fn hit_test_row_at_position(
+    state: &RefCell<FileListScrollState>,
+    position: Point<Pixels>,
+) -> Option<usize> {
+    let (local_y, scroll_y, count) = {
+        let st = state.borrow();
+        (f32::from(position.y - st.origin.y), st.scroll_y, st.last_count)
+    };
+    row_index_at_y(local_y, scroll_y, count)
+}
 
-    fn on_right_mouse_down(
-        &mut self,
-        ev: &gpui::MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (local_y, scroll_y, count) = {
-            let st = self.state.borrow();
-            (f32::from(ev.position.y - st.origin.y), st.scroll_y, st.last_count)
-        };
-        let Some(idx) = row_index_at_y(local_y, scroll_y, count) else {
-            return;
-        };
-        let side = self.side;
-        if let Some(parent) = self.parent.upgrade() {
-            parent.update(cx, |sftp, cx| {
-                sftp.handle_file_row_right_click(side, idx, ev, window, cx);
-            });
-            cx.stop_propagation();
-        }
-    }
+/// Dispatch a file-list mouse-down event to the parent `SftpBrowserView` without holding an entity
+/// lease on `SftpFileListView`.
+///
+/// Using `cx.listener(Self::...)` here would keep `SftpFileListView` borrowed while
+/// `parent.update(...)` runs, causing a GPUI re-entrant entity update panic whenever the parent
+/// synchronously updates the list view (e.g. double-clicking a local directory calls
+/// `navigate_local` -> `local_list_view.update(..., scroll_to_top)`).
+fn dispatch_row_mouse_down(
+    state: &Rc<RefCell<FileListScrollState>>,
+    side: PaneSide,
+    parent: &WeakEntity<SftpBrowserView>,
+    position: Point<Pixels>,
+    cx: &mut App,
+    dispatch: impl FnOnce(&mut SftpBrowserView, PaneSide, usize, &mut Context<SftpBrowserView>),
+) -> bool {
+    let Some(idx) = hit_test_row_at_position(state, position) else {
+        return false;
+    };
+    let Some(parent) = parent.upgrade() else {
+        return false;
+    };
+    parent.update(cx, |sftp, cx| {
+        dispatch(sftp, side, idx, cx);
+    });
+    cx.stop_propagation();
+    true
 }
 
 impl Render for SftpFileListView {
@@ -488,6 +485,10 @@ impl Render for SftpFileListView {
         };
         self.state.borrow_mut().last_count = count;
 
+        let state_left = Rc::clone(&self.state);
+        let parent_left = self.parent.clone();
+        let state_right = Rc::clone(&self.state);
+        let parent_right = self.parent.clone();
         let state_prepaint = Rc::clone(&self.state);
         let state_paint = Rc::clone(&self.state);
         let cache_paint = Rc::clone(&self.shape_cache);
@@ -505,8 +506,30 @@ impl Render for SftpFileListView {
             .overflow_hidden()
             .cursor_default()
             .on_scroll(cx.listener(Self::on_scroll))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                dispatch_row_mouse_down(
+                    &state_left,
+                    side,
+                    &parent_left,
+                    ev.position,
+                    cx,
+                    |sftp, side, idx, cx| {
+                        sftp.handle_file_row_left_click(side, idx, ev, window, cx);
+                    },
+                );
+            })
+            .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                dispatch_row_mouse_down(
+                    &state_right,
+                    side,
+                    &parent_right,
+                    ev.position,
+                    cx,
+                    |sftp, side, idx, cx| {
+                        sftp.handle_file_row_right_click(side, idx, ev, window, cx);
+                    },
+                );
+            })
             .child(
                 canvas(
                     move |bounds, _window, _cx| {
@@ -1043,5 +1066,32 @@ mod tests {
             "ab"
         );
         assert_eq!(truncate_utf8_prefix_for_ellipsis("a", 1), "");
+    }
+
+    #[test]
+    fn hit_test_row_at_position_accounts_for_origin_and_releases_state_borrow() {
+        let state = RefCell::new(FileListScrollState {
+            scroll_y: 5.0 * ROW_HEIGHT,
+            viewport_h: 100.0,
+            origin: point(px(10.0), px(20.0)),
+            last_count: 10,
+            ..FileListScrollState::default()
+        });
+
+        assert_eq!(
+            hit_test_row_at_position(&state, point(px(30.0), px(20.0 + LIST_PAD_Y + 4.0))),
+            Some(5)
+        );
+        // Clicking past the last row returns None so pane-level handlers still receive the event.
+        assert_eq!(
+            hit_test_row_at_position(
+                &state,
+                point(px(30.0), px(20.0 + LIST_PAD_Y + 5.0 * ROW_HEIGHT + 1.0))
+            ),
+            None
+        );
+        // State borrow must already be dropped so a synchronous scroll reset cannot panic.
+        state.borrow_mut().scroll_y = 0.0;
+        assert_eq!(state.borrow().scroll_y, 0.0);
     }
 }
