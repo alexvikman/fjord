@@ -27,7 +27,10 @@ use fjord_ssh::loopback::{
 };
 use fjord_ssh::profiler;
 use fjord_ssh::pty::LocalPtyConfig;
-use fjord_ssh::sftp::{SftpSession, TransferConflictPolicy};
+use fjord_ssh::sftp::{
+    SftpSession, TransferConflictPolicy, join_remote_path, sanitize_download_name,
+    validate_remote_entry_name,
+};
 use fjord_ssh::ssh::{
     HostKeyPolicy, SshAuth, SshConfig, SshSession, set_keyboard_interactive_handler,
 };
@@ -540,6 +543,55 @@ fn run_terminal_rfc_conformance_phase() -> PhaseReport {
             ));
         }
 
+        // 22. DEC Mode 2027 (Unicode Core / UAX #29 Extended Grapheme Clusters):
+        // ZWJ family emoji, regional indicator flag, skin-tone modifier, and hostile combining-mark DoS cap.
+        feed("\x1b[2J\x1b[H\x1b[?2027h👨‍👩‍👧‍👦🇸🇪👍🏽X".as_bytes());
+        let snap_2027 = term.snapshot(&palette);
+        let row_2027 = snap_2027.row_cells(0);
+        // Each of the 3 clusters should occupy 2 columns (0, 2, 4), placing 'X' at column 6.
+        let x_col = row_2027.iter().find(|c| c.ch == 'X').map(|c| c.col);
+        if x_col != Some(6) {
+            failures.push(format!(
+                "[{tag}] DEC 2027 UAX #29 grapheme cluster widths failed: expected 'X' at col 6, got {x_col:?}"
+            ));
+        }
+        // Hostile 80-combining-mark flood must be bounded by MAX_CLUSTER_EXTRA_CHARS (<= 32).
+        let mut flood = String::from("\x1b[2J\x1b[Ha");
+        for _ in 0..80 {
+            flood.push('\u{0301}');
+        }
+        feed(flood.as_bytes());
+        let snap_flood = term.snapshot(&palette);
+        let max_zw = snap_flood
+            .cell_zerowidth
+            .iter()
+            .map(|(_, s)| s.chars().count())
+            .max()
+            .unwrap_or(0);
+        if max_zw == 0 || max_zw > 32 {
+            failures.push(format!(
+                "[{tag}] DEC 2027 combining-mark DoS cap failed: max_zw={max_zw}"
+            ));
+        }
+        feed(b"\x1b[?2027l");
+
+        // 23. UAX #9 RTL / Bidi reordering: single-space RTL sentence mirrors cleanly while
+        // separate RTL table columns separated by >= 2 blank cells stay in their own columns.
+        feed("\x1b[2J\x1b[Hשלום עולם\r\nאב          גד".as_bytes());
+        let snap_rtl = term.snapshot(&palette);
+        let rtl_r0 = snapshot_row_text(&snap_rtl, 0);
+        let rtl_r1 = snapshot_row_text(&snap_rtl, 1);
+        // Row 0 mirrored: "שלום עולם" -> "םלוע םולש"
+        // Row 1 separate columns (10 spaces apart): col 0..1 "בא", col 12..13 "דג" (NOT swapped!)
+        if !rtl_r0.starts_with("םלוע םולש")
+            || !rtl_r1.starts_with("בא")
+            || !rtl_r1.contains("          דג")
+        {
+            failures.push(format!(
+                "[{tag}] UAX #9 RTL Bidi reordering failed: r0={rtl_r0:?}, r1={rtl_r1:?}"
+            ));
+        }
+
         term.close();
     }
 
@@ -728,6 +780,21 @@ fn run_terminal_graphics_input_dos_phase() -> PhaseReport {
             ));
         }
 
+        // 1c. Kitty keyboard stack overflow DoS guard (1500 pushes must not panic and still reply).
+        let mut kbd_flood = Vec::with_capacity(1500 * 6 + 8);
+        for _ in 0..1500 {
+            kbd_flood.extend_from_slice(b"\x1b[>1u");
+        }
+        let _ = handle.take_replies();
+        handle.feed(&kbd_flood);
+        feed(b"\x1b[?u\x1b[<1500u");
+        let kbd_flood_rep = handle.take_replies_lossy();
+        if !kbd_flood_rep.contains("\x1b[?1u") {
+            failures.push(format!(
+                "[{tag}] Kitty keyboard stack overflow guard failed: {kbd_flood_rep:?}"
+            ));
+        }
+
         // 2. SGR Mouse Reporting (DEC 1000 + DEC 1006).
         feed(b"\x1b[?1000h\x1b[?1006h");
         let press = encode_mouse_event(
@@ -835,11 +902,14 @@ fn run_terminal_graphics_input_dos_phase() -> PhaseReport {
             ));
         }
 
-        // 6. DEC Sixel valid placement + oversized DoS repeat bomb rejection.
-        feed(b"\x1bP0;1;0q#0;2;100;0;0~~~~\x1b\\");
+        // 6. DEC Sixel RGB + HLS + transparent (P2=1) + overprint ($) + band newline (-) + DoS repeat bomb.
+        feed(b"\x1bP0;1;0q\"1;1;4;6#1;2;100;0;0#2;1;240;50;100#1!2~$#2!2@-#1~~~~\x1b\\");
         let snap_sixel = term.snapshot(&palette);
-        if snap_sixel.images.is_empty() {
-            failures.push(format!("[{tag}] DEC Sixel valid image was not placed"));
+        if snap_sixel.images.is_empty()
+            || snap_sixel.images[0].image.width < 4
+            || snap_sixel.images[0].image.height < 12
+        {
+            failures.push(format!("[{tag}] DEC Sixel RGB/HLS/band image placement failed"));
         }
         feed(b"\x1bc\x1bPq!99999999~\x1b\\");
         let snap_bomb = term.snapshot(&palette);
@@ -1422,14 +1492,25 @@ fn run_updater_config_and_ui_invariants_phase() -> PhaseReport {
     let _ = fs::remove_dir_all(&vdir);
 
     // 4. OpenSSH `~/.ssh/config` parser security: `ForwardAgent yes` in `Host *` never inherited,
-    // `ProxyJump none` overrides later wildcard `ProxyJump`.
+    // `ProxyJump none` overrides later wildcard `ProxyJump`, `Match` blocks don't leak into `Host`,
+    // negated `!pattern` works, quoted `SetEnv` values parse, and multi-hop `ProxyJump` works.
     let ssh_cfg_sample = "\
 Host prod
   HostName 10.1.2.3
   Port 2222
   User deploy
   ProxyJump none
-  SetEnv FOO=bar
+  SetEnv FOO=\"hello world\" BAR=baz
+
+Host db-eu
+  HostName 10.2.3.4
+  ProxyJump bastion1.internal,bastion2.internal
+
+Match user root
+  Port 9999
+
+Host db-* !db-eu
+  Port 5555
 
 Host *
   ForwardAgent yes
@@ -1444,11 +1525,47 @@ Host *
             if prod.proxy_jump.is_some() {
                 failures.push("Explicit `ProxyJump none` was overridden by wildcard block".to_string());
             }
-            if prod.port != 2222 || prod.hostname != "10.1.2.3" {
-                failures.push("Parsed ssh_config host fields mismatch".to_string());
+            if prod.port != 2222
+                || prod.hostname != "10.1.2.3"
+                || !prod
+                    .env_vars
+                    .iter()
+                    .any(|(k, v)| k == "FOO" && v == "hello world")
+            {
+                failures.push(format!("Parsed ssh_config `prod` fields mismatch: {prod:?}"));
             }
         }
         None => failures.push("ssh_config parser did not extract concrete `prod` host".to_string()),
+    }
+    match parsed.iter().find(|h| h.alias == "db-eu") {
+        Some(db) => {
+            if db.port != 22
+                || db.proxy_jump.as_deref() != Some("bastion1.internal,bastion2.internal")
+            {
+                failures.push(format!("Parsed ssh_config `db-eu` negation/Match/ProxyJump failed: {db:?}"));
+            }
+        }
+        None => failures.push("ssh_config parser did not extract concrete `db-eu` host".to_string()),
+    }
+
+    // 4b. SFTP path-traversal, Windows reserved-name, control-char, and Bidi override sanitization.
+    for bad_name in ["..", ".", "/etc/..", "/tmp/CON", "NUL.txt", "file\0name", "evil\u{202E}txt"] {
+        if sanitize_download_name(bad_name).is_ok() {
+            failures.push(format!("sanitize_download_name accepted unsafe name: {bad_name:?}"));
+        }
+    }
+    if sanitize_download_name("/var/log/app.log").as_deref() != Ok("app.log") {
+        failures.push("sanitize_download_name failed to extract clean basename".to_string());
+    }
+    for bad_entry in ["../escape", "a/b", "a\\b", ".", "..", "evil\u{202E}txt"] {
+        if validate_remote_entry_name(bad_entry).is_ok() {
+            failures.push(format!("validate_remote_entry_name accepted unsafe entry: {bad_entry:?}"));
+        }
+    }
+    if validate_remote_entry_name("ok-file_1.log").is_err()
+        || join_remote_path("/var/log/", "app.log") != "/var/log/app.log"
+    {
+        failures.push("SFTP remote entry validation or join_remote_path invariant failed".to_string());
     }
 
     // 5. Built-in color schemes & WCAG minimum contrast enforcement.

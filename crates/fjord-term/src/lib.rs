@@ -486,6 +486,80 @@ const MAX_REPLIES_PER_CHUNK: usize = 16;
 const MAX_REPLY_BYTES_PER_CHUNK: usize = 4096;
 const MAX_VTE_OSC_BYTES: usize = 128 * 1024;
 
+/// Reassembles valid multi-byte UTF-8 codepoints split across chunk boundaries before feeding
+/// `vte::ansi::Processor`, preventing upstream `vte::Parser::advance_partial_utf8` from dropping
+/// an immediately following ASCII byte (e.g. space or `ESC`) when a 2-byte UTF-8 character is
+/// split right before `<ASCII><next multi-byte UTF-8>`.
+#[derive(Default)]
+struct Utf8ChunkAssembler {
+    carry: [u8; 4],
+    carry_len: usize,
+}
+
+impl Utf8ChunkAssembler {
+    fn assemble<'a>(&mut self, input: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
+        if self.carry_len == 0 {
+            let tail = incomplete_utf8_tail_len(input);
+            if tail == 0 {
+                return input;
+            }
+            let split = input.len() - tail;
+            self.carry[..tail].copy_from_slice(&input[split..]);
+            self.carry_len = tail;
+            return &input[..split];
+        }
+
+        scratch.clear();
+        scratch.reserve(self.carry_len + input.len());
+        scratch.extend_from_slice(&self.carry[..self.carry_len]);
+        scratch.extend_from_slice(input);
+        self.carry_len = 0;
+
+        let tail = incomplete_utf8_tail_len(scratch);
+        if tail > 0 {
+            let split = scratch.len() - tail;
+            self.carry[..tail].copy_from_slice(&scratch[split..]);
+            self.carry_len = tail;
+            scratch.truncate(split);
+        }
+        scratch.as_slice()
+    }
+}
+
+/// Returns the length (`1..=3`) of an incomplete valid UTF-8 sequence at the end of `bytes`,
+/// or `0` if `bytes` ends on ASCII, a complete UTF-8 codepoint, or invalid UTF-8 bytes.
+fn incomplete_utf8_tail_len(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    if len == 0 || bytes[len - 1] < 0x80 {
+        return 0;
+    }
+    let max_back = len.min(3);
+    for tail_len in 1..=max_back {
+        let b = bytes[len - tail_len];
+        if b < 0x80 {
+            return 0;
+        }
+        if (b & 0xC0) == 0x80 {
+            continue;
+        }
+        let expected = match b {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return 0,
+        };
+        if tail_len < expected
+            && let Err(err) = std::str::from_utf8(&bytes[len - tail_len..])
+            && err.valid_up_to() == 0
+            && err.error_len().is_none()
+        {
+            return tail_len;
+        }
+        return 0;
+    }
+    0
+}
+
 enum ReplyMsg {
     Write(Vec<u8>),
     Flush(std::sync::mpsc::SyncSender<()>),
@@ -1331,6 +1405,8 @@ impl IoPipelineState {
         let mut ext_state = conformance::InlineExtState::new();
         let mut osc_guard = OscLengthGuard::default();
         let mut osc_scratch = Vec::new();
+        let mut utf8_assembler = Utf8ChunkAssembler::default();
+        let mut utf8_scratch = Vec::new();
         let mut trigger_events = Vec::new();
         let mut had_line_attrs = false;
         let mut interceptor = protocol::ProtocolInterceptor::with_local_cwd(
@@ -1414,6 +1490,7 @@ impl IoPipelineState {
             } else {
                 bytes
             };
+            let aligned_vte_bytes = utf8_assembler.assemble(safe_vte_bytes, &mut utf8_scratch);
 
             let (
                 scrolled_lines,
@@ -1451,7 +1528,7 @@ impl IoPipelineState {
                         resize_gen: current_resize_gen,
                     },
                     scan.has_inline_ext,
-                    safe_vte_bytes,
+                    aligned_vte_bytes,
                     &mut emit_inline_reply,
                 );
 
@@ -3251,6 +3328,13 @@ fn reorder_rtl_row(
         let mut run_end = i;
         let mut j = i + 1;
         while j < n {
+            // Do not merge separate RTL columns across >= 2 blank spaces (e.g. TUI tables);
+            // a single skipped space (gap == 1) still joins words in an RTL sentence.
+            let prev = pairs[j - 1].0;
+            let prev_end_col = prev.col.saturating_add(if prev.wide() { 2 } else { 1 });
+            if pairs[j].0.col > prev_end_col.saturating_add(1) {
+                break;
+            }
             let ch = pairs[j].0.ch;
             if is_rtl_strong_char(ch) {
                 run_end = j;
@@ -3263,9 +3347,18 @@ fn reorder_rtl_row(
         }
         if run_end > run_start {
             let min_col = pairs[run_start].0.col;
-            let max_col = pairs[run_end].0.col;
+            let end_cell = pairs[run_end].0;
+            let max_col = if end_cell.wide() {
+                end_cell.col.saturating_add(1)
+            } else {
+                end_cell.col
+            };
             for item in &mut pairs[run_start..=run_end] {
-                let span_end = if item.0.wide() { item.0.col + 1 } else { item.0.col };
+                let span_end = if item.0.wide() {
+                    item.0.col.saturating_add(1)
+                } else {
+                    item.0.col
+                };
                 if max_col >= span_end {
                     item.0.col = min_col + (max_col - span_end);
                 }
@@ -5410,5 +5503,47 @@ mod tests {
         );
         // Unsafe characters for Windows/OS launcher must fail is_safe_http_url.
         assert!(!is_safe_http_url("https://example.com/\"bad\""));
+    }
+
+    #[test]
+    fn split_two_byte_utf8_before_ascii_never_drops_following_byte() {
+        let palette = TerminalPalette::default();
+        let (term, handle) = Terminal::spawn_headless(SessionSize::new(40, 6), false, |_| {});
+        // Exact boundary that triggers upstream vte::Parser::advance_partial_utf8 drop:
+        // 2-byte UTF-8 'å' (0xC3 0xA5) split across chunks, followed immediately by ASCII ' '
+        // and another 2-byte UTF-8 'ä' (0xC3 0xA4).
+        handle.feed(&[0xC3]);
+        handle.feed(&[0xA5, b' ', 0xC3, 0xA4]);
+        let snap = term.snapshot(&palette);
+        let cells: Vec<(u16, char)> = snap.row_cells(0).iter().map(|c| (c.col, c.ch)).collect();
+        assert_eq!(cells, vec![(0, 'å'), (2, 'ä')]);
+        term.close();
+    }
+
+    #[test]
+    fn rtl_bidi_reordering_preserves_multi_column_table_separation() {
+        let palette = TerminalPalette::default();
+        let (term, handle) = Terminal::spawn_headless(SessionSize::new(40, 6), false, |_| {});
+        handle.feed_chunked("שלום עולם\r\nאב          גד".as_bytes(), 7);
+        let snap = term.snapshot(&palette);
+        let r0: Vec<(u16, char)> = snap.row_cells(0).iter().map(|c| (c.col, c.ch)).collect();
+        let r1: Vec<(u16, char)> = snap.row_cells(1).iter().map(|c| (c.col, c.ch)).collect();
+        // Row 0: single-space sentence mirrors cleanly with space gap at col 4.
+        assert_eq!(
+            r0,
+            vec![
+                (0, 'ם'),
+                (1, 'ל'),
+                (2, 'ו'),
+                (3, 'ע'),
+                (5, 'ם'),
+                (6, 'ו'),
+                (7, 'ל'),
+                (8, 'ש')
+            ]
+        );
+        // Row 1: separate columns stay in cols 0..=1 and 12..=13 (never swapped across the table).
+        assert_eq!(r1, vec![(0, 'ב'), (1, 'א'), (12, 'ד'), (13, 'ג')]);
+        term.close();
     }
 }

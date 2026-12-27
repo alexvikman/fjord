@@ -96,20 +96,46 @@ pub(crate) struct AnsiPlainTextFilter {
 impl AnsiPlainTextFilter {
     pub(crate) fn filter(&mut self, input: &[u8], out: &mut Vec<u8>) {
         out.clear();
-        for &b in input {
+        out.reserve(input.len());
+        let mut idx = 0usize;
+        while idx < input.len() {
+            // Fast slice-copy over contiguous printable / UTF-8 / LF / TAB runs in Ground state.
+            if self.state == StripState::Ground {
+                let start = idx;
+                while idx < input.len() {
+                    let b = input[idx];
+                    if b >= 0x20 || b == b'\n' || b == b'\t' {
+                        if b == 0x7f {
+                            break;
+                        }
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if idx > start {
+                    out.extend_from_slice(&input[start..idx]);
+                }
+                if idx >= input.len() {
+                    break;
+                }
+                let b = input[idx];
+                idx += 1;
+                if b == 0x1b {
+                    self.state = StripState::Esc;
+                }
+                continue;
+            }
+
+            let b = input[idx];
+            idx += 1;
             // CAN (0x18) / SUB (0x1A) abort any active escape/control sequence immediately.
-            if (b == 0x18 || b == 0x1a) && self.state != StripState::Ground {
+            if b == 0x18 || b == 0x1a {
                 self.state = StripState::Ground;
                 continue;
             }
             match self.state {
-                StripState::Ground => match b {
-                    0x1b => self.state = StripState::Esc,
-                    b'\n' | b'\t' => out.push(b),
-                    b'\r' => {}
-                    0x20..=0x7e | 0x80..=0xff => out.push(b),
-                    _ => {}
-                },
+                StripState::Ground => unreachable!(),
                 StripState::Esc => match b {
                     b'[' => self.state = StripState::Csi,
                     b']' => self.state = StripState::Osc,
