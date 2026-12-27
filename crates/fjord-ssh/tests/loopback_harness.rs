@@ -1824,7 +1824,7 @@ fn loopback_ssh_ipv6_loopback_roundtrip() {
 #[test]
 fn loopback_ssh_publickey_agent_key_pinning_and_pool_multiplexing() {
     use fjord_ssh::loopback::LoopbackSshAgent;
-    use fjord_ssh::ssh::{SshAuth, clear_pooled_sessions};
+    use fjord_ssh::ssh::clear_pooled_sessions;
     use russh::keys::HashAlg;
 
     let rt = build_server_rt();
@@ -1857,7 +1857,7 @@ fn loopback_ssh_publickey_agent_key_pinning_and_pool_multiplexing() {
     clear_pooled_sessions();
 
     let mut cfg = server.ssh_config(kh);
-    cfg.auth = SshAuth::Agent;
+    cfg.auth = fjord_ssh::ssh::SshAuth::Agent;
     cfg.agent_socket_override = Some(agent.socket_path().to_path_buf());
     cfg.preferred_key_fingerprint = Some(authorized_fp.clone());
 
@@ -2301,4 +2301,59 @@ fn loopback_port_forwards_auto_reconnect_after_transport_drop() {
     assert!(!mgr.is_active("recon-local"));
     assert!(!mgr.is_active("recon-remote"));
     assert!(!mgr.is_active("recon-dyn"));
+}
+
+#[test]
+fn loopback_ssh_authenticates_with_generated_vault_key_pem_and_redacts_debug() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("vault-key-auth");
+    let kh = work.path().join("known_hosts");
+
+    let generated = fjord_ssh::keys::generate_ed25519_key("vault-auth-test@fjord")
+        .expect("generate Ed25519 key");
+    let pub_key = russh::keys::PublicKey::from_openssh(&generated.public_key)
+        .expect("parse generated public key");
+
+    // Server accepts ONLY this public key (no password auth configured).
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions {
+            password: None,
+            authorized_public_keys: vec![pub_key],
+            ..Default::default()
+        }))
+        .expect("start pubkey-only loopback server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    let mut cfg = server.ssh_config(kh);
+    cfg.auth = fjord_ssh::ssh::SshAuth::Agent;
+    cfg.private_key_pem = Some(fjord_ssh::ssh::RedactedKeyPem::new(
+        generated.private_key_pem.to_string(),
+    ));
+    let cfg_dbg = format!("{cfg:?}");
+    assert!(!cfg_dbg.contains("BEGIN OPENSSH PRIVATE KEY"));
+    assert!(cfg_dbg.contains("[REDACTED_KEY_PEM]"));
+
+    let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let out_cb = Arc::clone(&out);
+    let connected = Arc::new(AtomicBool::new(false));
+    let conn_cb = Arc::clone(&connected);
+
+    let session = SshSession::spawn_with_hooks(
+        cfg,
+        true,
+        move |bytes| out_cb.lock().extend_from_slice(bytes),
+        move || conn_cb.store(true, Ordering::Release),
+        |_| {},
+    )
+    .expect("spawn vault-key SSH session");
+
+    assert!(
+        wait_until(Duration::from_secs(5), || connected.load(Ordering::Acquire)),
+        "vault-key SSH session must authenticate without password or external agent"
+    );
+    session.write(b"echo VAULT_KEY_AUTH_OK\n").unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        String::from_utf8_lossy(&out.lock()).contains("VAULT_KEY_AUTH_OK")
+    }));
+    session.close();
 }

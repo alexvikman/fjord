@@ -7,11 +7,15 @@ use std::time::Duration;
 use fjord_ssh::forward::{
     DynamicForwardSpec, LocalForwardSpec, PortForwardManager, RemoteForwardSpec, TunnelStatus,
 };
+use fjord_ssh::keys::{DeployKeyOutcome, deploy_authorized_key_blocking, generate_ed25519_key, import_private_key_pem};
 use fjord_ssh::ssh::{SshConfig, validate_ssh_host};
-use fjord_vault::{ForwardDirection, PortForwardRule, Snippet, VaultSnapshot};
+use fjord_vault::{
+    ForwardDirection, PortForwardRule, Snippet, SshKeyRecord, VaultSnapshot, expand_user_path,
+    read_bounded_regular_file,
+};
 use gpui::{
-    AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    SharedString, Task, Window, div, prelude::*, px, rgba,
+    AnyElement, App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, SharedString, Task, Window, div, prelude::*, px, rgba,
 };
 use uuid::Uuid;
 
@@ -26,6 +30,8 @@ pub enum ToolsModalEvent {
     RunSnippet(Snippet),
     SaveForward(PortForwardRule),
     DeleteForward(Uuid),
+    SaveSshKey(SshKeyRecord),
+    DeleteSshKey(Uuid),
     Close,
 }
 
@@ -33,6 +39,7 @@ pub enum ToolsModalEvent {
 enum ActiveTab {
     Snippets,
     PortForwards,
+    SshKeys,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +49,10 @@ enum ActiveInput {
     FwdName,
     FwdLocalPort,
     FwdTarget,
+    KeyName,
+    KeyComment,
+    KeyImportPath,
+    KeyImportPassphrase,
 }
 
 /// Tabbed overlay for managing encrypted snippets and live SSH port-forwarding tunnels.
@@ -63,6 +74,13 @@ pub struct ToolsModal {
     fwd_name: TextFieldState,
     fwd_local_port: TextFieldState,
     fwd_target: TextFieldState,
+    key_name: TextFieldState,
+    key_comment: TextFieldState,
+    key_import_path: TextFieldState,
+    key_import_passphrase: TextFieldState,
+    key_import_mode: bool,
+    deploying_key_id: Option<Uuid>,
+    deploy_task: Option<Task<()>>,
     status: Option<String>,
     error: Option<String>,
     starting_ids: HashSet<Uuid>,
@@ -136,6 +154,13 @@ impl ToolsModal {
             fwd_name: TextFieldState::new(),
             fwd_local_port: TextFieldState::with_text("8080"),
             fwd_target: TextFieldState::with_text("127.0.0.1:80"),
+            key_name: TextFieldState::new(),
+            key_comment: TextFieldState::new(),
+            key_import_path: TextFieldState::with_text("~/.ssh/id_ed25519"),
+            key_import_passphrase: TextFieldState::new(),
+            key_import_mode: false,
+            deploying_key_id: None,
+            deploy_task: None,
             status: None,
             error: None,
             starting_ids: HashSet::new(),
@@ -156,7 +181,158 @@ impl ToolsModal {
             ActiveInput::FwdName => &self.fwd_name,
             ActiveInput::FwdLocalPort => &self.fwd_local_port,
             ActiveInput::FwdTarget => &self.fwd_target,
+            ActiveInput::KeyName => &self.key_name,
+            ActiveInput::KeyComment => &self.key_comment,
+            ActiveInput::KeyImportPath => &self.key_import_path,
+            ActiveInput::KeyImportPassphrase => &self.key_import_passphrase,
         }
+    }
+
+    fn submit_ssh_key(&mut self, cx: &mut Context<Self>) {
+        if self.key_import_mode {
+            let raw_path = self.key_import_path.text();
+            let trimmed_path = raw_path.trim();
+            if trimmed_path.is_empty() {
+                self.error = Some("Enter a private key file path (e.g. ~/.ssh/id_ed25519)".to_string());
+                cx.notify();
+                return;
+            }
+            let expanded = expand_user_path(trimmed_path);
+            let pem_bytes = match read_bounded_regular_file(&expanded, 64 * 1024) {
+                Ok(b) => b,
+                Err(err) => {
+                    self.error = Some(format!("Could not read {}: {err}", expanded.display()));
+                    cx.notify();
+                    return;
+                }
+            };
+            let pem_str = match String::from_utf8(pem_bytes) {
+                Ok(s) => zeroize::Zeroizing::new(s),
+                Err(_) => {
+                    self.error = Some("Private key file is not valid UTF-8 PEM".to_string());
+                    cx.notify();
+                    return;
+                }
+            };
+            let pass_raw = self.key_import_passphrase.text();
+            let pass_opt = (!pass_raw.is_empty()).then_some(pass_raw.as_str());
+            let imported = match import_private_key_pem(&pem_str, pass_opt) {
+                Ok(k) => k,
+                Err(err) => {
+                    self.error = Some(err);
+                    cx.notify();
+                    return;
+                }
+            };
+            self.key_import_passphrase.zeroize();
+            let name_raw = self.key_name.text();
+            let name = if name_raw.trim().is_empty() {
+                expanded
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Imported Key")
+                    .to_string()
+            } else {
+                name_raw.trim().to_string()
+            };
+            let record = SshKeyRecord::new(
+                name,
+                imported.algorithm,
+                imported.public_key,
+                imported.private_key_pem.to_string(),
+                imported.fingerprint,
+                imported.comment,
+            );
+            self.key_name.clear();
+            self.error = None;
+            self.status = Some("Imported SSH key into encrypted vault".to_string());
+            cx.emit(ToolsModalEvent::SaveSshKey(record));
+            cx.notify();
+        } else {
+            let name_raw = self.key_name.text();
+            let comment_raw = self.key_comment.text();
+            let name = if name_raw.trim().is_empty() {
+                "Ed25519 Key".to_string()
+            } else {
+                name_raw.trim().to_string()
+            };
+            let comment = if comment_raw.trim().is_empty() {
+                format!("fjord-{}", name.to_ascii_lowercase().replace(' ', "-"))
+            } else {
+                comment_raw.trim().to_string()
+            };
+            let generated = match generate_ed25519_key(&comment) {
+                Ok(k) => k,
+                Err(err) => {
+                    self.error = Some(err);
+                    cx.notify();
+                    return;
+                }
+            };
+            let record = SshKeyRecord::new(
+                name,
+                generated.algorithm,
+                generated.public_key,
+                generated.private_key_pem.to_string(),
+                generated.fingerprint,
+                generated.comment,
+            );
+            self.key_name.clear();
+            self.key_comment.clear();
+            self.error = None;
+            self.status = Some("Generated Ed25519 key in encrypted vault".to_string());
+            cx.emit(ToolsModalEvent::SaveSshKey(record));
+            cx.notify();
+        }
+    }
+
+    fn deploy_ssh_key(&mut self, key: &SshKeyRecord, cx: &mut Context<Self>) {
+        let Some(ssh_cfg) = self.active_ssh.clone() else {
+            self.error = Some("Open an SSH tab first to deploy a public key to that host".to_string());
+            cx.notify();
+            return;
+        };
+        let key_id = key.id;
+        let pub_key = key.public_key.clone();
+        let target_label = ssh_cfg.display_target();
+        self.deploying_key_id = Some(key_id);
+        self.error = None;
+        self.status = Some(format!("Deploying public key to {target_label}…"));
+        cx.notify();
+
+        let task = cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { deploy_authorized_key_blocking(ssh_cfg, &pub_key) })
+                .await;
+            cx.update(|cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.deploying_key_id = None;
+                        this.deploy_task = None;
+                        match res {
+                            Ok(DeployKeyOutcome::Installed) => {
+                                this.error = None;
+                                this.status = Some(format!(
+                                    "Public key installed in ~/.ssh/authorized_keys on {target_label}"
+                                ));
+                            }
+                            Ok(DeployKeyOutcome::AlreadyPresent) => {
+                                this.error = None;
+                                this.status = Some(format!(
+                                    "Public key already present in ~/.ssh/authorized_keys on {target_label}"
+                                ));
+                            }
+                            Err(err) => {
+                                this.error = Some(err);
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+        });
+        self.deploy_task = Some(task);
     }
 
     fn submit_snippet(&mut self, cx: &mut Context<Self>) {
@@ -336,6 +512,7 @@ impl ToolsModal {
                 match self.tab {
                     ActiveTab::Snippets => self.submit_snippet(cx),
                     ActiveTab::PortForwards => self.submit_forward(cx),
+                    ActiveTab::SshKeys => self.submit_ssh_key(cx),
                 }
                 cx.stop_propagation();
                 return;
@@ -351,6 +528,14 @@ impl ToolsModal {
                         ActiveInput::FwdTarget
                     }
                     (ActiveTab::PortForwards, _) => ActiveInput::FwdName,
+                    (ActiveTab::SshKeys, ActiveInput::KeyName) if self.key_import_mode => {
+                        ActiveInput::KeyImportPath
+                    }
+                    (ActiveTab::SshKeys, ActiveInput::KeyImportPath) => {
+                        ActiveInput::KeyImportPassphrase
+                    }
+                    (ActiveTab::SshKeys, ActiveInput::KeyName) => ActiveInput::KeyComment,
+                    (ActiveTab::SshKeys, _) => ActiveInput::KeyName,
                 };
                 cx.notify();
                 cx.stop_propagation();
@@ -399,7 +584,7 @@ impl ToolsModal {
                 placeholder_color: theme.text_muted,
                 caret_color: theme.accent,
                 selection_bg: theme.accent.opacity(0.32),
-                masked: false,
+                masked: kind == ActiveInput::KeyImportPassphrase,
             },
             move |window, cx| {
                 if let Some(entity) = weak.upgrade() {
@@ -423,6 +608,8 @@ impl Render for ToolsModal {
 
         let theme = self.theme.clone();
         let is_snippets = self.tab == ActiveTab::Snippets;
+        let is_forwards = self.tab == ActiveTab::PortForwards;
+        let is_keys = self.tab == ActiveTab::SshKeys;
 
         let mut snippet_rows = Vec::new();
         for snippet in &self.snapshot.snippets {
@@ -656,6 +843,162 @@ impl Render for ToolsModal {
             );
         }
 
+        let mut key_rows = Vec::new();
+        for rec in &self.snapshot.ssh_keys {
+            let k_clone = rec.clone();
+            let k_id = rec.id;
+            let pub_for_copy = rec.public_key.clone();
+            let deploying = self.deploying_key_id == Some(k_id);
+            let has_active_ssh = self.active_ssh.is_some();
+            let t = theme.clone();
+            key_rows.push(
+                div()
+                    .id(("tool-key", k_id.as_u128() as usize))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(t.chrome_bg)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(t.text_primary)
+                                    .child(rec.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_muted)
+                                    .child(format!("{} · {}", rec.algorithm, rec.short_fingerprint())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id(("copy-pub", k_id.as_u128() as usize))
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.button_hover_bg)
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_primary)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                pub_for_copy.clone(),
+                                            ));
+                                            this.error = None;
+                                            this.status = Some(
+                                                "Copied OpenSSH public key to clipboard".to_string(),
+                                            );
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Copy Pub"),
+                            )
+                            .child(
+                                div()
+                                    .id(("deploy-key", k_id.as_u128() as usize))
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(if has_active_ssh && !deploying {
+                                        t.accent
+                                    } else {
+                                        t.button_hover_bg
+                                    })
+                                    .text_size(px(10.5))
+                                    .text_color(if has_active_ssh && !deploying {
+                                        t.accent_fg
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if this.deploying_key_id.is_none() {
+                                                this.deploy_ssh_key(&k_clone, cx);
+                                            }
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(if deploying { "Deploying…" } else { "Deploy" }),
+                            )
+                            .child(
+                                div()
+                                    .id(("del-key", k_id.as_u128() as usize))
+                                    .px(px(6.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .text_size(px(11.5))
+                                    .text_color(t.text_muted)
+                                    .cursor_pointer()
+                                    .hover(|h| {
+                                        h.bg(t.button_hover_bg)
+                                            .text_color(gpui::rgb(0xe06c75))
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |_, _, _, cx| {
+                                            cx.emit(ToolsModalEvent::DeleteSshKey(k_id));
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("×"),
+                            ),
+                    ),
+            );
+        }
+
+        let key_name_field = self.render_field(
+            "key-name-in",
+            &self.key_name,
+            "Key name (e.g. Prod Deploy Key)",
+            ActiveInput::KeyName,
+            cx,
+        );
+        let key_comment_field = self.render_field(
+            "key-comment-in",
+            &self.key_comment,
+            "Comment (optional, e.g. alice@workstation)",
+            ActiveInput::KeyComment,
+            cx,
+        );
+        let key_import_path_field = self.render_field(
+            "key-import-path-in",
+            &self.key_import_path,
+            "Private key file path (e.g. ~/.ssh/id_ed25519)",
+            ActiveInput::KeyImportPath,
+            cx,
+        );
+        let key_import_pass_field = self.render_field(
+            "key-import-pass-in",
+            &self.key_import_passphrase,
+            "Key passphrase (optional)",
+            ActiveInput::KeyImportPassphrase,
+            cx,
+        );
+
         let snippet_name_field = self.render_field(
             "snip-name-in",
             &self.snippet_name,
@@ -799,13 +1142,13 @@ impl Render for ToolsModal {
                                             .px(px(10.0))
                                             .py(px(4.0))
                                             .rounded(px(5.0))
-                                            .bg(if !is_snippets {
+                                            .bg(if is_forwards {
                                                 theme.button_hover_bg
                                             } else {
                                                 gpui::transparent_black()
                                             })
                                             .text_size(px(12.0))
-                                            .text_color(if !is_snippets {
+                                            .text_color(if is_forwards {
                                                 theme.text_primary
                                             } else {
                                                 theme.text_secondary
@@ -822,6 +1165,36 @@ impl Render for ToolsModal {
                                                 }),
                                             )
                                             .child("Port Forwards"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("tab-ssh-keys")
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .bg(if is_keys {
+                                                theme.button_hover_bg
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .text_size(px(12.0))
+                                            .text_color(if is_keys {
+                                                theme.text_primary
+                                            } else {
+                                                theme.text_secondary
+                                            })
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.tab = ActiveTab::SshKeys;
+                                                    this.active_input = ActiveInput::KeyName;
+                                                    this.error = None;
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("SSH Keys"),
                                     ),
                             )
                             .child(
@@ -886,7 +1259,7 @@ impl Render for ToolsModal {
                                             .children(snippet_rows),
                                     )
                             })
-                            .when(!is_snippets, |body| {
+                            .when(is_forwards, |body| {
                                 body.child(
                                     div()
                                         .flex()
@@ -1067,6 +1440,134 @@ impl Render for ToolsModal {
                                         .gap(px(6.0))
                                         .pt(px(4.0))
                                         .children(forward_rows),
+                                )
+                            })
+                            .when(is_keys, |body| {
+                                let import_mode = self.key_import_mode;
+                                body.child(
+                                    div()
+                                        .flex()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("key-mode-gen")
+                                                .flex_1()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .h(px(26.0))
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(if !import_mode {
+                                                    theme.accent
+                                                } else {
+                                                    theme.chrome_border
+                                                })
+                                                .bg(if !import_mode {
+                                                    theme.tab_active_bg
+                                                } else {
+                                                    theme.chrome_bg
+                                                })
+                                                .text_size(px(11.5))
+                                                .text_color(if !import_mode {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.key_import_mode = false;
+                                                        this.active_input = ActiveInput::KeyName;
+                                                        this.error = None;
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Generate Ed25519"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("key-mode-import")
+                                                .flex_1()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .h(px(26.0))
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(if import_mode {
+                                                    theme.accent
+                                                } else {
+                                                    theme.chrome_border
+                                                })
+                                                .bg(if import_mode {
+                                                    theme.tab_active_bg
+                                                } else {
+                                                    theme.chrome_bg
+                                                })
+                                                .text_size(px(11.5))
+                                                .text_color(if import_mode {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.key_import_mode = true;
+                                                        this.active_input =
+                                                            ActiveInput::KeyImportPath;
+                                                        this.error = None;
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child("Import OpenSSH Key"),
+                                        ),
+                                )
+                                .child(key_name_field)
+                                .when(!import_mode, |b| b.child(key_comment_field))
+                                .when(import_mode, |b| {
+                                    b.child(key_import_path_field).child(key_import_pass_field)
+                                })
+                                .child(
+                                    div()
+                                        .id("submit-key-btn")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(28.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.accent)
+                                        .text_size(px(12.0))
+                                        .text_color(theme.accent_fg)
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.submit_ssh_key(cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(if import_mode {
+                                            "Import Key into Encrypted Vault"
+                                        } else {
+                                            "Generate Ed25519 Keypair"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("tools-keys-scroll")
+                                        .max_h(px(220.0))
+                                        .overflow_y_scroll()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .pt(px(4.0))
+                                        .children(key_rows),
                                 )
                             }),
                     )

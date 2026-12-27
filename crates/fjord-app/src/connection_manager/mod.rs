@@ -136,6 +136,7 @@ pub struct ConnectionManagerModal {
     edit_jump_host_id: Option<Uuid>,
     edit_ssh_key_fp: Option<String>,
     edit_ssh_key_label: Option<String>,
+    edit_vault_key_id: Option<Uuid>,
     edit_forward_agent: bool,
     edit_tags: Vec<String>,
     edit_tag_input: TextFieldState,
@@ -220,6 +221,7 @@ impl ConnectionManagerModal {
                 this.edit_jump_host_id = None;
                 this.edit_ssh_key_fp = None;
                 this.edit_ssh_key_label = None;
+                this.edit_vault_key_id = None;
                 this.edit_forward_agent = false;
                 this.context_menu = None;
                 this.group_dialog = None;
@@ -268,6 +270,7 @@ impl ConnectionManagerModal {
             edit_jump_host_id: None,
             edit_ssh_key_fp: None,
             edit_ssh_key_label: None,
+            edit_vault_key_id: None,
             edit_forward_agent: false,
             edit_tags: Vec::new(),
             edit_tag_input: TextFieldState::new(),
@@ -385,6 +388,7 @@ impl ConnectionManagerModal {
         self.edit_jump_host_id = None;
         self.edit_ssh_key_fp = None;
         self.edit_ssh_key_label = None;
+        self.edit_vault_key_id = None;
         self.edit_forward_agent = false;
         self.edit_tags.clear();
         self.edit_tag_input.clear();
@@ -424,6 +428,7 @@ impl ConnectionManagerModal {
         self.edit_jump_host_id = host.jump_host_id;
         self.edit_ssh_key_fp = host.ssh_key_fingerprint.clone();
         self.edit_ssh_key_label = host.ssh_key_label.clone();
+        self.edit_vault_key_id = host.vault_key_id;
         self.edit_forward_agent = host.forward_agent;
         self.edit_tags = host.tags.clone();
         self.edit_tag_input.clear();
@@ -617,6 +622,7 @@ impl ConnectionManagerModal {
             forward_agent: self.edit_forward_agent,
             ssh_key_fingerprint: self.edit_ssh_key_fp.clone(),
             ssh_key_label: self.edit_ssh_key_label.clone(),
+            vault_key_id: self.edit_vault_key_id,
             proxy,
             env_vars,
             port_forwards,

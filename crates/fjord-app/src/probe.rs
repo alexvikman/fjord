@@ -2618,6 +2618,7 @@ fn run_live_host_phase(opts: &ProbeOptions) -> PhaseReport {
         keepalive_interval_secs: 15,
         forward_agent: false,
         preferred_key_fingerprint: None,
+        private_key_pem: None,
         jump_host: None,
         proxy: None,
         env_vars: Vec::new(),
@@ -3137,6 +3138,7 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
         keepalive_interval_secs: 5,
         forward_agent: false,
         preferred_key_fingerprint: None,
+        private_key_pem: None,
         jump_host: None,
         proxy: None,
         env_vars: Vec::new(),
@@ -3239,6 +3241,63 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
                 term.close();
             }
             Err(err) => failures.push(format!("Real OpenSSH spawn_ssh failed: {err}")),
+        }
+
+        // 1a-keys. Built-in SSH Key Manager: generate Ed25519 key -> deploy to real OpenSSH via
+        //          `deploy_authorized_key_blocking` (Installed -> AlreadyPresent) -> authenticate
+        //          using ONLY the newly deployed vault key PEM (no password, no agent!).
+        match fjord_ssh::keys::generate_ed25519_key("docker-deploy-probe@fjord") {
+            Ok(gen_key) => {
+                match fjord_ssh::keys::deploy_authorized_key_blocking(
+                    base_cfg.clone(),
+                    &gen_key.public_key,
+                ) {
+                    Ok(fjord_ssh::keys::DeployKeyOutcome::Installed) => {
+                        match fjord_ssh::keys::deploy_authorized_key_blocking(
+                            base_cfg.clone(),
+                            &gen_key.public_key,
+                        ) {
+                            Ok(fjord_ssh::keys::DeployKeyOutcome::AlreadyPresent) => {}
+                            other => failures.push(format!(
+                                "Idempotent deploy_authorized_key_blocking expected AlreadyPresent, got {other:?}"
+                            )),
+                        }
+                        fjord_ssh::ssh::clear_pooled_sessions();
+                        let mut vk_cfg = base_cfg.clone();
+                        vk_cfg.auth = SshAuth::Agent;
+                        vk_cfg.agent_socket_override = None;
+                        vk_cfg.preferred_key_fingerprint = None;
+                        vk_cfg.private_key_pem = Some(fjord_ssh::ssh::RedactedKeyPem::new(
+                            gen_key.private_key_pem.to_string(),
+                        ));
+                        let vk_connected = Arc::new(AtomicBool::new(false));
+                        let vk_cb = Arc::clone(&vk_connected);
+                        if let Ok(vk_sess) = SshSession::spawn_with_hooks(
+                            vk_cfg,
+                            true,
+                            |_| {},
+                            move || vk_cb.store(true, Ordering::Release),
+                            |_| {},
+                        ) {
+                            if !wait_until(Duration::from_secs(8), || {
+                                vk_connected.load(Ordering::Acquire)
+                            }) {
+                                failures.push(
+                                    "Freshly deployed vault Ed25519 key failed to authenticate against real OpenSSH"
+                                        .to_string(),
+                                );
+                            }
+                            vk_sess.close();
+                        } else {
+                            failures.push("Could not spawn vault-key SSH session".to_string());
+                        }
+                    }
+                    other => failures.push(format!(
+                        "deploy_authorized_key_blocking against real OpenSSH failed: {other:?}"
+                    )),
+                }
+            }
+            Err(err) => failures.push(format!("generate_ed25519_key failed: {err}")),
         }
 
         // 1b. Real OpenSSH -L, -R, -D (SOCKS5) port forwarding roundtrips!

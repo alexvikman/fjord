@@ -971,6 +971,18 @@ impl Workspace {
                         let _ = sb.delete_forward(id, cx);
                     });
                 }
+                ToolsModalEvent::SaveSshKey(key) => {
+                    let k = key.clone();
+                    this.sidebar.update(cx, |sb, cx| {
+                        let _ = sb.save_ssh_key(k, cx);
+                    });
+                }
+                ToolsModalEvent::DeleteSshKey(id) => {
+                    let id = *id;
+                    this.sidebar.update(cx, |sb, cx| {
+                        let _ = sb.delete_ssh_key(id, cx);
+                    });
+                }
                 ToolsModalEvent::Close => this.close_overlay(window, cx),
             },
         );
@@ -1175,15 +1187,16 @@ impl Workspace {
 
 
     pub(super) fn ssh_config_for_host(&self, profile: &HostProfile, cx: &App) -> SshConfig {
-        let hosts = &self.sidebar.read(cx).snapshot().hosts;
+        let snap = self.sidebar.read(cx).snapshot();
         let mut visited = HashSet::new();
-        self.build_ssh_config_for_host(profile, hosts, &mut visited, 0)
+        self.build_ssh_config_for_host(profile, &snap.hosts, &snap.ssh_keys, &mut visited, 0)
     }
 
     pub(super) fn build_ssh_config_for_host(
         &self,
         profile: &HostProfile,
         all_hosts: &[HostProfile],
+        all_keys: &[fjord_vault::SshKeyRecord],
         visited: &mut HashSet<Uuid>,
         depth: usize,
     ) -> SshConfig {
@@ -1207,6 +1220,7 @@ impl Workspace {
                     Box::new(self.build_ssh_config_for_host(
                         jump_profile,
                         all_hosts,
+                        all_keys,
                         visited,
                         depth + 1,
                     ))
@@ -1214,6 +1228,10 @@ impl Workspace {
         } else {
             None
         };
+        let private_key_pem = profile
+            .vault_key_id
+            .and_then(|kid| all_keys.iter().find(|k| k.id == kid))
+            .map(|rec| fjord_ssh::ssh::RedactedKeyPem::new(rec.private_key_pem.clone()));
         let auth = match profile.password.as_deref().filter(|p| !p.is_empty()) {
             Some(pwd) => SshAuth::AgentOrPassword(zeroize::Zeroizing::new(pwd.to_string())),
             None => SshAuth::Agent,
@@ -1245,6 +1263,7 @@ impl Workspace {
             keepalive_interval_secs: self.config.ssh_keepalive_secs,
             forward_agent: profile.forward_agent,
             preferred_key_fingerprint: profile.ssh_key_fingerprint.clone(),
+            private_key_pem,
             jump_host,
             proxy,
             env_vars: profile.env_vars.clone(),
@@ -1591,6 +1610,7 @@ impl Workspace {
             keepalive_interval_secs: self.config.ssh_keepalive_secs,
             forward_agent: entry.forward_agent,
             preferred_key_fingerprint: None,
+            private_key_pem: None,
             jump_host,
             proxy: None,
             env_vars: entry.env_vars.clone(),

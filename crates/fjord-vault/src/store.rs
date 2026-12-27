@@ -23,7 +23,8 @@ use crate::crypto::{
 };
 use crate::keychain;
 use crate::model::{
-    DeviceProfile, HostGroup, HostProfile, PortForwardRule, Snippet, VaultSnapshot, now_millis,
+    DeviceProfile, HostGroup, HostProfile, PortForwardRule, Snippet, SshKeyRecord, VaultSnapshot,
+    now_millis,
 };
 
 const META_FILENAME: &str = "vault.meta.json";
@@ -36,6 +37,7 @@ const DIR_GROUPS: &str = "groups";
 const DIR_SNIPPETS: &str = "snippets";
 const DIR_FORWARDS: &str = "forwards";
 const DIR_DEVICES: &str = "devices";
+const DIR_KEYS: &str = "keys";
 
 /// Unencrypted vault header stored alongside encrypted object files in the sync folder.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -307,12 +309,18 @@ impl VaultStore {
         }
         devices.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.name.cmp(&b.name)));
 
+        let mut ssh_keys: Vec<SshKeyRecord> =
+            load_collection(&self.root.join(DIR_KEYS), DIR_KEYS, key, |k: &SshKeyRecord| k.id)?;
+        ssh_keys.retain(|k| !k.deleted);
+        ssh_keys.sort_by_cached_key(|a| a.name.to_lowercase());
+
         self.snapshot = VaultSnapshot {
             hosts,
             groups,
             snippets,
             forwards,
             devices,
+            ssh_keys,
         };
         Ok(())
     }
@@ -510,6 +518,42 @@ impl VaultStore {
         Ok(())
     }
 
+    pub fn save_ssh_key(&mut self, mut record: SshKeyRecord) -> Result<(), VaultError> {
+        let key = self.key.as_ref().ok_or(VaultError::Locked)?;
+        record.updated_at = now_millis();
+        write_object(&self.root.join(DIR_KEYS), DIR_KEYS, record.id, &record, key)?;
+        upsert_sorted(&mut self.snapshot.ssh_keys, record, |k| k.id, |k| &k.name);
+        Ok(())
+    }
+
+    pub fn delete_ssh_key(&mut self, id: Uuid) -> Result<(), VaultError> {
+        let key = self.key.as_ref().ok_or(VaultError::Locked)?;
+        if let Some(pos) = self.snapshot.ssh_keys.iter().position(|k| k.id == id) {
+            let mut tombstone = self.snapshot.ssh_keys[pos].clone();
+            use zeroize::Zeroize as _;
+            tombstone.zeroize();
+            tombstone.deleted = true;
+            tombstone.updated_at = now_millis();
+            write_object(
+                &self.root.join(DIR_KEYS),
+                DIR_KEYS,
+                tombstone.id,
+                &tombstone,
+                key,
+            )?;
+            self.snapshot.ssh_keys.remove(pos);
+            // Clear dangling vault_key_id references on any hosts referencing the deleted key.
+            for host in &mut self.snapshot.hosts {
+                if host.vault_key_id == Some(id) {
+                    host.vault_key_id = None;
+                    host.updated_at = now_millis();
+                    write_object(&self.root.join(DIR_HOSTS), DIR_HOSTS, host.id, host, key)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Start watching the vault directory for external sync changes (Dropbox, iCloud, OneDrive, etc.).
     pub fn watch<F>(&self, on_change: F) -> Result<RecommendedWatcher, VaultError>
     where
@@ -561,7 +605,7 @@ fn is_relevant_vault_event_path(
     match (first, comps.next(), comps.next()) {
         (META_FILENAME, None, None) => true,
         (
-            DIR_HOSTS | DIR_GROUPS | DIR_SNIPPETS | DIR_FORWARDS | DIR_DEVICES,
+            DIR_HOSTS | DIR_GROUPS | DIR_SNIPPETS | DIR_FORWARDS | DIR_DEVICES | DIR_KEYS,
             Some(file_comp),
             None,
         ) => Path::new(file_comp.as_os_str())
@@ -649,6 +693,7 @@ fn ensure_vault_dirs(root: &Path) -> Result<(), VaultError> {
         DIR_SNIPPETS,
         DIR_FORWARDS,
         DIR_DEVICES,
+        DIR_KEYS,
     ] {
         ensure_real_dir(&root.join(sub))?;
     }
@@ -1281,5 +1326,72 @@ mod tests {
         assert!(!tomb.tunnel_only);
         assert!(tomb.color_scheme.is_none());
         assert!(!tomb.auto_log_session);
+    }
+
+    #[test]
+    fn roundtrips_encrypted_ssh_keys_scrubs_tombstone_and_clears_dangling_host_ref() {
+        let dir = tempdir().unwrap();
+        let mut store = VaultStore::open(dir.path());
+        store
+            .initialize_with_params("ssh-keys-test-pass", KdfParams::fast_for_tests(), false)
+            .unwrap();
+
+        let record = SshKeyRecord::new(
+            "Prod Key",
+            "Ed25519",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterial prod@fjord",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET_MATERIAL\n-----END OPENSSH PRIVATE KEY-----\n",
+            "SHA256:TestFingerprint1234567890",
+            "prod@fjord",
+        );
+        let dbg = format!("{record:?}");
+        assert!(!dbg.contains("SECRET_MATERIAL"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let key_id = record.id;
+        store.save_ssh_key(record).unwrap();
+
+        let mut host = HostProfile::new("Web 01", "web01.example.com", 22, Some("ops".into()), None);
+        host.vault_key_id = Some(key_id);
+        let host_id = host.id;
+        store.save_host(host).unwrap();
+
+        store.reload().unwrap();
+        assert_eq!(store.snapshot().ssh_keys.len(), 1);
+        assert_eq!(store.snapshot().ssh_keys[0].id, key_id);
+        assert_eq!(
+            store
+                .snapshot()
+                .hosts
+                .iter()
+                .find(|h| h.id == host_id)
+                .unwrap()
+                .vault_key_id,
+            Some(key_id)
+        );
+
+        // Deleting the key must scrub its tombstone AND clear dangling host.vault_key_id.
+        store.delete_ssh_key(key_id).unwrap();
+        assert!(store.snapshot().ssh_keys.is_empty());
+        assert_eq!(
+            store
+                .snapshot()
+                .hosts
+                .iter()
+                .find(|h| h.id == host_id)
+                .unwrap()
+                .vault_key_id,
+            None
+        );
+
+        let path = dir.path().join(DIR_KEYS).join(format!("{key_id}.fjord"));
+        let vkey = store.key.as_ref().unwrap();
+        let tomb: SshKeyRecord = load_single(&path, &object_aad(DIR_KEYS, key_id), vkey)
+            .unwrap()
+            .unwrap();
+        assert!(tomb.deleted);
+        assert!(tomb.private_key_pem.is_empty());
+        assert!(tomb.public_key.is_empty());
+        assert!(tomb.name.is_empty());
     }
 }

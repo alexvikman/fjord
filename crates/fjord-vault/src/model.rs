@@ -314,6 +314,9 @@ pub struct HostProfile {
     /// Cached display name for the pinned SSH key (e.g. `id_ed25519` from 1Password SSH Agent).
     #[serde(default)]
     pub ssh_key_label: Option<String>,
+    /// Optional UUID of an encrypted SSH key stored in this vault (`keys/<id>.fjord`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_key_id: Option<Uuid>,
     /// Optional outbound HTTP CONNECT or SOCKS5 proxy URL (`http://...` or `socks5://...`),
     /// stored encrypted inside `hosts/<id>.fjord`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -366,6 +369,7 @@ impl HostProfile {
             forward_agent: false,
             ssh_key_fingerprint: None,
             ssh_key_label: None,
+            vault_key_id: None,
             proxy: None,
             env_vars: Vec::new(),
             port_forwards: Vec::new(),
@@ -482,6 +486,7 @@ impl Zeroize for HostProfile {
         if let Some(lbl) = &mut self.ssh_key_label {
             lbl.zeroize();
         }
+        self.vault_key_id = None;
     }
 }
 
@@ -772,6 +777,90 @@ impl Drop for DeviceProfile {
     }
 }
 
+/// Encrypted SSH keypair stored as its own file (`keys/<id>.fjord`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshKeyRecord {
+    pub id: Uuid,
+    pub name: String,
+    /// Human-readable algorithm label (e.g. `"Ed25519"`, `"ECDSA"`, `"RSA"`).
+    pub algorithm: String,
+    /// Canonical single-line OpenSSH public key (`ssh-ed25519 AAAA... comment`).
+    pub public_key: String,
+    /// OpenSSH private key PEM stored AEAD-encrypted inside `keys/<id>.fjord` and zeroized on drop.
+    pub private_key_pem: String,
+    /// Canonical SHA-256 fingerprint (`SHA256:...`).
+    pub fingerprint: String,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+impl SshKeyRecord {
+    pub fn new(
+        name: impl Into<String>,
+        algorithm: impl Into<String>,
+        public_key: impl Into<String>,
+        private_key_pem: impl Into<String>,
+        fingerprint: impl Into<String>,
+        comment: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            algorithm: algorithm.into(),
+            public_key: public_key.into(),
+            private_key_pem: private_key_pem.into(),
+            fingerprint: fingerprint.into(),
+            comment: comment.into(),
+            updated_at: now_millis(),
+            deleted: false,
+        }
+    }
+
+    /// Shortened SHA-256 fingerprint preview (e.g. `SHA256:abc123def4…`).
+    pub fn short_fingerprint(&self) -> String {
+        let chars: Vec<char> = self.fingerprint.chars().collect();
+        if chars.len() > 22 {
+            format!("{}…", chars[..21].iter().collect::<String>())
+        } else {
+            self.fingerprint.clone()
+        }
+    }
+}
+
+impl fmt::Debug for SshKeyRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshKeyRecord")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("algorithm", &self.algorithm)
+            .field("fingerprint", &self.fingerprint)
+            .field("private_key_pem", &"[REDACTED]")
+            .field("deleted", &self.deleted)
+            .finish()
+    }
+}
+
+impl Zeroize for SshKeyRecord {
+    fn zeroize(&mut self) {
+        self.name.zeroize();
+        self.algorithm.zeroize();
+        self.public_key.zeroize();
+        self.private_key_pem.zeroize();
+        self.fingerprint.zeroize();
+        self.comment.zeroize();
+    }
+}
+
+impl Drop for SshKeyRecord {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 /// Read-only in-memory snapshot of all active (non-deleted) objects in the unlocked vault.
 #[derive(Clone, Default)]
 pub struct VaultSnapshot {
@@ -780,11 +869,12 @@ pub struct VaultSnapshot {
     pub snippets: Vec<Snippet>,
     pub forwards: Vec<PortForwardRule>,
     pub devices: Vec<DeviceProfile>,
+    pub ssh_keys: Vec<SshKeyRecord>,
 }
 
 impl VaultSnapshot {
-    /// Return a copy omitting all host profiles (and saved SSH passwords) for surfaces such as
-    /// Snippets & Port Forwards that never need host credentials.
+    /// Return a copy omitting all host profiles (and saved SSH passwords) while keeping
+    /// snippets, forwards, devices, and SSH keys for surfaces such as Tools / Key Manager.
     pub fn without_hosts(&self) -> Self {
         Self {
             hosts: Vec::new(),
@@ -792,6 +882,7 @@ impl VaultSnapshot {
             snippets: self.snippets.clone(),
             forwards: self.forwards.clone(),
             devices: self.devices.clone(),
+            ssh_keys: self.ssh_keys.clone(),
         }
     }
 }
@@ -803,6 +894,7 @@ impl fmt::Debug for VaultSnapshot {
             .field("groups_count", &self.groups.len())
             .field("snippets_count", &self.snippets.len())
             .field("forwards_count", &self.forwards.len())
+            .field("ssh_keys_count", &self.ssh_keys.len())
             .finish()
     }
 }
@@ -829,6 +921,10 @@ impl Zeroize for VaultSnapshot {
             d.zeroize();
         }
         self.devices.clear();
+        for k in &mut self.ssh_keys {
+            k.zeroize();
+        }
+        self.ssh_keys.clear();
     }
 }
 

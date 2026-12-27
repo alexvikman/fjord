@@ -52,22 +52,34 @@ impl ConnectionManagerModal {
         .chain(groups.iter().map(|g| (Some(g.id), g.name.clone())))
         .collect();
 
-        let selected_ssh_key_display = match self.edit_ssh_key_fp.as_deref() {
-            None => "Auto (All SSH Agent Keys)".to_string(),
-            Some(fp) => {
-                if let Some(found) = self.agent_keys.iter().find(|k| k.fingerprint == fp) {
-                    format!("{} ({})", found.display_label(), found.algorithm)
-                } else if let Some(lbl) = self.edit_ssh_key_label.as_deref().filter(|s| !s.is_empty()) {
-                    lbl.to_string()
-                } else {
-                    fp.to_string()
+        let vault_keys = self.sidebar.read(cx).snapshot().ssh_keys.clone();
+        let selected_ssh_key_display = if let Some(vk_id) = self.edit_vault_key_id {
+            if let Some(vk) = vault_keys.iter().find(|k| k.id == vk_id) {
+                format!("Vault: {} ({})", vk.name, vk.algorithm)
+            } else {
+                "Vault Key (Deleted)".to_string()
+            }
+        } else {
+            match self.edit_ssh_key_fp.as_deref() {
+                None => "Auto (All SSH Agent Keys)".to_string(),
+                Some(fp) => {
+                    if let Some(found) = self.agent_keys.iter().find(|k| k.fingerprint == fp) {
+                        format!("{} ({})", found.display_label(), found.algorithm)
+                    } else if let Some(lbl) =
+                        self.edit_ssh_key_label.as_deref().filter(|s| !s.is_empty())
+                    {
+                        lbl.to_string()
+                    } else {
+                        fp.to_string()
+                    }
                 }
             }
         };
-        let pinned_key_missing = self
-            .edit_ssh_key_fp
-            .as_deref()
-            .is_some_and(|fp| !self.agent_keys.iter().any(|k| k.fingerprint == fp));
+        let pinned_key_missing = self.edit_vault_key_id.is_none()
+            && self
+                .edit_ssh_key_fp
+                .as_deref()
+                .is_some_and(|fp| !self.agent_keys.iter().any(|k| k.fingerprint == fp));
 
         div()
             .flex()
@@ -482,7 +494,8 @@ impl ConnectionManagerModal {
                                             ),
                                     )
                                     .when(ssh_key_dropdown_open, |wrap| {
-                                        let auto_selected = self.edit_ssh_key_fp.is_none();
+                                        let auto_selected = self.edit_ssh_key_fp.is_none()
+                                            && self.edit_vault_key_id.is_none();
                                         let mut list = div()
                                             .id("conn-edit-ssh-key-menu-list")
                                             .max_h(px(200.0))
@@ -520,6 +533,7 @@ impl ConnectionManagerModal {
                                                         cx.listener(|this, _, _, cx| {
                                                             this.edit_ssh_key_fp = None;
                                                             this.edit_ssh_key_label = None;
+                                                            this.edit_vault_key_id = None;
                                                             this.open_dropdown = None;
                                                             cx.notify();
                                                             cx.stop_propagation();
@@ -583,6 +597,75 @@ impl ConnectionManagerModal {
                                             );
                                         }
 
+                                        for (idx, vk) in vault_keys.iter().enumerate() {
+                                            let selected = self.edit_vault_key_id == Some(vk.id);
+                                            let vk_id = vk.id;
+                                            let name_lbl = format!("Vault: {}", vk.name);
+                                            let meta_line = format!(
+                                                "{} · {} · Encrypted Vault",
+                                                vk.algorithm,
+                                                vk.short_fingerprint()
+                                            );
+                                            list = list.child(
+                                                div()
+                                                    .id(("conn-vault-key-opt", idx))
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(if selected {
+                                                        theme.button_hover_bg
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.0))
+                                                    .cursor_pointer()
+                                                    .hover(|h| h.bg(theme.button_hover_bg))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.edit_vault_key_id = Some(vk_id);
+                                                            this.edit_ssh_key_fp = None;
+                                                            this.edit_ssh_key_label = None;
+                                                            this.open_dropdown = None;
+                                                            cx.notify();
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .text_size(px(12.0))
+                                                                    .text_color(theme.text_primary)
+                                                                    .child(name_lbl),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(theme.text_muted)
+                                                                    .child(meta_line),
+                                                            ),
+                                                    )
+                                                    .when(selected, |r| {
+                                                        r.child(
+                                                            div()
+                                                                .flex_none()
+                                                                .text_size(px(11.0))
+                                                                .text_color(theme.accent)
+                                                                .child("✓"),
+                                                        )
+                                                    }),
+                                            );
+                                        }
+
                                         for (idx, key) in self.agent_keys.iter().enumerate() {
                                             let selected = self.edit_ssh_key_fp.as_deref()
                                                 == Some(key.fingerprint.as_str());
@@ -619,6 +702,7 @@ impl ConnectionManagerModal {
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(move |this, _, _, cx| {
+                                                            this.edit_vault_key_id = None;
                                                             this.edit_ssh_key_fp =
                                                                 Some(fp_clone.clone());
                                                             this.edit_ssh_key_label =

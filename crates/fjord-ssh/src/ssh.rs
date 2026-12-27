@@ -93,6 +93,7 @@ type JumpHopPoolKey = (
     Option<PathBuf>,
     Option<PathBuf>,
     Option<String>,
+    Option<String>,
     Option<ProxyPoolIdentity>,
 );
 
@@ -105,6 +106,7 @@ pub(crate) struct PoolKey {
     known_hosts_path: Option<PathBuf>,
     agent_socket_override: Option<PathBuf>,
     preferred_key_fingerprint: Option<String>,
+    inline_key_fingerprint: Option<String>,
     proxy: Option<ProxyPoolIdentity>,
     jump_chain: Vec<JumpHopPoolKey>,
 }
@@ -463,6 +465,10 @@ fn pool_key_for(config: &SshConfig) -> Option<PoolKey> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        inline_key_fingerprint: config
+            .private_key_pem
+            .as_ref()
+            .and_then(|pem| crate::keys::fingerprint_from_private_key_pem(pem.as_str())),
         proxy: config.proxy.as_ref().map(SshProxyConfig::pool_identity),
         jump_chain: config.jump_chain_key(),
     })
@@ -618,6 +624,26 @@ impl fmt::Debug for SshAuth {
     }
 }
 
+/// Zeroizing wrapper for an OpenSSH private key PEM stored in memory; redacted from `Debug`.
+#[derive(Clone)]
+pub struct RedactedKeyPem(Zeroizing<String>);
+
+impl RedactedKeyPem {
+    pub fn new(pem: String) -> Self {
+        Self(Zeroizing::new(pem))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Debug for RedactedKeyPem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED_KEY_PEM]")
+    }
+}
+
 /// Connection parameters for spawning a native SSH session.
 #[derive(Debug, Clone)]
 pub struct SshConfig {
@@ -634,6 +660,8 @@ pub struct SshConfig {
     pub forward_agent: bool,
     /// Optional SHA-256 fingerprint (`SHA256:...`) pinning authentication to a specific SSH agent key.
     pub preferred_key_fingerprint: Option<String>,
+    /// Optional decrypted OpenSSH private key PEM loaded from `fjord-vault` (zeroized on drop).
+    pub private_key_pem: Option<RedactedKeyPem>,
     /// Optional bastion / jump host (`ProxyJump`) to tunnel this SSH connection through.
     pub jump_host: Option<Box<SshConfig>>,
     /// Optional outbound HTTP CONNECT or SOCKS5 proxy for the TCP transport.
@@ -869,6 +897,9 @@ impl SshConfig {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
+                jump.private_key_pem
+                    .as_ref()
+                    .and_then(|pem| crate::keys::fingerprint_from_private_key_pem(pem.as_str())),
                 jump.proxy.as_ref().map(SshProxyConfig::pool_identity),
             ));
             hops += 1;
@@ -893,6 +924,7 @@ impl SshConfig {
             keepalive_interval_secs: self.keepalive_interval_secs,
             forward_agent: self.forward_agent,
             preferred_key_fingerprint: self.preferred_key_fingerprint.clone(),
+            private_key_pem: None,
             jump_host: self
                 .jump_host
                 .as_deref()
@@ -937,6 +969,7 @@ impl SshConfig {
             keepalive_interval_secs: 30,
             forward_agent: false,
             preferred_key_fingerprint: None,
+            private_key_pem: None,
             jump_host: None,
             proxy: None,
             env_vars: Vec::new(),
@@ -3495,7 +3528,92 @@ where
     let mut partial_remaining: Option<MethodSet> = None;
     let mut last_remaining: Option<MethodSet> = None;
 
-    if try_agent {
+    // 1. If a decrypted Vault SSH private key is configured for this host, try it first before
+    //    probing external SSH agents or falling back to password/MFA.
+    if let Some(ref pem) = config.private_key_pem
+        && !pem.as_str().trim().is_empty()
+    {
+        match russh::keys::decode_secret_key(pem.as_str().trim(), None) {
+            Ok(priv_key) => {
+                let best_rsa_hash = if priv_key.algorithm().is_rsa() {
+                    tokio::time::timeout(
+                        SSH_AUTH_RPC_TIMEOUT,
+                        session.best_supported_rsa_hash(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
+                    .flatten()
+                } else {
+                    None
+                };
+                if priv_key.algorithm().is_rsa() && best_rsa_hash.is_none() {
+                    agent_notes.push(
+                        "Vault RSA key skipped: server does not advertise SHA-2 RSA signatures"
+                            .to_string(),
+                    );
+                } else {
+                    let fp = priv_key
+                        .public_key()
+                        .fingerprint(russh::keys::HashAlg::Sha256)
+                        .to_string();
+                    emit_line(on_output, "\x1b[2mTrying Vault SSH key...\x1b[0m\r\n");
+                    let key_with_alg = russh::keys::PrivateKeyWithHashAlg::new(
+                        Arc::new(priv_key),
+                        best_rsa_hash,
+                    );
+                    let res = tokio::time::timeout(
+                        SSH_AUTH_RPC_TIMEOUT,
+                        session.authenticate_publickey(&config.username, key_with_alg),
+                    )
+                    .await;
+                    while let Ok(msg) = status_rx.try_recv() {
+                        emit_line(on_output, &msg);
+                    }
+                    match res {
+                        Ok(Ok(AuthResult::Success)) => {
+                            if auth_cache_epoch() == auth_epoch {
+                                cache_key_hint(&config.host, config.port, &config.username, fp);
+                            }
+                            return Ok((true, None));
+                        }
+                        Ok(Ok(AuthResult::Failure {
+                            remaining_methods,
+                            partial_success: true,
+                        })) => {
+                            if auth_cache_epoch() == auth_epoch {
+                                cache_key_hint(&config.host, config.port, &config.username, fp);
+                            }
+                            emit_line(
+                                on_output,
+                                "\x1b[2mVault SSH key accepted; server requires additional authentication...\x1b[0m\r\n",
+                            );
+                            partial_remaining = Some(remaining_methods);
+                        }
+                        Ok(Ok(AuthResult::Failure {
+                            remaining_methods,
+                            partial_success: false,
+                        })) => {
+                            last_remaining = Some(remaining_methods);
+                            agent_notes.push(format!("Vault SSH key ({fp}) was rejected by server"));
+                        }
+                        Ok(Err(err)) => {
+                            agent_notes.push(format!("Vault SSH key auth error: {err}"));
+                        }
+                        Err(_) => {
+                            agent_notes.push("Vault SSH key auth timed out".to_string());
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                agent_notes.push(format!("Vault SSH key could not be decoded: {err}"));
+            }
+        }
+    }
+
+    if try_agent && partial_remaining.is_none() {
         let endpoints = if let Some(ref sock_path) = config.agent_socket_override {
             vec![crate::agent::AgentEndpoint {
                 kind: crate::agent::AgentKind::SystemEnv,

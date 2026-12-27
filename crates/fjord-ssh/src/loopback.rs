@@ -372,6 +372,7 @@ impl LoopbackSshServer {
             keepalive_interval_secs: 0,
             forward_agent: false,
             preferred_key_fingerprint: None,
+            private_key_pem: None,
             jump_host: None,
             proxy: None,
             env_vars: Vec::new(),

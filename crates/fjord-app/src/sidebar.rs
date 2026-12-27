@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use fjord_ssh::ssh::SshConfig;
 use fjord_vault::{
-    HostGroup, HostProfile, LocalAppConfig, PortForwardRule, Snippet, VaultSnapshot, VaultStore,
-    VaultWatcher,
+    HostGroup, HostProfile, LocalAppConfig, PortForwardRule, Snippet, SshKeyRecord, VaultSnapshot,
+    VaultStore, VaultWatcher,
 };
 use gpui::{
     AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
@@ -612,6 +612,20 @@ impl VaultSidebar {
 
     pub fn delete_forward(&mut self, id: Uuid, cx: &mut Context<Self>) -> Result<(), String> {
         self.store.delete_forward(id).map_err(|e| e.to_string())?;
+        cx.emit(SidebarEvent::VaultChanged);
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn save_ssh_key(&mut self, key: SshKeyRecord, cx: &mut Context<Self>) -> Result<(), String> {
+        self.store.save_ssh_key(key).map_err(|e| e.to_string())?;
+        cx.emit(SidebarEvent::VaultChanged);
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn delete_ssh_key(&mut self, id: Uuid, cx: &mut Context<Self>) -> Result<(), String> {
+        self.store.delete_ssh_key(id).map_err(|e| e.to_string())?;
         cx.emit(SidebarEvent::VaultChanged);
         cx.notify();
         Ok(())
