@@ -21,17 +21,17 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::grapheme::GraphemeState;
 
-/// Direct-mapped L1 cache for `UnicodeWidthChar::width` lookups (`256` entries = `2 KiB`).
+/// Direct-mapped L1 cache for `UnicodeWidthChar::width` lookups (`1024` entries = `8 KiB`).
 /// Stores `(codepoint, width)` where `width == 255` represents `None` (control / non-printable).
 #[derive(Debug, Clone)]
 pub(crate) struct UnicodeWidthCache {
-    entries: [(u32, u8); 256],
+    entries: Box<[(u32, u8); 1024]>,
 }
 
 impl Default for UnicodeWidthCache {
     fn default() -> Self {
         Self {
-            entries: [(u32::MAX, 0); 256],
+            entries: Box::new([(u32::MAX, 0); 1024]),
         }
     }
 }
@@ -61,7 +61,8 @@ impl UnicodeWidthCache {
         } else if (0x2010..=0x2027).contains(&cp) {
             return Some(1);
         }
-        let idx = ((cp ^ (cp >> 8) ^ (cp >> 16)) & 0xFF) as usize;
+        // Knuth golden-ratio multiplicative hash into 1024 slots (<2% collision rate on multilingual text).
+        let idx = ((cp.wrapping_mul(0x9E37_79B1)) >> 22) as usize;
         let entry = &mut self.entries[idx];
         let w = if entry.0 == cp {
             entry.1
@@ -71,6 +72,92 @@ impl UnicodeWidthCache {
             computed
         };
         if w == 255 { None } else { Some(w as usize) }
+    }
+}
+
+/// Find the end of a single complete 7-bit escape sequence starting at `bytes[0] == 0x1b`.
+///
+/// Returns `Some((seq_len, is_vte_noop))` if a complete sequence ends within `bytes` and leaves
+/// `vte::ansi::Processor` cleanly in `Ground` state, or `None` if the sequence is truncated at
+/// the end of `bytes` or contains unexpected control aborts. `is_vte_noop` is `true` for complete
+/// `APC`/`SOS`/`PM` strings and complete non-`DECRQSS` `DCS` strings, which `alacritty_terminal`
+/// ignores completely.
+pub(crate) fn find_single_7bit_sequence_end(bytes: &[u8]) -> Option<(usize, bool)> {
+    let len = bytes.len();
+    if len < 2 || bytes[0] != 0x1b {
+        return None;
+    }
+    match bytes[1] {
+        // CSI (`ESC [ <0x20..=0x3f>* <0x40..=0x7e>`)
+        b'[' => {
+            let mut p = 2usize;
+            while p < len {
+                let b = bytes[p];
+                if (0x40..=0x7e).contains(&b) {
+                    return Some((p + 1, false));
+                }
+                if (0x20..=0x3f).contains(&b) {
+                    p += 1;
+                } else {
+                    return None;
+                }
+            }
+            None
+        }
+        // OSC (`ESC ] ... (BEL | ESC \)`)
+        b']' => {
+            let rem = &bytes[2..];
+            let stop = memchr::memchr3(0x07, 0x1b, 0x18, rem)?;
+            if memchr::memchr(0x1a, &rem[..stop]).is_some() {
+                return None;
+            }
+            let pos = 2 + stop;
+            match bytes[pos] {
+                0x07 | 0x18 => Some((pos + 1, false)),
+                0x1b if pos + 1 < len && bytes[pos + 1] == b'\\' => Some((pos + 2, false)),
+                _ => None,
+            }
+        }
+        // APC / PM / SOS (`ESC _` / `ESC ^` / `ESC X` ... `ESC \`) — ignored by `alacritty_terminal`
+        b'_' | b'^' | b'X' => {
+            let rem = &bytes[2..];
+            let stop = memchr::memchr3(0x1b, 0x18, 0x1a, rem)?;
+            let pos = 2 + stop;
+            match bytes[pos] {
+                0x18 | 0x1a => Some((pos + 1, true)),
+                0x1b if pos + 1 < len && bytes[pos + 1] == b'\\' => Some((pos + 2, true)),
+                _ => None,
+            }
+        }
+        // DCS (`ESC P ... ESC \`) — ignored by `alacritty_terminal` (inline `DECRQSS` `$q` is handled separately)
+        b'P' => {
+            let rem = &bytes[2..];
+            let stop = memchr::memchr3(0x1b, 0x18, 0x1a, rem)?;
+            let pos = 2 + stop;
+            let is_decrqss = rem.starts_with(b"$q");
+            match bytes[pos] {
+                0x18 | 0x1a => Some((pos + 1, !is_decrqss)),
+                0x1b if pos + 1 < len && bytes[pos + 1] == b'\\' => {
+                    Some((pos + 2, !is_decrqss))
+                }
+                _ => None,
+            }
+        }
+        // ESC with intermediate bytes (`ESC <0x20..=0x2f>+ <0x30..=0x7e>`)
+        0x20..=0x2f => {
+            let mut p = 2usize;
+            while p < len && (0x20..=0x2f).contains(&bytes[p]) {
+                p += 1;
+            }
+            if p < len && (0x30..=0x7e).contains(&bytes[p]) {
+                Some((p + 1, false))
+            } else {
+                None
+            }
+        }
+        // Simple 2-byte ESC (`ESC 7`, `ESC 8`, `ESC D`, `ESC M`, `ESC c`, etc.)
+        0x30..=0x7e => Some((2, false)),
+        _ => None,
     }
 }
 
@@ -1011,6 +1098,7 @@ fn try_consume_hot_csi(
     let mut param_count = 0usize;
     let mut cur: u16 = 0;
     let mut has_digits = false;
+    let mut overflowed_params = false;
 
     while p < len {
         let b = bytes[p];
@@ -1019,11 +1107,12 @@ fn try_consume_hot_csi(
             has_digits = true;
             p += 1;
         } else if b == b';' {
-            if param_count >= params.len() {
-                return None;
+            if param_count < params.len() {
+                params[param_count] = cur;
+                param_count += 1;
+            } else {
+                overflowed_params = true;
             }
-            params[param_count] = cur;
-            param_count += 1;
             cur = 0;
             has_digits = true;
             p += 1;
@@ -1036,8 +1125,18 @@ fn try_consume_hot_csi(
         return None;
     }
     let final_byte = bytes[p];
+    if overflowed_params {
+        // Streaming SGR handler for long `CSI ... m` sequences (>8 params, e.g. 1024-param SGR).
+        if final_byte == b'm' {
+            return apply_long_sgr_slice(&bytes[pos + 2..p], fg, bg, flags).then_some(p + 1);
+        }
+        return None;
+    }
     if has_digits {
         if param_count >= params.len() {
+            if final_byte == b'm' {
+                return apply_long_sgr_slice(&bytes[pos + 2..p], fg, bg, flags).then_some(p + 1);
+            }
             return None;
         }
         params[param_count] = cur;
@@ -1239,6 +1338,131 @@ fn try_consume_hot_csi(
         }
         _ => None,
     }
+}
+
+/// Streaming SGR parser for long `CSI ... m` parameter lists (>8 semicolon-separated params).
+/// Returns `false` (leaving `fg`/`bg`/`flags` untouched) if any unsupported SGR code is encountered.
+fn apply_long_sgr_slice(
+    raw: &[u8],
+    fg: &mut AnsiColor,
+    bg: &mut AnsiColor,
+    flags: &mut Flags,
+) -> bool {
+    let mut next_fg = *fg;
+    let mut next_bg = *bg;
+    let mut next_flags = *flags;
+
+    let mut iter = raw.split(|&b| b == b';');
+    let parse_u16 = |seg: &[u8]| -> u16 {
+        let mut v = 0u16;
+        for &b in seg {
+            v = v.saturating_mul(10).saturating_add(u16::from(b - b'0'));
+        }
+        v
+    };
+
+    while let Some(seg) = iter.next() {
+        match parse_u16(seg) {
+            0 => {
+                next_fg = AnsiColor::Named(NamedColor::Foreground);
+                next_bg = AnsiColor::Named(NamedColor::Background);
+                next_flags = Flags::empty();
+            }
+            1 => next_flags.insert(Flags::BOLD),
+            2 => next_flags.insert(Flags::DIM),
+            3 => next_flags.insert(Flags::ITALIC),
+            4 => {
+                next_flags.remove(Flags::ALL_UNDERLINES);
+                next_flags.insert(Flags::UNDERLINE);
+            }
+            7 => next_flags.insert(Flags::INVERSE),
+            8 => next_flags.insert(Flags::HIDDEN),
+            9 => next_flags.insert(Flags::STRIKEOUT),
+            21 => {
+                next_flags.remove(Flags::ALL_UNDERLINES);
+                next_flags.insert(Flags::DOUBLE_UNDERLINE);
+            }
+            22 => next_flags.remove(Flags::BOLD | Flags::DIM),
+            23 => next_flags.remove(Flags::ITALIC),
+            24 => next_flags.remove(Flags::ALL_UNDERLINES),
+            27 => next_flags.remove(Flags::INVERSE),
+            28 => next_flags.remove(Flags::HIDDEN),
+            29 => next_flags.remove(Flags::STRIKEOUT),
+            30 => next_fg = AnsiColor::Named(NamedColor::Black),
+            31 => next_fg = AnsiColor::Named(NamedColor::Red),
+            32 => next_fg = AnsiColor::Named(NamedColor::Green),
+            33 => next_fg = AnsiColor::Named(NamedColor::Yellow),
+            34 => next_fg = AnsiColor::Named(NamedColor::Blue),
+            35 => next_fg = AnsiColor::Named(NamedColor::Magenta),
+            36 => next_fg = AnsiColor::Named(NamedColor::Cyan),
+            37 => next_fg = AnsiColor::Named(NamedColor::White),
+            39 => next_fg = AnsiColor::Named(NamedColor::Foreground),
+            40 => next_bg = AnsiColor::Named(NamedColor::Black),
+            41 => next_bg = AnsiColor::Named(NamedColor::Red),
+            42 => next_bg = AnsiColor::Named(NamedColor::Green),
+            43 => next_bg = AnsiColor::Named(NamedColor::Yellow),
+            44 => next_bg = AnsiColor::Named(NamedColor::Blue),
+            45 => next_bg = AnsiColor::Named(NamedColor::Magenta),
+            46 => next_bg = AnsiColor::Named(NamedColor::Cyan),
+            47 => next_bg = AnsiColor::Named(NamedColor::White),
+            49 => next_bg = AnsiColor::Named(NamedColor::Background),
+            90 => next_fg = AnsiColor::Named(NamedColor::BrightBlack),
+            91 => next_fg = AnsiColor::Named(NamedColor::BrightRed),
+            92 => next_fg = AnsiColor::Named(NamedColor::BrightGreen),
+            93 => next_fg = AnsiColor::Named(NamedColor::BrightYellow),
+            94 => next_fg = AnsiColor::Named(NamedColor::BrightBlue),
+            95 => next_fg = AnsiColor::Named(NamedColor::BrightMagenta),
+            96 => next_fg = AnsiColor::Named(NamedColor::BrightCyan),
+            97 => next_fg = AnsiColor::Named(NamedColor::BrightWhite),
+            100 => next_bg = AnsiColor::Named(NamedColor::BrightBlack),
+            101 => next_bg = AnsiColor::Named(NamedColor::BrightRed),
+            102 => next_bg = AnsiColor::Named(NamedColor::BrightGreen),
+            103 => next_bg = AnsiColor::Named(NamedColor::BrightYellow),
+            104 => next_bg = AnsiColor::Named(NamedColor::BrightBlue),
+            105 => next_bg = AnsiColor::Named(NamedColor::BrightMagenta),
+            106 => next_bg = AnsiColor::Named(NamedColor::BrightCyan),
+            107 => next_bg = AnsiColor::Named(NamedColor::BrightWhite),
+            code @ (38 | 48) => match iter.next().map(parse_u16) {
+                Some(5) => {
+                    let Some(n) = iter.next().map(parse_u16).filter(|&v| v <= 255) else {
+                        return false;
+                    };
+                    let color = AnsiColor::Indexed(n as u8);
+                    if code == 38 {
+                        next_fg = color;
+                    } else {
+                        next_bg = color;
+                    }
+                }
+                Some(2) => {
+                    let (Some(r), Some(g), Some(b)) = (
+                        iter.next().map(parse_u16).filter(|&v| v <= 255),
+                        iter.next().map(parse_u16).filter(|&v| v <= 255),
+                        iter.next().map(parse_u16).filter(|&v| v <= 255),
+                    ) else {
+                        return false;
+                    };
+                    let color = AnsiColor::Spec(Rgb {
+                        r: r as u8,
+                        g: g as u8,
+                        b: b as u8,
+                    });
+                    if code == 38 {
+                        next_fg = color;
+                    } else {
+                        next_bg = color;
+                    }
+                }
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+
+    *fg = next_fg;
+    *bg = next_bg;
+    *flags = next_flags;
+    true
 }
 
 #[cfg(test)]

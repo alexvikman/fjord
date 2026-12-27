@@ -554,6 +554,23 @@ impl GraphicsStore {
                     };
 
                     if !ok {
+                        // Only re-assemble raw base64 if the chunk actually contained whitespace or
+                        // non-4-byte continuation framing; otherwise fail fast without re-encoding.
+                        let needs_reassembly = chunk_params.more_chunks
+                            || payload_bytes.iter().any(u8::is_ascii_whitespace);
+                        if !needs_reassembly {
+                            return GraphicsCommandOutcome {
+                                reply: format_reply(
+                                    pending.params.image_id,
+                                    pending.params.placement_id,
+                                    pending.params.quiet,
+                                    Err("EINVAL:invalid base64 payload"),
+                                ),
+                                cursor_advance_rows: 0,
+                                placed_cols: 0,
+                                dirty: false,
+                            };
+                        }
                         let mut fb = std::mem::take(&mut self.reusable_b64_buf);
                         fb.clear();
                         if pending.already_bgra {

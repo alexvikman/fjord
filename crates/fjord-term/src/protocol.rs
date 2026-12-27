@@ -220,6 +220,8 @@ pub(crate) struct ScanOutcome {
     pub(crate) has_osc: bool,
     /// True if this chunk entered/touched an APC/SOS/PM sequence so `OscLengthGuard` can skip its payload before `vte`.
     pub(crate) has_apc: bool,
+    /// True if this chunk entered/touched a DCS sequence so `OscLengthGuard` can skip ignored DCS bodies before `vte`.
+    pub(crate) has_dcs: bool,
     /// True if this chunk started and ended in `Ground` and contained strictly sequences that
     /// `vte` ignores or aborts (`APC G` graphics and/or oversized ignored OSCs), allowing `vte`
     /// and `OscLengthGuard` to be skipped in a single SIMD pass.
@@ -470,6 +472,7 @@ impl ProtocolInterceptor {
             self.reset_osc_buf();
             self.state = ScanState::Osc;
         } else if b == b'P' {
+            outcome.has_dcs = true;
             self.reset_dcs_buf();
             self.state = ScanState::Dcs;
         } else if b == b'_' {
@@ -542,6 +545,12 @@ impl ProtocolInterceptor {
                 | ScanState::SosPmEsc
         ) {
             outcome.has_apc = true;
+        }
+        if matches!(
+            self.state,
+            ScanState::Dcs | ScanState::DcsEsc | ScanState::DcsDrop | ScanState::DcsDropEsc
+        ) {
+            outcome.has_dcs = true;
         }
 
         let mut only_skip_vte = self.state == ScanState::Ground && !chunk.is_empty();

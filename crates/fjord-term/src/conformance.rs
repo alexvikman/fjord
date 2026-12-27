@@ -537,41 +537,118 @@ pub(crate) struct AdvanceContext<'a> {
 }
 
 impl InlineExtState {
-    /// Advance `vte::ansi::Processor` over `bytes` with `FjordTermHandler`, executing inline
-    /// conformance extensions (`DECSTR`, `DECRQSS`, `DECSCA`, `DECSEL`/`DECSED`, `DECSLRM`,
-    /// `DECIC`/`DECDC`, `DECDWL`/`DECDHL`/`DECSWL`, and VT420 rect ops) at exact byte positions.
-    ///
-    /// When `hint_has_ext` is `false` and the scanner is in `Ground` state (e.g. `ProtocolInterceptor`
-    /// already confirmed the chunk contains no inline extensions or trailing partial sequence),
-    /// skips the inline byte-scan entirely and dispatches through the Ground-state bulk fast path
-    /// (falling back seamlessly to `vte::ansi::Processor` for any unconsumed tail).
-    pub(crate) fn advance_term<T, F>(
+    /// Advance `vte::ansi::Processor` over a segment using the resumable Ground-state bulk fast
+    /// path whenever `vte` is in `Ground`, stepping over single unsupported sequences or C0 controls
+    /// and immediately resuming bulk processing for the rest of the segment.
+    fn advance_segment_resumable<T: EventListener>(
         &mut self,
         parser: &mut ansi::Processor,
         term: &mut Term<T>,
-        ctx: AdvanceContext<'_>,
-        hint_has_ext: bool,
-        bytes: &[u8],
-        emit_reply: &mut F,
-    ) where
-        T: EventListener,
-        F: FnMut(Vec<u8>),
-    {
-        // Fast path: skip byte scanning when no inline extensions or partial sequences are present.
-        if self.is_ground() && (!hint_has_ext || memchr::memchr(0x1b, bytes).is_none()) {
-            let mut offset = 0usize;
-            if self.vte_ground_clean && ctx.vte_starts_ground {
-                offset = crate::fast_path::advance_ground_bulk(
+        ctx: &mut AdvanceContext<'_>,
+        seg: &[u8],
+        seg_starts_ground: bool,
+        seg_ends_ground: bool,
+    ) {
+        if seg.is_empty() {
+            return;
+        }
+        if !self.vte_ground_clean || !seg_starts_ground {
+            let mut handler = FjordTermHandler::with_context(
+                term,
+                ctx.grapheme,
+                ctx.dynamic_colors,
+                ctx.modify_other_keys,
+                ctx.resize_gen,
+            );
+            parser.advance(&mut handler, seg);
+            self.vte_ground_clean = seg_ends_ground && std::str::from_utf8(seg).is_ok();
+            return;
+        }
+
+        let mut pos = 0usize;
+        while pos < seg.len() {
+            let n = crate::fast_path::advance_ground_bulk(
+                term,
+                ctx.grapheme,
+                ctx.resize_gen,
+                &seg[pos..],
+            );
+            pos += n;
+            if pos >= seg.len() {
+                self.vte_ground_clean = true;
+                return;
+            }
+
+            let b = seg[pos];
+            if b == 0x1b {
+                if let Some((seq_len, is_vte_noop)) =
+                    crate::fast_path::find_single_7bit_sequence_end(&seg[pos..])
+                {
+                    if !is_vte_noop {
+                        let seq = &seg[pos..pos + seq_len];
+                        let mut handler = FjordTermHandler::with_context(
+                            term,
+                            ctx.grapheme,
+                            ctx.dynamic_colors,
+                            ctx.modify_other_keys,
+                            ctx.resize_gen,
+                        );
+                        parser.advance(&mut handler, seq);
+                        if std::str::from_utf8(seq).is_err() {
+                            // Unlikely invalid UTF-8 inside an OSC: conservatively hand tail to `vte`.
+                            pos += seq_len;
+                            if pos < seg.len() {
+                                let tail = &seg[pos..];
+                                let mut handler = FjordTermHandler::with_context(
+                                    term,
+                                    ctx.grapheme,
+                                    ctx.dynamic_colors,
+                                    ctx.modify_other_keys,
+                                    ctx.resize_gen,
+                                );
+                                parser.advance(&mut handler, tail);
+                                self.vte_ground_clean =
+                                    seg_ends_ground && std::str::from_utf8(tail).is_ok();
+                            } else {
+                                self.vte_ground_clean = seg_ends_ground;
+                            }
+                            return;
+                        }
+                    }
+                    pos += seq_len;
+                    continue;
+                }
+                // Trailing incomplete escape sequence at end of chunk: feed tail to `vte`.
+                let tail = &seg[pos..];
+                let mut handler = FjordTermHandler::with_context(
                     term,
                     ctx.grapheme,
+                    ctx.dynamic_colors,
+                    ctx.modify_other_keys,
                     ctx.resize_gen,
-                    bytes,
                 );
-                if offset == bytes.len() {
-                    return;
-                }
+                parser.advance(&mut handler, tail);
+                self.vte_ground_clean = seg_ends_ground && std::str::from_utf8(tail).is_ok();
+                return;
             }
-            let tail = &bytes[offset..];
+
+            if b < 0x20 || b == 0x7f {
+                // Single C0/DEL control (`\t`, `\x08`, `\x07`, etc.) keeps `vte` in Ground.
+                let mut handler = FjordTermHandler::with_context(
+                    term,
+                    ctx.grapheme,
+                    ctx.dynamic_colors,
+                    ctx.modify_other_keys,
+                    ctx.resize_gen,
+                );
+                parser.advance(&mut handler, &seg[pos..pos + 1]);
+                pos += 1;
+                continue;
+            }
+
+            // Remaining bytes could not use fast path (e.g. `mode_2027`, `DECSCA`, `IRM`,
+            // active `OSC 8` hyperlink, non-ASCII charset, or invalid UTF-8): hand tail to `vte`.
+            let tail = &seg[pos..];
             let mut handler = FjordTermHandler::with_context(
                 term,
                 ctx.grapheme,
@@ -580,14 +657,133 @@ impl InlineExtState {
                 ctx.resize_gen,
             );
             parser.advance(&mut handler, tail);
-            self.vte_ground_clean = ctx.vte_ends_ground && std::str::from_utf8(tail).is_ok();
+            self.vte_ground_clean = seg_ends_ground && std::str::from_utf8(tail).is_ok();
+            return;
+        }
+        self.vte_ground_clean = true;
+    }
+
+    /// Advance `vte::ansi::Processor` over `bytes` with `FjordTermHandler`, executing inline
+    /// conformance extensions (`DECSTR`, `DECRQSS`, `DECSCA`, `DECSEL`/`DECSED`, `DECSLRM`,
+    /// `DECIC`/`DECDC`, `DECDWL`/`DECDHL`/`DECSWL`, and VT420 rect ops) at exact byte positions.
+    ///
+    /// Uses SIMD skipping in `Ground`/`Osc`/`SosPmApc`/overflowed `Dcs`, and automatically
+    /// re-enters the Ground-state bulk fast path as soon as a split prefix sequence returns to
+    /// `Ground` — keeping throughput high across arbitrary PTY/SSH chunk boundaries.
+    pub(crate) fn advance_term<T, F>(
+        &mut self,
+        parser: &mut ansi::Processor,
+        term: &mut Term<T>,
+        mut ctx: AdvanceContext<'_>,
+        hint_has_ext: bool,
+        bytes: &[u8],
+        emit_reply: &mut F,
+    ) where
+        T: EventListener,
+        F: FnMut(Vec<u8>),
+    {
+        if bytes.is_empty() {
+            return;
+        }
+
+        // Fast path: skip inline extension scanning when no extensions or partial tails exist.
+        if self.is_ground() && (!hint_has_ext || memchr::memchr(0x1b, bytes).is_none()) {
+            let starts_ground = ctx.vte_starts_ground;
+            let ends_ground = ctx.vte_ends_ground;
+            self.advance_segment_resumable(
+                parser,
+                term,
+                &mut ctx,
+                bytes,
+                starts_ground,
+                ends_ground,
+            );
             return;
         }
 
         let mut segment_start = 0usize;
-        for (idx, &b) in bytes.iter().enumerate() {
-            if let Some(event) = self.feed_byte(b) {
-                let end_inclusive = idx + 1;
+        let mut seg_starts_ground = self.is_ground() && ctx.vte_starts_ground;
+        let mut idx = 0usize;
+
+        while idx < bytes.len() {
+            // SIMD/slice fast-skip inside states that cannot emit an inline extension until `ESC`/terminator.
+            match self.state {
+                ExtScanState::Ground => {
+                    let Some(rel) = memchr::memchr(0x1b, &bytes[idx..]) else {
+                        break;
+                    };
+                    idx += rel;
+                    // Inline hot CSI fast-skip directly from Ground when the sequence cannot be
+                    // an inline conformance extension (standard `m`/`H`/`f`/`K`/`J`/`A`/`B`/`C`/`D`/`G`/`d`
+                    // without `?`, `!`, `$`, `"`, `'`, or `s` final byte).
+                    if idx + 2 < bytes.len() && bytes[idx + 1] == b'[' {
+                        let start = idx + 2;
+                        let mut p = start;
+                        let mut has_ext_marker = false;
+                        while p < bytes.len() {
+                            let c = bytes[p];
+                            if (0x20..=0x3f).contains(&c) {
+                                if matches!(c, b'?' | b'!' | b'$' | b'"' | b'\'') {
+                                    has_ext_marker = true;
+                                }
+                                p += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if p < bytes.len() && (0x40..=0x7e).contains(&bytes[p]) {
+                            let final_byte = bytes[p];
+                            if !has_ext_marker && final_byte != b's' {
+                                idx = p + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                ExtScanState::Csi if self.csi_overflow => {
+                    while idx < bytes.len() && (0x20..=0x3f).contains(&bytes[idx]) {
+                        idx += 1;
+                    }
+                    if idx >= bytes.len() {
+                        break;
+                    }
+                }
+                ExtScanState::Osc => {
+                    let rem = &bytes[idx..];
+                    let stop = match memchr::memchr3(0x07, 0x1b, 0x18, rem) {
+                        Some(p) => memchr::memchr(0x1a, &rem[..p]).unwrap_or(p),
+                        None => memchr::memchr(0x1a, rem).unwrap_or(rem.len()),
+                    };
+                    idx += stop;
+                    if idx >= bytes.len() {
+                        break;
+                    }
+                }
+                ExtScanState::SosPmApc => {
+                    let rem = &bytes[idx..];
+                    let stop = memchr::memchr3(0x1b, 0x18, 0x1a, rem).unwrap_or(rem.len());
+                    idx += stop;
+                    if idx >= bytes.len() {
+                        break;
+                    }
+                }
+                ExtScanState::Dcs if self.dcs_overflow => {
+                    let rem = &bytes[idx..];
+                    let stop = memchr::memchr3(0x1b, 0x18, 0x1a, rem).unwrap_or(rem.len());
+                    idx += stop;
+                    if idx >= bytes.len() {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+
+            let was_non_ground = self.state != ExtScanState::Ground;
+            let b = bytes[idx];
+            let event = self.feed_byte(b);
+            let end_inclusive = idx + 1;
+
+            if let Some(event) = event {
                 if matches!(event, InlineExtEvent::Decslrm(_, _)) && ctx.grapheme.declrmm() {
                     // When `DECLRMM` (`?69`) is active, `CSI Pl ; Pr s` sets left/right margins
                     // rather than saving cursor (`SCOSC`). Feed everything up to the final `'s'`
@@ -615,15 +811,17 @@ impl InlineExtState {
                         parser.advance(&mut handler, &bytes[idx..end_inclusive]);
                     }
                     ctx.grapheme.set_suppress_next_save_cursor(false);
+                    self.vte_ground_clean =
+                        self.is_ground() && std::str::from_utf8(&bytes[segment_start..end_inclusive]).is_ok();
                 } else {
-                    let mut handler = FjordTermHandler::with_context(
+                    self.advance_segment_resumable(
+                        parser,
                         term,
-                        ctx.grapheme,
-                        ctx.dynamic_colors,
-                        ctx.modify_other_keys,
-                        ctx.resize_gen,
+                        &mut ctx,
+                        &bytes[segment_start..end_inclusive],
+                        seg_starts_ground,
+                        self.is_ground(),
                     );
-                    parser.advance(&mut handler, &bytes[segment_start..end_inclusive]);
                 }
                 match event {
                     InlineExtEvent::SoftReset => {
@@ -662,21 +860,39 @@ impl InlineExtState {
                     }
                 }
                 segment_start = end_inclusive;
+                seg_starts_ground = self.is_ground();
+            } else if was_non_ground && !seg_starts_ground && self.is_ground() {
+                // A split control sequence from the previous chunk just completed and returned to
+                // `Ground`: flush only this tiny prefix to `vte` so the remainder of the chunk can
+                // immediately re-enter the Ground-state bulk fast path!
+                let prefix = &bytes[segment_start..end_inclusive];
+                let mut handler = FjordTermHandler::with_context(
+                    term,
+                    ctx.grapheme,
+                    ctx.dynamic_colors,
+                    ctx.modify_other_keys,
+                    ctx.resize_gen,
+                );
+                parser.advance(&mut handler, prefix);
+                self.vte_ground_clean = std::str::from_utf8(prefix).is_ok();
+                segment_start = end_inclusive;
+                seg_starts_ground = true;
             }
+
+            idx = end_inclusive;
         }
 
         if segment_start < bytes.len() {
-            let mut handler = FjordTermHandler::with_context(
+            let ends_ground = ctx.vte_ends_ground && self.is_ground();
+            self.advance_segment_resumable(
+                parser,
                 term,
-                ctx.grapheme,
-                ctx.dynamic_colors,
-                ctx.modify_other_keys,
-                ctx.resize_gen,
+                &mut ctx,
+                &bytes[segment_start..],
+                seg_starts_ground,
+                ends_ground,
             );
-            parser.advance(&mut handler, &bytes[segment_start..]);
         }
-        self.vte_ground_clean =
-            ctx.vte_ends_ground && self.is_ground() && std::str::from_utf8(bytes).is_ok();
     }
 }
 
@@ -1354,7 +1570,7 @@ mod tests {
             let vte_starts_ground = self.interceptor.is_ground() && !self.osc_guard.is_active();
             let scan = self.interceptor.scan(bytes);
             let mut all_replies = scan.replies;
-            let safe = if self.osc_guard.is_active() || scan.has_osc || scan.has_apc {
+            let safe = if self.osc_guard.is_active() || scan.has_osc || scan.has_apc || scan.has_dcs {
                 self.osc_guard.filter(bytes, &mut self.osc_scratch)
             } else {
                 bytes
