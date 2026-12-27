@@ -1493,12 +1493,18 @@ impl TerminalView {
         self.terminal.session_log_path().is_some()
     }
 
-    pub fn start_session_log(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) -> std::io::Result<()> {
+    pub fn start_session_log(
+        &mut self,
+        path: std::path::PathBuf,
+        timestamps: bool,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        self.terminal.start_session_log(path)?;
+        self.terminal
+            .start_session_log_with_timestamps(path, timestamps)?;
         self.show_toast(format!("Logging session to {name}"), cx);
         Ok(())
     }

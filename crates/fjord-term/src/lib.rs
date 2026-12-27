@@ -1544,6 +1544,13 @@ impl Terminal {
         self.modify_other_keys.store(0, Ordering::Release);
         self.io_state.pending_chunk_replies.lock().clear();
 
+        if let Some(logger) = self.session_logger.lock().as_mut() {
+            logger.write_marker(&format!(
+                "Reconnecting SSH session ({})",
+                config.display_target()
+            ));
+        }
+
         // Exit any stale alternate screen, mouse reporting, focus/bracketed-paste, or extended
         // keyboard modes left active when the remote session dropped.
         {
@@ -3305,7 +3312,18 @@ impl Terminal {
 
     /// Start real-time plain-text session logging to `path`.
     pub fn start_session_log(&self, path: PathBuf) -> std::io::Result<()> {
-        let logger = session_extras::SessionLogger::open(path, &self.default_label)?;
+        self.start_session_log_with_timestamps(path, false)
+    }
+
+    /// Start real-time plain-text session logging to `path`, optionally prefixing every line with
+    /// a UTC ISO-8601 timestamp (`[YYYY-MM-DDTHH:MM:SSZ] `).
+    pub fn start_session_log_with_timestamps(
+        &self,
+        path: PathBuf,
+        timestamps: bool,
+    ) -> std::io::Result<()> {
+        let logger =
+            session_extras::SessionLogger::open_with_options(path, &self.default_label, timestamps)?;
         let mut guard = self.session_logger.lock();
         if let Some(mut prev) = guard.take() {
             prev.finish();

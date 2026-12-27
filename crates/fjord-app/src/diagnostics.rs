@@ -73,11 +73,19 @@ pub fn crash_report_count() -> usize {
 
 /// Open the Fjord logs directory in Finder / Explorer / file manager.
 pub fn open_logs_dir_in_file_manager() {
-    let dir = logs_dir();
-    if ensure_private_dir(&dir).is_err() {
+    open_private_dir_in_file_manager(&logs_dir());
+}
+
+/// Open the Fjord SSH session logs directory (`<logs_dir>/sessions`) in Finder / Explorer.
+pub fn open_session_logs_dir_in_file_manager() {
+    open_private_dir_in_file_manager(&logs_dir().join("sessions"));
+}
+
+fn open_private_dir_in_file_manager(dir: &Path) {
+    if ensure_private_dir(dir).is_err() {
         return;
     }
-    let Ok(canonical) = fs::canonicalize(&dir) else {
+    let Ok(canonical) = fs::canonicalize(dir) else {
         return;
     };
 

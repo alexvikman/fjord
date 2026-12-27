@@ -1326,37 +1326,13 @@ impl Workspace {
                 });
             }
 
-            if profile.auto_log_session {
-                let sessions_dir = crate::diagnostics::logs_dir().join("sessions");
-                if crate::diagnostics::ensure_private_dir(&sessions_dir).is_ok() {
-                    let unix_secs = SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let (ts, _) = crate::diagnostics::utc_timestamp_strings(unix_secs);
-                    let safe_host: String = profile
-                        .hostname
-                        .chars()
-                        .map(|c| {
-                            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                                c
-                            } else {
-                                '_'
-                            }
-                        })
-                        .take(48)
-                        .collect();
-                    let prefix = if safe_host.is_empty() {
-                        "ssh"
-                    } else {
-                        safe_host.as_str()
-                    };
-                    let log_path = sessions_dir.join(format!("{prefix}-{ts}.log"));
-                    let res = view.update(cx, |v, cx| v.start_session_log(log_path, cx));
-                    if let Err(err) = res {
-                        warn!("Could not auto-start SSH session log: {err}");
-                    }
-                }
+            if profile.auto_log_session && !view.read(cx).is_logging() {
+                super::tabs::start_auto_ssh_session_log(
+                    &view,
+                    &profile.hostname,
+                    self.config.session_log_timestamps,
+                    cx,
+                );
             }
         }
 

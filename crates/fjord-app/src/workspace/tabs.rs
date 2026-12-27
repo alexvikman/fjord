@@ -476,6 +476,10 @@ impl Workspace {
         let cursor_style = self.config.cursor_style.clone();
         let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
 
+        let ssh_host_label = config.host.clone();
+        let auto_log_all_ssh = self.config.auto_log_ssh_sessions;
+        let log_timestamps = self.config.session_log_timestamps;
+
         match TerminalView::spawn_ssh_entity(
             config,
             font_config,
@@ -489,6 +493,9 @@ impl Workspace {
                 if color_tag.is_some() || !tags.is_empty() {
                     let host_color = color_tag.clone();
                     created.update(cx, |v, cx| v.set_host_environment(host_color, tags, cx));
+                }
+                if auto_log_all_ssh {
+                    start_auto_ssh_session_log(&created, &ssh_host_label, log_timestamps, cx);
                 }
                 self.register_tab_styled(created, custom_title, color_tag, window, cx);
                 Some(pane_id)
@@ -618,6 +625,10 @@ impl Workspace {
         let cursor_style = self.config.cursor_style.clone();
         let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
 
+        let ssh_host_label = config.host.clone();
+        let auto_log_all_ssh = self.config.auto_log_ssh_sessions;
+        let log_timestamps = self.config.session_log_timestamps;
+
         match TerminalView::spawn_ssh_entity(
             config,
             font_config,
@@ -626,7 +637,12 @@ impl Workspace {
             scrollback,
             cx,
         ) {
-            Ok(created) => self.attach_split_pane(axis, created, window, cx),
+            Ok(created) => {
+                if auto_log_all_ssh {
+                    start_auto_ssh_session_log(&created, &ssh_host_label, log_timestamps, cx);
+                }
+                self.attach_split_pane(axis, created, window, cx)
+            }
             Err(err) => {
                 error!("failed to spawn SSH split pane: {err}");
             }
@@ -1423,6 +1439,10 @@ impl Workspace {
         let cursor_style = self.config.cursor_style.clone();
         let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
 
+        let ssh_host_label = config.host.clone();
+        let auto_log_all_ssh = self.config.auto_log_ssh_sessions;
+        let log_timestamps = self.config.session_log_timestamps;
+
         match TerminalView::spawn_ssh_entity(
             config,
             font_config,
@@ -1432,6 +1452,9 @@ impl Workspace {
             cx,
         ) {
             Ok(created) => {
+                if auto_log_all_ssh {
+                    start_auto_ssh_session_log(&created, &ssh_host_label, log_timestamps, cx);
+                }
                 let pane_id = created.read(cx).id();
                 if host_color.is_some() || !tags.is_empty() {
                     created.update(cx, |v, cx| v.set_host_environment(host_color, tags, cx));
@@ -1547,6 +1570,10 @@ impl Workspace {
         let cursor_style = self.config.cursor_style.clone();
         let scrollback = self.config.scrollback_lines.clamp(500, 100_000);
 
+        let ssh_host_label = config.host.clone();
+        let auto_log_all_ssh = self.config.auto_log_ssh_sessions;
+        let log_timestamps = self.config.session_log_timestamps;
+
         let Ok(created) = TerminalView::spawn_ssh_entity(
             config,
             font_config,
@@ -1558,6 +1585,9 @@ impl Workspace {
             error!("failed to spawn SSH session in target pane");
             return None;
         };
+        if auto_log_all_ssh {
+            start_auto_ssh_session_log(&created, &ssh_host_label, log_timestamps, cx);
+        }
 
         let new_pane_id = created.read(cx).id();
         let broadcast = self.tabs[tab_idx].broadcast_input;
@@ -1777,6 +1807,7 @@ impl Workspace {
             .unwrap_or(0);
         let default_name = format!("fjord-live-{unix_secs}.log");
         let receiver = cx.prompt_for_new_path(&default_dir, Some(&default_name));
+        let log_timestamps = self.config.session_log_timestamps;
         let weak_view = view.downgrade();
         let task = window.spawn(cx, async move |cx| {
             let Ok(Ok(Some(dest_path))) = receiver.await else {
@@ -1784,7 +1815,9 @@ impl Workspace {
             };
             let _ = cx.update(|_window, cx| {
                 if let Some(target) = weak_view.upgrade() {
-                    let res = target.update(cx, |v, cx| v.start_session_log(dest_path.clone(), cx));
+                    let res = target.update(cx, |v, cx| {
+                        v.start_session_log(dest_path.clone(), log_timestamps, cx)
+                    });
                     if let Err(err) = res {
                         let display_path = crate::diagnostics::shorten_path_for_debug(&dest_path);
                         warn!(path = %display_path, "Failed to start session logging: {err}");
@@ -2382,4 +2415,43 @@ impl Workspace {
         cx.notify();
     }
 
+}
+
+/// Start a private (`0o600`), timestamped SSH session log under `<logs_dir>/sessions/`.
+pub(super) fn start_auto_ssh_session_log(
+    view: &Entity<TerminalView>,
+    hostname: &str,
+    timestamps: bool,
+    cx: &mut Context<Workspace>,
+) {
+    let sessions_dir = crate::diagnostics::logs_dir().join("sessions");
+    if crate::diagnostics::ensure_private_dir(&sessions_dir).is_err() {
+        return;
+    }
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (ts, _) = crate::diagnostics::utc_timestamp_strings(unix_secs);
+    let safe_host: String = hostname
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let prefix = if safe_host.is_empty() {
+        "ssh"
+    } else {
+        safe_host.as_str()
+    };
+    let log_path = sessions_dir.join(format!("{prefix}-{ts}.log"));
+    let res = view.update(cx, |v, cx| v.start_session_log(log_path, timestamps, cx));
+    if let Err(err) = res {
+        warn!("Could not auto-start SSH session log: {err}");
+    }
 }

@@ -216,6 +216,12 @@ pub struct LocalAppConfig {
     /// SSH keepalive interval in seconds (`0` disables keepalives).
     #[serde(default = "default_ssh_keepalive_secs")]
     pub ssh_keepalive_secs: u16,
+    /// Automatically record plain-text session logs for every SSH connection (per-host `auto_log_session` also enables logging).
+    #[serde(default)]
+    pub auto_log_ssh_sessions: bool,
+    /// Prefix every line in live session logs with a UTC ISO-8601 timestamp (`[YYYY-MM-DDTHH:MM:SSZ] `).
+    #[serde(default = "default_true")]
+    pub session_log_timestamps: bool,
     /// Custom user keybinding overrides (`action_id -> GPUI keystroke string`).
     #[serde(default)]
     pub keybindings: BTreeMap<String, String>,
@@ -305,6 +311,10 @@ pub struct SyncedGlobalSettings {
     pub copy_on_select: bool,
     #[serde(default = "default_ssh_keepalive_secs")]
     pub ssh_keepalive_secs: u16,
+    #[serde(default)]
+    pub auto_log_ssh_sessions: bool,
+    #[serde(default = "default_true")]
+    pub session_log_timestamps: bool,
 }
 
 /// Per-OS settings stored in plaintext `<vault_dir>/os/<os>.json` (e.g. `os/macos.json`, `os/windows.json`).
@@ -551,6 +561,8 @@ impl Default for LocalAppConfig {
             host_key_policy: default_host_key_policy(),
             default_ssh_user: None,
             ssh_keepalive_secs: default_ssh_keepalive_secs(),
+            auto_log_ssh_sessions: false,
+            session_log_timestamps: true,
             keybindings: BTreeMap::new(),
             update_channel: default_update_channel(),
             auto_check_updates: true,
@@ -625,6 +637,8 @@ impl LocalAppConfig {
             confirm_quit_always: self.confirm_quit_always,
             copy_on_select: self.copy_on_select,
             ssh_keepalive_secs: self.ssh_keepalive_secs,
+            auto_log_ssh_sessions: self.auto_log_ssh_sessions,
+            session_log_timestamps: self.session_log_timestamps,
         }
     }
 
@@ -663,6 +677,8 @@ impl LocalAppConfig {
         self.confirm_quit_always = gs.confirm_quit_always;
         self.copy_on_select = gs.copy_on_select;
         self.ssh_keepalive_secs = gs.ssh_keepalive_secs;
+        self.auto_log_ssh_sessions = gs.auto_log_ssh_sessions;
+        self.session_log_timestamps = gs.session_log_timestamps;
     }
 
     /// Extract the per-OS preferences stored in `<vault_dir>/os/<os>.json`.

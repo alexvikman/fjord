@@ -214,6 +214,29 @@ impl AnsiPlainTextFilter {
 /// Hard byte cap per live session log file (256 MiB) to prevent disk exhaustion from runaway output.
 const MAX_SESSION_LOG_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Format a Unix epoch second count into `YYYY-MM-DDTHH:MM:SSZ` (UTC) without external date crates.
+pub(crate) fn format_utc_iso8601(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 /// Real-time plain-text session transcript writer.
 pub(crate) struct SessionLogger {
     path: PathBuf,
@@ -222,10 +245,17 @@ pub(crate) struct SessionLogger {
     scratch: Vec<u8>,
     bytes_written: u64,
     cap_reached: bool,
+    timestamps: bool,
+    at_line_start: bool,
+    finished: bool,
 }
 
 impl SessionLogger {
-    pub(crate) fn open(path: PathBuf, session_label: &str) -> std::io::Result<Self> {
+    pub(crate) fn open_with_options(
+        path: PathBuf,
+        session_label: &str,
+        timestamps: bool,
+    ) -> std::io::Result<Self> {
         if let Ok(meta) = std::fs::symlink_metadata(&path)
             && (meta.file_type().is_symlink() || !meta.file_type().is_file())
         {
@@ -261,8 +291,9 @@ impl SessionLogger {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let iso = format_utc_iso8601(ts);
         let header = format!(
-            "--- Fjord session log started ({}, unix={ts}) ---\n",
+            "--- Fjord session log started ({}, {iso}, unix={ts}) ---\n",
             fjord_ssh::sanitize_terminal_text(session_label)
         );
         let _ = writer.write_all(header.as_bytes());
@@ -274,6 +305,9 @@ impl SessionLogger {
             scratch: Vec::with_capacity(4096),
             bytes_written: initial_len.saturating_add(header.len() as u64),
             cap_reached: initial_len >= MAX_SESSION_LOG_BYTES,
+            timestamps,
+            at_line_start: true,
+            finished: false,
         })
     }
 
@@ -281,14 +315,28 @@ impl SessionLogger {
         &self.path
     }
 
-    pub(crate) fn write_chunk(&mut self, raw: &[u8]) {
-        if self.cap_reached {
+    pub(crate) fn write_marker(&mut self, note: &str) {
+        if self.cap_reached || self.finished {
             return;
         }
-        self.filter.filter(raw, &mut self.scratch);
-        if self.scratch.is_empty() {
-            return;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let iso = format_utc_iso8601(ts);
+        let prefix = if self.at_line_start { "" } else { "\n" };
+        let line = format!(
+            "{prefix}--- Fjord: {} ({iso}) ---\n",
+            fjord_ssh::sanitize_terminal_text(note)
+        );
+        if self.writer.write_all(line.as_bytes()).is_ok() {
+            self.bytes_written = self.bytes_written.saturating_add(line.len() as u64);
+            self.at_line_start = true;
+            let _ = self.writer.flush();
         }
+    }
+
+    fn write_bounded(&mut self, bytes: &[u8]) -> bool {
         let remaining = MAX_SESSION_LOG_BYTES.saturating_sub(self.bytes_written) as usize;
         if remaining == 0 {
             self.cap_reached = true;
@@ -297,25 +345,102 @@ impl SessionLogger {
                 "\n--- Fjord session log paused (reached 256 MiB safety limit) ---"
             );
             let _ = self.writer.flush();
-            return;
+            return false;
         }
-        let to_write = &self.scratch[..self.scratch.len().min(remaining)];
+        let to_write = &bytes[..bytes.len().min(remaining)];
         if self.writer.write_all(to_write).is_ok() {
             self.bytes_written = self.bytes_written.saturating_add(to_write.len() as u64);
-            if to_write.len() < self.scratch.len() || self.bytes_written >= MAX_SESSION_LOG_BYTES {
+            if to_write.len() < bytes.len() || self.bytes_written >= MAX_SESSION_LOG_BYTES {
                 self.cap_reached = true;
                 let _ = writeln!(
                     self.writer,
                     "\n--- Fjord session log paused (reached 256 MiB safety limit) ---"
                 );
                 let _ = self.writer.flush();
-            } else if to_write.contains(&b'\n') {
+                return false;
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn write_chunk(&mut self, raw: &[u8]) {
+        if self.cap_reached || self.finished {
+            return;
+        }
+        self.filter.filter(raw, &mut self.scratch);
+        if self.scratch.is_empty() {
+            return;
+        }
+
+        if !self.timestamps {
+            let mut buf = std::mem::take(&mut self.scratch);
+            let had_nl = buf.contains(&b'\n');
+            if let Some(&last) = buf.last() {
+                self.at_line_start = last == b'\n';
+            }
+            if self.write_bounded(&buf) && had_nl {
                 let _ = self.writer.flush();
             }
+            buf.clear();
+            self.scratch = buf;
+            return;
         }
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let stamp = format!("[{}] ", format_utc_iso8601(ts));
+        let stamp_bytes = stamp.as_bytes();
+
+        let mut buf = std::mem::take(&mut self.scratch);
+        let mut idx = 0usize;
+        let mut flushed_nl = false;
+        while idx < buf.len() {
+            if self.at_line_start {
+                if !self.write_bounded(stamp_bytes) {
+                    break;
+                }
+                self.at_line_start = false;
+            }
+            let next_nl = buf[idx..].iter().position(|&b| b == b'\n');
+            let end = match next_nl {
+                Some(rel) => idx + rel + 1,
+                None => buf.len(),
+            };
+            if !self.write_bounded(&buf[idx..end]) {
+                break;
+            }
+            if next_nl.is_some() {
+                self.at_line_start = true;
+                flushed_nl = true;
+            }
+            idx = end;
+        }
+        if flushed_nl {
+            let _ = self.writer.flush();
+        }
+        buf.clear();
+        self.scratch = buf;
     }
 
     pub(crate) fn finish(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            if !self.cap_reached {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let iso = format_utc_iso8601(ts);
+                let prefix = if self.at_line_start { "" } else { "\n" };
+                let _ = writeln!(
+                    self.writer,
+                    "{prefix}--- Fjord session log ended ({iso}, unix={ts}) ---"
+                );
+            }
+        }
         let _ = self.writer.flush();
     }
 }
@@ -584,5 +709,34 @@ mod tests {
         engine.scan_stream_chunk(&full[split..], &mut events);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].rule_name, "Rocket");
+    }
+
+    #[test]
+    fn session_logger_writes_utc_timestamps_markers_and_footer_across_split_chunks() {
+        assert_eq!(format_utc_iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc_iso8601(1_767_225_599), "2025-12-31T23:59:59Z");
+
+        let path = std::env::temp_dir().join(format!(
+            "fjord-session-log-ts-test-{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let mut logger = SessionLogger::open_with_options(path.clone(), "prod@web01", true)
+            .expect("open timestamped session logger");
+        logger.write_chunk(b"\x1b[32mhello ");
+        logger.write_chunk(b"world\x1b[0m\nsecond line");
+        logger.write_marker("Reconnecting SSH session");
+        logger.write_chunk(b"back online\n");
+        logger.finish();
+
+        let text = std::fs::read_to_string(&path).expect("read log");
+        let _ = std::fs::remove_file(&path);
+
+        assert!(text.contains("--- Fjord session log started (prod@web01, "));
+        assert!(text.contains("] hello world\n"));
+        assert!(text.contains("] second line\n--- Fjord: Reconnecting SSH session ("));
+        assert!(text.contains("] back online\n"));
+        assert!(text.contains("--- Fjord session log ended ("));
     }
 }

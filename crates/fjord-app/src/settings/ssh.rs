@@ -228,6 +228,164 @@ impl SettingsModal {
                         row
                     }),
             )
+            // Automatic SSH Session Logging
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_color(theme.chrome_border)
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Automatic SSH Session Logging"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("Records plain-text session transcripts (0600 permissions) to Logs/sessions. You can also enable logging per host in the Connection Manager."),
+                    )
+                    .child(
+                        div()
+                            .id("ssh-auto-log-toggle")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(theme.chrome_bg)
+                            .border_1()
+                            .border_color(if self.draft.auto_log_ssh_sessions {
+                                theme.accent
+                            } else {
+                                theme.chrome_border
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.draft.auto_log_ssh_sessions =
+                                        !this.draft.auto_log_ssh_sessions;
+                                    this.mark_dirty(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_primary)
+                                    .child("Automatically log all SSH sessions"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(if self.draft.auto_log_ssh_sessions {
+                                        theme.accent
+                                    } else {
+                                        theme.badge_bg
+                                    })
+                                    .text_size(px(10.5))
+                                    .text_color(if self.draft.auto_log_ssh_sessions {
+                                        theme.accent_fg
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .child(if self.draft.auto_log_ssh_sessions {
+                                        "On"
+                                    } else {
+                                        "Off"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ssh-log-timestamps-toggle")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(theme.chrome_bg)
+                            .border_1()
+                            .border_color(if self.draft.session_log_timestamps {
+                                theme.accent
+                            } else {
+                                theme.chrome_border
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.draft.session_log_timestamps =
+                                        !this.draft.session_log_timestamps;
+                                    this.mark_dirty(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_primary)
+                                    .child("Prefix logged lines with UTC timestamps"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(if self.draft.session_log_timestamps {
+                                        theme.accent
+                                    } else {
+                                        theme.badge_bg
+                                    })
+                                    .text_size(px(10.5))
+                                    .text_color(if self.draft.session_log_timestamps {
+                                        theme.accent_fg
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .child(if self.draft.session_log_timestamps {
+                                        "On"
+                                    } else {
+                                        "Off"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .child(
+                                div()
+                                    .id("ssh-open-session-logs-btn")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.badge_bg)
+                                    .border_1()
+                                    .border_color(theme.chrome_border)
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .hover(|h| h.bg(theme.button_hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| {
+                                            crate::diagnostics::open_session_logs_dir_in_file_manager();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("Open Session Logs Folder"),
+                            ),
+                    ),
+            )
             .into_any_element()
     }
 
