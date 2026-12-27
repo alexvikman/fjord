@@ -18,29 +18,35 @@ if [ "$(uname -s)" = "Darwin" ] && ! xcrun -sdk macosx metal -v >/dev/null 2>&1;
 fi
 
 run_clippy() {
-    echo "==> cargo clippy"
+    echo "==> cargo clippy (default release features)"
     if [ -n "$EXTRA_FEATURES" ]; then
         cargo clippy --locked --workspace --all-targets --features "$EXTRA_FEATURES" -- -D warnings
     else
         cargo clippy --locked --workspace --all-targets -- -D warnings
+    fi
+    echo "==> cargo clippy (with probe feature)"
+    if [ -n "$EXTRA_FEATURES" ]; then
+        cargo clippy --locked --workspace --all-targets --features "${EXTRA_FEATURES},fjord-app/probe" -- -D warnings
+    else
+        cargo clippy --locked --workspace --all-targets --features fjord-app/probe -- -D warnings
     fi
 }
 
 run_test() {
     echo "==> cargo test"
     if [ -n "$EXTRA_FEATURES" ]; then
-        cargo test --locked --workspace --features "$EXTRA_FEATURES" --no-fail-fast
+        cargo test --locked --workspace --features "${EXTRA_FEATURES},fjord-app/probe" --no-fail-fast
     else
-        cargo test --locked --workspace --no-fail-fast
+        cargo test --locked --workspace --features fjord-app/probe --no-fail-fast
     fi
 }
 
 run_probe() {
     echo "==> fjord-app --probe --self-check"
     if [ -n "$EXTRA_FEATURES" ]; then
-        cargo run --locked -p fjord-app --features "$EXTRA_FEATURES" -- --probe --self-check
+        cargo run --locked -p fjord-app --features "${EXTRA_FEATURES},fjord-app/probe" -- --probe --self-check
     else
-        cargo run --locked -p fjord-app -- --probe --self-check
+        cargo run --locked -p fjord-app --features fjord-app/probe -- --probe --self-check
     fi
 }
 

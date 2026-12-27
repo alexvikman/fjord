@@ -145,11 +145,6 @@ COMMANDS:
     focus                                   Bring the running Fjord window to the front
     open <URL>                              Handle a fjord:// URL
     --profile                               Launch with flight-recorder profiler enabled
-    --probe [OPTIONS]                       Run headless protocol/RFC/stress probe (no GUI)
-      --self-check                          Spin up local loopback servers + PTY + VT/RFC suite
-      --mode=loopback|term|pty|vault|fuzz|soak|docker|ssh|sftp|all Select probe phases
-      --host=<HOST> [--port=22] [--user=U]  Live external SSH/SFTP target (or use .probe.env)
-      --stress-mb=<N>                       Terminal throughput stress size in MiB (default: 8)
     help, -h, --help                        Show this help message
     -V, --version                           Show version information
 
@@ -1337,6 +1332,7 @@ pub fn start_ipc_server(
 
 /// Start the local IPC server in an explicit directory (used by headless probes and tests
 /// so live IPC roundtrips never collide with a running Fjord instance).
+#[cfg(feature = "probe")]
 pub(crate) fn start_ipc_server_in(
     dir: &Path,
     tx: async_channel::Sender<DispatchedCommand>,
@@ -1355,6 +1351,7 @@ pub fn send_ipc_command(dispatched: &DispatchedCommand) -> Result<bool, String> 
 }
 
 /// Send a command to a local IPC server rooted at `dir` (used by headless probes and tests).
+#[cfg(feature = "probe")]
 pub(crate) fn send_ipc_command_in(
     dir: &Path,
     dispatched: &DispatchedCommand,

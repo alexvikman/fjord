@@ -8,6 +8,7 @@
 pub mod agent;
 pub mod forward;
 pub mod known_hosts;
+#[cfg(any(test, feature = "probe"))]
 pub mod loopback;
 pub mod profiler;
 pub mod proxy;

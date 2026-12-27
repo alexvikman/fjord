@@ -10,6 +10,7 @@ publish = false
 default = []
 runtime-shaders = ["gpui_platform/runtime_shaders"]
 perf-log = []
+probe = ["fjord-ssh/probe"]
 
 [dependencies]
 anyhow.workspace = true

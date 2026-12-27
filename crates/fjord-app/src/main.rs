@@ -12,6 +12,7 @@ mod mfa_modal;
 mod native_menu;
 mod pane_tree;
 mod perf;
+#[cfg(feature = "probe")]
 mod probe;
 mod quick_connect;
 mod security;
@@ -66,7 +67,8 @@ fn target_workspace_window(cx: &App) -> Option<WindowHandle<Workspace>> {
 fn main() {
     let raw_cli_args: Vec<String> = std::env::args().skip(1).collect();
 
-    // Headless probe / self-check mode (`fjord-app --probe [options]`), short-circuiting before GUI init.
+    // Headless probe / self-check mode (`fjord-app --probe [options]`), compiled only with `--features probe`.
+    #[cfg(feature = "probe")]
     if raw_cli_args.iter().any(|a| a == "--probe") {
         let code = probe::run_cli(&raw_cli_args);
         std::process::exit(code);

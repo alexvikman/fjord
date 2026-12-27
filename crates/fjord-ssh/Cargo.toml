@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = []
+probe = []
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
@@ -23,3 +27,7 @@ zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[[test]]
+name = "loopback_harness"
+required-features = ["probe"]

@@ -83,16 +83,16 @@ export FJORD_DOCKER_SOCKS5_PROXY_PORT="22215"
 export FJORD_DOCKER_NETEM_PORT="22216"
 export FJORD_DOCKER_PROXY_USER="fjordproxy"
 
-CARGO_EXTRA_ARGS=()
+CARGO_FEATURES="fjord-app/probe"
 if [[ "$(uname -s)" == "Darwin" ]]; then
   if ! xcrun -sdk macosx metal -v >/dev/null 2>&1; then
-    CARGO_EXTRA_ARGS+=(--features fjord-app/runtime-shaders)
+    CARGO_FEATURES="${CARGO_FEATURES},fjord-app/runtime-shaders"
   fi
 fi
 
 echo "==> Running Fjord headless Docker interop + chaos probe"
 cd "${ROOT_DIR}"
 cargo run --locked -p fjord-app \
-  ${CARGO_EXTRA_ARGS[@]+"${CARGO_EXTRA_ARGS[@]}"} \
+  --features "${CARGO_FEATURES}" \
   -- --probe --mode=docker \
   ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

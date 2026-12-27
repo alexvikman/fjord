@@ -61,12 +61,14 @@ jobs:
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-      - name: Clippy
+      - name: Clippy (release features)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Clippy (with probe feature)
+        run: cargo clippy --locked --workspace --all-targets --features fjord-app/probe -- -D warnings
       - name: Test
-        run: cargo test --locked --workspace --no-fail-fast
+        run: cargo test --locked --workspace --features fjord-app/probe --no-fail-fast
       - name: Headless Self-Check
-        run: cargo run --locked -p fjord-app -- --probe --self-check
+        run: cargo run --locked -p fjord-app --features fjord-app/probe -- --probe --self-check
 
   deps:
     runs-on: ubuntu-24.04
