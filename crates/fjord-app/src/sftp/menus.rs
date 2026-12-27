@@ -514,6 +514,10 @@ impl SftpBrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::diagnostics::record_breadcrumb(match side {
+            PaneSide::Remote => "sftp:remote_context_menu",
+            PaneSide::Local => "sftp:local_context_menu",
+        });
         self.path_menu = None;
         if !native_menu::is_supported() {
             self.context_menu = Some(ContextMenuState {

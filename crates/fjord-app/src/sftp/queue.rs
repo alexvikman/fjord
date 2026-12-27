@@ -7,6 +7,7 @@ impl SftpBrowserView {
         if paths.is_empty() {
             return;
         }
+        crate::diagnostics::record_breadcrumb("sftp:enqueue_upload");
         let remote_base = self.remote_path.clone();
         let mut added = 0usize;
         let mut dirs_to_walk: Vec<(PathBuf, String)> = Vec::new();
@@ -187,6 +188,7 @@ impl SftpBrowserView {
         if entries.is_empty() {
             return;
         }
+        crate::diagnostics::record_breadcrumb("sftp:enqueue_download");
         let remote_base = self.remote_path.clone();
         let local_base = self.local_path.clone();
         let mut dirs_to_walk = Vec::new();

@@ -75,6 +75,9 @@
       <Component Id="MainExecutable" Guid="3B1E4C90-A72F-4F81-9E55-1A2D6C8B0F11">
         <File Id="FjordExe" Source="$(var.ExePath)" KeyPath="yes" Checksum="yes" />
       </Component>
+      <Component Id="DebugSymbols" Guid="07F3DCC1-900B-4047-9E2F-3FEEFD3A6229">
+        <File Id="FjordPdb" Source="$(var.PdbPath)" KeyPath="yes" />
+      </Component>
       <Component Id="DocumentationFiles" Guid="4C2F5D01-B830-4A92-8F66-2B3E7D9C1A22">
         <File Id="LicenseFile" Source="$(var.LicensePath)" KeyPath="yes" />
         <File Id="ReadmeFile" Source="$(var.ReadmePath)" />

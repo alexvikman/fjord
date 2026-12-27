@@ -1365,7 +1365,7 @@ fn install_mac_app(app: &Path, release: &ReleaseInfo, zip_bytes: &[u8]) -> Resul
 }
 
 /// Strict allowlist of filenames extracted from a portable Windows update zip.
-const WINDOWS_ZIP_ALLOWLIST: &[&str] = &["fjord.exe", "README.md", "LICENSE"];
+const WINDOWS_ZIP_ALLOWLIST: &[&str] = &["fjord.exe", "fjord_app.pdb", "README.md", "LICENSE"];
 
 fn install_windows_portable_zip(exe: &Path, zip_bytes: &[u8]) -> Result<()> {
     let dir = exe.parent().context("fjord.exe has no parent directory")?;

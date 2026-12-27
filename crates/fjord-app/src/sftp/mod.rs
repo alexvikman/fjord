@@ -1551,6 +1551,7 @@ impl SftpBrowserView {
     }
 
     fn navigate_local(&mut self, target: PathBuf, cx: &mut Context<Self>) {
+        crate::diagnostics::record_breadcrumb("sftp:navigate_local");
         let resolved = if target.is_dir() {
             target
         } else {
@@ -1574,6 +1575,7 @@ impl SftpBrowserView {
     }
 
     fn navigate_remote(&mut self, path: String, cx: &mut Context<Self>) {
+        crate::diagnostics::record_breadcrumb("sftp:navigate_remote");
         self.remote_loading = true;
         self.remote_error = None;
         self.remote_path_editing = false;
@@ -2099,6 +2101,12 @@ impl SftpBrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::diagnostics::record_breadcrumb(match (side, ev.click_count >= 2) {
+            (PaneSide::Remote, true) => "sftp:remote_row_double_click",
+            (PaneSide::Remote, false) => "sftp:remote_row_click",
+            (PaneSide::Local, true) => "sftp:local_row_double_click",
+            (PaneSide::Local, false) => "sftp:local_row_click",
+        });
         self.focus_handle.focus(window, cx);
         self.focused_pane = side;
         self.log_focused = false;

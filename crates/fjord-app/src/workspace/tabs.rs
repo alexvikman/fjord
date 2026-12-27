@@ -422,6 +422,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::diagnostics::record_breadcrumb("tab:new_local");
         let font_config = self.current_font_config();
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
@@ -469,6 +470,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
+        crate::diagnostics::record_breadcrumb("tab:new_ssh");
         if self.config.host_key_policy == "strict" {
             config.host_key_policy = HostKeyPolicy::Strict;
         }
@@ -593,6 +595,7 @@ impl Workspace {
             self.add_local_tab_in(explicit_cwd, window, cx);
             return;
         }
+        crate::diagnostics::record_breadcrumb("pane:split_local");
         let font_config = self.current_font_config();
         let theme = self.theme.clone();
         let cursor_style = self.config.cursor_style.clone();
@@ -775,6 +778,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::diagnostics::record_breadcrumb("pane:close");
         let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
@@ -865,6 +869,9 @@ impl Workspace {
     pub(super) fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
+        }
+        if index != self.active_tab {
+            crate::diagnostics::record_breadcrumb("tab:switch");
         }
         // Explicitly clear focus on the deactivated tab so background SSH panes never retain
         // stale `is_focused == true` (which gates OSC 52 clipboard writes).
@@ -1030,6 +1037,7 @@ impl Workspace {
         if index >= self.tabs.len() {
             return;
         }
+        crate::diagnostics::record_breadcrumb("tab:close");
         if self.tabs.len() == 1
             && confirm_if_last
             && self.config.confirm_before_quit

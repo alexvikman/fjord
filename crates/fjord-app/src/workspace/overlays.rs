@@ -60,6 +60,7 @@ impl Workspace {
         if self.setup_screen.is_some() {
             return;
         }
+        crate::diagnostics::record_breadcrumb("modal:connection_manager");
         self.overlay = None;
         if target_pane.is_none()
             && let Some(idx) = self.find_connections_tab_index()
@@ -258,6 +259,7 @@ impl Workspace {
         if self.setup_screen.is_some() {
             return;
         }
+        crate::diagnostics::record_breadcrumb("modal:quick_connect");
         self.ssh_launch_target = target;
         let target_badge = match target {
             SshLaunchTarget::NewTab => None,
@@ -332,6 +334,7 @@ impl Workspace {
         if self.setup_screen.is_some() {
             return;
         }
+        crate::diagnostics::record_breadcrumb("modal:command_palette");
         let theme = self.theme.clone();
         let ui_font = self.ui_font_family.clone();
         let has_ssh = self.active_ssh_config(cx).is_some();
@@ -408,6 +411,7 @@ impl Workspace {
         if self.setup_screen.is_some() {
             return;
         }
+        crate::diagnostics::record_breadcrumb("tab:settings");
         self.overlay = None;
         if let Some(idx) = self.find_settings_tab_index() {
             if let Some(settings) = self.tabs[idx].settings.as_ref() {
@@ -847,6 +851,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::diagnostics::record_breadcrumb("tab:open_sftp");
         self.overlay = None;
         let target_key = format!("{}@{}:{}", ssh_cfg.username, ssh_cfg.host, ssh_cfg.port);
         if let Some(existing_idx) = self.tabs.iter().position(|t| {
@@ -938,6 +943,7 @@ impl Workspace {
             self.open_connection_manager(window, cx);
             return;
         }
+        crate::diagnostics::record_breadcrumb("modal:tools");
         let theme = self.theme.clone();
         let ui_font = self.ui_font_family.clone();
         let snapshot = self.sidebar.read(cx).snapshot().without_hosts();
@@ -1460,6 +1466,7 @@ impl Workspace {
         let Some(view) = self.active_pane_view() else {
             return;
         };
+        crate::diagnostics::record_breadcrumb("modal:ssh_event_log");
         let (target_label, lines) = {
             let v = view.read(cx);
             if v.kind() != SessionKind::Ssh {

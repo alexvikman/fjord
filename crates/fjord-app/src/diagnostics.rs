@@ -11,7 +11,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
@@ -22,10 +22,13 @@ const MAX_APP_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_CRASH_LOGS_KEPT: usize = 10;
 const CRASH_LOG_TAIL_LINES: usize = 35;
 const CRASH_LOG_TAIL_MAX_BYTES: usize = 8 * 1024;
+const MAX_BREADCRUMBS: usize = 24;
 
 static APP_LOG_WRITER: OnceLock<Arc<Mutex<RollingFileState>>> = OnceLock::new();
 static PANIC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static OS_VERSION_CACHE: OnceLock<String> = OnceLock::new();
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+static BREADCRUMBS: OnceLock<Mutex<VecDeque<(u64, &'static str)>>> = OnceLock::new();
 
 /// Platform-standard local directory for Fjord logs (`fjord.log`, `crash-*.log`, `perf.jsonl`).
 pub fn logs_dir() -> PathBuf {
@@ -333,6 +336,7 @@ impl<'a> MakeWriter<'a> for RollingMakeWriter {
 /// Initialize global `tracing` logging to both stderr and `<logs_dir>/fjord.log` (size-capped
 /// rolling log with `0o600` permissions on Unix).
 pub fn init_logging() {
+    let _ = PROCESS_START.set(Instant::now());
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
@@ -353,6 +357,55 @@ pub fn init_logging() {
         .with(stderr_layer)
         .with(file_layer)
         .try_init();
+
+    record_breadcrumb("app:startup");
+    tracing::info!(
+        version = %crate::updater::current_version_label(),
+        os = %os_version_summary(),
+        arch = std::env::consts::ARCH,
+        pid = std::process::id(),
+        "Starting Fjord"
+    );
+}
+
+/// Record a privacy-safe UI/lifecycle breadcrumb in the in-memory ring buffer included in local
+/// crash reports. Accepts `&'static str` only so dynamic hostnames, usernames, paths, or secrets
+/// can never enter crash diagnostics.
+pub fn record_breadcrumb(event: &'static str) {
+    let ring = BREADCRUMBS.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_BREADCRUMBS)));
+    let mut guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_BREADCRUMBS {
+        guard.pop_front();
+    }
+    guard.push_back((now_unix_secs(), event));
+}
+
+fn snapshot_breadcrumbs() -> Vec<String> {
+    let Some(ring) = BREADCRUMBS.get() else {
+        return Vec::new();
+    };
+    let guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .map(|(secs, event)| {
+            let (_, iso) = utc_timestamp_strings(*secs);
+            format!("{iso}  {event}")
+        })
+        .collect()
+}
+
+fn format_uptime(elapsed: Duration) -> String {
+    let total = elapsed.as_secs();
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours}h {mins:02}m {secs:02}s")
+    } else if mins > 0 {
+        format!("{mins}m {secs:02}s")
+    } else {
+        format!("{secs}s")
+    }
 }
 
 /// Flush any buffered application log writes to disk.
@@ -401,14 +454,21 @@ fn write_crash_report_for_panic(
         .unwrap_or("unnamed")
         .to_string();
     let backtrace = Backtrace::force_capture().to_string();
+    let breadcrumbs = snapshot_breadcrumbs();
+    let uptime = PROCESS_START
+        .get()
+        .map(|t0| format_uptime(t0.elapsed()))
+        .unwrap_or_else(|| "unknown".to_string());
     let recent_logs = read_recent_log_tail(&dir.join("fjord.log"), CRASH_LOG_TAIL_LINES, CRASH_LOG_TAIL_MAX_BYTES);
 
     write_crash_report_to_dir(
         dir,
         &thread_name,
+        &uptime,
         &location,
         &message,
         &backtrace,
+        &breadcrumbs,
         &recent_logs,
     )
     .ok()
@@ -424,12 +484,15 @@ fn panic_payload_message(info: &std::panic::PanicHookInfo<'_>) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_crash_report_to_dir(
     dir: &Path,
     thread_name: &str,
+    uptime: &str,
     location: &str,
     message: &str,
     backtrace: &str,
+    breadcrumbs: &[String],
     recent_logs: &[String],
 ) -> io::Result<PathBuf> {
     ensure_private_dir(dir)?;
@@ -481,12 +544,24 @@ fn write_crash_report_to_dir(
     writeln!(file, "Version:   {version} ({profile})")?;
     writeln!(file, "OS:        {os_label} ({arch}, {cpus} CPUs)")?;
     writeln!(file, "PID:       {pid}")?;
+    writeln!(file, "Uptime:    {uptime}")?;
     writeln!(file, "Thread:    {thread_name}")?;
     writeln!(file, "Location:  {location}")?;
     writeln!(file, "Message:   {message}")?;
     writeln!(file)?;
     writeln!(file, "=== Backtrace ===")?;
     writeln!(file, "{backtrace}")?;
+    if !breadcrumbs.is_empty() {
+        writeln!(file)?;
+        writeln!(
+            file,
+            "=== Recent Breadcrumbs (last {} events) ===",
+            breadcrumbs.len()
+        )?;
+        for entry in breadcrumbs {
+            writeln!(file, "{entry}")?;
+        }
+    }
     if !recent_logs.is_empty() {
         writeln!(file)?;
         writeln!(file, "=== Recent Application Log (last {} lines) ===", recent_logs.len())?;
@@ -636,12 +711,52 @@ fn detect_os_version() -> String {
     }
     #[cfg(target_os = "windows")]
     {
+        use winreg::RegKey;
+        use winreg::enums::HKEY_LOCAL_MACHINE;
+
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        if let Ok(key) = hklm.open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") {
+            let display_version = key
+                .get_value::<String, _>("DisplayVersion")
+                .or_else(|_| key.get_value::<String, _>("ReleaseId"))
+                .ok();
+            let build_number = key
+                .get_value::<String, _>("CurrentBuildNumber")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            let ubr = key.get_value::<u32, _>("UBR").ok();
+            return format_windows_version(display_version.as_deref(), build_number, ubr);
+        }
         "Windows".to_string()
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         std::env::consts::OS.to_string()
     }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn format_windows_version(
+    display_version: Option<&str>,
+    build_number: Option<u32>,
+    ubr: Option<u32>,
+) -> String {
+    let mut out = match build_number {
+        Some(build) if build >= 22000 => "Windows 11".to_string(),
+        Some(_) => "Windows 10".to_string(),
+        None => "Windows".to_string(),
+    };
+    if let Some(dv) = display_version.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(' ');
+        out.push_str(dv);
+    }
+    if let Some(build) = build_number {
+        match ubr {
+            Some(rev) => out.push_str(&format!(" (Build {build}.{rev})")),
+            None => out.push_str(&format!(" (Build {build})")),
+        }
+    }
+    out
 }
 
 /// Privacy-safe runtime snapshot used to render the Markdown Debug Info report.
@@ -808,21 +923,30 @@ mod tests {
             "2026-12-25 INFO starting session".to_string(),
             "2026-12-25 WARN slow frame".to_string(),
         ];
+        let crumbs = vec![
+            "2026-12-25T12:00:00Z  app:startup".to_string(),
+            "2026-12-25T12:00:05Z  tab:open_sftp".to_string(),
+        ];
         let written = write_crash_report_to_dir(
             &dir,
             "main",
+            "1m 05s",
             "src/test.rs:42:5",
             "index out of bounds",
             "0: test_frame\n1: main",
+            &crumbs,
             &recent,
         )
         .expect("crash report written");
         let text = fs::read_to_string(&written).unwrap();
         assert!(text.contains("=== Fjord Crash Report ==="));
+        assert!(text.contains("Uptime:    1m 05s"));
         assert!(text.contains("Location:  src/test.rs:42:5"));
         assert!(text.contains("Message:   index out of bounds"));
         assert!(text.contains("=== Backtrace ==="));
         assert!(text.contains("0: test_frame"));
+        assert!(text.contains("=== Recent Breadcrumbs (last 2 events) ==="));
+        assert!(text.contains("tab:open_sftp"));
         assert!(text.contains("slow frame"));
 
         // Seed 12 older crash files and verify pruning keeps exactly MAX_CRASH_LOGS_KEPT.
@@ -879,5 +1003,33 @@ mod tests {
         let (file_ts, iso_ts) = utc_timestamp_strings(1_766_318_405);
         assert_eq!(file_ts, "20251221-120005");
         assert_eq!(iso_ts, "2025-12-21T12:00:05Z");
+    }
+
+    #[test]
+    fn breadcrumbs_enforce_ring_limit_and_format_with_utc_timestamps() {
+        for _ in 0..(MAX_BREADCRUMBS + 5) {
+            record_breadcrumb("test:flood");
+        }
+        record_breadcrumb("test:latest");
+        let snap = snapshot_breadcrumbs();
+        assert_eq!(snap.len(), MAX_BREADCRUMBS);
+        assert!(snap.last().is_some_and(|s| s.ends_with("  test:latest")));
+    }
+
+    #[test]
+    fn uptime_and_windows_version_formatters_cover_common_cases() {
+        assert_eq!(format_uptime(Duration::from_secs(7)), "7s");
+        assert_eq!(format_uptime(Duration::from_secs(137)), "2m 17s");
+        assert_eq!(format_uptime(Duration::from_secs(3665)), "1h 01m 05s");
+
+        assert_eq!(
+            format_windows_version(Some("24H2"), Some(26100), Some(2605)),
+            "Windows 11 24H2 (Build 26100.2605)"
+        );
+        assert_eq!(
+            format_windows_version(Some("22H2"), Some(19045), None),
+            "Windows 10 22H2 (Build 19045)"
+        );
+        assert_eq!(format_windows_version(None, None, None), "Windows");
     }
 }

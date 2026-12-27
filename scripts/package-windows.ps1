@@ -25,9 +25,11 @@ Write-Host "==> Building fjord-app ($Profile)..."
 if ($DebugBuild) {
     cargo build --locked -p fjord-app --manifest-path "$RootDir\Cargo.toml"
     $BinPath = Join-Path $RootDir "target\debug\fjord-app.exe"
+    $PdbPath = Join-Path $RootDir "target\debug\fjord_app.pdb"
 } else {
     cargo build --locked --release -p fjord-app --manifest-path "$RootDir\Cargo.toml"
     $BinPath = Join-Path $RootDir "target\release\fjord-app.exe"
+    $PdbPath = Join-Path $RootDir "target\release\fjord_app.pdb"
 }
 if ($LASTEXITCODE -ne 0) {
     throw "cargo build failed with exit code $LASTEXITCODE"
@@ -38,6 +40,12 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $ExeDest = Join-Path $OutDir "fjord.exe"
 Copy-Item -Force $BinPath $ExeDest
+$PdbDest = Join-Path $OutDir "fjord_app.pdb"
+if (Test-Path $PdbPath) {
+    Copy-Item -Force $PdbPath $PdbDest
+} elseif (-not $DebugBuild) {
+    throw "Missing release PDB symbols for crash backtraces: $PdbPath"
+}
 Copy-Item -Force (Join-Path $RootDir "README.md") (Join-Path $OutDir "README.md")
 Copy-Item -Force (Join-Path $RootDir "LICENSE") (Join-Path $OutDir "LICENSE")
 
@@ -72,6 +80,7 @@ if ($BuildMsi) {
         -ext WixToolset.Util.wixext `
         -d "Version=$MsiVersion" `
         -d "ExePath=$ExeDest" `
+        -d "PdbPath=$PdbDest" `
         -d "IconPath=$IconPath" `
         -d "LicensePath=$(Join-Path $RootDir 'LICENSE')" `
         -d "ReadmePath=$(Join-Path $RootDir 'README.md')" `
