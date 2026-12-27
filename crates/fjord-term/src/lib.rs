@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod conformance;
+mod fast_path;
 mod grapheme;
 pub mod graphics;
 pub mod input;
@@ -485,6 +486,8 @@ const MAX_PENDING_STARTUP_REPLIES: usize = 16;
 const MAX_REPLIES_PER_CHUNK: usize = 16;
 const MAX_REPLY_BYTES_PER_CHUNK: usize = 4096;
 const MAX_VTE_OSC_BYTES: usize = 128 * 1024;
+const MAX_VTE_HYPERLINK_OSC_BYTES: usize = 4096;
+const MAX_VTE_TITLE_OSC_BYTES: usize = 1024;
 
 /// Reassembles valid multi-byte UTF-8 codepoints split across chunk boundaries before feeding
 /// `vte::ansi::Processor`, preventing upstream `vte::Parser::advance_partial_utf8` from dropping
@@ -497,6 +500,11 @@ struct Utf8ChunkAssembler {
 }
 
 impl Utf8ChunkAssembler {
+    #[inline]
+    fn has_carry(&self) -> bool {
+        self.carry_len > 0
+    }
+
     fn assemble<'a>(&mut self, input: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
         if self.carry_len == 0 {
             let tail = incomplete_utf8_tail_len(input);
@@ -630,37 +638,237 @@ impl TransportSlot {
     }
 }
 
-/// Streaming OSC byte-length guard run before `alacritty_terminal`'s `vte::Parser::advance`.
+/// Streaming OSC length guard and ignored-APC/SOS/PM SIMD skipper run before `vte::Parser`.
 ///
-/// `vte` in `std` mode grows its internal `osc_raw: Vec<u8>` without bound; this guard tracks
-/// active 7-bit OSC sequences (`ESC ]`) and aborts any sequence exceeding `MAX_VTE_OSC_BYTES`
-/// by injecting `CAN` (`0x18`) and dropping the oversized tail. Raw 8-bit C1 bytes (`0x9D`/`0x9C`)
-/// are deliberately ignored so UTF-8 continuation bytes never trigger false OSC state changes.
+/// `vte` in `std` mode grows its internal `osc_raw: Vec<u8>` without bound and scans ignored
+/// `APC`/`SOS`/`PM` strings byte-by-byte; this guard tracks active 7-bit `OSC` (`ESC ]`) and
+/// `APC`/`SOS`/`PM` (`ESC _` / `ESC X` / `ESC ^`) sequences, skips ignored string bodies with
+/// SIMD `memchr`, and aborts oversized OSCs cleanly with `CAN` (`0x18`). Raw 8-bit C1 bytes
+/// (`0x9D`/`0x9C`) are deliberately ignored so UTF-8 continuation bytes never trigger false
+/// state transitions.
 #[derive(Default)]
 struct OscLengthGuard {
     in_esc: bool,
     in_osc: bool,
     osc_esc: bool,
     osc_bytes: usize,
+    osc_prefix: [u8; 6],
+    osc_prefix_len: u8,
+    osc_limit: usize,
     dropping_osc: bool,
+    in_apc: bool,
+    apc_esc: bool,
+}
+
+#[inline]
+fn find_osc_guard_stop(slice: &[u8]) -> usize {
+    let stop = memchr::memchr3(0x07, 0x1b, 0x18, slice);
+    match stop {
+        Some(pos) => memchr::memchr(0x1a, &slice[..pos]).unwrap_or(pos),
+        None => memchr::memchr(0x1a, slice).unwrap_or(slice.len()),
+    }
+}
+
+#[inline]
+fn find_apc_guard_stop(slice: &[u8]) -> usize {
+    memchr::memchr3(0x1b, 0x18, 0x1a, slice).unwrap_or(slice.len())
 }
 
 impl OscLengthGuard {
     #[inline]
     pub(crate) fn is_active(&self) -> bool {
-        self.in_esc || self.in_osc || self.dropping_osc
+        self.in_esc || self.in_osc || self.dropping_osc || self.in_apc
+    }
+
+    #[inline]
+    fn reset_osc_tracking(&mut self) {
+        self.in_osc = false;
+        self.osc_esc = false;
+        self.osc_bytes = 0;
+        self.osc_prefix_len = 0;
+        self.osc_limit = MAX_VTE_TITLE_OSC_BYTES;
+        self.dropping_osc = false;
+    }
+
+    #[inline]
+    fn start_osc(&mut self) {
+        self.in_osc = true;
+        self.osc_esc = false;
+        self.osc_bytes = 0;
+        self.osc_prefix_len = 0;
+        self.osc_limit = MAX_VTE_TITLE_OSC_BYTES;
+        self.dropping_osc = false;
+    }
+
+    /// Resolve per-OSC byte budget once the command prefix (`<num>;`) is known.
+    /// `OSC 52;` (clipboard) retains the full 128 KiB limit; `OSC 8;` (hyperlinks) allows up to
+    /// 4 KiB; `OSC 7/9/99/133/777/1337` are handled exclusively by `ProtocolInterceptor` and
+    /// ignored by `alacritty_terminal`, so their bodies abort immediately (`limit = 0`); other
+    /// OSCs (window titles, palette queries) are capped at `MAX_VTE_TITLE_OSC_BYTES`.
+    fn update_osc_limit_from_prefix(&mut self) {
+        let p = &self.osc_prefix[..self.osc_prefix_len as usize];
+        if p.starts_with(b"52;") {
+            self.osc_limit = MAX_VTE_OSC_BYTES;
+        } else if p.starts_with(b"8;") {
+            self.osc_limit = MAX_VTE_HYPERLINK_OSC_BYTES;
+        } else if p.starts_with(b"1337;")
+            || p.starts_with(b"133;")
+            || p.starts_with(b"777;")
+            || p.starts_with(b"99;")
+            || p.starts_with(b"7;")
+            || p.starts_with(b"9;")
+        {
+            self.osc_limit = 0;
+        } else {
+            self.osc_limit = MAX_VTE_TITLE_OSC_BYTES;
+        }
     }
 
     fn filter<'a>(&mut self, input: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
-        // Fast path: if not currently inside/after an OSC and input has no ESC, zero work.
+        // Fast path: if not currently inside/after an OSC or APC and input has no ESC, zero work.
         if !self.is_active() && memchr::memchr(0x1b, input).is_none() {
             return input;
         }
         scratch.clear();
         let mut modified = false;
         let mut clean_len = 0usize;
+        let mut idx = 0usize;
 
-        for (idx, &b) in input.iter().enumerate() {
+        while idx < input.len() {
+            // SIMD fast-skip when in ground state.
+            if !self.is_active() {
+                let Some(rel) = memchr::memchr(0x1b, &input[idx..]) else {
+                    if modified {
+                        scratch.extend_from_slice(&input[idx..]);
+                    }
+                    break;
+                };
+                if rel > 0 {
+                    if modified {
+                        scratch.extend_from_slice(&input[idx..idx + rel]);
+                    } else {
+                        clean_len = idx + rel;
+                    }
+                    idx += rel;
+                }
+                // Consume ESC byte.
+                self.in_esc = true;
+                if modified {
+                    scratch.push(0x1b);
+                } else {
+                    clean_len = idx + 1;
+                }
+                idx += 1;
+                continue;
+            }
+
+            // SIMD fast-skip inside dropped OSC payload.
+            if self.dropping_osc && !self.osc_esc {
+                if !modified {
+                    scratch.extend_from_slice(&input[..clean_len]);
+                    modified = true;
+                }
+                let stop = find_osc_guard_stop(&input[idx..]);
+                idx += stop;
+                if idx >= input.len() {
+                    break;
+                }
+            }
+
+            // SIMD fast-skip inside ignored APC/SOS/PM payload (`vte` already entered `SosPmApcString`).
+            if self.in_apc && !self.apc_esc {
+                let stop = find_apc_guard_stop(&input[idx..]);
+                if stop > 0 {
+                    if !modified {
+                        scratch.extend_from_slice(&input[..clean_len]);
+                        modified = true;
+                    }
+                    idx += stop;
+                    if idx >= input.len() {
+                        break;
+                    }
+                }
+            }
+
+            // SIMD bulk-advance inside active OSC payload (once prefix is classified).
+            if self.in_osc && !self.dropping_osc && !self.osc_esc && self.osc_prefix_len >= 6 {
+                let stop = find_osc_guard_stop(&input[idx..]);
+                if stop > 0 {
+                    let remaining = self.osc_limit.saturating_sub(self.osc_bytes);
+                    if stop <= remaining {
+                        self.osc_bytes += stop;
+                        if modified {
+                            scratch.extend_from_slice(&input[idx..idx + stop]);
+                        } else {
+                            clean_len = idx + stop;
+                        }
+                        idx += stop;
+                        if idx >= input.len() {
+                            break;
+                        }
+                    } else {
+                        // Emit up to remaining budget, then inject CAN (0x18) and SIMD-drop tail.
+                        if !modified {
+                            scratch.extend_from_slice(&input[..idx + remaining]);
+                            modified = true;
+                        } else if remaining > 0 {
+                            scratch.extend_from_slice(&input[idx..idx + remaining]);
+                        }
+                        scratch.push(0x18);
+                        self.dropping_osc = true;
+                        self.osc_esc = false;
+                        idx += stop;
+                        if idx >= input.len() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let b = input[idx];
+            idx += 1;
+
+            if self.in_apc {
+                if self.apc_esc {
+                    self.apc_esc = false;
+                    if b == b'\\' {
+                        self.in_apc = false;
+                        if modified {
+                            scratch.push(0x1b);
+                            scratch.push(b'\\');
+                        } else {
+                            clean_len = idx;
+                        }
+                    } else if b == 0x1b {
+                        self.apc_esc = true;
+                    } else {
+                        self.in_apc = false;
+                        if modified {
+                            scratch.push(0x1b);
+                            scratch.push(b);
+                        } else {
+                            clean_len = idx;
+                        }
+                        if b == b']' {
+                            self.start_osc();
+                        } else if b == b'_' || b == b'^' || b == b'X' {
+                            self.in_apc = true;
+                        }
+                    }
+                } else if b == 0x1b {
+                    self.apc_esc = true;
+                } else if b == 0x18 || b == 0x1a {
+                    self.in_apc = false;
+                    if modified {
+                        scratch.push(b);
+                    } else {
+                        clean_len = idx;
+                    }
+                }
+                continue;
+            }
+
             if self.dropping_osc {
                 if !modified {
                     scratch.extend_from_slice(&input[..clean_len]);
@@ -669,32 +877,30 @@ impl OscLengthGuard {
                 if self.osc_esc {
                     self.osc_esc = false;
                     if b == b'\\' {
-                        self.dropping_osc = false;
-                        self.in_osc = false;
-                        self.osc_bytes = 0;
+                        self.reset_osc_tracking();
                     } else if b == 0x1b {
                         self.osc_esc = true;
                     } else if b == b']' {
                         // A fresh `ESC ]` terminates the dropped OSC and begins a new one.
-                        self.dropping_osc = false;
-                        self.in_osc = true;
-                        self.osc_bytes = 0;
+                        self.start_osc();
+                        scratch.push(0x1b);
+                        scratch.push(b);
+                    } else if b == b'_' || b == b'^' || b == b'X' {
+                        self.reset_osc_tracking();
+                        self.in_apc = true;
+                        self.apc_esc = false;
                         scratch.push(0x1b);
                         scratch.push(b);
                     } else {
                         // Mirror `vte::Parser`: any `ESC <non-\>` exits OSC and dispatches the
                         // new escape sequence so malformed unterminated oversized OSCs cannot
                         // swallow subsequent terminal output indefinitely.
-                        self.dropping_osc = false;
-                        self.in_osc = false;
-                        self.osc_bytes = 0;
+                        self.reset_osc_tracking();
                         scratch.push(0x1b);
                         scratch.push(b);
                     }
                 } else if b == 0x07 || b == 0x18 || b == 0x1a {
-                    self.dropping_osc = false;
-                    self.in_osc = false;
-                    self.osc_bytes = 0;
+                    self.reset_osc_tracking();
                 } else if b == 0x1b {
                     self.osc_esc = true;
                 }
@@ -705,31 +911,50 @@ impl OscLengthGuard {
                 if self.osc_esc {
                     self.osc_esc = false;
                     if b == b'\\' {
-                        self.in_osc = false;
-                        self.osc_bytes = 0;
+                        self.reset_osc_tracking();
                     } else if b == 0x1b {
                         self.osc_esc = true;
                     } else if b == b']' {
                         // A new `ESC ]` starts a fresh OSC sequence cleanly.
-                        self.in_osc = true;
-                        self.osc_bytes = 0;
+                        self.start_osc();
+                    } else if b == b'_' || b == b'^' || b == b'X' {
+                        self.reset_osc_tracking();
+                        self.in_apc = true;
+                        self.apc_esc = false;
                     } else {
                         // In `vte::Parser`, any `ESC <non-\>` exits OSC and dispatches the new
                         // escape sequence; mirror that here so malformed unterminated OSCs never
                         // keep `OscLengthGuard` desynchronized into normal terminal output.
-                        self.in_osc = false;
-                        self.osc_bytes = 0;
+                        self.reset_osc_tracking();
                     }
                 } else if b == 0x07 || b == 0x18 || b == 0x1a {
-                    self.in_osc = false;
-                    self.osc_bytes = 0;
+                    self.reset_osc_tracking();
                 } else if b == 0x1b {
                     self.osc_esc = true;
                 } else {
+                    if (self.osc_prefix_len as usize) < self.osc_prefix.len() {
+                        self.osc_prefix[self.osc_prefix_len as usize] = b;
+                        self.osc_prefix_len += 1;
+                        if b == b';' || (self.osc_prefix_len as usize) == self.osc_prefix.len() {
+                            self.update_osc_limit_from_prefix();
+                            if self.osc_limit == 0 {
+                                // Ignored OSC handled by `ProtocolInterceptor`: abort immediately in `vte`.
+                                if !modified {
+                                    scratch.extend_from_slice(&input[..idx - 1]);
+                                    modified = true;
+                                }
+                                scratch.push(0x18);
+                                self.dropping_osc = true;
+                                self.osc_esc = false;
+                                continue;
+                            }
+                            self.osc_prefix_len = self.osc_prefix.len() as u8;
+                        }
+                    }
                     self.osc_bytes = self.osc_bytes.saturating_add(1);
-                    if self.osc_bytes > MAX_VTE_OSC_BYTES {
+                    if self.osc_bytes > self.osc_limit {
                         if !modified {
-                            scratch.extend_from_slice(&input[..idx]);
+                            scratch.extend_from_slice(&input[..idx - 1]);
                             modified = true;
                         }
                         // Inject CAN (0x18) so vte::Parser immediately exits OSC state and clears osc_raw.
@@ -742,9 +967,10 @@ impl OscLengthGuard {
             } else if self.in_esc {
                 self.in_esc = false;
                 if b == b']' {
-                    self.in_osc = true;
-                    self.osc_esc = false;
-                    self.osc_bytes = 0;
+                    self.start_osc();
+                } else if b == b'_' || b == b'^' || b == b'X' {
+                    self.in_apc = true;
+                    self.apc_esc = false;
                 } else if b == 0x1b {
                     self.in_esc = true;
                 }
@@ -755,7 +981,7 @@ impl OscLengthGuard {
             if modified {
                 scratch.push(b);
             } else {
-                clean_len = idx + 1;
+                clean_len = idx;
             }
         }
 
@@ -1457,6 +1683,9 @@ impl IoPipelineState {
             for ev in trigger_events.drain(..) {
                 (reader_on_event)(TerminalEvent::TriggerMatched(ev));
             }
+            let vte_starts_ground = interceptor.is_ground()
+                && !osc_guard.is_active()
+                && !utf8_assembler.has_carry();
             let mut scan = interceptor.scan(bytes);
             let mut reply_count = 0usize;
             let mut reply_bytes = 0usize;
@@ -1485,12 +1714,10 @@ impl IoPipelineState {
                 (reader_on_event)(TerminalEvent::Notification(note));
             }
 
-            let safe_vte_bytes = if osc_guard.is_active() || scan.has_osc {
-                osc_guard.filter(bytes, &mut osc_scratch)
-            } else {
-                bytes
-            };
-            let aligned_vte_bytes = utf8_assembler.assemble(safe_vte_bytes, &mut utf8_scratch);
+            let skip_vte = scan.only_apc_g
+                && !osc_guard.is_active()
+                && !utf8_assembler.has_carry()
+                && ext_state.is_ground();
 
             let (
                 scrolled_lines,
@@ -1503,7 +1730,34 @@ impl IoPipelineState {
                 screen_rows,
                 was_alt,
                 is_alt,
-            ) = {
+            ) = if skip_vte {
+                let locked = reader_term.lock();
+                let is_alt = locked.mode().contains(TermMode::ALT_SCREEN);
+                let cur_line = locked.grid().cursor.point.line.0;
+                let cur_col = locked.grid().cursor.point.column.0;
+                (
+                    0,
+                    0,
+                    cur_line,
+                    cur_line,
+                    cur_col,
+                    -(locked.history_size() as i32),
+                    locked.columns(),
+                    locked.screen_lines(),
+                    is_alt,
+                    is_alt,
+                )
+            } else {
+                let safe_vte_bytes = if osc_guard.is_active() || scan.has_osc || scan.has_apc {
+                    osc_guard.filter(bytes, &mut osc_scratch)
+                } else {
+                    bytes
+                };
+                let aligned_vte_bytes =
+                    utf8_assembler.assemble(safe_vte_bytes, &mut utf8_scratch);
+                let vte_ends_ground = interceptor.is_ground()
+                    && !osc_guard.is_active()
+                    && !utf8_assembler.has_carry();
                 let mut locked = reader_term.lock();
                 let was_alt = locked.mode().contains(TermMode::ALT_SCREEN);
                 let prev_history = locked.history_size();
@@ -1526,6 +1780,8 @@ impl IoPipelineState {
                         dynamic_colors: Some(reader_dynamic_colors.as_ref()),
                         modify_other_keys: Some(reader_modify_other_keys.as_ref()),
                         resize_gen: current_resize_gen,
+                        vte_starts_ground,
+                        vte_ends_ground,
                     },
                     scan.has_inline_ext,
                     aligned_vte_bytes,

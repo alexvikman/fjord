@@ -75,6 +75,7 @@ pub(crate) struct GraphemeState {
     suppress_next_save_cursor: bool,
     primary_scrolled: i32,
     alt_scrolled: i32,
+    width_cache: crate::fast_path::UnicodeWidthCache,
 }
 
 impl Default for GraphemeState {
@@ -104,6 +105,7 @@ impl GraphemeState {
             suppress_next_save_cursor: false,
             primary_scrolled: 0,
             alt_scrolled: 0,
+            width_cache: crate::fast_path::UnicodeWidthCache::default(),
         }
     }
 
@@ -173,6 +175,31 @@ impl GraphemeState {
             self.inactive_protected_cells.clear();
             self.inactive_line_attrs.clear();
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_mode_2027(&self) -> bool {
+        self.mode_2027
+    }
+
+    #[inline]
+    pub(crate) fn has_protected_cells(&self) -> bool {
+        !self.protected_cells.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_line_attrs(&self) -> bool {
+        !self.line_attrs.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn width_cache_mut(&mut self) -> &mut crate::fast_path::UnicodeWidthCache {
+        &mut self.width_cache
+    }
+
+    #[inline]
+    pub(crate) fn record_scroll_from_fast_path(&mut self, count: i32, on_alt_screen: bool) {
+        self.record_scroll(count, on_alt_screen);
     }
 
     #[cfg(test)]
@@ -647,12 +674,22 @@ impl<T: EventListener> Handler for FjordTermHandler<'_, T> {
         };
 
         if !self.grapheme.mode_2027 {
-            let char_w = UnicodeWidthChar::width(c).unwrap_or(0);
-            let scrolled = self.will_wrap_scroll_on_input(char_w);
-            let on_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
-            self.term.input(c);
+            let char_w = if c.is_ascii() {
+                1
+            } else {
+                UnicodeWidthChar::width(c).unwrap_or(0)
+            };
+            let scrolled = if char_w == 1 && !self.term.grid().cursor.input_needs_wrap {
+                false
+            } else {
+                self.will_wrap_scroll_on_input(char_w)
+            };
             if scrolled {
+                let on_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+                self.term.input(c);
                 self.grapheme.record_scroll(1, on_alt);
+            } else {
+                self.term.input(c);
             }
             if pre_pt.is_some() && char_w > 0 {
                 let cols = self.term.columns();

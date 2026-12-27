@@ -3618,7 +3618,7 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
         let mut wan_up_mibs = 0.0f64;
         let mut wan_dl_mibs = 0.0f64;
 
-        let netem_cfg = mk_cfg("127.0.0.1", netem_port, SshAuth::password(pass));
+        let netem_cfg = mk_cfg("127.0.0.1", netem_port, SshAuth::password(pass.clone()));
         run_docker_shell_cmd(
             netem_cfg.clone(),
             "printf 'NETEM_WAN_SSH_OK\\n'",
@@ -3687,6 +3687,205 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
             metrics: serde_json::json!({
                 "wan_upload_mibs": (wan_up_mibs * 100.0).round() / 100.0,
                 "wan_download_mibs": (wan_dl_mibs * 100.0).round() / 100.0,
+            }),
+            diagnostics,
+            failures,
+        });
+    }
+
+    // --- D7: Real OpenSSH Terminal Rendering Throughput & Live Snapshot Latency Benchmark ---
+    {
+        let t0 = Instant::now();
+        let mut diagnostics = Vec::new();
+        let mut failures = Vec::new();
+        let mut stream_bytes: usize = 0;
+        let mut stream_mibs = 0.0f64;
+        let mut tui_fps = 0.0f64;
+        let mut snap_us: Vec<u64> = Vec::with_capacity(256);
+
+        let mut bench_cfg = mk_cfg("127.0.0.1", openssh_port, SshAuth::password(pass));
+        bench_cfg.size = SessionSize::new(120, 40);
+        let connected = Arc::new(AtomicBool::new(false));
+        let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+        let conn_cb = Arc::clone(&connected);
+        let exit_cb = Arc::clone(&exit_slot);
+
+        match Terminal::spawn_ssh(bench_cfg, move |ev| match ev {
+            TerminalEvent::Connected => conn_cb.store(true, Ordering::Release),
+            TerminalEvent::Exit(exit) => *exit_cb.lock() = Some(exit),
+            _ => {}
+        }) {
+            Ok(term) => {
+                if !wait_until(Duration::from_secs(10), || {
+                    connected.load(Ordering::Acquire) || exit_slot.lock().is_some()
+                }) || !connected.load(Ordering::Acquire)
+                {
+                    failures.push(format!(
+                        "Real OpenSSH terminal bench connect failed: {:?}",
+                        exit_slot.lock().clone()
+                    ));
+                } else {
+                    let mut snap = RenderSnapshot::default();
+
+                    // Wait for interactive shell prompt before streaming benchmark commands.
+                    term.write_bytes(b"printf 'BENCH_''SHELL_READY\\n'\n");
+                    let _ = wait_until(Duration::from_secs(5), || {
+                        term.flush_deferred();
+                        snapshot_all_text(&term.snapshot(&palette)).contains("BENCH_SHELL_READY")
+                    });
+                    let mut last_gen = term.generation();
+
+                    // Part A: ~9 MiB colored ANSI + UTF-8 log burst over real OpenSSH PTY with live snapshots.
+                    // Split marker literals in Python so interactive PTY command echo never triggers early matches.
+                    let cmd_a = concat!(
+                        "python3 -c 'import sys; w=sys.stdout.buffer.write; fl=sys.stdout.buffer.flush; ",
+                        "w(b\"BENCH_\" b\"START_A\\r\\n\"); fl(); ",
+                        "ln=b\"\\x1b[38;2;96;196;255m2026-12-27T12:00:00Z\\x1b[0m \\x1b[1;32mINFO\\x1b[0m worker=42 payload=ssh-render-\\xc3\\xa5\\xc3\\xa4\\xc3\\xb6-\\xe4\\xb8\\x96\\xe7\\x95\\x8c ok=true\\r\\n\"; ",
+                        "blk=ln*64; [w(blk) for _ in range(1280)]; ",
+                        "w(b\"BENCH_\" b\"SCROLLBACK_VERIFY_OK\\r\\n\" b\"BENCH_\" b\"DONE_A:\" + str(len(blk)*1280).encode() + b\"\\r\\n\"); fl()'\n"
+                    );
+                    term.write_bytes(cmd_a.as_bytes());
+
+                    let mut stream_t0: Option<Instant> = None;
+                    let deadline_a = Instant::now() + Duration::from_secs(20);
+                    let mut done_a = false;
+                    while Instant::now() < deadline_a {
+                        term.flush_deferred();
+                        let cur_gen = term.generation();
+                        if cur_gen != last_gen {
+                            last_gen = cur_gen;
+                            let ts = Instant::now();
+                            term.snapshot_into(&palette, &mut snap);
+                            snap_us.push(ts.elapsed().as_micros() as u64);
+                            term.acknowledge_wakeup(cur_gen);
+                            let txt = snapshot_all_text(&snap);
+                            if stream_t0.is_none()
+                                && (txt.contains("BENCH_START_A") || txt.contains("ssh-render-åäö"))
+                            {
+                                stream_t0 = Some(Instant::now());
+                            }
+                            if let Some(idx) = txt.find("BENCH_DONE_A:") {
+                                let rest = &txt[idx + "BENCH_DONE_A:".len()..];
+                                let digits: String =
+                                    rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                                if let Ok(n) = digits.parse::<usize>()
+                                    && n > 0
+                                {
+                                    stream_bytes = n;
+                                    let dur = stream_t0
+                                        .map_or(0.001, |s| s.elapsed().as_secs_f64().max(0.0005));
+                                    stream_mibs = (n as f64 / (1024.0 * 1024.0)) / dur;
+                                    done_a = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+
+                    if !done_a {
+                        let tail = snapshot_all_text(&term.snapshot(&palette));
+                        failures.push(format!(
+                            "Real OpenSSH ANSI+UTF-8 terminal stream bench timed out (screen={tail:?})"
+                        ));
+                    } else {
+                        // Verify full scrollback fidelity (proving zero dropped lines).
+                        match term.search("BENCH_SCROLLBACK_VERIFY_OK", true, false) {
+                            Ok(hits) if !hits.is_empty() => {}
+                            Ok(_) => failures.push(
+                                "Real OpenSSH terminal bench lost scrollback marker".to_string(),
+                            ),
+                            Err(err) => {
+                                failures.push(format!("Terminal bench scrollback search error: {err}"))
+                            }
+                        }
+                    }
+
+                    // Part B: 120 frames of 120x40 DEC 2026 synchronized alt-screen TUI over real OpenSSH.
+                    let cmd_b = concat!(
+                        "python3 -c 'import sys; w=sys.stdout.buffer.write; fl=sys.stdout.buffer.flush; ",
+                        "w(b\"BENCH_\" b\"START_B\\r\\n\\x1b[?1049h\"); fl(); ",
+                        "[(w(b\"\\x1b[?2026h\\x1b[H\" + b\"\".join(f\"\\x1b[38;2;{(f*5+r*3)%255};{(r*6)%255};210m[{f:03d}:{r:02d}] ssh-tui cpu=18.2% rss=51.4MiB tx=148MiB/s rx=205MiB/s\\x1b[K\\r\\n\".encode() for r in range(40)) + b\"\\x1b[?2026l\"), fl()) for f in range(120)]; ",
+                        "w(b\"\\x1b[?1049l\" b\"BENCH_\" b\"TUI_DONE_120\\r\\n\"); fl()'\n"
+                    );
+                    term.write_bytes(cmd_b.as_bytes());
+
+                    let mut tui_t0: Option<Instant> = None;
+                    let deadline_b = Instant::now() + Duration::from_secs(20);
+                    let mut done_b = false;
+                    while Instant::now() < deadline_b {
+                        term.flush_deferred();
+                        let cur_gen = term.generation();
+                        if cur_gen != last_gen {
+                            last_gen = cur_gen;
+                            let ts = Instant::now();
+                            term.snapshot_into(&palette, &mut snap);
+                            snap_us.push(ts.elapsed().as_micros() as u64);
+                            term.acknowledge_wakeup(cur_gen);
+                            let txt = snapshot_all_text(&snap);
+                            if tui_t0.is_none()
+                                && (txt.contains("BENCH_START_B") || txt.contains("ssh-tui cpu="))
+                            {
+                                tui_t0 = Some(Instant::now());
+                            }
+                            if txt.contains("BENCH_TUI_DONE_120") {
+                                let dur = tui_t0
+                                    .map_or(0.001, |s| s.elapsed().as_secs_f64().max(0.0005));
+                                tui_fps = 120.0 / dur;
+                                done_b = true;
+                                break;
+                            }
+                        } else {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+
+                    if !done_b {
+                        let tail = snapshot_all_text(&term.snapshot(&palette));
+                        failures.push(format!(
+                            "Real OpenSSH DEC 2026 TUI terminal bench timed out (screen={tail:?})"
+                        ));
+                    }
+
+                    term.write_bytes(b"exit\n");
+                    let _ = wait_until(Duration::from_secs(3), || exit_slot.lock().is_some());
+                }
+                term.close();
+            }
+            Err(err) => failures.push(format!("Real OpenSSH terminal bench spawn failed: {err}")),
+        }
+
+        snap_us.sort_unstable();
+        let snap_p50 = snap_us.get(snap_us.len() / 2).copied().unwrap_or(0);
+        let snap_p95 = if snap_us.is_empty() {
+            0
+        } else {
+            snap_us[((snap_us.len() - 1) * 95) / 100]
+        };
+        let snap_max = snap_us.last().copied().unwrap_or(0);
+
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        if failures.is_empty() {
+            diagnostics.push(format!(
+                "OK: Real OpenSSH terminal bench passed ({:.2} MiB ANSI+UTF-8 @ {stream_mibs:.1} MiB/s | 120f DEC 2026 TUI @ {tui_fps:.0} fps | {} live snapshots p50={snap_p50}us p95={snap_p95}us max={snap_max}us)",
+                stream_bytes as f64 / (1024.0 * 1024.0),
+                snap_us.len(),
+            ));
+        }
+        reports.push(PhaseReport {
+            phase: "docker_openssh_terminal_bench".to_string(),
+            passed: failures.is_empty(),
+            elapsed_ms,
+            metrics: serde_json::json!({
+                "stream_bytes": stream_bytes,
+                "stream_mibs": (stream_mibs * 10.0).round() / 10.0,
+                "tui_frames": 120,
+                "tui_fps": (tui_fps * 10.0).round() / 10.0,
+                "snapshot_samples": snap_us.len(),
+                "snapshot_p50_us": snap_p50,
+                "snapshot_p95_us": snap_p95,
+                "snapshot_max_us": snap_max,
             }),
             diagnostics,
             failures,

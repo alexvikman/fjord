@@ -10,10 +10,101 @@ use fjord_term::palette::TerminalPalette;
 use fjord_term::{RenderSnapshot, Terminal};
 
 fn main() {
-    println!("=== Fjord Terminal Pipeline Microbenchmark ===");
+    println!("=== Fjord Terminal Pipeline Microbenchmark (120x80 VT + 160x50 TUI) ===");
+    bench_vt_six_categories();
     bench_ansi_throughput();
     bench_dec2026_tui_snapshots();
     bench_scrollback_search();
+}
+
+fn measure_vt_throughput(label: &str, payload: &[u8], min_bytes: usize) {
+    let mut best_mibs = 0.0f64;
+    let mut samples = [0.0f64; 3];
+    for sample in &mut samples {
+        let (term, handle) = Terminal::spawn_headless(SessionSize::new(120, 80), false, |_| {});
+        let reps = min_bytes.div_ceil(payload.len().max(1)).max(1);
+        let total_bytes = reps * payload.len();
+        let t0 = Instant::now();
+        for _ in 0..reps {
+            handle.feed(payload);
+        }
+        let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
+        let mibs = (total_bytes as f64 / 1_000_000.0) / elapsed;
+        *sample = mibs;
+        if mibs > best_mibs {
+            best_mibs = mibs;
+        }
+        term.close();
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let median = samples[1];
+    println!("  {label:<20} median={median:>8.1} MB/s  (best={best_mibs:>8.1} MB/s)");
+}
+
+fn bench_vt_six_categories() {
+    println!("0. Headless VT processing throughput (120x80, median of 3 runs):");
+
+    // 1. Pure ASCII text lines
+    let ascii = "The quick brown fox jumps over the lazy dog 0123456789!@#$%^&*()_+-=[]{}\r\n"
+        .repeat(128)
+        .into_bytes();
+    measure_vt_throughput("ASCII", &ascii, 64 * 1024 * 1024);
+
+    // 2. Repeated Unicode (multi-byte UTF-8)
+    let unicode = "ÅÄÖ Привет 世界 日本語 한국어 café naïve résumé — 🚀✨\r\n"
+        .repeat(128)
+        .into_bytes();
+    measure_vt_throughput("Unicode", &unicode, 32 * 1024 * 1024);
+
+    // 3. Unique Unicode (broad BMP + SMP codepoint sweep)
+    let mut unique_u = String::with_capacity(64 * 1024);
+    for cp in 0x00A1u32..0x2FFF {
+        if let Some(ch) = char::from_u32(cp)
+            && !ch.is_control()
+        {
+            unique_u.push(ch);
+            if unique_u.len().is_multiple_of(120) {
+                unique_u.push_str("\r\n");
+            }
+        }
+    }
+    measure_vt_throughput("Unique Unicode", unique_u.as_bytes(), 16 * 1024 * 1024);
+
+    // 4. Heavy CSI (SGR truecolor + cursor moves + erases)
+    let mut csi = Vec::with_capacity(16 * 1024);
+    for r in 1..=80u32 {
+        let line = format!(
+            "\x1b[{r};1H\x1b[38;2;{};{};220m\x1b[48;2;20;24;32m\x1b[1mROW {r:02}\x1b[0m \x1b[K",
+            (r * 3) % 255,
+            (r * 7) % 255
+        );
+        csi.extend_from_slice(line.as_bytes());
+    }
+    measure_vt_throughput("CSI", &csi, 32 * 1024 * 1024);
+
+    // 5. Inline graphics (valid chunked 128x128 RGBA = 65,536 raw / 87,384 base64 bytes)
+    let mut img_payload = Vec::with_capacity(90 * 1024);
+    let b64_row = "A".repeat(4096);
+    img_payload.extend_from_slice(b"\x1b_Gi=1,a=t,f=32,s=128,v=128,q=2,m=1;");
+    img_payload.extend_from_slice(b64_row.as_bytes());
+    img_payload.extend_from_slice(b"\x1b\\");
+    for _ in 0..20 {
+        img_payload.extend_from_slice(b"\x1b_Gm=1;");
+        img_payload.extend_from_slice(b64_row.as_bytes());
+        img_payload.extend_from_slice(b"\x1b\\");
+    }
+    let tail = "A".repeat(1368);
+    img_payload.extend_from_slice(b"\x1b_Gm=0;");
+    img_payload.extend_from_slice(tail.as_bytes());
+    img_payload.extend_from_slice(b"\x1b\\");
+    measure_vt_throughput("Images (APC G)", &img_payload, 32 * 1024 * 1024);
+
+    // 6. Long escape codes (long OSC / DCS / APC sequences)
+    let mut long_esc = Vec::with_capacity(64 * 1024);
+    long_esc.extend_from_slice(b"\x1b]0;");
+    long_esc.resize(long_esc.len() + 32 * 1024, b'X');
+    long_esc.push(0x07);
+    measure_vt_throughput("Long escape codes", &long_esc, 64 * 1024 * 1024);
 }
 
 fn bench_ansi_throughput() {

@@ -175,6 +175,7 @@ pub(crate) struct GraphicsStore {
     total_bytes: usize,
     placements: Vec<StoredPlacement>,
     pending: Option<PendingChunk>,
+    reusable_b64_buf: Vec<u8>,
     next_auto_id: u32,
 }
 
@@ -186,6 +187,7 @@ impl Default for GraphicsStore {
 
 impl GraphicsStore {
     const PER_IMAGE_OVERHEAD_BYTES: usize = 256;
+    const MAX_REUSABLE_B64_CAP: usize = 512 * 1024;
 
     pub(crate) fn new() -> Self {
         Self {
@@ -195,6 +197,7 @@ impl GraphicsStore {
             total_bytes: 0,
             placements: Vec::new(),
             pending: None,
+            reusable_b64_buf: Vec::new(),
             next_auto_id: 1,
         }
     }
@@ -384,75 +387,80 @@ impl GraphicsStore {
         let chunk_params = GraphicsParams::parse(control_str);
 
         // If a chunked transfer is already in progress, append payload until `m=0`.
-        let (params, full_b64): (GraphicsParams, Vec<u8>) = if let Some(mut pending) =
-            self.pending.take()
-        {
-            if pending.payload_b64.len() + payload_bytes.len() > MAX_PENDING_BASE64_BYTES {
-                return GraphicsCommandOutcome {
-                    reply: format_reply(
-                        pending.params.image_id,
-                        pending.params.placement_id,
-                        pending.params.quiet,
-                        Err("EFBIG:image payload exceeds limit"),
-                    ),
-                    cursor_advance_rows: 0,
-                    placed_cols: 0,
-                    dirty: false,
-                };
-            }
-            pending.payload_b64.extend_from_slice(payload_bytes);
-            if chunk_params.more_chunks {
-                self.pending = Some(pending);
+        let (params, full_b64): (GraphicsParams, std::borrow::Cow<'_, [u8]>) =
+            if let Some(mut pending) = self.pending.take() {
+                if pending.payload_b64.len() + payload_bytes.len() > MAX_PENDING_BASE64_BYTES {
+                    return GraphicsCommandOutcome {
+                        reply: format_reply(
+                            pending.params.image_id,
+                            pending.params.placement_id,
+                            pending.params.quiet,
+                            Err("EFBIG:image payload exceeds limit"),
+                        ),
+                        cursor_advance_rows: 0,
+                        placed_cols: 0,
+                        dirty: false,
+                    };
+                }
+                pending.payload_b64.extend_from_slice(payload_bytes);
+                if chunk_params.more_chunks {
+                    self.pending = Some(pending);
+                    return GraphicsCommandOutcome {
+                        reply: None,
+                        cursor_advance_rows: 0,
+                        placed_cols: 0,
+                        dirty: false,
+                    };
+                }
+                (pending.params, std::borrow::Cow::Owned(pending.payload_b64))
+            } else if chunk_params.more_chunks {
+                if chunk_params.medium != 'd' {
+                    return GraphicsCommandOutcome {
+                        reply: format_reply(
+                            chunk_params.image_id,
+                            chunk_params.placement_id,
+                            chunk_params.quiet,
+                            Err("ENOTSUP:only direct transmission is supported"),
+                        ),
+                        cursor_advance_rows: 0,
+                        placed_cols: 0,
+                        dirty: false,
+                    };
+                }
+                if payload_bytes.len() > MAX_PENDING_BASE64_BYTES {
+                    return GraphicsCommandOutcome {
+                        reply: format_reply(
+                            chunk_params.image_id,
+                            chunk_params.placement_id,
+                            chunk_params.quiet,
+                            Err("EFBIG:image payload exceeds limit"),
+                        ),
+                        cursor_advance_rows: 0,
+                        placed_cols: 0,
+                        dirty: false,
+                    };
+                }
+                let mut buf = std::mem::take(&mut self.reusable_b64_buf);
+                buf.clear();
+                if buf.capacity() < payload_bytes.len().max(16 * 1024) {
+                    buf.reserve(payload_bytes.len().max(16 * 1024));
+                }
+                buf.extend_from_slice(payload_bytes);
+                self.pending = Some(PendingChunk {
+                    params: chunk_params,
+                    payload_b64: buf,
+                });
                 return GraphicsCommandOutcome {
                     reply: None,
                     cursor_advance_rows: 0,
                     placed_cols: 0,
                     dirty: false,
                 };
-            }
-            (pending.params, pending.payload_b64)
-        } else if chunk_params.more_chunks {
-            if chunk_params.medium != 'd' {
-                return GraphicsCommandOutcome {
-                    reply: format_reply(
-                        chunk_params.image_id,
-                        chunk_params.placement_id,
-                        chunk_params.quiet,
-                        Err("ENOTSUP:only direct transmission is supported"),
-                    ),
-                    cursor_advance_rows: 0,
-                    placed_cols: 0,
-                    dirty: false,
-                };
-            }
-            if payload_bytes.len() > MAX_PENDING_BASE64_BYTES {
-                return GraphicsCommandOutcome {
-                    reply: format_reply(
-                        chunk_params.image_id,
-                        chunk_params.placement_id,
-                        chunk_params.quiet,
-                        Err("EFBIG:image payload exceeds limit"),
-                    ),
-                    cursor_advance_rows: 0,
-                    placed_cols: 0,
-                    dirty: false,
-                };
-            }
-            self.pending = Some(PendingChunk {
-                params: chunk_params,
-                payload_b64: payload_bytes.to_vec(),
-            });
-            return GraphicsCommandOutcome {
-                reply: None,
-                cursor_advance_rows: 0,
-                placed_cols: 0,
-                dirty: false,
+            } else {
+                (chunk_params, std::borrow::Cow::Borrowed(payload_bytes))
             };
-        } else {
-            (chunk_params, payload_bytes.to_vec())
-        };
 
-        match params.action {
+        let outcome = match params.action {
             // Query graphics support without storing or displaying.
             'q' => {
                 if params.medium != 'd' {
@@ -616,7 +624,14 @@ impl GraphicsStore {
                 placed_cols: 0,
                 dirty: false,
             },
+        };
+        if let std::borrow::Cow::Owned(mut buf) = full_b64
+            && buf.capacity() <= Self::MAX_REUSABLE_B64_CAP
+        {
+            buf.clear();
+            self.reusable_b64_buf = buf;
         }
+        outcome
     }
 
     /// Decode and place an `OSC 1337;File=<args>:<base64>` inline image payload.
@@ -1104,14 +1119,20 @@ fn compute_placement_cells(
 }
 
 fn decode_image_payload(params: &GraphicsParams, b64: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    let stripped: Vec<u8> = b64
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    let decoded = BASE64
-        .decode(&stripped)
-        .map_err(|_| "EINVAL:invalid base64 payload".to_string())?;
+    let decoded = match BASE64.decode(b64) {
+        Ok(d) => d,
+        Err(_) if b64.iter().any(u8::is_ascii_whitespace) => {
+            let stripped: Vec<u8> = b64
+                .iter()
+                .copied()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect();
+            BASE64
+                .decode(&stripped)
+                .map_err(|_| "EINVAL:invalid base64 payload".to_string())?
+        }
+        Err(_) => return Err("EINVAL:invalid base64 payload".to_string()),
+    };
 
     let raw_bytes = if params.compression == 'z' {
         let mut decoder = ZlibDecoder::new(decoded.as_slice());
@@ -1131,7 +1152,7 @@ fn decode_image_payload(params: &GraphicsParams, b64: &[u8]) -> Result<(u32, u32
 
     match params.format {
         100 => decode_png_to_bgra(&raw_bytes),
-        32 => decode_raw_rgba_to_bgra(params.src_width, params.src_height, &raw_bytes),
+        32 => decode_raw_rgba_to_bgra(params.src_width, params.src_height, raw_bytes),
         24 => decode_raw_rgb_to_bgra(params.src_width, params.src_height, &raw_bytes),
         _ => Err("ENOTSUP:unsupported pixel format".to_string()),
     }
@@ -1154,17 +1175,17 @@ fn validate_dimensions(width: u32, height: u32) -> Result<usize, String> {
 fn decode_raw_rgba_to_bgra(
     width: u32,
     height: u32,
-    raw: &[u8],
+    mut raw: Vec<u8>,
 ) -> Result<(u32, u32, Vec<u8>), String> {
     let expected = validate_dimensions(width, height)?;
     if raw.len() < expected {
         return Err("EINVAL:truncated RGBA image payload".to_string());
     }
-    let mut bgra = raw[..expected].to_vec();
-    for px in bgra.as_chunks_mut::<4>().0 {
+    raw.truncate(expected);
+    for px in raw.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
-    Ok((width, height, bgra))
+    Ok((width, height, raw))
 }
 
 fn decode_raw_rgb_to_bgra(
@@ -1215,18 +1236,22 @@ fn decode_png_to_bgra(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let frame = reader
         .next_frame(&mut buf)
         .map_err(|_| "EINVAL:corrupt PNG image data".to_string())?;
-    let src = &buf[..frame.buffer_size()];
+    let frame_size = frame.buffer_size();
+    if frame.color_type == png::ColorType::Rgba {
+        buf.truncate(frame_size);
+        for px in buf.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        if buf.len() != expected_bgra {
+            return Err("EINVAL:unexpected PNG RGBA frame size".to_string());
+        }
+        return Ok((width, height, buf));
+    }
 
+    let src = &buf[..frame_size];
     let mut bgra = Vec::with_capacity(expected_bgra);
     match frame.color_type {
-        png::ColorType::Rgba => {
-            for px in src.as_chunks::<4>().0 {
-                bgra.push(px[2]);
-                bgra.push(px[1]);
-                bgra.push(px[0]);
-                bgra.push(px[3]);
-            }
-        }
+        png::ColorType::Rgba => unreachable!(),
         png::ColorType::Rgb => {
             for px in src.as_chunks::<3>().0 {
                 bgra.push(px[2]);

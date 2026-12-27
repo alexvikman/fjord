@@ -80,7 +80,7 @@ enum InlineExtEvent {
 /// Uses strictly 7-bit `ESC` introducers so UTF-8 continuation bytes (`0x80..=0xBF`,
 /// including `0x90`, `0x9B`, `0x9C`, `0x9D`, `0x9F` in emojis and Cyrillic/Unicode text)
 /// can never trigger false control-sequence transitions.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct InlineExtState {
     state: ExtScanState,
     esc_inter: u8,
@@ -88,6 +88,13 @@ pub(crate) struct InlineExtState {
     csi_overflow: bool,
     dcs_buf: Vec<u8>,
     dcs_overflow: bool,
+    vte_ground_clean: bool,
+}
+
+impl Default for InlineExtState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl InlineExtState {
@@ -99,6 +106,7 @@ impl InlineExtState {
             csi_overflow: false,
             dcs_buf: Vec::with_capacity(MAX_EXT_DCS_BUF),
             dcs_overflow: false,
+            vte_ground_clean: true,
         }
     }
 
@@ -522,6 +530,10 @@ pub(crate) struct AdvanceContext<'a> {
     pub(crate) dynamic_colors: Option<&'a Mutex<Colors>>,
     pub(crate) modify_other_keys: Option<&'a AtomicU8>,
     pub(crate) resize_gen: u64,
+    /// True when the upstream protocol scanner and OSC guard were in Ground state before this chunk.
+    pub(crate) vte_starts_ground: bool,
+    /// True when the upstream protocol scanner and OSC guard are in Ground state after this chunk.
+    pub(crate) vte_ends_ground: bool,
 }
 
 impl InlineExtState {
@@ -531,7 +543,8 @@ impl InlineExtState {
     ///
     /// When `hint_has_ext` is `false` and the scanner is in `Ground` state (e.g. `ProtocolInterceptor`
     /// already confirmed the chunk contains no inline extensions or trailing partial sequence),
-    /// skips the inline byte-scan entirely and dispatches straight into `vte::ansi::Processor`.
+    /// skips the inline byte-scan entirely and dispatches through the Ground-state bulk fast path
+    /// (falling back seamlessly to `vte::ansi::Processor` for any unconsumed tail).
     pub(crate) fn advance_term<T, F>(
         &mut self,
         parser: &mut ansi::Processor,
@@ -546,6 +559,19 @@ impl InlineExtState {
     {
         // Fast path: skip byte scanning when no inline extensions or partial sequences are present.
         if self.is_ground() && (!hint_has_ext || memchr::memchr(0x1b, bytes).is_none()) {
+            let mut offset = 0usize;
+            if self.vte_ground_clean && ctx.vte_starts_ground {
+                offset = crate::fast_path::advance_ground_bulk(
+                    term,
+                    ctx.grapheme,
+                    ctx.resize_gen,
+                    bytes,
+                );
+                if offset == bytes.len() {
+                    return;
+                }
+            }
+            let tail = &bytes[offset..];
             let mut handler = FjordTermHandler::with_context(
                 term,
                 ctx.grapheme,
@@ -553,7 +579,8 @@ impl InlineExtState {
                 ctx.modify_other_keys,
                 ctx.resize_gen,
             );
-            parser.advance(&mut handler, bytes);
+            parser.advance(&mut handler, tail);
+            self.vte_ground_clean = ctx.vte_ends_ground && std::str::from_utf8(tail).is_ok();
             return;
         }
 
@@ -648,6 +675,8 @@ impl InlineExtState {
             );
             parser.advance(&mut handler, &bytes[segment_start..]);
         }
+        self.vte_ground_clean =
+            ctx.vte_ends_ground && self.is_ground() && std::str::from_utf8(bytes).is_ok();
     }
 }
 
@@ -1322,13 +1351,15 @@ mod tests {
         }
 
         fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+            let vte_starts_ground = self.interceptor.is_ground() && !self.osc_guard.is_active();
             let scan = self.interceptor.scan(bytes);
             let mut all_replies = scan.replies;
-            let safe = if self.osc_guard.is_active() || scan.has_osc {
+            let safe = if self.osc_guard.is_active() || scan.has_osc || scan.has_apc {
                 self.osc_guard.filter(bytes, &mut self.osc_scratch)
             } else {
                 bytes
             };
+            let vte_ends_ground = self.interceptor.is_ground() && !self.osc_guard.is_active();
             let rgen = self.resize_gen.load(Ordering::Acquire);
             let pending = Arc::clone(&self.pending_replies);
             let mut emit = |reply: Vec<u8>| {
@@ -1342,6 +1373,8 @@ mod tests {
                     dynamic_colors: Some(self.dynamic_colors.as_ref()),
                     modify_other_keys: Some(self.modify_other_keys.as_ref()),
                     resize_gen: rgen,
+                    vte_starts_ground,
+                    vte_ends_ground,
                 },
                 scan.has_inline_ext,
                 safe,
