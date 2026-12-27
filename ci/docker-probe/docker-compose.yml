@@ -1,0 +1,133 @@
+name: fjord-docker-probe
+
+networks:
+  edge:
+    driver: bridge
+  isolated:
+    driver: bridge
+    internal: true
+
+services:
+  openssh:
+    build: .
+    image: fjord-docker-probe:local
+    environment:
+      PROBE_ROLE: openssh
+      PROBE_USER: probe
+      PROBE_PASS: ${FJORD_DOCKER_PASS}
+    volumes:
+      - ${FJORD_DOCKER_KEYS_DIR}:/run/probe-keys:ro
+    ports:
+      - "127.0.0.1:22211:22"
+    networks:
+      - edge
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+
+  bastion:
+    image: fjord-docker-probe:local
+    depends_on:
+      - openssh
+    environment:
+      PROBE_ROLE: bastion
+      PROBE_USER: probe
+      PROBE_PASS: ${FJORD_DOCKER_PASS}
+    volumes:
+      - ${FJORD_DOCKER_KEYS_DIR}:/run/probe-keys:ro
+    ports:
+      - "127.0.0.1:22212:22"
+    networks:
+      - edge
+      - isolated
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+
+  internal:
+    image: fjord-docker-probe:local
+    depends_on:
+      - openssh
+    environment:
+      PROBE_ROLE: internal
+      PROBE_USER: probe
+      PROBE_PASS: ${FJORD_DOCKER_PASS}
+    volumes:
+      - ${FJORD_DOCKER_KEYS_DIR}:/run/probe-keys:ro
+    networks:
+      - isolated
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+
+  dropbear:
+    image: fjord-docker-probe:local
+    depends_on:
+      - openssh
+    environment:
+      PROBE_ROLE: dropbear
+      PROBE_USER: probe
+      PROBE_PASS: ${FJORD_DOCKER_PASS}
+    volumes:
+      - ${FJORD_DOCKER_KEYS_DIR}:/run/probe-keys:ro
+      - ${FJORD_DOCKER_OUT_DIR}:/run/probe-out
+    ports:
+      - "127.0.0.1:22213:22"
+    networks:
+      - edge
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22 && test -s /run/probe-out/dropbear_host.pub"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+
+  proxy:
+    image: fjord-docker-probe:local
+    depends_on:
+      - openssh
+    environment:
+      PROBE_ROLE: proxy
+      PROBE_USER: probe
+      PROBE_PASS: ${FJORD_DOCKER_PASS}
+      PROXY_USER: fjordproxy
+      PROXY_PASS: ${FJORD_DOCKER_PROXY_PASS}
+    volumes:
+      - ${FJORD_DOCKER_KEYS_DIR}:/run/probe-keys:ro
+    ports:
+      - "127.0.0.1:22214:8888"
+      - "127.0.0.1:22215:1080"
+    networks:
+      - edge
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8888 && nc -z 127.0.0.1 1080"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+
+  openssh-netem:
+    image: fjord-docker-probe:local
+    depends_on:
+      - openssh
+    cap_add:
+      - NET_ADMIN
+    environment:
+      PROBE_ROLE: openssh-netem
+      PROBE_USER: probe
+      PROBE_PASS: ${FJORD_DOCKER_PASS}
+    volumes:
+      - ${FJORD_DOCKER_KEYS_DIR}:/run/probe-keys:ro
+    ports:
+      - "127.0.0.1:22216:22"
+    networks:
+      - edge
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 1s
+      timeout: 2s
+      retries: 20

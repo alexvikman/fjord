@@ -2100,3 +2100,59 @@ fn loopback_sftp_remote_symlink_never_followed_in_tree_or_recursive_delete() {
         b"DO_NOT_DELETE"
     );
 }
+
+#[test]
+fn loopback_sftp_preserves_jump_host_and_proxy_passwords_in_epoch_cache() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("sftp-hop-creds");
+    let kh = work.path().join("known_hosts");
+
+    let bastion = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions {
+            username: "jump-user".to_string(),
+            password: Some("jump-secret-1".to_string()),
+            ..Default::default()
+        }))
+        .expect("start bastion");
+    let target = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions {
+            username: "target-user".to_string(),
+            password: Some("target-secret-2".to_string()),
+            ..Default::default()
+        }))
+        .expect("start target");
+    let http_proxy = rt
+        .block_on(LoopbackHttpProxy::start(Some((
+            "puser".to_string(),
+            "ppass".to_string(),
+        ))))
+        .expect("start http proxy");
+
+    bastion.write_known_hosts_entry(&kh).unwrap();
+    target.write_known_hosts_entry(&kh).unwrap();
+    fs::write(target.sftp_root().join("hop.txt"), b"HOP_SFTP_OK").unwrap();
+
+    // 1. SFTP over password-authenticated ProxyJump (different passwords on bastion & target).
+    let mut jump_cfg = target.ssh_config(kh.clone());
+    jump_cfg.jump_host = Some(Box::new(bastion.ssh_config(kh.clone())));
+    let sftp_jump = SftpSession::new(jump_cfg);
+    let listing = sftp_jump
+        .list_directory_blocking("/".to_string())
+        .expect("SFTP over password-authenticated ProxyJump must succeed");
+    assert!(listing.entries.iter().any(|e| e.name == "hop.txt"));
+
+    // 2. SFTP over password-authenticated HTTP CONNECT proxy.
+    let mut proxy_cfg = target.ssh_config(kh);
+    proxy_cfg.proxy = Some(
+        SshProxyConfig::parse(&format!(
+            "http://puser:ppass@127.0.0.1:{}",
+            http_proxy.port()
+        ))
+        .unwrap(),
+    );
+    let sftp_proxy = SftpSession::new(proxy_cfg);
+    let listing2 = sftp_proxy
+        .list_directory_blocking("/".to_string())
+        .expect("SFTP over authenticated HTTP CONNECT proxy must succeed");
+    assert!(listing2.entries.iter().any(|e| e.name == "hop.txt"));
+}

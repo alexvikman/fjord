@@ -147,7 +147,7 @@ COMMANDS:
     --profile                               Launch with flight-recorder profiler enabled
     --probe [OPTIONS]                       Run headless protocol/RFC/stress probe (no GUI)
       --self-check                          Spin up local loopback servers + PTY + VT/RFC suite
-      --mode=loopback|term|pty|vault|ssh|sftp|all Select probe phases (default: loopback or all)
+      --mode=loopback|term|pty|vault|fuzz|soak|docker|ssh|sftp|all Select probe phases
       --host=<HOST> [--port=22] [--user=U]  Live external SSH/SFTP target (or use .probe.env)
       --stress-mb=<N>                       Terminal throughput stress size in MiB (default: 8)
     help, -h, --help                        Show this help message

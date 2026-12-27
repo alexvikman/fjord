@@ -306,26 +306,85 @@ pub struct SftpSession {
 /// avoids re-prompting for passwords or 2FA when starting downloads/uploads. If a server hits
 /// `MaxSessions` or drops mid-transfer, the zeroized RAM-only session password lets worker
 /// connections authenticate without nagging the user — and is wiped on tab close or vault lock.
+/// Epoch-scoped RAM cache for passwords across an SFTP session's target and jump-host hops
+/// (including any authenticated outbound HTTP/SOCKS5 proxy passwords), automatically zeroized
+/// on drop or when `AUTH_CACHE_EPOCH` advances (vault lock).
+#[derive(Clone, Default)]
+struct CachedHopSecret {
+    auth_password: Option<(Zeroizing<String>, bool)>,
+    proxy_password: Option<Zeroizing<String>>,
+}
+
+fn extract_hop_secrets(config: &SshConfig) -> Vec<CachedHopSecret> {
+    let mut out = Vec::new();
+    let mut cursor = Some(config);
+    while let Some(hop) = cursor {
+        let auth_password = match &hop.auth {
+            SshAuth::Agent => None,
+            SshAuth::AgentOrPassword(pwd) if !pwd.is_empty() => Some((pwd.clone(), false)),
+            SshAuth::Password(pwd) if !pwd.is_empty() => Some((pwd.clone(), true)),
+            _ => None,
+        };
+        let proxy_password = hop
+            .proxy
+            .as_ref()
+            .and_then(|p| p.password.as_ref())
+            .filter(|p| !p.is_empty())
+            .cloned();
+        out.push(CachedHopSecret {
+            auth_password,
+            proxy_password,
+        });
+        cursor = hop.jump_host.as_deref();
+    }
+    out
+}
+
+fn apply_hop_secrets(config: &mut SshConfig, secrets: &[CachedHopSecret]) {
+    let mut cursor = Some(config);
+    let mut idx = 0usize;
+    while let Some(hop) = cursor {
+        if let Some(sec) = secrets.get(idx) {
+            if matches!(hop.auth, SshAuth::Agent)
+                && let Some((ref pwd, password_only)) = sec.auth_password
+            {
+                hop.auth = if password_only {
+                    SshAuth::Password(pwd.clone())
+                } else {
+                    SshAuth::AgentOrPassword(pwd.clone())
+                };
+            }
+            if let Some(ref mut proxy) = hop.proxy
+                && proxy.password.is_none()
+                && let Some(ref ppwd) = sec.proxy_password
+            {
+                proxy.password = Some(ppwd.clone());
+            }
+        }
+        idx += 1;
+        cursor = hop.jump_host.as_deref_mut();
+    }
+}
+
 struct SftpSharedTransport {
     handle: AsyncMutex<Option<(u64, Arc<Handle<FjordClientHandler>>)>>,
-    session_password: SyncMutex<Option<(u64, Zeroizing<String>)>>,
-    password_only: bool,
+    hop_secrets: SyncMutex<Option<(u64, Vec<CachedHopSecret>)>>,
 }
 
 impl SftpSharedTransport {
-    fn new(initial_password: Option<Zeroizing<String>>, password_only: bool) -> Self {
-        let session_password = initial_password
-            .filter(|p| !p.is_empty())
-            .map(|p| (auth_cache_epoch(), p));
+    fn new(initial_secrets: Vec<CachedHopSecret>) -> Self {
+        let has_any = initial_secrets
+            .iter()
+            .any(|s| s.auth_password.is_some() || s.proxy_password.is_some());
+        let hop_secrets = has_any.then(|| (auth_cache_epoch(), initial_secrets));
         Self {
             handle: AsyncMutex::new(None),
-            session_password: SyncMutex::new(session_password),
-            password_only,
+            hop_secrets: SyncMutex::new(hop_secrets),
         }
     }
 
     fn purge_session_password(&self) {
-        self.session_password.lock().take();
+        self.hop_secrets.lock().take();
     }
 
     async fn live_handle(&self) -> Option<Arc<Handle<FjordClientHandler>>> {
@@ -366,15 +425,10 @@ impl SftpSharedTransport {
     }
 
     fn effective_config(&self, base: &SshConfig) -> SshConfig {
-        if !matches!(base.auth, SshAuth::Agent) {
-            return base.clone();
-        }
         let epoch = auth_cache_epoch();
-        let mut guard = self.session_password.lock();
+        let mut guard = self.hop_secrets.lock();
         let cached = match guard.as_ref() {
-            Some((saved_epoch, pwd)) if *saved_epoch == epoch && !pwd.is_empty() => {
-                Some(pwd.clone())
-            }
+            Some((saved_epoch, secrets)) if *saved_epoch == epoch => Some(secrets.clone()),
             Some(_) => {
                 *guard = None;
                 None
@@ -383,12 +437,8 @@ impl SftpSharedTransport {
         };
         drop(guard);
         let mut cfg = base.clone();
-        if let Some(pwd) = cached {
-            cfg.auth = if self.password_only {
-                SshAuth::Password(pwd)
-            } else {
-                SshAuth::AgentOrPassword(pwd)
-            };
+        if let Some(secrets) = cached {
+            apply_hop_secrets(&mut cfg, &secrets);
         }
         cfg
     }
@@ -398,13 +448,34 @@ impl SftpSharedTransport {
             return;
         }
         let epoch = auth_cache_epoch();
-        *self.session_password.lock() = Some((epoch, password));
+        let mut guard = self.hop_secrets.lock();
+        match guard.as_mut() {
+            Some((saved_epoch, secrets)) if *saved_epoch == epoch => {
+                if let Some(first) = secrets.first_mut() {
+                    first.auth_password = Some((password, false));
+                } else {
+                    secrets.push(CachedHopSecret {
+                        auth_password: Some((password, false)),
+                        proxy_password: None,
+                    });
+                }
+            }
+            _ => {
+                *guard = Some((
+                    epoch,
+                    vec![CachedHopSecret {
+                        auth_password: Some((password, false)),
+                        proxy_password: None,
+                    }],
+                ));
+            }
+        }
     }
 }
 
 impl Drop for SftpSharedTransport {
     fn drop(&mut self) {
-        self.session_password.get_mut().take();
+        self.hop_secrets.get_mut().take();
         if let Some((_, handle)) = self.handle.get_mut().take() {
             runtime().spawn(async move {
                 if Arc::strong_count(&handle) == 1 && !handle.is_closed() {
@@ -438,18 +509,15 @@ impl Drop for SftpSessionInner {
 
 impl SftpSession {
     pub fn new(config: SshConfig) -> Self {
-        // Move any vault/initial password into the epoch-scoped RAM cache and strip it from the
-        // long-lived `SshConfig` so locking the vault immediately invalidates and zeroizes it.
-        let (initial_password, password_only) = match &config.auth {
-            SshAuth::Agent => (None, false),
-            SshAuth::AgentOrPassword(pwd) => (Some(pwd.clone()), false),
-            SshAuth::Password(pwd) => (Some(pwd.clone()), true),
-        };
+        // Move any vault/initial passwords (across the target hop, jump-host chain, and
+        // authenticated proxies) into the epoch-scoped RAM cache and strip them from the
+        // long-lived `SshConfig` so locking the vault immediately invalidates and zeroizes them.
+        let initial_secrets = extract_hop_secrets(&config);
         let sanitized_config = config.without_password();
         Self {
             inner: Arc::new(SftpSessionInner {
                 config: sanitized_config,
-                shared: Arc::new(SftpSharedTransport::new(initial_password, password_only)),
+                shared: Arc::new(SftpSharedTransport::new(initial_secrets)),
                 client: AsyncMutex::new(None),
             }),
         }

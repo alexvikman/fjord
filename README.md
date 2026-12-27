@@ -149,8 +149,15 @@ cargo run -p fjord-app
 # Run with the flight-recorder profiler enabled (`profiles/latest*.{jsonl,txt}` + `perf.jsonl`)
 cargo run --release -p fjord-app -- --profile
 
-# Run headless self-check (spins up in-process loopback SSH/SFTP/Proxy/Forward servers + local PTY + VT/ECMA-48 RFC & stress checks)
+# Run headless self-check (spins up in-process loopback SSH/SFTP/Proxy/Forward servers + local PTY + VT/ECMA-48 RFC, parser fuzz & stress checks)
 cargo run --release -p fjord-app -- --probe --self-check
+
+# Run deep parser mutation fuzzing (4,000 iterations) or FD/memory soak test
+cargo run --release -p fjord-app -- --probe --mode=fuzz
+cargo run --release -p fjord-app -- --probe --mode=soak
+
+# Spin up the ephemeral Docker interop & WAN chaos lab (real OpenSSH + HostCert + tmux, isolated Bastion->Internal ProxyJump, Dropbear, tinyproxy/dante-server, tc netem)
+./ci/docker-probe/run.sh
 
 # Probe a live OpenSSH host (or configure FJORD_PROBE_HOST in git-ignored `.probe.env`)
 cargo run --release -p fjord-app -- --probe --mode=live --host=example.local --user=alice

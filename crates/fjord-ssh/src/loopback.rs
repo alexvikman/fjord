@@ -41,6 +41,12 @@ pub fn ephemeral_ed25519_key(seed: u8) -> PrivateKey {
     PrivateKey::from(kp)
 }
 
+/// Load an unencrypted OpenSSH private key file into memory (used by Docker interop probes).
+pub fn load_openssh_private_key(path: &Path) -> Result<PrivateKey, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("read key file failed: {e}"))?;
+    PrivateKey::from_openssh(&raw).map_err(|e| format!("parse OpenSSH private key failed: {e}"))
+}
+
 /// Sign an OpenSSH host certificate for `host_key` using `ca_key`.
 pub fn sign_host_certificate(
     host_key: &PrivateKey,

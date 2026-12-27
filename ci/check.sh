@@ -53,7 +53,7 @@ run_deps() {
 
 run_scripts() {
     echo "==> shellcheck"
-    shellcheck ci/*.sh scripts/*.sh .githooks/pre-commit
+    shellcheck ci/*.sh ci/docker-probe/*.sh scripts/*.sh .githooks/pre-commit
 }
 
 run_secrets() {

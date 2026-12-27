@@ -62,6 +62,9 @@ enum ProbeMode {
     Term,
     Pty,
     Vault,
+    Fuzz,
+    Soak,
+    Docker,
     Ssh,
     Sftp,
     Live,
@@ -132,6 +135,9 @@ pub fn run_cli(args: &[String]) -> i32 {
     let run_term = matches!(opts.mode, ProbeMode::All | ProbeMode::Loopback | ProbeMode::Term);
     let run_pty = matches!(opts.mode, ProbeMode::All | ProbeMode::Loopback | ProbeMode::Pty);
     let run_vault = matches!(opts.mode, ProbeMode::All | ProbeMode::Loopback | ProbeMode::Vault);
+    let run_fuzz = matches!(opts.mode, ProbeMode::All | ProbeMode::Loopback | ProbeMode::Fuzz);
+    let run_soak = matches!(opts.mode, ProbeMode::Soak);
+    let run_docker = matches!(opts.mode, ProbeMode::Docker);
     let run_loopback_ssh = matches!(opts.mode, ProbeMode::All | ProbeMode::Loopback);
     let run_live = matches!(
         opts.mode,
@@ -168,10 +174,30 @@ pub fn run_cli(args: &[String]) -> i32 {
         phases.push(inv);
     }
 
+    if run_fuzz {
+        let iters = if opts.mode == ProbeMode::Fuzz { 4_000 } else { 400 };
+        let rep = run_parser_fuzz_phase(iters);
+        print_phase_report(&rep);
+        phases.push(rep);
+    }
+
+    if run_soak {
+        let rep = run_resource_soak_phase();
+        print_phase_report(&rep);
+        phases.push(rep);
+    }
+
     if run_loopback_ssh {
         let rep = run_loopback_ssh_sftp_forward_phase();
         print_phase_report(&rep);
         phases.push(rep);
+    }
+
+    if run_docker {
+        for rep in run_docker_interop_phases() {
+            print_phase_report(&rep);
+            phases.push(rep);
+        }
     }
 
     if run_live {
@@ -183,8 +209,8 @@ pub fn run_cli(args: &[String]) -> i32 {
     profiler::milestone("probe", "complete", format!("phases={}", phases.len()));
     let summary_path = profiler::flush_summary_sync();
 
-    if opts.self_check || run_loopback_ssh {
-        let rep = run_profiler_validation_phase(&summary_path, run_loopback_ssh, run_term);
+    if opts.self_check || run_loopback_ssh || run_docker {
+        let rep = run_profiler_validation_phase(&summary_path, run_loopback_ssh || run_docker, run_term);
         print_phase_report(&rep);
         phases.push(rep);
     }
@@ -2662,6 +2688,1021 @@ fn run_live_host_phase(opts: &ProbeOptions) -> PhaseReport {
 }
 
 // ============================================================================
+// Phase 5b: Deterministic In-Process Parser Mutation Fuzzing (`--mode=fuzz`)
+// ============================================================================
+
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn next_usize(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            0
+        } else {
+            (self.next_u64() as usize) % bound
+        }
+    }
+}
+
+fn run_parser_fuzz_phase(iterations: usize) -> PhaseReport {
+    let t0 = Instant::now();
+    let mut diagnostics = Vec::new();
+    let mut failures = Vec::new();
+    let palette = TerminalPalette::default();
+    let seed: u64 = 0xF10D_2026_CAFE_BEEF;
+    let mut rng = XorShift64(seed);
+
+    let (term, handle) = Terminal::spawn_headless(SessionSize::new(90, 28), true, |_| {});
+
+    let corpus: &[&[u8]] = &[
+        b"\x1b[1;38;2;255;128;0mHello \xc3\xa5\xc3\xa4\xc3\xb6\x1b[0m",
+        b"\x1b[?2026h\x1b[?2027h\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\x1b[?2026l",
+        b"\x1b[?69h\x1b[2;40s\x1b[35;1;1;5;10$x\x1b[1'}\x1b[1'~\x1b[?69l",
+        b"\x1bP$qm\x1b\\\x1bP$qr\x1b\\\x1bP+q544E\x1b\\\x1b[!p",
+        b"\x1b_Gi=1,a=T,f=32,s=2,v=2,o=z;eJz7z8DwHwwZ/oMBAEXKCfc=\x1b\\",
+        b"\x1bP0;1;0q#1;2;100;0;0!10~-#1@\x1b\\",
+        b"\x1b]8;;https://example.com\x07link\x1b]8;;\x07\x1b]133;A\x07\x1b]9;4;1;50\x07",
+        b"\x1b]1337;File=inline=1;width=2:AAAA\x07\x1b]52;c;?\x07",
+        b"\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d \xd7\xa2\xd7\x95\xd7\x9c\xd7\x9d\r\n",
+    ];
+    let special_bytes: &[u8] = &[
+        0x00, 0x07, 0x08, 0x0a, 0x0d, 0x18, 0x1a, 0x1b, 0x20, 0x5b, 0x5c, 0x5d, 0x5f, 0x7f, 0x80,
+        0x9b, 0x9d, 0xc3, 0xd7, 0xe2, 0xf0, b'P', b'G', b'q', b'm', b';', b':', b'?', b'>', b'$',
+        b'!', b'"', b'\'', b'~', b'}',
+    ];
+
+    let mut total_bytes = 0usize;
+    let mut buf = Vec::with_capacity(256);
+    for iter in 0..iterations {
+        buf.clear();
+        if rng.next_usize(3) == 0 {
+            let len = 1 + rng.next_usize(96);
+            for _ in 0..len {
+                if rng.next_usize(2) == 0 {
+                    buf.push(special_bytes[rng.next_usize(special_bytes.len())]);
+                } else {
+                    buf.push((rng.next_u64() & 0xFF) as u8);
+                }
+            }
+        } else {
+            let base = corpus[rng.next_usize(corpus.len())];
+            buf.extend_from_slice(base);
+            let mutations = 1 + rng.next_usize(6);
+            for _ in 0..mutations {
+                match rng.next_usize(4) {
+                    0 if !buf.is_empty() => {
+                        let p = rng.next_usize(buf.len());
+                        buf[p] = special_bytes[rng.next_usize(special_bytes.len())];
+                    }
+                    1 if buf.len() < 256 => {
+                        let p = rng.next_usize(buf.len() + 1);
+                        let b = special_bytes[rng.next_usize(special_bytes.len())];
+                        buf.insert(p, b);
+                    }
+                    2 if buf.len() > 1 => {
+                        let p = rng.next_usize(buf.len());
+                        buf.remove(p);
+                    }
+                    _ => {
+                        let p = rng.next_usize(buf.len().max(1));
+                        if p < buf.len() {
+                            buf[p] ^= (1u8) << rng.next_usize(8);
+                        }
+                    }
+                }
+            }
+        }
+
+        let chunk_sz = 1 + rng.next_usize(17);
+        handle.feed_chunked(&buf, chunk_sz);
+        total_bytes += buf.len();
+
+        if iter % 64 == 0 {
+            let snap = term.snapshot(&palette);
+            if snap.rows != 28 || snap.cols != 90 {
+                failures.push(format!(
+                    "Fuzz iter {iter} (seed=0x{seed:x}) corrupted snapshot dims {}x{}",
+                    snap.cols, snap.rows
+                ));
+                break;
+            }
+        }
+
+        // Also fuzz untrusted text/URL/config/SFTP parsers with mutated strings.
+        if iter % 4 == 0 {
+            let s = String::from_utf8_lossy(&buf);
+            let _ = fjord_ssh::ssh_config::parse_ssh_config_str(&s);
+            let _ = SshProxyConfig::parse(&s);
+            let _ = SshConfig::parse_target(&s);
+            if let Ok(clean) = sanitize_download_name(&s)
+                && (clean.contains('\0') || clean == ".." || clean == ".")
+            {
+                failures.push(format!("sanitize_download_name returned unsafe {clean:?}"));
+                break;
+            }
+            if let Ok(clean) = validate_remote_entry_name(&s)
+                && (clean.contains(['/', '\\', '\0']) || clean == ".." || clean == ".")
+            {
+                failures.push(format!("validate_remote_entry_name returned unsafe {clean:?}"));
+                break;
+            }
+            let _ = crate::ipc::parse_cli_args([s.as_ref()]);
+        }
+    }
+
+    // Terminal MUST recover cleanly after arbitrary fuzzed byte streams via `CAN + RIS + clear`.
+    handle.feed(b"\x18\x1bc\x1b[2J\x1b[HFUZZ_RECOVERY_OK");
+    let snap_rec = term.snapshot(&palette);
+    if !snapshot_row_text(&snap_rec, 0).contains("FUZZ_RECOVERY_OK") {
+        failures.push(format!(
+            "Terminal failed to recover after {iterations} fuzz iterations (seed=0x{seed:x})"
+        ));
+    }
+    term.close();
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    if failures.is_empty() {
+        diagnostics.push(format!(
+            "OK: {iterations} mutation-fuzz iterations ({total_bytes} bytes, seed=0x{seed:x}) across VT/Sixel/Kitty/UTF-8/ssh_config/proxy/SFTP/IPC parsers with 0 panics & clean RIS recovery"
+        ));
+    }
+
+    PhaseReport {
+        phase: "parser_mutation_fuzz".to_string(),
+        passed: failures.is_empty(),
+        elapsed_ms,
+        metrics: serde_json::json!({
+            "iterations": iterations,
+            "bytes_fuzzed": total_bytes,
+            "seed": format!("0x{seed:x}"),
+        }),
+        diagnostics,
+        failures,
+    }
+}
+
+// ============================================================================
+// Phase 5c: Resource & File-Descriptor Leak Soak Probe (`--mode=soak`)
+// ============================================================================
+
+fn count_open_fds() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        fs::read_dir("/dev/fd").ok().map(|rd| rd.count())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_dir("/proc/self/fd").ok().map(|rd| rd.count())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+fn run_resource_soak_phase() -> PhaseReport {
+    let t0 = Instant::now();
+    let mut diagnostics = Vec::new();
+    let mut failures = Vec::new();
+    let palette = TerminalPalette::default();
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return PhaseReport {
+                phase: "resource_leak_soak".to_string(),
+                passed: false,
+                elapsed_ms: 0,
+                metrics: serde_json::json!({}),
+                diagnostics,
+                failures: vec![format!("Failed to start Tokio runtime: {err}")],
+            };
+        }
+    };
+
+    let work_dir = std::env::temp_dir().join(format!("fjord-probe-soak-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work_dir);
+    let _ = fs::create_dir_all(&work_dir);
+    let kh = work_dir.join("known_hosts");
+
+    // 1. 60 headless terminal lifecycles with inline graphics + 32 MiB ANSI output.
+    let block = "\x1b[38;2;90;200;140mSOAK_LINE åäö 0123456789abcdef\x1b[0m\r\n".repeat(64);
+    let mut snap = RenderSnapshot::default();
+    for i in 0..60u32 {
+        let (term, handle) = Terminal::spawn_headless(SessionSize::new(100, 30), true, |_| {});
+        handle.feed(b"\x1b[?2026h\x1b_Gi=1,a=T,f=32,s=2,v=2;/wAA//8AAP//AAD//wAA/w==\x1b\\\x1b[?2026l");
+        for _ in 0..160 {
+            handle.feed(block.as_bytes());
+        }
+        term.resize(SessionSize::new(80 + (i % 40) as u16, 24 + (i % 10) as u16));
+        term.snapshot_into(&palette, &mut snap);
+        term.close();
+    }
+
+    // 2. 20 sequential loopback SSH + SFTP sessions; check open FDs after warmup vs end.
+    let mut fd_after_warmup = None;
+    let mut fd_after_soak = None;
+    if let Ok(srv) = rt.block_on(LoopbackSshServer::start(LoopbackSshOptions::default())) {
+        let _ = srv.write_known_hosts_entry(&kh);
+        let src = work_dir.join("soak-file.bin");
+        let dl_dir = work_dir.join("dl");
+        let _ = fs::create_dir_all(&dl_dir);
+        let _ = fs::write(&src, vec![0xABu8; 64 * 1024]);
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        for i in 0..20u32 {
+            check_ssh_ready(&srv.ssh_config(kh.clone()), "soak-ssh", &mut failures);
+            let sftp = SftpSession::new(srv.ssh_config(kh.clone()));
+            let rpath = format!("/soak-{i}.bin");
+            if let Err(err) = sftp.upload_file_streaming(
+                src.clone(),
+                rpath.clone(),
+                TransferConflictPolicy::Overwrite,
+                Arc::clone(&cancel),
+                |_| {},
+            ) {
+                failures.push(format!("Soak SFTP upload {i} failed: {err}"));
+                break;
+            }
+            if let Err(err) = sftp.delete_and_list_blocking(rpath, false, "/".to_string()) {
+                failures.push(format!("Soak SFTP delete {i} failed: {err}"));
+                break;
+            }
+            if i == 2 {
+                std::thread::sleep(Duration::from_millis(100));
+                fd_after_warmup = count_open_fds();
+            }
+        }
+        drop(srv);
+        std::thread::sleep(Duration::from_millis(150));
+        fd_after_soak = count_open_fds();
+    } else {
+        failures.push("Failed to start soak loopback server".to_string());
+    }
+
+    if let (Some(base), Some(end)) = (fd_after_warmup, fd_after_soak)
+        && end > base.saturating_add(12)
+    {
+        failures.push(format!(
+            "Potential FD leak detected during soak: after_warmup={base}, after_soak={end}"
+        ));
+    }
+
+    let _ = fs::remove_dir_all(&work_dir);
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    if failures.is_empty() {
+        diagnostics.push(format!(
+            "OK: 60 terminal lifecycles (~32 MiB stream) + 20 SSH/SFTP cycles completed cleanly (FDs: warmup={fd_after_warmup:?}, end={fd_after_soak:?})"
+        ));
+    }
+
+    PhaseReport {
+        phase: "resource_leak_soak".to_string(),
+        passed: failures.is_empty(),
+        elapsed_ms,
+        metrics: serde_json::json!({
+            "fd_after_warmup": fd_after_warmup,
+            "fd_after_soak": fd_after_soak,
+        }),
+        diagnostics,
+        failures,
+    }
+}
+
+// ============================================================================
+// Phase 5d: Live Docker Multi-Container Interop & Chaos Lab (`--mode=docker`)
+// ============================================================================
+
+fn docker_env(name: &str) -> Result<String, String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Missing required env var `{name}` (run via `./ci/docker-probe/run.sh`)"))
+}
+
+fn docker_port(name: &str, default: u16) -> u16 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(default)
+}
+
+fn run_docker_shell_cmd(
+    cfg: SshConfig,
+    cmd: &str,
+    expect_substring: &str,
+    timeout: Duration,
+    label: &str,
+    failures: &mut Vec<String>,
+) -> String {
+    let mut cfg = cfg;
+    cfg.startup_command = Some(cmd.to_string());
+    let output = Arc::new(Mutex::new(String::new()));
+    let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+    let out_cb = Arc::clone(&output);
+    let exit_cb = Arc::clone(&exit_slot);
+    match SshSession::spawn_with_hooks(
+        cfg,
+        true,
+        move |b| out_cb.lock().push_str(&String::from_utf8_lossy(b)),
+        || {},
+        move |e| *exit_cb.lock() = Some(e),
+    ) {
+        Ok(sess) => {
+            let done = wait_until(timeout, || exit_slot.lock().is_some());
+            let out_str = output.lock().clone();
+            if !done {
+                failures.push(format!("{label}: timed out waiting for exit (out={out_str:?})"));
+            } else {
+                let exit = exit_slot.lock().clone().unwrap();
+                if exit.kind != SessionExitKind::Clean || exit.code != Some(0) {
+                    failures.push(format!("{label}: unexpected exit={exit:?} (out={out_str:?})"));
+                } else if !out_str.contains(expect_substring) {
+                    failures.push(format!(
+                        "{label}: expected {expect_substring:?} in output, got {out_str:?}"
+                    ));
+                }
+            }
+            sess.close();
+            out_str
+        }
+        Err(err) => {
+            failures.push(format!("{label}: spawn failed: {err}"));
+            String::new()
+        }
+    }
+}
+
+fn run_docker_interop_phases() -> Vec<PhaseReport> {
+    let user = match docker_env("FJORD_DOCKER_USER") {
+        Ok(v) => v,
+        Err(err) => {
+            return vec![PhaseReport {
+                phase: "docker_lab_setup".to_string(),
+                passed: false,
+                elapsed_ms: 0,
+                metrics: serde_json::json!({}),
+                diagnostics: Vec::new(),
+                failures: vec![err],
+            }];
+        }
+    };
+    let pass = match docker_env("FJORD_DOCKER_PASS") {
+        Ok(v) => v,
+        Err(err) => {
+            return vec![PhaseReport {
+                phase: "docker_lab_setup".to_string(),
+                passed: false,
+                elapsed_ms: 0,
+                metrics: serde_json::json!({}),
+                diagnostics: Vec::new(),
+                failures: vec![err],
+            }];
+        }
+    };
+    let kh_path = match docker_env("FJORD_DOCKER_KNOWN_HOSTS") {
+        Ok(v) => PathBuf::from(v),
+        Err(err) => {
+            return vec![PhaseReport {
+                phase: "docker_lab_setup".to_string(),
+                passed: false,
+                elapsed_ms: 0,
+                metrics: serde_json::json!({}),
+                diagnostics: Vec::new(),
+                failures: vec![err],
+            }];
+        }
+    };
+    #[cfg(unix)]
+    let client_key_path = std::env::var("FJORD_DOCKER_CLIENT_KEY")
+        .ok()
+        .map(PathBuf::from);
+    let openssh_port = docker_port("FJORD_DOCKER_OPENSSH_PORT", 22211);
+    let bastion_port = docker_port("FJORD_DOCKER_BASTION_PORT", 22212);
+    let dropbear_port = docker_port("FJORD_DOCKER_DROPBEAR_PORT", 22213);
+    let http_proxy_port = docker_port("FJORD_DOCKER_HTTP_PROXY_PORT", 22214);
+    let socks5_proxy_port = docker_port("FJORD_DOCKER_SOCKS5_PROXY_PORT", 22215);
+    let netem_port = docker_port("FJORD_DOCKER_NETEM_PORT", 22216);
+    let proxy_user = std::env::var("FJORD_DOCKER_PROXY_USER").unwrap_or_else(|_| "fjordproxy".into());
+    let proxy_pass = std::env::var("FJORD_DOCKER_PROXY_PASS").unwrap_or_default();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("docker probe tokio rt");
+
+    let work_dir = std::env::temp_dir().join(format!("fjord-probe-docker-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work_dir);
+    let _ = fs::create_dir_all(&work_dir);
+
+    let mk_cfg = |host: &str, port: u16, auth: SshAuth| SshConfig {
+        host: host.to_string(),
+        port,
+        username: user.clone(),
+        auth,
+        host_key_policy: HostKeyPolicy::Strict,
+        term: "xterm-256color".to_string(),
+        size: SessionSize::new(100, 30),
+        keepalive_interval_secs: 5,
+        forward_agent: false,
+        preferred_key_fingerprint: None,
+        jump_host: None,
+        proxy: None,
+        env_vars: Vec::new(),
+        startup_command: None,
+        tunnel_only: false,
+        known_hosts_path: Some(kh_path.clone()),
+        agent_socket_override: None,
+    };
+
+    let mut reports = Vec::new();
+    let palette = TerminalPalette::default();
+
+    // --- D1: Real OpenSSH (HostCert CA + PublicKey Agent + Pool + SetEnv + SIGWINCH + Rekey + tmux + -L/-R/-D) ---
+    {
+        let t0 = Instant::now();
+        let mut diagnostics = Vec::new();
+        let mut failures = Vec::new();
+
+        #[cfg(unix)]
+        let mut agent_guard: Option<fjord_ssh::loopback::LoopbackSshAgent> = None;
+        let mut base_cfg = mk_cfg("127.0.0.1", openssh_port, SshAuth::password(pass.clone()));
+
+        #[cfg(unix)]
+        if let Some(ref kp_path) = client_key_path {
+            match fjord_ssh::loopback::load_openssh_private_key(kp_path) {
+                Ok(priv_key) => {
+                    let fp = priv_key
+                        .public_key()
+                        .fingerprint(ssh_key::HashAlg::Sha256)
+                        .to_string();
+                    match rt.block_on(fjord_ssh::loopback::LoopbackSshAgent::start(vec![(
+                        priv_key,
+                        "docker-probe-client".to_string(),
+                    )])) {
+                        Ok(agent) => {
+                            fjord_ssh::ssh::clear_pooled_sessions();
+                            base_cfg.auth = SshAuth::Agent;
+                            base_cfg.agent_socket_override = Some(agent.socket_path().to_path_buf());
+                            base_cfg.preferred_key_fingerprint = Some(fp);
+                            agent_guard = Some(agent);
+                        }
+                        Err(err) => failures.push(format!("Failed to start local test agent: {err}")),
+                    }
+                }
+                Err(err) => failures.push(format!("Failed to load Docker client key: {err}")),
+            }
+        }
+
+        // 1a. Live interactive Terminal::spawn_ssh -> HostCert CA + SetEnv + SIGWINCH + rekey + real tmux!
+        let mut term_cfg = base_cfg.clone();
+        term_cfg.env_vars = vec![("FJORD_DOCKER_TEST".to_string(), "OPENSSH_OK".to_string())];
+        let connected = Arc::new(AtomicBool::new(false));
+        let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+        let conn_cb = Arc::clone(&connected);
+        let exit_cb = Arc::clone(&exit_slot);
+
+        match Terminal::spawn_ssh(term_cfg, move |ev| match ev {
+            TerminalEvent::Connected => conn_cb.store(true, Ordering::Release),
+            TerminalEvent::Exit(exit) => *exit_cb.lock() = Some(exit),
+            _ => {}
+        }) {
+            Ok(term) => {
+                if !wait_until(Duration::from_secs(10), || {
+                    connected.load(Ordering::Acquire) || exit_slot.lock().is_some()
+                }) || !connected.load(Ordering::Acquire)
+                {
+                    failures.push(format!(
+                        "Real OpenSSH connect failed: {:?}",
+                        exit_slot.lock().clone()
+                    ));
+                } else {
+                    term.resize(SessionSize::with_pixels(120, 36, 1200, 720));
+                    std::thread::sleep(Duration::from_millis(120));
+                    let _ = term.request_rekey();
+                    term.write_bytes(
+                        b"printf 'ENV=%s SIZE=%s UTF8=\xc3\xa5\xc3\xa4\xc3\xb6\\n' \"$FJORD_DOCKER_TEST\" \"$(stty size)\"\n",
+                    );
+                    if !wait_until(Duration::from_secs(8), || {
+                        let txt = snapshot_all_text(&term.snapshot(&palette));
+                        txt.contains("ENV=OPENSSH_OK") && txt.contains("SIZE=36 120") && txt.contains("UTF8=åäö")
+                    }) {
+                        let txt = snapshot_all_text(&term.snapshot(&palette));
+                        failures.push(format!("Real OpenSSH SetEnv/stty-size/UTF-8 check failed: {txt:?}"));
+                    }
+                    // Live tmux TUI check inside real OpenSSH PTY.
+                    term.write_bytes(
+                        b"tmux -L fprobe new-session -d -s s1 'printf \"TMUX_LIVE_OK\\n\"; sleep 2' && sleep 0.3 && tmux -L fprobe capture-pane -p -t s1 && tmux -L fprobe kill-server\n",
+                    );
+                    if !wait_until(Duration::from_secs(8), || {
+                        snapshot_all_text(&term.snapshot(&palette)).contains("TMUX_LIVE_OK")
+                    }) {
+                        failures.push("Real OpenSSH tmux TUI check did not render TMUX_LIVE_OK".to_string());
+                    }
+                    term.write_bytes(b"exit 0\n");
+                    if !wait_until(Duration::from_secs(5), || exit_slot.lock().is_some()) {
+                        failures.push("Real OpenSSH interactive shell did not exit cleanly".to_string());
+                    }
+                }
+                term.close();
+            }
+            Err(err) => failures.push(format!("Real OpenSSH spawn_ssh failed: {err}")),
+        }
+
+        // 1b. Real OpenSSH -L, -R, -D (SOCKS5) port forwarding roundtrips!
+        if let Ok(echo) = rt.block_on(LoopbackEchoServer::start()) {
+            let mgr = PortForwardManager::new();
+            let lport = free_loopback_port();
+            if let Err(err) = mgr.start_local(LocalForwardSpec {
+                id: "docker-local".to_string(),
+                ssh: base_cfg.clone(),
+                bind_host: "127.0.0.1".to_string(),
+                bind_port: lport,
+                target_host: "127.0.0.1".to_string(),
+                target_port: 22,
+            }) {
+                failures.push(format!("Real OpenSSH -L failed: {err}"));
+            } else if let Ok(mut s) = TcpStream::connect(("127.0.0.1", lport)) {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut banner = [0u8; 32];
+                let n = s.read(&mut banner).unwrap_or(0);
+                if !String::from_utf8_lossy(&banner[..n]).contains("SSH-2.0-OpenSSH") {
+                    failures.push("Real OpenSSH -L tunnel did not return SSH-2.0-OpenSSH banner".to_string());
+                }
+            } else {
+                failures.push("Could not connect to real OpenSSH -L local forward port".to_string());
+            }
+
+            let dport = free_loopback_port();
+            if let Err(err) = mgr.start_dynamic(DynamicForwardSpec {
+                id: "docker-socks5".to_string(),
+                ssh: base_cfg.clone(),
+                bind_host: "127.0.0.1".to_string(),
+                bind_port: dport,
+            }) {
+                failures.push(format!("Real OpenSSH -D SOCKS5 failed: {err}"));
+            } else if let Ok(mut s) = TcpStream::connect(("127.0.0.1", dport)) {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                let ok_socks = s.write_all(&[0x05, 0x01, 0x00]).is_ok() && {
+                    let mut g = [0u8; 2];
+                    s.read_exact(&mut g).is_ok() && g == [0x05, 0x00]
+                } && {
+                    let p = 22u16.to_be_bytes();
+                    s.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, p[0], p[1]]).is_ok()
+                } && {
+                    let mut rep = [0u8; 10];
+                    s.read_exact(&mut rep).is_ok() && rep[0] == 0x05 && rep[1] == 0x00
+                } && {
+                    let mut b = [0u8; 32];
+                    let n = s.read(&mut b).unwrap_or(0);
+                    String::from_utf8_lossy(&b[..n]).contains("SSH-2.0-OpenSSH")
+                };
+                if !ok_socks {
+                    failures.push("Real OpenSSH -D SOCKS5 tunnel did not reach container sshd".to_string());
+                }
+            }
+
+            // -R reverse forward: bind port 18421 inside container, connect from inside container to verify echo!
+            match mgr.start_remote(RemoteForwardSpec {
+                id: "docker-remote".to_string(),
+                ssh: base_cfg.clone(),
+                remote_bind_host: "127.0.0.1".to_string(),
+                remote_bind_port: 18421,
+                local_target_host: "127.0.0.1".to_string(),
+                local_target_port: echo.port(),
+            }) {
+                Ok(remote_port) => {
+                    let py = format!(
+                        "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\", {remote_port}), 3); s.sendall(b\"R_FWD_ECHO_OK\"); print(s.recv(64).decode())'"
+                    );
+                    run_docker_shell_cmd(
+                        base_cfg.clone(),
+                        &py,
+                        "R_FWD_ECHO_OK",
+                        Duration::from_secs(8),
+                        "Real OpenSSH -R reverse forward",
+                        &mut failures,
+                    );
+                }
+                Err(err) => failures.push(format!("Real OpenSSH -R failed: {err}")),
+            }
+            mgr.stop_all();
+        }
+
+        #[cfg(unix)]
+        {
+            fjord_ssh::ssh::clear_pooled_sessions();
+            drop(agent_guard);
+        }
+
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        if failures.is_empty() {
+            diagnostics.push(
+                "OK: Real OpenSSH sshd + HostCert CA + RFC 4252 publickey + SetEnv + SIGWINCH (120x36) + Rekey + tmux + -L/-R/-D all passed"
+                    .to_string(),
+            );
+        }
+        reports.push(PhaseReport {
+            phase: "docker_openssh_full".to_string(),
+            passed: failures.is_empty(),
+            elapsed_ms,
+            metrics: serde_json::json!({ "port": openssh_port }),
+            diagnostics,
+            failures,
+        });
+    }
+
+    // --- D2: Real OpenSSH `sftp-server` (4 MiB streaming, chmod 0600, posix-rename, tree, delete) ---
+    {
+        let t0 = Instant::now();
+        let mut diagnostics = Vec::new();
+        let mut failures = Vec::new();
+        let mut up_mibs = 0.0f64;
+        let mut dl_mibs = 0.0f64;
+
+        let sftp = SftpSession::new(mk_cfg("127.0.0.1", openssh_port, SshAuth::password(pass.clone())));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let payload: Vec<u8> = (0usize..(4 * 1024 * 1024))
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+        let src = work_dir.join("docker-4mb.bin");
+        let dl_dir = work_dir.join("docker-sftp-dl");
+        let _ = fs::create_dir_all(&dl_dir);
+        let _ = fs::write(&src, &payload);
+
+        let remote_base = "/home/probe/probe-work";
+        let remote_file = format!("{remote_base}/docker-4mb.bin");
+        let remote_renamed = format!("{remote_base}/docker-4mb-renamed.bin");
+
+        let t_up = Instant::now();
+        match sftp.upload_file_streaming(
+            src,
+            remote_file.clone(),
+            TransferConflictPolicy::Overwrite,
+            Arc::clone(&cancel),
+            |_| {},
+        ) {
+            Ok(up) => {
+                up_mibs = (up.bytes_transferred as f64 / (1024.0 * 1024.0))
+                    / t_up.elapsed().as_secs_f64().max(0.0001);
+            }
+            Err(err) => failures.push(format!("Real OpenSSH SFTP 4 MiB upload failed: {err}")),
+        }
+
+        // Verify chmod 0600 on real OpenSSH sftp-server.
+        match sftp.chmod_and_list_blocking(remote_file.clone(), 0o600, remote_base.to_string()) {
+            Ok(listing) => {
+                let perms = listing
+                    .entries
+                    .iter()
+                    .find(|e| e.name == "docker-4mb.bin")
+                    .map(|e| e.permissions);
+                if perms.map(|p| p & 0o777) != Some(0o600) {
+                    failures.push(format!("Real OpenSSH SFTP chmod 0600 mismatch: got {perms:?}"));
+                }
+            }
+            Err(err) => failures.push(format!("Real OpenSSH SFTP chmod failed: {err}")),
+        }
+
+        // Rename via real `posix-rename@openssh.com`, then download 4 MiB and verify bytes.
+        if let Err(err) = sftp.rename_and_list_blocking(
+            remote_file,
+            remote_renamed.clone(),
+            remote_base.to_string(),
+        ) {
+            failures.push(format!("Real OpenSSH SFTP posix-rename failed: {err}"));
+        } else {
+            let t_dl = Instant::now();
+            match sftp.download_file_streaming(
+                remote_renamed.clone(),
+                dl_dir.clone(),
+                TransferConflictPolicy::Overwrite,
+                Some(payload.len() as u64),
+                None,
+                Arc::clone(&cancel),
+                |_| {},
+            ) {
+                Ok(dl) => {
+                    dl_mibs = (dl.bytes_transferred as f64 / (1024.0 * 1024.0))
+                        / t_dl.elapsed().as_secs_f64().max(0.0001);
+                    if fs::read(dl_dir.join("docker-4mb-renamed.bin")).ok().as_deref()
+                        != Some(payload.as_slice())
+                    {
+                        failures.push("Real OpenSSH SFTP 4 MiB download byte mismatch".to_string());
+                    }
+                }
+                Err(err) => failures.push(format!("Real OpenSSH SFTP 4 MiB download failed: {err}")),
+            }
+            let _ = sftp.delete_and_list_blocking(remote_renamed, false, remote_base.to_string());
+        }
+
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        if failures.is_empty() {
+            diagnostics.push(format!(
+                "OK: Real OpenSSH sftp-server 4 MiB roundtrip + chmod 0600 + posix-rename + delete (up={up_mibs:.1} MiB/s, dl={dl_mibs:.1} MiB/s)"
+            ));
+        }
+        reports.push(PhaseReport {
+            phase: "docker_openssh_sftp".to_string(),
+            passed: failures.is_empty(),
+            elapsed_ms,
+            metrics: serde_json::json!({
+                "upload_mibs": (up_mibs * 10.0).round() / 10.0,
+                "download_mibs": (dl_mibs * 10.0).round() / 10.0,
+            }),
+            diagnostics,
+            failures,
+        });
+    }
+
+    // --- D3: Real 2-hop `ProxyJump` (bastion -> isolated `internal:22` container) + SFTP ---
+    {
+        let t0 = Instant::now();
+        let mut diagnostics = Vec::new();
+        let mut failures = Vec::new();
+
+        let bastion_cfg = mk_cfg("127.0.0.1", bastion_port, SshAuth::password(pass.clone()));
+        let mut internal_cfg = mk_cfg("internal", 22, SshAuth::password(pass.clone()));
+        internal_cfg.jump_host = Some(Box::new(bastion_cfg));
+
+        run_docker_shell_cmd(
+            internal_cfg.clone(),
+            "cat /home/probe/probe-work/seed.txt",
+            "FJORD_DOCKER_SEED_OK",
+            Duration::from_secs(10),
+            "Real ProxyJump bastion->internal",
+            &mut failures,
+        );
+
+        let jump_sftp = SftpSession::new(internal_cfg);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let jump_dl = work_dir.join("jump-dl");
+        let _ = fs::create_dir_all(&jump_dl);
+        match jump_sftp.download_file_streaming(
+            "/home/probe/probe-work/seed.txt".to_string(),
+            jump_dl.clone(),
+            TransferConflictPolicy::Overwrite,
+            None,
+            None,
+            cancel,
+            |_| {},
+        ) {
+            Ok(_) => {
+                let txt = fs::read_to_string(jump_dl.join("seed.txt")).unwrap_or_default();
+                if !txt.contains("FJORD_DOCKER_SEED_OK") {
+                    failures.push(format!("ProxyJump SFTP seed mismatch: {txt:?}"));
+                }
+            }
+            Err(err) => failures.push(format!("ProxyJump SFTP download failed: {err}")),
+        }
+
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        if failures.is_empty() {
+            diagnostics.push(
+                "OK: Real 2-hop ProxyJump (bastion -> isolated internal:22) SSH exec + SFTP passed"
+                    .to_string(),
+            );
+        }
+        reports.push(PhaseReport {
+            phase: "docker_proxyjump_isolated".to_string(),
+            passed: failures.is_empty(),
+            elapsed_ms,
+            metrics: serde_json::json!({ "bastion_port": bastion_port }),
+            diagnostics,
+            failures,
+        });
+    }
+
+    // --- D4: Real Dropbear SSH + SFTP Interop ---
+    {
+        let t0 = Instant::now();
+        let mut diagnostics = Vec::new();
+        let mut failures = Vec::new();
+
+        let db_cfg = mk_cfg("127.0.0.1", dropbear_port, SshAuth::password(pass.clone()));
+        run_docker_shell_cmd(
+            db_cfg.clone(),
+            "printf 'DROPBEAR_INTEROP_OK\\n'",
+            "DROPBEAR_INTEROP_OK",
+            Duration::from_secs(10),
+            "Real Dropbear SSH exec",
+            &mut failures,
+        );
+
+        let db_sftp = SftpSession::new(db_cfg);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let db_dl = work_dir.join("dropbear-dl");
+        let _ = fs::create_dir_all(&db_dl);
+        match db_sftp.download_file_streaming(
+            "/home/probe/probe-work/seed.txt".to_string(),
+            db_dl.clone(),
+            TransferConflictPolicy::Overwrite,
+            None,
+            None,
+            cancel,
+            |_| {},
+        ) {
+            Ok(_) => {
+                let txt = fs::read_to_string(db_dl.join("seed.txt")).unwrap_or_default();
+                if !txt.contains("FJORD_DOCKER_SEED_OK") {
+                    failures.push(format!("Dropbear SFTP seed mismatch: {txt:?}"));
+                }
+            }
+            Err(err) => failures.push(format!("Dropbear SFTP download failed: {err}")),
+        }
+
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        if failures.is_empty() {
+            diagnostics.push(
+                "OK: Real Dropbear SSH-2 KEX/cipher/channel/exec + SFTP interop passed".to_string(),
+            );
+        }
+        reports.push(PhaseReport {
+            phase: "docker_dropbear_interop".to_string(),
+            passed: failures.is_empty(),
+            elapsed_ms,
+            metrics: serde_json::json!({ "port": dropbear_port }),
+            diagnostics,
+            failures,
+        });
+    }
+
+    // --- D5: Real HTTP CONNECT (tinyproxy BasicAuth) & SOCKS5 (dante-server RFC 1929 Auth) + SFTP ---
+    {
+        let t0 = Instant::now();
+        let mut diagnostics = Vec::new();
+        let mut failures = Vec::new();
+
+        let mut http_cfg = mk_cfg("openssh", 22, SshAuth::password(pass.clone()));
+        match SshProxyConfig::parse(&format!(
+            "http://{proxy_user}:{proxy_pass}@127.0.0.1:{http_proxy_port}"
+        )) {
+            Ok(p) => {
+                http_cfg.proxy = Some(p);
+                run_docker_shell_cmd(
+                    http_cfg.clone(),
+                    "printf 'TINYPROXY_HTTP_CONNECT_OK\\n'",
+                    "TINYPROXY_HTTP_CONNECT_OK",
+                    Duration::from_secs(10),
+                    "Real tinyproxy HTTP CONNECT",
+                    &mut failures,
+                );
+                // Also verify SFTP works over an authenticated HTTP CONNECT proxy!
+                let proxy_sftp = SftpSession::new(http_cfg);
+                if let Err(err) = proxy_sftp.list_directory_blocking("/home/probe/probe-work".to_string()) {
+                    failures.push(format!("SFTP over authenticated HTTP CONNECT proxy failed: {err}"));
+                }
+            }
+            Err(err) => failures.push(format!("Invalid HTTP proxy URL: {err}")),
+        }
+
+        let mut socks_cfg = mk_cfg("openssh", 22, SshAuth::password(pass.clone()));
+        match SshProxyConfig::parse(&format!(
+            "socks5h://{proxy_user}:{proxy_pass}@127.0.0.1:{socks5_proxy_port}"
+        )) {
+            Ok(p) => {
+                socks_cfg.proxy = Some(p);
+                run_docker_shell_cmd(
+                    socks_cfg.clone(),
+                    "printf 'DANTE_SOCKS5_OK\\n'",
+                    "DANTE_SOCKS5_OK",
+                    Duration::from_secs(10),
+                    "Real dante-server SOCKS5",
+                    &mut failures,
+                );
+                // Also verify SFTP works over an authenticated SOCKS5 proxy!
+                let socks_sftp = SftpSession::new(socks_cfg);
+                if let Err(err) = socks_sftp.list_directory_blocking("/home/probe/probe-work".to_string()) {
+                    failures.push(format!("SFTP over authenticated SOCKS5 proxy failed: {err}"));
+                }
+            }
+            Err(err) => failures.push(format!("Invalid SOCKS5 proxy URL: {err}")),
+        }
+
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        if failures.is_empty() {
+            diagnostics.push(
+                "OK: Real tinyproxy (HTTP CONNECT BasicAuth) & dante-server (SOCKS5 RFC 1929 Auth) -> OpenSSH SSH + SFTP passed"
+                    .to_string(),
+            );
+        }
+        reports.push(PhaseReport {
+            phase: "docker_real_proxies".to_string(),
+            passed: failures.is_empty(),
+            elapsed_ms,
+            metrics: serde_json::json!({
+                "http_proxy_port": http_proxy_port,
+                "socks5_proxy_port": socks5_proxy_port,
+            }),
+            diagnostics,
+            failures,
+        });
+    }
+
+    // --- D6: Real Degraded WAN (`openssh-netem` with tc netem 80ms +-15ms delay + 1% loss) ---
+    {
+        let t0 = Instant::now();
+        let mut diagnostics = Vec::new();
+        let mut failures = Vec::new();
+        let mut wan_up_mibs = 0.0f64;
+        let mut wan_dl_mibs = 0.0f64;
+
+        let netem_cfg = mk_cfg("127.0.0.1", netem_port, SshAuth::password(pass));
+        run_docker_shell_cmd(
+            netem_cfg.clone(),
+            "printf 'NETEM_WAN_SSH_OK\\n'",
+            "NETEM_WAN_SSH_OK",
+            Duration::from_secs(15),
+            "Real tc-netem WAN SSH",
+            &mut failures,
+        );
+
+        let wan_sftp = SftpSession::new(netem_cfg);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let payload: Vec<u8> = (0usize..(1024 * 1024))
+            .map(|i| ((i.wrapping_mul(61) ^ (i >> 5)) & 0xFF) as u8)
+            .collect();
+        let src = work_dir.join("wan-1mb.bin");
+        let dl_dir = work_dir.join("wan-dl");
+        let _ = fs::create_dir_all(&dl_dir);
+        let _ = fs::write(&src, &payload);
+
+        let rpath = "/home/probe/probe-work/wan-1mb.bin".to_string();
+        let t_up = Instant::now();
+        match wan_sftp.upload_file_streaming(
+            src,
+            rpath.clone(),
+            TransferConflictPolicy::Overwrite,
+            Arc::clone(&cancel),
+            |_| {},
+        ) {
+            Ok(up) => {
+                wan_up_mibs = (up.bytes_transferred as f64 / (1024.0 * 1024.0))
+                    / t_up.elapsed().as_secs_f64().max(0.0001);
+            }
+            Err(err) => failures.push(format!("Degraded WAN SFTP upload failed: {err}")),
+        }
+
+        let t_dl = Instant::now();
+        match wan_sftp.download_file_streaming(
+            rpath.clone(),
+            dl_dir.clone(),
+            TransferConflictPolicy::Overwrite,
+            Some(payload.len() as u64),
+            None,
+            cancel,
+            |_| {},
+        ) {
+            Ok(dl) => {
+                wan_dl_mibs = (dl.bytes_transferred as f64 / (1024.0 * 1024.0))
+                    / t_dl.elapsed().as_secs_f64().max(0.0001);
+                if fs::read(dl_dir.join("wan-1mb.bin")).ok().as_deref() != Some(payload.as_slice())
+                {
+                    failures.push("Degraded WAN SFTP download byte mismatch".to_string());
+                }
+            }
+            Err(err) => failures.push(format!("Degraded WAN SFTP download failed: {err}")),
+        }
+        let _ = wan_sftp.delete_and_list_blocking(rpath, false, "/home/probe/probe-work".to_string());
+
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        if failures.is_empty() {
+            diagnostics.push(format!(
+                "OK: Real tc-netem degraded WAN (80ms +-15ms delay, 1% loss) SSH + 1 MiB pipelined SFTP passed (up={wan_up_mibs:.2} MiB/s, dl={wan_dl_mibs:.2} MiB/s)"
+            ));
+        }
+        reports.push(PhaseReport {
+            phase: "docker_netem_wan_chaos".to_string(),
+            passed: failures.is_empty(),
+            elapsed_ms,
+            metrics: serde_json::json!({
+                "wan_upload_mibs": (wan_up_mibs * 100.0).round() / 100.0,
+                "wan_download_mibs": (wan_dl_mibs * 100.0).round() / 100.0,
+            }),
+            diagnostics,
+            failures,
+        });
+    }
+
+    let _ = fs::remove_dir_all(&work_dir);
+    reports
+}
+
+// ============================================================================
 // Phase 6: Flight-Recorder Profiler Summary Invariant Verification
 // ============================================================================
 
@@ -2912,12 +3953,15 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
                 "term" | "terminal" => ProbeMode::Term,
                 "pty" => ProbeMode::Pty,
                 "vault" => ProbeMode::Vault,
+                "fuzz" => ProbeMode::Fuzz,
+                "soak" => ProbeMode::Soak,
+                "docker" => ProbeMode::Docker,
                 "ssh" => ProbeMode::Ssh,
                 "sftp" => ProbeMode::Sftp,
                 "live" => ProbeMode::Live,
                 other => {
                     return Err(format!(
-                        "Invalid --mode={other} (expected: loopback|term|pty|vault|ssh|sftp|live|all)"
+                        "Invalid --mode={other} (expected: loopback|term|pty|vault|fuzz|soak|docker|ssh|sftp|live|all)"
                     ));
                 }
             });
