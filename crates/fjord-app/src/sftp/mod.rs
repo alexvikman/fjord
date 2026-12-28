@@ -3,12 +3,14 @@
 
 mod dialogs;
 mod dock;
+mod drag;
 mod file_list;
 mod helpers;
 mod menus;
 mod pane;
 mod queue;
 
+use drag::*;
 use file_list::SftpFileListView;
 use helpers::*;
 use std::cell::{Cell, RefCell};
@@ -418,6 +420,39 @@ enum WorkerEvent {
         error: String,
         cancelled: bool,
     },
+    /// Download initiated externally via macOS `NSFilePromiseProvider` (Remote -> Finder).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ExternalStarted {
+        id: Uuid,
+        display_name: String,
+        remote_path: String,
+        local_path: PathBuf,
+        total: Option<u64>,
+        source_mtime: Option<u64>,
+        cancel_flag: Arc<AtomicBool>,
+    },
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ExternalCompleted {
+        id: Uuid,
+        outcome: TransferOutcome,
+    },
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ExternalFailed {
+        id: Uuid,
+        error: String,
+        cancelled: bool,
+    },
+    /// Live directory currently being scanned by a streaming recursive folder transfer.
+    ScanProgress {
+        label: String,
+    },
+    /// Incremental batch of regular files discovered during a streaming folder transfer so
+    /// workers begin uploading/downloading immediately without waiting for the full tree scan.
+    ScanDiscovered {
+        direction: TransferDirection,
+        files: Vec<(PathBuf, String, String, u64, Option<u64>)>,
+        created_dirs: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -523,6 +558,7 @@ pub struct SftpBrowserView {
     remote_entries: Vec<SftpEntry>,
     remote_selected: HashSet<String>,
     remote_anchor: Option<String>,
+    remote_cursor: Option<String>,
     remote_sort_col: SortColumn,
     remote_sort_asc: bool,
     remote_loading: bool,
@@ -537,6 +573,7 @@ pub struct SftpBrowserView {
     local_entries: Vec<LocalEntry>,
     local_selected: HashSet<String>,
     local_anchor: Option<String>,
+    local_cursor: Option<String>,
     local_sort_col: SortColumn,
     local_sort_asc: bool,
     local_error: Option<String>,
@@ -593,7 +630,16 @@ pub struct SftpBrowserView {
     path_menu: Option<PathMenuState>,
     column_menu: Option<Point<Pixels>>,
 
+    // Drag-and-drop state (inter-pane Remote <-> Local, Finder -> Remote, and Fjord -> Finder)
+    drop_target: Option<DropTargetState>,
+    pending_plain_click: Option<(PaneSide, String)>,
+
     // Background browse / mutation / tree walk / preview / native menu / remote edit watch tasks
+    local_scans_in_flight: usize,
+    remote_scans_in_flight: usize,
+    active_scan_cancels: Vec<Arc<AtomicBool>>,
+    active_scan_label: Option<String>,
+    barber_pole_epoch: Instant,
     watched_edits: Vec<WatchedRemoteEdit>,
     _edit_watch_task: Option<Task<()>>,
     _remote_task: Option<Task<()>>,
@@ -612,7 +658,10 @@ impl Focusable for SftpBrowserView {
 
 impl Drop for SftpBrowserView {
     fn drop(&mut self) {
-        // Cancel any in-flight queue transfers cleanly when closing the SFTP tab.
+        // Cancel any in-flight folder scans and queue transfers cleanly when closing the SFTP tab.
+        for cancel in &self.active_scan_cancels {
+            cancel.store(true, Ordering::Release);
+        }
         for item in &self.queue {
             item.cancel_flag.store(true, Ordering::Release);
         }
@@ -736,6 +785,7 @@ impl SftpBrowserView {
             remote_entries: Vec::new(),
             remote_selected: HashSet::new(),
             remote_anchor: None,
+            remote_cursor: None,
             remote_sort_col: SortColumn::Name,
             remote_sort_asc: true,
             remote_loading: true,
@@ -748,6 +798,7 @@ impl SftpBrowserView {
             local_entries: Vec::new(),
             local_selected: HashSet::new(),
             local_anchor: None,
+            local_cursor: None,
             local_sort_col: SortColumn::Name,
             local_sort_asc: true,
             local_error: None,
@@ -793,6 +844,13 @@ impl SftpBrowserView {
             context_menu: None,
             path_menu: None,
             column_menu: None,
+            drop_target: None,
+            pending_plain_click: None,
+            local_scans_in_flight: 0,
+            remote_scans_in_flight: 0,
+            active_scan_cancels: Vec::new(),
+            active_scan_label: None,
+            barber_pole_epoch: now,
             watched_edits: Vec::new(),
             _edit_watch_task: None,
             _remote_task: None,
@@ -824,6 +882,9 @@ impl SftpBrowserView {
     /// Immediately zeroize any RAM-cached session password, cancel queued/active transfers,
     /// and disconnect all live SFTP channels/transports (called whenever the encrypted vault locks).
     pub fn purge_cached_credentials(&mut self, cx: &mut Context<Self>) {
+        for cancel in &self.active_scan_cancels {
+            cancel.store(true, Ordering::Release);
+        }
         for item in &mut self.queue {
             if matches!(
                 item.status,
@@ -1565,6 +1626,7 @@ impl SftpBrowserView {
         if changed_dir {
             self.local_selected.clear();
             self.local_anchor = None;
+            self.local_cursor = None;
             self.type_ahead_buf.clear();
             self.local_list_view.update(cx, |list, cx| {
                 list.scroll_to_top(cx);
@@ -1624,6 +1686,7 @@ impl SftpBrowserView {
                                 if changed_dir {
                                     this.remote_selected.clear();
                                     this.remote_anchor = None;
+                                    this.remote_cursor = None;
                                     this.type_ahead_buf.clear();
                                     this.remote_list_view.update(cx, |list, cx| {
                                         list.scroll_to_top(cx);
@@ -1952,7 +2015,7 @@ impl SftpBrowserView {
                 }
                 "down" | "up" => {
                     self.type_ahead_buf.clear();
-                    self.move_selection(key == "down", cx);
+                    self.move_selection(key == "down", mods.shift, cx);
                     cx.stop_propagation();
                 }
                 _ if !mods.platform && !mods.control && !mods.alt => {
@@ -2003,14 +2066,16 @@ impl SftpBrowserView {
                 let items = Arc::clone(&self.cached_remote_view);
                 let names: Vec<&str> = items.iter().map(|r| r.entry.name.as_str()).collect();
                 let cur_idx = self
-                    .remote_anchor
+                    .remote_cursor
                     .as_ref()
+                    .or(self.remote_anchor.as_ref())
                     .and_then(|a| items.iter().position(|r| &r.entry.name == a));
                 if let Some(idx) = find_type_ahead_match(&names, &self.type_ahead_buf, cur_idx) {
                     let name = items[idx].entry.name.clone();
                     self.remote_selected.clear();
                     self.remote_selected.insert(name.clone());
-                    self.remote_anchor = Some(name);
+                    self.remote_anchor = Some(name.clone());
+                    self.remote_cursor = Some(name);
                     let total = items.len();
                     self.remote_list_view.update(cx, |list, cx| {
                         list.scroll_to_item_nearest(idx, total, cx);
@@ -2022,14 +2087,16 @@ impl SftpBrowserView {
                 let items = Arc::clone(&self.cached_local_view);
                 let names: Vec<&str> = items.iter().map(|r| r.entry.name.as_str()).collect();
                 let cur_idx = self
-                    .local_anchor
+                    .local_cursor
                     .as_ref()
+                    .or(self.local_anchor.as_ref())
                     .and_then(|a| items.iter().position(|r| &r.entry.name == a));
                 if let Some(idx) = find_type_ahead_match(&names, &self.type_ahead_buf, cur_idx) {
                     let name = items[idx].entry.name.clone();
                     self.local_selected.clear();
                     self.local_selected.insert(name.clone());
-                    self.local_anchor = Some(name);
+                    self.local_anchor = Some(name.clone());
+                    self.local_cursor = Some(name);
                     let total = items.len();
                     self.local_list_view.update(cx, |list, cx| {
                         list.scroll_to_item_nearest(idx, total, cx);
@@ -2040,53 +2107,47 @@ impl SftpBrowserView {
         }
     }
 
-    fn move_selection(&mut self, down: bool, cx: &mut Context<Self>) {
+    fn move_selection(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
         self.ensure_filtered_views_fresh();
         match self.focused_pane {
             PaneSide::Remote => {
                 let items = Arc::clone(&self.cached_remote_view);
-                if items.is_empty() {
+                let names: Vec<&str> = items.iter().map(|r| r.entry.name.as_str()).collect();
+                let Some((selected, anchor, cursor, scroll_idx)) = compute_arrow_selection(
+                    &names,
+                    self.remote_anchor.as_deref(),
+                    self.remote_cursor.as_deref(),
+                    down,
+                    extend,
+                ) else {
                     return;
-                }
-                let cur_idx = self
-                    .remote_anchor
-                    .as_ref()
-                    .and_then(|a| items.iter().position(|r| &r.entry.name == a));
-                let next_idx = match cur_idx {
-                    None => 0,
-                    Some(i) if down => (i + 1).min(items.len() - 1),
-                    Some(i) => i.saturating_sub(1),
                 };
-                let name = items[next_idx].entry.name.clone();
-                self.remote_selected.clear();
-                self.remote_selected.insert(name.clone());
-                self.remote_anchor = Some(name);
+                self.remote_selected = selected;
+                self.remote_anchor = Some(anchor);
+                self.remote_cursor = Some(cursor);
                 let total = items.len();
                 self.remote_list_view.update(cx, |list, cx| {
-                    list.scroll_to_item_nearest(next_idx, total, cx);
+                    list.scroll_to_item_nearest(scroll_idx, total, cx);
                 });
             }
             PaneSide::Local => {
                 let items = Arc::clone(&self.cached_local_view);
-                if items.is_empty() {
+                let names: Vec<&str> = items.iter().map(|r| r.entry.name.as_str()).collect();
+                let Some((selected, anchor, cursor, scroll_idx)) = compute_arrow_selection(
+                    &names,
+                    self.local_anchor.as_deref(),
+                    self.local_cursor.as_deref(),
+                    down,
+                    extend,
+                ) else {
                     return;
-                }
-                let cur_idx = self
-                    .local_anchor
-                    .as_ref()
-                    .and_then(|a| items.iter().position(|r| &r.entry.name == a));
-                let next_idx = match cur_idx {
-                    None => 0,
-                    Some(i) if down => (i + 1).min(items.len() - 1),
-                    Some(i) => i.saturating_sub(1),
                 };
-                let name = items[next_idx].entry.name.clone();
-                self.local_selected.clear();
-                self.local_selected.insert(name.clone());
-                self.local_anchor = Some(name);
+                self.local_selected = selected;
+                self.local_anchor = Some(anchor);
+                self.local_cursor = Some(cursor);
                 let total = items.len();
                 self.local_list_view.update(cx, |list, cx| {
-                    list.scroll_to_item_nearest(next_idx, total, cx);
+                    list.scroll_to_item_nearest(scroll_idx, total, cx);
                 });
             }
         }
@@ -2112,6 +2173,7 @@ impl SftpBrowserView {
         self.log_focused = false;
         self.active_field = ActiveTextField::None;
         self.context_menu = None;
+        self.pending_plain_click = None;
         let multi = ev.modifiers.platform || ev.modifiers.control;
 
         match side {
@@ -2140,15 +2202,22 @@ impl SftpBrowserView {
                     for r in &self.cached_remote_view[lo..=hi] {
                         self.remote_selected.insert(r.entry.name.clone());
                     }
+                    self.remote_cursor = Some(entry_name);
                 } else if multi {
                     if !self.remote_selected.remove(&entry_name) {
                         self.remote_selected.insert(entry_name.clone());
                     }
-                    self.remote_anchor = Some(entry_name);
+                    self.remote_anchor = Some(entry_name.clone());
+                    self.remote_cursor = Some(entry_name);
+                } else if self.remote_selected.len() > 1 && self.remote_selected.contains(&entry_name) {
+                    // Defer collapsing multi-selection until mouse-up so dragging an already-
+                    // selected row drags the entire selection (matching Finder).
+                    self.pending_plain_click = Some((PaneSide::Remote, entry_name));
                 } else {
                     self.remote_selected.clear();
                     self.remote_selected.insert(entry_name.clone());
-                    self.remote_anchor = Some(entry_name);
+                    self.remote_anchor = Some(entry_name.clone());
+                    self.remote_cursor = Some(entry_name);
                 }
             }
             PaneSide::Local => {
@@ -2176,19 +2245,243 @@ impl SftpBrowserView {
                     for r in &self.cached_local_view[lo..=hi] {
                         self.local_selected.insert(r.entry.name.clone());
                     }
+                    self.local_cursor = Some(entry_name);
                 } else if multi {
                     if !self.local_selected.remove(&entry_name) {
                         self.local_selected.insert(entry_name.clone());
                     }
-                    self.local_anchor = Some(entry_name);
+                    self.local_anchor = Some(entry_name.clone());
+                    self.local_cursor = Some(entry_name);
+                } else if self.local_selected.len() > 1 && self.local_selected.contains(&entry_name) {
+                    // Defer collapsing multi-selection until mouse-up so dragging an already-
+                    // selected row drags the entire selection (matching Finder).
+                    self.pending_plain_click = Some((PaneSide::Local, entry_name));
                 } else {
                     self.local_selected.clear();
                     self.local_selected.insert(entry_name.clone());
-                    self.local_anchor = Some(entry_name);
+                    self.local_anchor = Some(entry_name.clone());
+                    self.local_cursor = Some(entry_name);
                 }
             }
         }
         cx.notify();
+    }
+
+    fn handle_file_row_left_mouse_up(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+        if let Some((pending_side, entry_name)) = self.pending_plain_click.take()
+            && pending_side == side
+        {
+            match side {
+                PaneSide::Remote => {
+                    self.remote_selected.clear();
+                    self.remote_selected.insert(entry_name.clone());
+                    self.remote_anchor = Some(entry_name.clone());
+                    self.remote_cursor = Some(entry_name);
+                }
+                PaneSide::Local => {
+                    self.local_selected.clear();
+                    self.local_selected.insert(entry_name.clone());
+                    self.local_anchor = Some(entry_name.clone());
+                    self.local_cursor = Some(entry_name);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn build_drag_payload(&self, side: PaneSide) -> Option<SftpDragPayload> {
+        match side {
+            PaneSide::Remote => {
+                let entries: Vec<SftpEntry> = self
+                    .cached_remote_view
+                    .iter()
+                    .filter(|r| self.remote_selected.contains(&r.entry.name))
+                    .map(|r| r.entry.clone())
+                    .collect();
+                let first = entries.first()?;
+                let primary_label = first.display_name();
+                let primary_is_dir = first.is_dir;
+                let count = entries.len();
+                Some(SftpDragPayload {
+                    source_side: PaneSide::Remote,
+                    items: SftpDragItems::Remote {
+                        remote_base: self.remote_path.clone(),
+                        entries,
+                        session: self.browse_session.clone_for_worker(),
+                        max_concurrent: self.max_concurrent_transfers(),
+                        worker_tx: self.worker_tx.clone(),
+                    },
+                    primary_label,
+                    primary_is_dir,
+                    count,
+                    theme: self.theme.clone(),
+                    ui_font_family: self.ui_font_family.clone(),
+                })
+            }
+            PaneSide::Local => {
+                let selected: Vec<&CachedLocalRow> = self
+                    .cached_local_view
+                    .iter()
+                    .filter(|r| self.local_selected.contains(&r.entry.name))
+                    .collect();
+                let first = selected.first()?;
+                let primary_label = first.entry.display_name();
+                let primary_is_dir = first.entry.is_dir;
+                let count = selected.len();
+                let paths: Vec<(PathBuf, bool)> = selected
+                    .into_iter()
+                    .map(|r| (r.entry.path.clone(), r.entry.is_dir))
+                    .collect();
+                Some(SftpDragPayload {
+                    source_side: PaneSide::Local,
+                    items: SftpDragItems::Local { paths },
+                    primary_label,
+                    primary_is_dir,
+                    count,
+                    theme: self.theme.clone(),
+                    ui_font_family: self.ui_font_family.clone(),
+                })
+            }
+        }
+    }
+
+    fn update_drop_target(
+        &mut self,
+        target_side: PaneSide,
+        position: Point<Pixels>,
+        item_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let folder_hit = match target_side {
+            PaneSide::Remote => {
+                let row_idx = self.remote_list_view.read(cx).row_index_at_window_pos(position);
+                row_idx.and_then(|idx| {
+                    let row = self.cached_remote_view.get(idx)?;
+                    if row.entry.is_dir && !row.entry.is_symlink {
+                        Some((idx, row.entry.name.clone(), row.entry.display_name()))
+                    } else {
+                        None
+                    }
+                })
+            }
+            PaneSide::Local => {
+                let row_idx = self.local_list_view.read(cx).row_index_at_window_pos(position);
+                row_idx.and_then(|idx| {
+                    let row = self.cached_local_view.get(idx)?;
+                    if row.entry.is_dir && !row.entry.is_symlink {
+                        Some((idx, row.entry.name.clone(), row.entry.display_name()))
+                    } else {
+                        None
+                    }
+                })
+            }
+        };
+
+        let items_word = if item_count == 1 {
+            "1 item".to_string()
+        } else {
+            format!("{item_count} items")
+        };
+        let (folder_row_idx, folder_name, dest_display) = match folder_hit {
+            Some((idx, raw_name, disp)) => (Some(idx), Some(raw_name), disp),
+            None => {
+                let current_name = match target_side {
+                    PaneSide::Remote => self
+                        .remote_path
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(sanitize_terminal_text)
+                        .unwrap_or_else(|| "/".to_string()),
+                    PaneSide::Local => self
+                        .local_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(sanitize_terminal_text)
+                        .unwrap_or_else(|| self.local_path.display().to_string()),
+                };
+                (None, None, current_name)
+            }
+        };
+        let label = match target_side {
+            PaneSide::Remote => format!("↑ Upload {items_word} to {dest_display}"),
+            PaneSide::Local => format!("↓ Download {items_word} to {dest_display}"),
+        };
+        let next = DropTargetState {
+            side: target_side,
+            folder_row_idx,
+            folder_name,
+            label,
+        };
+        if self.drop_target.as_ref() != Some(&next) {
+            self.drop_target = Some(next);
+            cx.notify();
+        }
+    }
+
+    fn clear_drop_target_for(&mut self, side: Option<PaneSide>, cx: &mut Context<Self>) {
+        let should_clear = match (side, &self.drop_target) {
+            (None, Some(_)) => true,
+            (Some(s), Some(dt)) => dt.side == s,
+            _ => false,
+        };
+        if should_clear {
+            self.drop_target = None;
+            cx.notify();
+        }
+    }
+
+    fn handle_internal_drop(
+        &mut self,
+        payload: SftpDragPayload,
+        target_side: PaneSide,
+        cx: &mut Context<Self>,
+    ) {
+        let target_folder = self
+            .drop_target
+            .take()
+            .filter(|dt| dt.side == target_side)
+            .and_then(|dt| dt.folder_name);
+        self.pending_plain_click = None;
+
+        match (payload.items, target_side) {
+            (SftpDragItems::Remote { remote_base, entries, .. }, PaneSide::Local) => {
+                let target_dir = match target_folder {
+                    Some(folder) => Some(self.local_path.join(folder)),
+                    None => None,
+                };
+                self.enqueue_remote_entries_for_download_to(
+                    entries,
+                    Some(remote_base),
+                    target_dir,
+                    cx,
+                );
+            }
+            (SftpDragItems::Local { paths }, PaneSide::Remote) => {
+                let target_dir = target_folder
+                    .map(|folder| join_remote_path(&self.remote_path, &folder));
+                let local_paths: Vec<PathBuf> = paths.into_iter().map(|(p, _)| p).collect();
+                self.enqueue_local_paths_for_upload_to(local_paths, target_dir, cx);
+            }
+            _ => {
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_external_paths_drop(
+        &mut self,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let target_folder = self
+            .drop_target
+            .take()
+            .filter(|dt| dt.side == PaneSide::Remote)
+            .and_then(|dt| dt.folder_name);
+        let target_dir = target_folder.map(|folder| join_remote_path(&self.remote_path, &folder));
+        self.enqueue_local_paths_for_upload_to(paths, target_dir, cx);
     }
 
     fn handle_file_row_right_click(
@@ -2215,6 +2508,7 @@ impl SftpBrowserView {
                     self.remote_selected.clear();
                     self.remote_selected.insert(name.clone());
                     self.remote_anchor = Some(name.clone());
+                    self.remote_cursor = Some(name.clone());
                 }
                 (name, is_dir)
             }
@@ -2228,6 +2522,7 @@ impl SftpBrowserView {
                     self.local_selected.clear();
                     self.local_selected.insert(name.clone());
                     self.local_anchor = Some(name.clone());
+                    self.local_cursor = Some(name.clone());
                 }
                 (name, is_dir)
             }
@@ -2282,6 +2577,9 @@ impl Render for SftpBrowserView {
         if self.needs_initial_focus {
             self.needs_initial_focus = false;
             self.focus_handle.focus(window, cx);
+        }
+        if !cx.has_active_drag() && self.drop_target.is_some() {
+            self.drop_target = None;
         }
         self.ensure_filtered_views_fresh();
 
@@ -2344,6 +2642,15 @@ impl Render for SftpBrowserView {
         div()
             .id("sftp-browser-root")
             .track_focus(&self.focus_handle)
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.pending_plain_click = None;
+                    if this.drop_target.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &Copy, _, cx| {
                 if this.active_field == ActiveTextField::None && this.has_log_selection() {
                     this.copy_log_selection(cx);
@@ -2482,10 +2789,13 @@ impl Render for SftpBrowserView {
                                     "sftp-queue-toggle",
                                     if active_transfers > 0 {
                                         format!("↑↓ Queue ({active_transfers})")
+                                    } else if self.queue_counts.failed > 0 && !self.dock_open {
+                                        format!("↑↓ Queue ({} failed)", self.queue_counts.failed)
                                     } else {
                                         "↑↓ Queue".to_string()
                                     },
-                                    self.dock_open && self.dock_tab == DockTab::Queue,
+                                    (self.dock_open && self.dock_tab == DockTab::Queue)
+                                        || active_transfers > 0,
                                 )
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -2548,6 +2858,8 @@ impl Render for SftpBrowserView {
             )
             // Optional collapsible Transfer Queue / Activity Log dock
             .when(self.dock_open, |root| root.child(self.render_dock(cx)))
+            // Persistent compact bottom status bar with live activity + progress indicator
+            .child(self.render_status_bar(cx))
             // Context menu overlay
             .when_some(self.context_menu.clone(), |root, state| {
                 root.child(self.render_context_menu(state, window, cx))

@@ -152,52 +152,83 @@ pub(super) fn format_eta_seconds(secs: u64) -> String {
     }
 }
 
-pub(super) fn collect_local_tree(
-    dir: &Path,
-    rel_prefix: &[String],
-    depth: usize,
-    out_files: &mut Vec<(PathBuf, Vec<String>, u64, Option<u64>)>,
-    out_dirs: &mut Vec<Vec<String>>,
-) {
-    if depth > MAX_LOCAL_WALK_DEPTH || out_files.len() >= MAX_LOCAL_WALK_ENTRIES {
-        return;
+pub(super) type LocalWalkFile = (PathBuf, Vec<String>, u64, Option<u64>);
+
+/// Breadth-first streaming local directory walk (never following symlinks) that emits each
+/// directory's regular files immediately via `on_dir_batch(rel_dir, files)` so upload workers
+/// start transferring without waiting for the entire tree scan to finish. Returns the list of
+/// empty directories encountered (so callers can preserve empty directories remotely).
+pub(super) fn walk_local_tree_streaming<F>(
+    roots: Vec<(PathBuf, String)>,
+    cancel: &AtomicBool,
+    mut on_dir_batch: F,
+) -> (usize, Vec<Vec<String>>)
+where
+    F: FnMut(&[String], Vec<LocalWalkFile>) -> bool,
+{
+    let mut pending: VecDeque<(PathBuf, Vec<String>, usize)> = VecDeque::new();
+    for (dir_path, safe_root) in roots {
+        pending.push_back((dir_path, vec![safe_root], 0));
     }
-    if out_dirs.len() < MAX_LOCAL_WALK_ENTRIES {
-        out_dirs.push(rel_prefix.to_vec());
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        if out_files.len() >= MAX_LOCAL_WALK_ENTRIES {
+    let mut total_files = 0usize;
+    let mut empty_dirs: Vec<Vec<String>> = Vec::new();
+
+    while let Some((dir_path, rel_prefix, depth)) = pending.pop_front() {
+        if cancel.load(Ordering::Acquire) || total_files >= MAX_LOCAL_WALK_ENTRIES {
             break;
         }
-        let path = entry.path();
-        let Ok(lmeta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if lmeta.file_type().is_symlink() {
+        if depth > MAX_LOCAL_WALK_DEPTH {
             continue;
         }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        let Ok(rd) = std::fs::read_dir(&dir_path) else {
             continue;
         };
-        let Ok(safe) = validate_remote_entry_name(name) else {
-            continue;
-        };
-        let mut rel = rel_prefix.to_vec();
-        rel.push(safe);
-        if lmeta.is_dir() {
-            collect_local_tree(&path, &rel, depth + 1, out_files, out_dirs);
-        } else if lmeta.is_file() {
-            let mtime = lmeta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs());
-            out_files.push((path, rel, lmeta.len(), mtime));
+        let mut batch_files = Vec::new();
+        let mut has_any_child = false;
+        for entry in rd.flatten() {
+            if cancel.load(Ordering::Acquire) || total_files >= MAX_LOCAL_WALK_ENTRIES {
+                break;
+            }
+            let path = entry.path();
+            let Ok(lmeta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if lmeta.file_type().is_symlink() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Ok(safe) = validate_remote_entry_name(name) else {
+                continue;
+            };
+            let mut rel = rel_prefix.clone();
+            rel.push(safe);
+            if lmeta.is_dir() {
+                has_any_child = true;
+                if depth < MAX_LOCAL_WALK_DEPTH {
+                    pending.push_back((path, rel, depth + 1));
+                }
+            } else if lmeta.is_file() {
+                has_any_child = true;
+                let mtime = lmeta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs());
+                batch_files.push((path, rel, lmeta.len(), mtime));
+                total_files += 1;
+            }
+        }
+        if !has_any_child && empty_dirs.len() < MAX_LOCAL_WALK_ENTRIES {
+            empty_dirs.push(rel_prefix.clone());
+        }
+        if !on_dir_batch(&rel_prefix, batch_files) {
+            break;
         }
     }
+
+    (total_files, empty_dirs)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1131,6 +1162,50 @@ pub(super) fn local_rename_would_clobber(old_path: &Path, new_path: &Path) -> bo
     true
 }
 
+/// Compute the next selection state for Up/Down arrow navigation (with optional Shift extension).
+///
+/// Returns `(selected_names, new_anchor, new_cursor, scroll_target_idx)`.
+pub(super) fn compute_arrow_selection(
+    names: &[&str],
+    anchor: Option<&str>,
+    cursor: Option<&str>,
+    down: bool,
+    extend: bool,
+) -> Option<(HashSet<String>, String, String, usize)> {
+    if names.is_empty() {
+        return None;
+    }
+    let anchor_idx = anchor.and_then(|a| names.iter().position(|&n| n == a));
+    let cur_idx = cursor
+        .and_then(|c| names.iter().position(|&n| n == c))
+        .or(anchor_idx);
+    let next_idx = match cur_idx {
+        None => 0,
+        Some(i) if down => (i + 1).min(names.len() - 1),
+        Some(i) => i.saturating_sub(1),
+    };
+    let next_name = names[next_idx].to_string();
+
+    if extend {
+        let fixed_anchor_idx = anchor_idx.or(cur_idx).unwrap_or(0);
+        let (lo, hi) = if fixed_anchor_idx <= next_idx {
+            (fixed_anchor_idx, next_idx)
+        } else {
+            (next_idx, fixed_anchor_idx)
+        };
+        let mut selected = HashSet::with_capacity(hi - lo + 1);
+        for &n in &names[lo..=hi] {
+            selected.insert(n.to_string());
+        }
+        let anchor_name = names[fixed_anchor_idx].to_string();
+        Some((selected, anchor_name, next_name, next_idx))
+    } else {
+        let mut selected = HashSet::with_capacity(1);
+        selected.insert(next_name.clone());
+        Some((selected, next_name.clone(), next_name, next_idx))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1360,14 +1435,32 @@ mod tests {
         std::fs::write(root.join("nested/file.txt"), b"hello").unwrap();
 
         let mut files = Vec::new();
-        let mut dirs = Vec::new();
-        collect_local_tree(&root, &["project".to_string()], 0, &mut files, &mut dirs);
+        let cancel = AtomicBool::new(false);
+        let (count, empty_dirs) = walk_local_tree_streaming(
+            vec![(root.clone(), "project".to_string())],
+            &cancel,
+            |_dir, mut batch| {
+                files.append(&mut batch);
+                true
+            },
+        );
 
+        assert_eq!(count, 1);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].1, vec!["project", "nested", "file.txt"]);
-        assert!(dirs.contains(&vec!["project".to_string()]));
-        assert!(dirs.contains(&vec!["project".to_string(), "empty-sub".to_string()]));
-        assert!(dirs.contains(&vec!["project".to_string(), "nested".to_string(), "deep".to_string()]));
+        assert!(empty_dirs.contains(&vec!["project".to_string(), "empty-sub".to_string()]));
+        assert!(empty_dirs.contains(&vec!["project".to_string(), "nested".to_string(), "deep".to_string()]));
+        assert!(!empty_dirs.contains(&vec!["project".to_string()]));
+
+        // Cancellation stops discovery immediately before traversing subdirectories.
+        let cancelled = AtomicBool::new(true);
+        let (c_count, c_empty) = walk_local_tree_streaming(
+            vec![(root.clone(), "project".to_string())],
+            &cancelled,
+            |_, _| true,
+        );
+        assert_eq!(c_count, 0);
+        assert!(c_empty.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1425,5 +1518,66 @@ mod tests {
         assert!(!local_rename_would_clobber(&a, &a));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shift_arrow_selection_extends_contracts_and_reverses_around_anchor() {
+        let names = ["a", "b", "c", "d", "e"];
+
+        // Plain Down from empty selects index 0.
+        let (sel, anchor, cursor, idx) =
+            compute_arrow_selection(&names, None, None, true, false).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(anchor, "a");
+        assert_eq!(cursor, "a");
+        assert_eq!(sel, HashSet::from(["a".to_string()]));
+
+        // Plain Down moves to "b".
+        let (sel, anchor, cursor, idx) =
+            compute_arrow_selection(&names, Some(&anchor), Some(&cursor), true, false).unwrap();
+        assert_eq!(idx, 1);
+        assert_eq!(anchor, "b");
+        assert_eq!(cursor, "b");
+        assert_eq!(sel, HashSet::from(["b".to_string()]));
+
+        // Shift+Down twice selects b..=d while keeping anchor on "b".
+        let (_, anchor, cursor, idx) =
+            compute_arrow_selection(&names, Some(&anchor), Some(&cursor), true, true).unwrap();
+        assert_eq!(idx, 2);
+        let (sel, anchor, cursor, idx) =
+            compute_arrow_selection(&names, Some(&anchor), Some(&cursor), true, true).unwrap();
+        assert_eq!(idx, 3);
+        assert_eq!(anchor, "b");
+        assert_eq!(cursor, "d");
+        assert_eq!(
+            sel,
+            HashSet::from(["b".to_string(), "c".to_string(), "d".to_string()])
+        );
+
+        // Shift+Up contracts back to b..=c.
+        let (sel, anchor, cursor, idx) =
+            compute_arrow_selection(&names, Some(&anchor), Some(&cursor), false, true).unwrap();
+        assert_eq!(idx, 2);
+        assert_eq!(anchor, "b");
+        assert_eq!(cursor, "c");
+        assert_eq!(sel, HashSet::from(["b".to_string(), "c".to_string()]));
+
+        // Shift+Up twice more crosses anchor "b" up to "a", selecting a..=b.
+        let (_, anchor, cursor, _) =
+            compute_arrow_selection(&names, Some(&anchor), Some(&cursor), false, true).unwrap();
+        let (sel, anchor, cursor, idx) =
+            compute_arrow_selection(&names, Some(&anchor), Some(&cursor), false, true).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(anchor, "b");
+        assert_eq!(cursor, "a");
+        assert_eq!(sel, HashSet::from(["a".to_string(), "b".to_string()]));
+
+        // Plain Down after range collapses to cursor+1 ("b") and resets anchor.
+        let (sel, anchor, cursor, idx) =
+            compute_arrow_selection(&names, Some(&anchor), Some(&cursor), true, false).unwrap();
+        assert_eq!(idx, 1);
+        assert_eq!(anchor, "b");
+        assert_eq!(cursor, "b");
+        assert_eq!(sel, HashSet::from(["b".to_string()]));
     }
 }

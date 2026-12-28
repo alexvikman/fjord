@@ -524,8 +524,16 @@ impl SftpBrowserView {
             }
         };
 
+        let active_drop_target = self
+            .drop_target
+            .as_ref()
+            .filter(|dt| dt.side == side)
+            .cloned();
+        let is_drop_active = active_drop_target.is_some();
+
         let mut pane = div()
             .id(SharedString::from(format!("sftp-pane-{side_id}")))
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -533,13 +541,44 @@ impl SftpBrowserView {
             .flex_col()
             .bg(theme.modal_bg())
             .border_1()
-            .border_color(if is_focused {
+            .border_color(if is_drop_active {
+                theme.accent
+            } else if is_focused {
                 theme.accent.opacity(0.65)
             } else {
                 theme.modal_border()
             })
             .rounded(px(8.0))
             .overflow_hidden()
+            .can_drop(move |dragged, _window, _cx| {
+                if let Some(handle) = dragged.downcast_ref::<SftpDragHandle>() {
+                    handle.source_side != side
+                } else {
+                    is_remote && dragged.is::<ExternalPaths>()
+                }
+            })
+            .on_drag_move(cx.listener(move |this, event: &gpui::DragMoveEvent<SftpDragHandle>, _, cx| {
+                let handle = event.drag(cx);
+                if handle.source_side == side {
+                    return;
+                }
+                if event.bounds.contains(&event.event.position) {
+                    let count = handle.payload().map_or(1, |p| p.count.max(1));
+                    this.update_drop_target(side, event.event.position, count, cx);
+                } else {
+                    this.clear_drop_target_for(Some(side), cx);
+                }
+            }))
+            .on_drop(cx.listener(move |this, handle: &SftpDragHandle, _, cx| {
+                if handle.source_side == side {
+                    return;
+                }
+                if let Some(payload) = handle.payload() {
+                    this.handle_internal_drop(payload, side, cx);
+                } else {
+                    this.clear_drop_target_for(Some(side), cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -565,10 +604,19 @@ impl SftpBrowserView {
 
         // Allow dropping files/folders from Finder/Explorer onto the Remote pane to upload them.
         if is_remote {
-            pane = pane.on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {
-                let paths = dropped.paths().to_vec();
-                this.enqueue_local_paths_for_upload(paths, cx);
-            }));
+            pane = pane
+                .on_drag_move(cx.listener(|this, event: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
+                    if event.bounds.contains(&event.event.position) {
+                        let count = event.drag(cx).paths().len().max(1);
+                        this.update_drop_target(PaneSide::Remote, event.event.position, count, cx);
+                    } else {
+                        this.clear_drop_target_for(Some(PaneSide::Remote), cx);
+                    }
+                }))
+                .on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {
+                    let paths = dropped.paths().to_vec();
+                    this.handle_external_paths_drop(paths, cx);
+                }));
         }
 
         pane.child(
@@ -793,6 +841,29 @@ impl SftpBrowserView {
                 })
         })
         .child(div().flex_1().min_h_0().w_full().child(list_body))
+        .when_some(active_drop_target, |pane, dt| {
+            pane.child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(12.0))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(theme.accent)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.accent_fg)
+                            .shadow_md()
+                            .child(dt.label),
+                    ),
+            )
+        })
         .into_any_element()
     }
 

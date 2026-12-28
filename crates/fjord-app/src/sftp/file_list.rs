@@ -343,6 +343,7 @@ pub(super) struct SftpFileListView {
     parent: WeakEntity<SftpBrowserView>,
     state: Rc<RefCell<FileListScrollState>>,
     shape_cache: Rc<RefCell<FileListShapeCache>>,
+    drag_candidate: Rc<RefCell<Option<SftpDragPayload>>>,
 }
 
 impl SftpFileListView {
@@ -359,7 +360,19 @@ impl SftpFileListView {
             parent: parent.downgrade(),
             state: Rc::new(RefCell::new(FileListScrollState::default())),
             shape_cache: Rc::new(RefCell::new(FileListShapeCache::default())),
+            drag_candidate: Rc::new(RefCell::new(None)),
         }
+    }
+
+    /// Hit-test a window-space pointer position against this list's rows (used during drag-over
+    /// to detect hovering over a folder row).
+    pub(super) fn row_index_at_window_pos(&self, position: Point<Pixels>) -> Option<usize> {
+        let st = self.state.borrow();
+        let local_y = f32::from(position.y - st.origin.y);
+        if local_y < 0.0 || local_y > st.viewport_h {
+            return None;
+        }
+        row_index_at_y(local_y, st.scroll_y, st.last_count)
     }
 
     pub(super) fn scroll_to_top(&mut self, cx: &mut Context<Self>) {
@@ -487,6 +500,11 @@ impl Render for SftpFileListView {
 
         let state_left = Rc::clone(&self.state);
         let parent_left = self.parent.clone();
+        let candidate_left = Rc::clone(&self.drag_candidate);
+        let candidate_up = Rc::clone(&self.drag_candidate);
+        let parent_up = self.parent.clone();
+        let parent_drag_start = self.parent.clone();
+        let parent_ext_drag = self.parent.clone();
         let state_right = Rc::clone(&self.state);
         let parent_right = self.parent.clone();
         let state_prepaint = Rc::clone(&self.state);
@@ -499,6 +517,7 @@ impl Render for SftpFileListView {
         } else {
             "sftp-local-list"
         };
+        let drag_handle = SftpDragHandle::new(side, Rc::clone(&self.drag_candidate));
 
         div()
             .id(list_id)
@@ -506,32 +525,113 @@ impl Render for SftpFileListView {
             .overflow_hidden()
             .cursor_default()
             .on_scroll(cx.listener(Self::on_scroll))
-            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                dispatch_row_mouse_down(
-                    &state_left,
-                    side,
-                    &parent_left,
-                    ev.position,
-                    cx,
-                    |sftp, side, idx, cx| {
-                        sftp.handle_file_row_left_click(side, idx, ev, window, cx);
-                    },
-                );
+            .on_drag(drag_handle, move |handle, cursor_offset, _window, cx| {
+                let frozen = handle.freeze_from_candidate();
+                if let Some(parent) = parent_drag_start.upgrade() {
+                    parent.update(cx, |sftp, cx| {
+                        sftp.pending_plain_click = None;
+                        cx.notify();
+                    });
+                }
+                cx.new(|_| match frozen {
+                    Some(payload) => SftpDragPreview::from_payload(&payload, cursor_offset),
+                    None => SftpDragPreview::empty(),
+                })
             })
-            .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
-                dispatch_row_mouse_down(
-                    &state_right,
-                    side,
-                    &parent_right,
-                    ev.position,
-                    cx,
-                    |sftp, side, idx, cx| {
-                        sftp.handle_file_row_right_click(side, idx, ev, window, cx);
-                    },
-                );
+            .external_drag_payload::<SftpDragHandle>(move |handle, window, cx| {
+                let payload = handle.payload()?;
+                if let Some(parent) = parent_ext_drag.upgrade() {
+                    parent.update(cx, |sftp, cx| {
+                        sftp.clear_drop_target_for(None, cx);
+                    });
+                }
+                match &payload.items {
+                    SftpDragItems::Local { .. } => payload.to_local_external_payload(),
+                    SftpDragItems::Remote {
+                        remote_base,
+                        entries,
+                        session,
+                        max_concurrent,
+                        worker_tx,
+                    } => {
+                        if start_remote_file_promise_drag(
+                            window,
+                            remote_base,
+                            entries,
+                            session,
+                            *max_concurrent,
+                            worker_tx,
+                        ) {
+                            cx.stop_active_drag(window);
+                        }
+                        None
+                    }
+                }
             })
             .child(
-                canvas(
+                div()
+                    .size_full()
+                    .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                        let Some(idx) = hit_test_row_at_position(&state_left, ev.position) else {
+                            // Clicked empty space below rows: clear drag candidate and stop
+                            // propagation so the outer `on_drag` never initiates an empty drag.
+                            *candidate_left.borrow_mut() = None;
+                            if let Some(parent) = parent_left.upgrade() {
+                                parent.update(cx, |sftp, cx| {
+                                    sftp.focus_handle.focus(window, cx);
+                                    sftp.focused_pane = side;
+                                    sftp.log_focused = false;
+                                    sftp.active_field = ActiveTextField::None;
+                                    sftp.context_menu = None;
+                                    sftp.pending_plain_click = None;
+                                    cx.notify();
+                                });
+                            }
+                            cx.stop_propagation();
+                            return;
+                        };
+                        let Some(parent) = parent_left.upgrade() else {
+                            *candidate_left.borrow_mut() = None;
+                            return;
+                        };
+                        let payload = parent.update(cx, |sftp, cx| {
+                            sftp.handle_file_row_left_click(side, idx, ev, window, cx);
+                            if ev.click_count == 1 {
+                                sftp.build_drag_payload(side)
+                            } else {
+                                None
+                            }
+                        });
+                        *candidate_left.borrow_mut() = payload;
+                        // On single clicks over a row, let `MouseDown` bubble to the outer
+                        // `on_drag` listener so GPUI arms drag recognition. Stop propagation on
+                        // double clicks so opening a folder/file never triggers a drag.
+                        if ev.click_count >= 2 {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                        *candidate_up.borrow_mut() = None;
+                        if let Some(parent) = parent_up.upgrade() {
+                            parent.update(cx, |sftp, cx| {
+                                sftp.handle_file_row_left_mouse_up(side, cx);
+                            });
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                        dispatch_row_mouse_down(
+                            &state_right,
+                            side,
+                            &parent_right,
+                            ev.position,
+                            cx,
+                            |sftp, side, idx, cx| {
+                                sftp.handle_file_row_right_click(side, idx, ev, window, cx);
+                            },
+                        );
+                    })
+                    .child(
+                        canvas(
                     move |bounds, _window, _cx| {
                         let mut st = state_prepaint.borrow_mut();
                         let vh = f32::from(bounds.size.height).max(0.0);
@@ -571,6 +671,7 @@ impl Render for SftpFileListView {
                             scroll_y,
                             vis_range,
                             vis_selected,
+                            drop_folder_idx,
                             is_dark,
                             pane_focused,
                             accent,
@@ -620,6 +721,11 @@ impl Render for SftpFileListView {
                                     .map(|i| sftp.local_selected.contains(&rows[i].entry.name))
                                     .collect(),
                             };
+                            let drop_folder_idx = sftp
+                                .drop_target
+                                .as_ref()
+                                .filter(|dt| dt.side == side)
+                                .and_then(|dt| dt.folder_row_idx);
                             let is_dark = sftp.theme.is_ui_dark();
                             let pane_focused = sftp.focused_pane == side;
                             let accent = sftp.theme.accent;
@@ -654,6 +760,7 @@ impl Render for SftpFileListView {
                                 scroll_y,
                                 vis_range,
                                 vis_selected,
+                                drop_folder_idx,
                                 is_dark,
                                 pane_focused,
                                 accent,
@@ -792,6 +899,22 @@ impl Render for SftpFileListView {
                                         bg,
                                         px(0.0),
                                         gpui::transparent_black(),
+                                        gpui::BorderStyle::Solid,
+                                    ));
+                                }
+                                if drop_folder_idx == Some(idx) {
+                                    window.paint_quad(gpui::quad(
+                                        Bounds::new(
+                                            point(
+                                                px(x0 + ROW_OUTER_PAD_X),
+                                                px(row_y + (ROW_HEIGHT - ROW_PILL_HEIGHT) * 0.5),
+                                            ),
+                                            size(px(row_pill_w), px(ROW_PILL_HEIGHT)),
+                                        ),
+                                        px(5.0),
+                                        accent.opacity(0.16),
+                                        px(1.5),
+                                        accent,
                                         gpui::BorderStyle::Solid,
                                     ));
                                 }
@@ -1009,6 +1132,7 @@ impl Render for SftpFileListView {
                     },
                 )
                 .size_full(),
+                    ),
             )
             .into_any_element()
     }

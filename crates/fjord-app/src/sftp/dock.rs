@@ -1031,6 +1031,49 @@ impl SftpBrowserView {
                                             .child("Clear Done"),
                                     )
                                 })
+                                .when(
+                                    !self.queue.is_empty()
+                                        || self.remote_scans_in_flight > 0
+                                        || self.local_scans_in_flight > 0,
+                                    |b| {
+                                        let has_active = active_count > 0
+                                            || self.remote_scans_in_flight > 0
+                                            || self.local_scans_in_flight > 0;
+                                        let danger_fg: Hsla = if theme.is_ui_dark() {
+                                            rgb(0xe06c75).into()
+                                        } else {
+                                            rgb(0xdc2626).into()
+                                        };
+                                        b.child(
+                                            div()
+                                                .id("sftp-q-clear-all")
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(theme.tab_hover_bg)
+                                                .text_size(px(11.0))
+                                                .text_color(if has_active {
+                                                    danger_fg
+                                                } else {
+                                                    theme.text_secondary
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|h| h.bg(theme.button_hover_bg))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.clear_all_transfers(cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child(if has_active {
+                                                    "Cancel & Clear"
+                                                } else {
+                                                    "Clear Queue"
+                                                }),
+                                        )
+                                    },
+                                )
                             })
                             .when(self.dock_tab == DockTab::Log, |bar| {
                                 bar.child(
@@ -1114,6 +1157,441 @@ impl SftpBrowserView {
                     ),
             )
             .child(div().flex_1().min_h_0().w_full().child(dock_body))
+            .into_any_element()
+    }
+
+    /// Compact persistent bottom status bar summarizing live SFTP activity (connecting, listing,
+    /// scanning, active transfers, or idle item/selection count) with an inline progress bar and
+    /// quick cancel button so the full Transfer Queue dock can stay tucked away behind the toolbar.
+    pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        enum ProgressMode {
+            Hidden,
+            Indeterminate,
+            Determinate(f32),
+        }
+
+        let theme = self.theme.clone();
+        let active_transfers = self.queue_counts.active();
+        let failed_count = self.queue_counts.failed;
+
+        let (status_text, progress_mode, show_cancel, open_queue_on_click) =
+            if self.conn_status == ConnectionStatus::Connecting {
+                (
+                    format!("{} : Connecting…", self.display_host),
+                    ProgressMode::Indeterminate,
+                    false,
+                    false,
+                )
+            } else if active_transfers > 0 {
+                if self.queue_paused {
+                    (
+                        format!(
+                            "Transfers paused ({active_transfers} remaining)"
+                        ),
+                        ProgressMode::Hidden,
+                        true,
+                        true,
+                    )
+                } else {
+                    let eta_summary = self.queue_eta_summary();
+                    let progress = match eta_summary {
+                        Some((transferred, total, _, _)) if total > 0 && transferred > 0 => {
+                            ProgressMode::Determinate(
+                                (transferred as f64 / total as f64).clamp(0.02, 1.0) as f32,
+                            )
+                        }
+                        _ => ProgressMode::Indeterminate,
+                    };
+
+                    let label = if active_transfers == 1 {
+                        if let Some(item) = self.queue.iter().rev().find(|i| {
+                            matches!(
+                                i.status,
+                                TransferStatus::Running
+                                    | TransferStatus::Queued
+                                    | TransferStatus::AwaitingConflict
+                            )
+                        }) {
+                            let name = sanitize_terminal_text(&item.display_name);
+                            match item.status {
+                                TransferStatus::Running => {
+                                    let verb = match item.direction {
+                                        TransferDirection::Upload => "Uploading",
+                                        TransferDirection::Download => "Downloading",
+                                    };
+                                    let total_str = item
+                                        .total
+                                        .map(format_bytes)
+                                        .unwrap_or_else(|| "?".to_string());
+                                    let speed_str = if item.speed_bps > 1.0 {
+                                        format!(" · {}/s", format_bytes(item.speed_bps as u64))
+                                    } else {
+                                        String::new()
+                                    };
+                                    format!(
+                                        "{name} : {verb} {} / {}{speed_str}",
+                                        format_bytes(item.transferred),
+                                        total_str
+                                    )
+                                }
+                                TransferStatus::AwaitingConflict => {
+                                    format!("{name} : Waiting for conflict decision…")
+                                }
+                                _ => format!("{name} : Waiting for transfer…"),
+                            }
+                        } else {
+                            "Transferring 1 item…".to_string()
+                        }
+                    } else {
+                        let mut has_up = false;
+                        let mut has_down = false;
+                        for item in &self.queue {
+                            if matches!(
+                                item.status,
+                                TransferStatus::Running
+                                    | TransferStatus::Queued
+                                    | TransferStatus::AwaitingConflict
+                            ) {
+                                match item.direction {
+                                    TransferDirection::Upload => has_up = true,
+                                    TransferDirection::Download => has_down = true,
+                                }
+                            }
+                        }
+                        let verb = match (has_up, has_down) {
+                            (true, false) => "Uploading",
+                            (false, true) => "Downloading",
+                            _ => "Transferring",
+                        };
+                        match eta_summary {
+                            Some((transferred, total, speed_bps, eta_secs)) if total > 0 => {
+                                let speed_str = if speed_bps > 1.0 {
+                                    format!(" · {}/s", format_bytes(speed_bps as u64))
+                                } else {
+                                    String::new()
+                                };
+                                let eta_str = if self.remote_scans_in_flight > 0
+                                    || self.local_scans_in_flight > 0
+                                {
+                                    self.active_scan_label
+                                        .as_deref()
+                                        .map(|l| format!(" · listing {}", sanitize_terminal_text(l)))
+                                        .unwrap_or_else(|| " · listing…".to_string())
+                                } else {
+                                    eta_secs
+                                        .map(|s| format!(" · {}", format_eta_seconds(s)))
+                                        .unwrap_or_default()
+                                };
+                                format!(
+                                    "{verb} {active_transfers} items — {} / {}{speed_str}{eta_str}",
+                                    format_bytes(transferred),
+                                    format_bytes(total)
+                                )
+                            }
+                            _ => format!("{verb} {active_transfers} items…"),
+                        }
+                    };
+                    (label, progress, true, true)
+                }
+            } else if self.remote_scans_in_flight > 0 {
+                let label = match self.active_scan_label.as_deref() {
+                    Some(dir) => format!("{} : Listing…", sanitize_terminal_text(dir)),
+                    None => "Listing remote folder…".to_string(),
+                };
+                (label, ProgressMode::Indeterminate, true, true)
+            } else if self.local_scans_in_flight > 0 {
+                let label = match self.active_scan_label.as_deref() {
+                    Some(dir) => format!("{} : Listing…", sanitize_terminal_text(dir)),
+                    None => "Listing local folder…".to_string(),
+                };
+                (label, ProgressMode::Indeterminate, true, true)
+            } else if self.remote_loading {
+                let dir_label = self
+                    .remote_path
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .map(sanitize_terminal_text)
+                    .unwrap_or_else(|| self.display_host.clone());
+                (
+                    format!("{dir_label} : Listing…"),
+                    ProgressMode::Indeterminate,
+                    false,
+                    false,
+                )
+            } else {
+                // Idle summary of the focused pane.
+                let (total_count, sel_count, sel_bytes) = match self.focused_pane {
+                    PaneSide::Remote => {
+                        let total = self.cached_remote_view.len();
+                        let mut count = 0usize;
+                        let mut bytes = 0u64;
+                        for row in self.cached_remote_view.iter() {
+                            if self.remote_selected.contains(&row.entry.name) {
+                                count += 1;
+                                if !row.entry.is_dir {
+                                    bytes = bytes.saturating_add(row.entry.size);
+                                }
+                            }
+                        }
+                        (total, count, bytes)
+                    }
+                    PaneSide::Local => {
+                        let total = self.cached_local_view.len();
+                        let mut count = 0usize;
+                        let mut bytes = 0u64;
+                        for row in self.cached_local_view.iter() {
+                            if self.local_selected.contains(&row.entry.name) {
+                                count += 1;
+                                if !row.entry.is_dir {
+                                    bytes = bytes.saturating_add(row.entry.size);
+                                }
+                            }
+                        }
+                        (total, count, bytes)
+                    }
+                };
+                let items_label = if total_count == 1 {
+                    "1 item".to_string()
+                } else {
+                    format!("{total_count} items")
+                };
+                let label = if sel_count > 0 {
+                    if sel_bytes > 0 {
+                        format!(
+                            "{items_label} · {sel_count} selected ({})",
+                            format_bytes(sel_bytes)
+                        )
+                    } else {
+                        format!("{items_label} · {sel_count} selected")
+                    }
+                } else {
+                    items_label
+                };
+                (label, ProgressMode::Hidden, false, false)
+            };
+
+        let barber_pole_epoch = self.barber_pole_epoch;
+        let track_color = theme.chrome_border;
+        let fill_color = theme.accent;
+        let danger_color: Hsla = if theme.is_ui_dark() {
+            rgb(0xe06c75).into()
+        } else {
+            rgb(0xdc2626).into()
+        };
+
+        let left_el = div()
+            .id("sftp-status-text")
+            .flex_1()
+            .min_w_0()
+            .text_size(px(11.0))
+            .text_color(theme.text_secondary)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .when(open_queue_on_click, |el| {
+                el.cursor_pointer()
+                    .hover(|h| h.text_color(theme.text_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.dock_open && this.dock_tab == DockTab::Queue {
+                                this.dock_open = false;
+                            } else {
+                                this.dock_open = true;
+                                this.dock_tab = DockTab::Queue;
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+            })
+            .child(status_text);
+
+        div()
+            .flex_none()
+            .h(px(26.0))
+            .px(px(12.0))
+            .bg(theme.chrome_bg)
+            .border_t_1()
+            .border_color(theme.chrome_border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(left_el)
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when(
+                        failed_count > 0 && matches!(progress_mode, ProgressMode::Hidden),
+                        |right| {
+                            right.child(
+                                div()
+                                    .id("sftp-status-failed-pill")
+                                    .px(px(6.0))
+                                    .h(px(18.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .text_color(danger_color)
+                                    .cursor_pointer()
+                                    .hover(|h| h.bg(theme.tab_hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.dock_open = true;
+                                            this.dock_tab = DockTab::Queue;
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(format!("{failed_count} failed")),
+                            )
+                        },
+                    )
+                    .when(show_cancel, |right| {
+                        right.child(
+                            div()
+                                .id("sftp-status-cancel-all")
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.text_muted.opacity(0.6))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.0))
+                                .text_color(theme.text_muted)
+                                .cursor_pointer()
+                                .hover(|h| {
+                                    h.border_color(theme.text_primary)
+                                        .text_color(theme.text_primary)
+                                        .bg(theme.tab_hover_bg)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.cancel_all_active_transfers(cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("×"),
+                        )
+                    })
+                    .when(!matches!(progress_mode, ProgressMode::Hidden), |right| {
+                        let ratio_opt = match progress_mode {
+                            ProgressMode::Determinate(r) => Some(r),
+                            ProgressMode::Indeterminate => None,
+                            ProgressMode::Hidden => unreachable!(),
+                        };
+                        right.child(
+                            div()
+                                .id("sftp-status-progress")
+                                .w(px(148.0))
+                                .h(px(7.0))
+                                .rounded(px(3.5))
+                                .overflow_hidden()
+                                .bg(track_color.opacity(0.7))
+                                .when(open_queue_on_click, |el| {
+                                    el.cursor_pointer().on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.dock_open = !this.dock_open;
+                                            if this.dock_open {
+                                                this.dock_tab = DockTab::Queue;
+                                            }
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                })
+                                .child(
+                                    canvas(
+                                        |bounds, _, _| bounds,
+                                        move |bounds, _, window, _| {
+                                            let w = f32::from(bounds.size.width);
+                                            let h = f32::from(bounds.size.height);
+                                            if w <= 0.0 || h <= 0.0 {
+                                                return;
+                                            }
+                                            let x0 = f32::from(bounds.origin.x);
+                                            let y0 = f32::from(bounds.origin.y);
+                                            window.with_content_mask(
+                                                Some(ContentMask { bounds }),
+                                                |window| match ratio_opt {
+                                                    Some(ratio) => {
+                                                        let fill_w = (w * ratio).clamp(6.0, w);
+                                                        window.paint_quad(gpui::quad(
+                                                            Bounds::new(
+                                                                point(px(x0), px(y0)),
+                                                                size(px(fill_w), px(h)),
+                                                            ),
+                                                            px(h * 0.5),
+                                                            fill_color,
+                                                            px(0.0),
+                                                            gpui::transparent_black(),
+                                                            gpui::BorderStyle::Solid,
+                                                        ));
+                                                    }
+                                                    None => {
+                                                        window.request_animation_frame();
+                                                        let phase_px = (barber_pole_epoch
+                                                            .elapsed()
+                                                            .as_secs_f32()
+                                                            * 28.0)
+                                                            % 14.0;
+                                                        window.paint_quad(fill(
+                                                            bounds,
+                                                            fill_color.opacity(0.24),
+                                                        ));
+                                                        let stripe_period = 14.0f32;
+                                                        let stripe_w = 6.0f32;
+                                                        let skew = h;
+                                                        let mut sx =
+                                                            x0 - stripe_period - skew + phase_px;
+                                                        let end_x = x0 + w + stripe_period;
+                                                        while sx < end_x {
+                                                            let mut pb = gpui::PathBuilder::fill();
+                                                            pb.add_polygon(
+                                                                &[
+                                                                    point(px(sx + skew), px(y0)),
+                                                                    point(
+                                                                        px(sx + skew + stripe_w),
+                                                                        px(y0),
+                                                                    ),
+                                                                    point(
+                                                                        px(sx + stripe_w),
+                                                                        px(y0 + h),
+                                                                    ),
+                                                                    point(px(sx), px(y0 + h)),
+                                                                ],
+                                                                true,
+                                                            );
+                                                            if let Ok(path) = pb.build() {
+                                                                window.paint_path(
+                                                                    path,
+                                                                    fill_color.opacity(0.82),
+                                                                );
+                                                            }
+                                                            sx += stripe_period;
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 

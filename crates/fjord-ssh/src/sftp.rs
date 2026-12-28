@@ -81,6 +81,7 @@ const SFTP_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ATTR_EXTENSIONS: u32 = 256;
 const MAX_RECURSIVE_DEPTH: usize = 32;
 const MAX_RECURSIVE_ENTRIES: usize = 10_000;
+const MAX_STREAMING_TREE_ENTRIES: usize = 100_000;
 const MAX_SYMLINK_STATS_PER_DIR: usize = 128;
 const MAX_TRANSFER_RETRIES: u8 = 3;
 const RETRY_BACKOFF_MS: [u64; 3] = [500, 1_500, 3_000];
@@ -1001,6 +1002,39 @@ impl SftpSession {
         })
     }
 
+    /// Stream files & subdirectories inside a remote directory breadth-first (never following
+    /// symlinks), invoking `on_dir_batch(remote_dir, entries)` after each directory is read so
+    /// transfer workers can start downloading immediately instead of waiting for the full tree
+    /// scan to complete. Stops promptly when `cancel` is set or `on_dir_batch` returns `false`.
+    pub fn walk_remote_tree_streaming<F>(
+        &self,
+        remote_dir: String,
+        cancel: Arc<AtomicBool>,
+        mut on_dir_batch: F,
+    ) -> Result<usize, String>
+    where
+        F: FnMut(&str, Vec<RemoteTreeEntry>) -> bool,
+    {
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let client = this.ensure_client(&mut slot).await?;
+            let res = walk_remote_tree_streaming_with_client(
+                client,
+                &remote_dir,
+                &cancel,
+                &mut on_dir_batch,
+            )
+            .await;
+            if let Err(ref err) = res
+                && is_transport_error(err)
+            {
+                this.drop_broken_client(&mut slot).await;
+            }
+            res
+        })
+    }
+
     /// Recursively collect files & subdirectories inside a remote directory (never following
     /// symlinks) so whole folders can be enqueued for download safely.
     pub fn collect_remote_tree_blocking(
@@ -1110,6 +1144,72 @@ impl SftpSession {
         known_size: Option<u64>,
         known_mtime: Option<u64>,
         cancel: Arc<AtomicBool>,
+        on_progress: F,
+    ) -> Result<TransferOutcome, String>
+    where
+        F: FnMut(TransferProgress),
+    {
+        self.download_file_streaming_inner(
+            remote_path,
+            dest_dir,
+            None,
+            policy,
+            known_size,
+            known_mtime,
+            cancel,
+            on_progress,
+        )
+    }
+
+    /// Download a remote regular file directly to an exact local file path (e.g. when macOS
+    /// `NSFilePromiseProvider` resolves a uniqued filename like `report 2.xlsx`), preserving
+    /// atomic `.fjord.part` staging, automatic retry + resume, symlink checks, and `mtime`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn download_file_to_path_streaming<F>(
+        &self,
+        remote_path: String,
+        dest_path: PathBuf,
+        policy: TransferConflictPolicy,
+        known_size: Option<u64>,
+        known_mtime: Option<u64>,
+        cancel: Arc<AtomicBool>,
+        on_progress: F,
+    ) -> Result<TransferOutcome, String>
+    where
+        F: FnMut(TransferProgress),
+    {
+        let dest_dir = dest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| format!("Invalid download destination path: {}", dest_path.display()))?
+            .to_path_buf();
+        let raw_name = dest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("Invalid download filename: {}", dest_path.display()))?;
+        let dest_name = sanitize_download_name(raw_name)?;
+        self.download_file_streaming_inner(
+            remote_path,
+            dest_dir,
+            Some(dest_name),
+            policy,
+            known_size,
+            known_mtime,
+            cancel,
+            on_progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn download_file_streaming_inner<F>(
+        &self,
+        remote_path: String,
+        dest_dir: PathBuf,
+        dest_name_override: Option<String>,
+        policy: TransferConflictPolicy,
+        known_size: Option<u64>,
+        known_mtime: Option<u64>,
+        cancel: Arc<AtomicBool>,
         mut on_progress: F,
     ) -> Result<TransferOutcome, String>
     where
@@ -1135,7 +1235,7 @@ impl SftpSession {
                         staging.cleanup_on_abort().await;
                         let shared_handle = this.inner.shared.live_handle().await;
                         let effective_cfg = this.inner.shared.effective_config(&this.inner.config);
-                        let (outcome, captured_pwd) = crate::scp::scp_download_file_async(
+                        let (mut outcome, captured_pwd) = crate::scp::scp_download_file_async(
                             &effective_cfg,
                             shared_handle.as_ref(),
                             &remote_path,
@@ -1147,6 +1247,24 @@ impl SftpSession {
                         .await?;
                         if let Some(pwd) = captured_pwd {
                             this.inner.shared.store_session_password(pwd);
+                        }
+                        if !outcome.skipped
+                            && let Some(override_name) = &dest_name_override
+                        {
+                            let actual_path = PathBuf::from(&outcome.dest_path);
+                            let desired_path = dest_dir.join(override_name);
+                            if actual_path != desired_path {
+                                tokio::fs::rename(&actual_path, &desired_path)
+                                    .await
+                                    .map_err(|e| {
+                                        format!(
+                                            "Could not move {} to {}: {e}",
+                                            actual_path.display(),
+                                            desired_path.display()
+                                        )
+                                    })?;
+                                outcome.dest_path = desired_path.display().to_string();
+                            }
                         }
                         return Ok(outcome);
                     }
@@ -1171,6 +1289,7 @@ impl SftpSession {
                     client,
                     &remote_path,
                     &dest_dir,
+                    dest_name_override.as_deref(),
                     policy,
                     known_size,
                     known_mtime,
@@ -2230,6 +2349,78 @@ async fn delete_dir_recursive_with_client(
     Ok(())
 }
 
+async fn walk_remote_tree_streaming_with_client<F>(
+    client: &mut SftpClient,
+    root_dir: &str,
+    cancel: &AtomicBool,
+    on_dir_batch: &mut F,
+) -> Result<usize, String>
+where
+    F: FnMut(&str, Vec<RemoteTreeEntry>) -> bool,
+{
+    let mut pending = std::collections::VecDeque::new();
+    pending.push_back((root_dir.to_string(), Vec::<String>::new(), 0usize));
+    let mut total_emitted = 0usize;
+
+    while let Some((cur_dir, rel_prefix, depth)) = pending.pop_front() {
+        if cancel.load(Ordering::Acquire) || total_emitted >= MAX_STREAMING_TREE_ENTRIES {
+            break;
+        }
+        if depth > MAX_RECURSIVE_DEPTH {
+            continue;
+        }
+        let remaining_budget = MAX_STREAMING_TREE_ENTRIES.saturating_sub(total_emitted);
+        let children = match read_bounded_dir_entries(client, &cur_dir, remaining_budget).await {
+            Ok(c) => c,
+            Err(err) if depth == 0 || is_transport_error(&err) => return Err(err),
+            Err(_) => continue,
+        };
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+
+        let mut batch = Vec::with_capacity(children.len());
+        for child in children {
+            if total_emitted >= MAX_STREAMING_TREE_ENTRIES || child.is_symlink {
+                continue;
+            }
+            let Ok(safe_seg) = sanitize_download_name(&child.name) else {
+                continue;
+            };
+            let mut rel = rel_prefix.clone();
+            rel.push(safe_seg);
+            let child_path = join_remote_path(&cur_dir, &child.name);
+            if child.is_dir {
+                batch.push(RemoteTreeEntry {
+                    remote_path: child_path.clone(),
+                    rel_components: rel.clone(),
+                    size: 0,
+                    mtime: child.mtime,
+                    is_dir: true,
+                });
+                if depth < MAX_RECURSIVE_DEPTH {
+                    pending.push_back((child_path, rel, depth + 1));
+                }
+            } else {
+                batch.push(RemoteTreeEntry {
+                    remote_path: child_path,
+                    rel_components: rel,
+                    size: child.size,
+                    mtime: child.mtime,
+                    is_dir: false,
+                });
+            }
+            total_emitted += 1;
+        }
+
+        if !on_dir_batch(&cur_dir, batch) {
+            break;
+        }
+    }
+
+    Ok(total_emitted)
+}
+
 async fn collect_remote_tree_with_client(
     client: &mut SftpClient,
     remote_dir: &str,
@@ -2359,6 +2550,7 @@ async fn download_file_streaming_with_client<F>(
     client: &mut SftpClient,
     remote_path: &str,
     dest_dir: &Path,
+    dest_name_override: Option<&str>,
     policy: TransferConflictPolicy,
     known_size: Option<u64>,
     known_mtime: Option<u64>,
@@ -2373,7 +2565,10 @@ where
     if cancel.load(Ordering::Acquire) {
         return Err("Transfer cancelled".to_string());
     }
-    let safe_name = sanitize_download_name(remote_path)?;
+    let safe_name = match dest_name_override {
+        Some(name) => sanitize_download_name(name)?,
+        None => sanitize_download_name(remote_path)?,
+    };
     ensure_real_dest_dir(dest_dir).await?;
 
     // Reuse `known_size` from the directory listing/tree walk on non-resume transfers so small
@@ -4538,5 +4733,40 @@ mod tests {
             evaluate_resume_offset(512, None),
             ResumeDecision::ResumeFrom(512)
         );
+    }
+
+    #[test]
+    fn download_file_to_path_rejects_invalid_destinations_before_connecting() {
+        let cfg = SshConfig::parse_target("alice@127.0.0.1").unwrap();
+        let session = SftpSession::new(cfg);
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // Relative filename with no parent directory must fail immediately.
+        let err = session
+            .download_file_to_path_streaming(
+                "/remote/report.xlsx".to_string(),
+                PathBuf::from("report.xlsx"),
+                TransferConflictPolicy::Overwrite,
+                None,
+                None,
+                Arc::clone(&cancel),
+                |_| {},
+            )
+            .unwrap_err();
+        assert!(err.contains("Invalid download destination path"), "got: {err}");
+
+        // Unsafe filename (e.g. Windows reserved device name) must be rejected before connecting.
+        let err = session
+            .download_file_to_path_streaming(
+                "/remote/report.xlsx".to_string(),
+                PathBuf::from("/tmp/CON.txt"),
+                TransferConflictPolicy::Overwrite,
+                None,
+                None,
+                cancel,
+                |_| {},
+            )
+            .unwrap_err();
+        assert!(err.to_lowercase().contains("reserved") || err.to_lowercase().contains("unsafe"), "got: {err}");
     }
 }
