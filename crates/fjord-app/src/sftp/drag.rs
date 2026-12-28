@@ -1,8 +1,13 @@
-//! Drag-and-drop payload types, floating GPUI drag preview badge, and macOS native
-//! `NSFilePromiseProvider` drag session support for dragging remote SFTP files/folders
-//! directly from Fjord to Finder, Desktop, or other applications.
+//! Native OS drag-and-drop for SFTP (macOS `NSDraggingSession` + `NSFilePromiseProvider` and
+//! Windows OLE `DoDragDrop` + `CF_HDROP` / `CFSTR_FILEDESCRIPTORW` + `CFSTR_FILECONTENTS`),
+//! with a GPUI drag preview fallback only on platforms without native drag support (Linux).
 
 use super::*;
+
+/// Pointer movement distance (logical pixels) after left mouse down before initiating a native
+/// OS drag session.
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+pub(super) const NATIVE_DRAG_THRESHOLD_PX: f32 = 5.0;
 
 #[derive(Clone)]
 pub(super) enum SftpDragItems {
@@ -20,16 +25,22 @@ pub(super) enum SftpDragItems {
 
 #[derive(Clone)]
 pub(super) struct SftpDragPayload {
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     pub(super) source_side: PaneSide,
     pub(super) items: SftpDragItems,
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     pub(super) primary_label: String,
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     pub(super) primary_is_dir: bool,
     pub(super) count: usize,
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     pub(super) theme: Theme,
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     pub(super) ui_font_family: SharedString,
 }
 
 impl SftpDragPayload {
+    #[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
     pub(super) fn to_local_external_payload(&self) -> Option<gpui::ExternalDragPayload> {
         let SftpDragItems::Local { paths } = &self.items else {
             return None;
@@ -43,18 +54,45 @@ impl SftpDragPayload {
     }
 }
 
-/// Drag value passed through GPUI's `on_drag` / `on_drop` / `on_drag_move`.
-///
-/// The candidate slot is written by `SftpFileListView` on left mouse down and frozen into
-/// `frozen` the instant the drag crosses GPUI's drag threshold, ensuring the dragged item
-/// set remains immutable for the lifetime of the gesture even if the list refreshes or scrolls.
+/// Events emitted back to `SftpBrowserView` while an OS-native drag session is active.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+pub(super) enum NativeDragEvent {
+    /// Pointer is hovering over the Local pane inside this window during a Remote drag.
+    HoverLocal { pos: Point<Pixels>, count: usize },
+    /// Pointer left the Local pane drop zone during a Remote drag.
+    HoverLeave,
+    /// User released a Remote drag onto the Local pane inside this window.
+    DropOnLocal {
+        pos: Point<Pixels>,
+        payload: Box<SftpDragPayload>,
+    },
+    /// The native OS drag session finished (either completed or cancelled).
+    Ended,
+}
+
+/// Active visual drop target highlighted while dragging over a pane or a specific folder row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DropTargetState {
+    pub(super) side: PaneSide,
+    /// When hovering directly over a folder row inside `side`, targets that subfolder instead of
+    /// the pane's current working directory.
+    pub(super) folder_row_idx: Option<usize>,
+    pub(super) folder_name: Option<String>,
+    pub(super) label: String,
+}
+
+/// Drag value passed through GPUI's `on_drag` / `on_drop` / `on_drag_move` on platforms without
+/// native drag-session initiation (Linux).
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
 #[derive(Clone)]
 pub(super) struct SftpDragHandle {
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     pub(super) source_side: PaneSide,
     candidate_slot: Rc<RefCell<Option<SftpDragPayload>>>,
     frozen: Rc<RefCell<Option<SftpDragPayload>>>,
 }
 
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
 impl SftpDragHandle {
     pub(super) fn new(
         source_side: PaneSide,
@@ -83,21 +121,19 @@ impl SftpDragHandle {
     }
 }
 
-/// Visual floating badge rendered under the cursor while dragging files inside Fjord.
+/// Visual floating badge rendered under the cursor on platforms without native drag sessions.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub(super) struct SftpDragPreview {
     label: String,
     count: usize,
     is_dir: bool,
     source_side: PaneSide,
-    /// Offset of the drag start point relative to the list container's origin. GPUI paints
-    /// `active_drag` at `mouse_position - cursor_offset`, so shifting our pill by
-    /// `cursor_offset - (14, 14)` anchors it directly under the pointer regardless of which
-    /// row in the virtualized list was grabbed.
     cursor_offset: Point<Pixels>,
     theme: Theme,
     ui_font_family: SharedString,
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl SftpDragPreview {
     pub(super) fn from_payload(payload: &SftpDragPayload, cursor_offset: Point<Pixels>) -> Self {
         Self {
@@ -124,6 +160,7 @@ impl SftpDragPreview {
     }
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl Render for SftpDragPreview {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         if self.count == 0 {
@@ -195,32 +232,34 @@ impl Render for SftpDragPreview {
     }
 }
 
-/// Active visual drop target highlighted while dragging over a pane or a specific folder row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DropTargetState {
-    pub(super) side: PaneSide,
-    /// When hovering directly over a folder row inside `side`, targets that subfolder instead of
-    /// the pane's current working directory.
-    pub(super) folder_row_idx: Option<usize>,
-    pub(super) folder_name: Option<String>,
-    pub(super) label: String,
+/// Returns `true` when the pointer moved past `NATIVE_DRAG_THRESHOLD_PX` from `start`.
+#[inline]
+pub(super) fn exceeded_drag_threshold(start: Point<Pixels>, current: Point<Pixels>) -> bool {
+    let dx = f32::from(current.x) - f32::from(start.x);
+    let dy = f32::from(current.y) - f32::from(start.y);
+    dx * dx + dy * dy >= NATIVE_DRAG_THRESHOLD_PX * NATIVE_DRAG_THRESHOLD_PX
 }
 
-/// Start a native macOS `NSFilePromiseProvider` drag session so remote SFTP files and folders can
-/// be dragged straight out of Fjord onto Finder, Desktop, or any macOS app that accepts file
-/// promises. Returns `true` if AppKit accepted the drag session.
+/// Start a native OS drag session immediately from the SFTP file list for either Local or Remote
+/// files. Returns a channel receiving hover/drop/end events when the session starts.
+///
+/// - On macOS: starts AppKit's `NSDraggingSession` (`NSURL` for local files; `NSFilePromiseProvider`
+///   plus a transient transparent drop-overlay `NSView` for remote files so dragging out to Finder
+///   and back into Fjord's Local pane works seamlessly in one native gesture).
+/// - On Windows: starts Win32 OLE `DoDragDrop` on the foreground executor (`CF_HDROP` for local
+///   files; `CFSTR_FILEDESCRIPTORW` + `CFSTR_FILECONTENTS` `IStream` for remote files).
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub(super) fn start_remote_file_promise_drag(
+pub(super) fn start_native_drag(
     window: &Window,
-    remote_base: &str,
-    entries: &[SftpEntry],
-    session: &SftpSession,
-    max_concurrent: usize,
-    worker_tx: &async_channel::Sender<WorkerEvent>,
-) -> bool {
+    payload: SftpDragPayload,
+    local_pane_bounds: Option<Bounds<Pixels>>,
+    _cx: &App,
+) -> Option<async_channel::Receiver<NativeDragEvent>> {
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
     use std::ptr::{self, NonNull};
 
     use block2::RcBlock;
@@ -228,10 +267,11 @@ pub(super) fn start_remote_file_promise_drag(
     use objc2::runtime::{AnyObject, ProtocolObject};
     use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class};
     use objc2_app_kit::{
-        NSApplication, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
-        NSDraggingImageComponentIconKey, NSDraggingItem, NSDraggingSession, NSDraggingSource,
-        NSEvent, NSEventModifierFlags, NSEventType, NSFilePromiseProvider,
-        NSFilePromiseProviderDelegate, NSPasteboardWriting, NSView, NSWorkspace,
+        NSApplication, NSDragOperation, NSDraggingContext, NSDraggingDestination,
+        NSDraggingFormation, NSDraggingImageComponent, NSDraggingImageComponentIconKey,
+        NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent,
+        NSEventModifierFlags, NSEventType, NSFilePromiseProvider, NSFilePromiseProviderDelegate,
+        NSFilePromiseReceiver, NSPasteboardWriting, NSView, NSWorkspace,
     };
     use objc2_foundation::{
         NSArray, NSDictionary, NSError, NSLocalizedDescriptionKey, NSObject, NSObjectProtocol,
@@ -241,32 +281,17 @@ pub(super) fn start_remote_file_promise_drag(
     use parking_lot::Mutex;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    if entries.is_empty() {
-        return false;
-    }
-
-    let Some(mtm) = MainThreadMarker::new() else {
-        return false;
-    };
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return false;
-    };
+    let mtm = MainThreadMarker::new()?;
+    let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-        return false;
+        return None;
     };
 
     // SAFETY: `gpui_platform_macos` returns a live `NSView` pointer on the main AppKit thread.
     let view_ptr = appkit.ns_view.as_ptr().cast::<NSView>();
-    let Some(ns_view) = (unsafe { Retained::retain(view_ptr) }) else {
-        return false;
-    };
-    let Some(ns_window) = ns_view.window() else {
-        return false;
-    };
+    let ns_view = unsafe { Retained::retain(view_ptr)? };
+    let ns_window = ns_view.window()?;
 
-    // Prefer AppKit's live `currentEvent` when it is a left-mouse drag/down event; otherwise
-    // synthesize a `LeftMouseDragged` event at the current window mouse position so drags
-    // promoted during a synthetic drag tick still initiate cleanly.
     let app = NSApplication::sharedApplication(mtm);
     let drag_event: Retained<NSEvent> = match app.currentEvent() {
         Some(ev)
@@ -279,7 +304,7 @@ pub(super) fn start_remote_file_promise_drag(
         }
         _ => {
             let loc = ns_window.mouseLocationOutsideOfEventStream();
-            let Some(synth) = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
                 NSEventType::LeftMouseDragged,
                 loc,
                 NSEventModifierFlags::empty(),
@@ -289,10 +314,7 @@ pub(super) fn start_remote_file_promise_drag(
                 0,
                 1,
                 1.0,
-            ) else {
-                return false;
-            };
-            synth
+            )?
         }
     };
 
@@ -419,8 +441,6 @@ pub(super) fn start_remote_file_promise_drag(
                 }
             }
         } else {
-            // Streaming recursive folder drop into the exact directory URL Finder allocated,
-            // so files begin downloading immediately as each subdirectory is read.
             let dest_parent = dest_path
                 .parent()
                 .ok_or_else(|| format!("Invalid folder drop URL: {}", dest_path.display()))?;
@@ -559,7 +579,9 @@ pub(super) fn start_remote_file_promise_drag(
                 completion_handler: &block2::DynBlock<dyn Fn(*mut NSError)>,
             ) {
                 let result = match url.path() {
-                    Some(ns_path) => fulfill_promise_item(self.ivars(), PathBuf::from(ns_path.to_string())),
+                    Some(ns_path) => {
+                        fulfill_promise_item(self.ivars(), PathBuf::from(ns_path.to_string()))
+                    }
                     None => Err("Finder did not provide a valid file URL for promise".to_string()),
                 };
                 match result {
@@ -589,21 +611,130 @@ pub(super) fn start_remote_file_promise_drag(
         }
     }
 
+    struct OverlayIvars {
+        local_pane_bounds: Option<Bounds<Pixels>>,
+        payload: RefCell<Option<SftpDragPayload>>,
+        count: usize,
+        event_tx: async_channel::Sender<NativeDragEvent>,
+    }
+
+    // Transient transparent subview mounted strictly for the lifetime of an active Remote
+    // `NSDraggingSession`. Accepts `NSFilePromiseReceiver` drags dropped over Fjord's own
+    // Local pane so dragging remote files between panes — or out to Finder and back in — works
+    // natively in a single AppKit gesture without triggering Finder file-promise writes.
+    define_class!(
+        #[unsafe(super(NSView))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "FjordRemoteDropOverlayView"]
+        #[ivars = OverlayIvars]
+        struct FjordRemoteDropOverlayView;
+
+        unsafe impl NSObjectProtocol for FjordRemoteDropOverlayView {}
+
+        unsafe impl NSDraggingDestination for FjordRemoteDropOverlayView {
+            #[unsafe(method(draggingEntered:))]
+            fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+                self.handle_drag_hover(sender)
+            }
+
+            #[unsafe(method(draggingUpdated:))]
+            fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+                self.handle_drag_hover(sender)
+            }
+
+            #[unsafe(method(draggingExited:))]
+            fn dragging_exited(&self, _sender: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+                let _ = self.ivars().event_tx.try_send(NativeDragEvent::HoverLeave);
+            }
+
+            #[unsafe(method(performDragOperation:))]
+            fn perform_drag_operation(
+                &self,
+                sender: &ProtocolObject<dyn NSDraggingInfo>,
+            ) -> objc2::runtime::Bool {
+                let pos = self.gpui_pos_from_info(sender);
+                let Some(bounds) = self.ivars().local_pane_bounds else {
+                    return objc2::runtime::Bool::NO;
+                };
+                if !bounds.contains(&pos) {
+                    return objc2::runtime::Bool::NO;
+                }
+                if let Some(payload) = self.ivars().payload.borrow_mut().take() {
+                    let _ = self
+                        .ivars()
+                        .event_tx
+                        .try_send(NativeDragEvent::DropOnLocal {
+                            pos,
+                            payload: Box::new(payload),
+                        });
+                    return objc2::runtime::Bool::YES;
+                }
+                objc2::runtime::Bool::NO
+            }
+        }
+    );
+
+    impl FjordRemoteDropOverlayView {
+        fn new(mtm: MainThreadMarker, frame: NSRect, ivars: OverlayIvars) -> Retained<Self> {
+            let this = mtm.alloc::<Self>().set_ivars(ivars);
+            // SAFETY: `NSView::initWithFrame:` initializes the view with a valid frame.
+            let view: Retained<Self> = unsafe { objc2::msg_send![super(this), initWithFrame: frame] };
+            let types = NSFilePromiseReceiver::readableDraggedTypes();
+            view.registerForDraggedTypes(&types);
+            view
+        }
+
+        fn gpui_pos_from_info(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Point<Pixels> {
+            let win_pt = sender.draggingLocation();
+            let view_pt = self.convertPoint_fromView(win_pt, None);
+            let h = self.bounds().size.height;
+            let y = if self.isFlipped() {
+                view_pt.y
+            } else {
+                (h - view_pt.y).max(0.0)
+            };
+            point(px(view_pt.x as f32), px(y as f32))
+        }
+
+        fn handle_drag_hover(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            let pos = self.gpui_pos_from_info(sender);
+            if self
+                .ivars()
+                .local_pane_bounds
+                .is_some_and(|b| b.contains(&pos))
+            {
+                let _ = self.ivars().event_tx.try_send(NativeDragEvent::HoverLocal {
+                    pos,
+                    count: self.ivars().count,
+                });
+                NSDragOperation::Copy
+            } else {
+                let _ = self.ivars().event_tx.try_send(NativeDragEvent::HoverLeave);
+                NSDragOperation::None
+            }
+        }
+    }
+
+    struct DragSourceIvars {
+        overlay: RefCell<Option<Retained<FjordRemoteDropOverlayView>>>,
+        event_tx: async_channel::Sender<NativeDragEvent>,
+    }
+
     thread_local! {
-        static ACTIVE_DRAG_SOURCES: RefCell<HashMap<usize, Retained<FjordRemoteDragSource>>> =
+        static ACTIVE_DRAG_SOURCES: RefCell<HashMap<usize, Retained<FjordNativeDragSource>>> =
             RefCell::new(HashMap::new());
     }
 
     define_class!(
         #[unsafe(super(NSObject))]
         #[thread_kind = MainThreadOnly]
-        #[name = "FjordRemoteDragSource"]
-        #[ivars = ()]
-        struct FjordRemoteDragSource;
+        #[name = "FjordNativeDragSource"]
+        #[ivars = DragSourceIvars]
+        struct FjordNativeDragSource;
 
-        unsafe impl NSObjectProtocol for FjordRemoteDragSource {}
+        unsafe impl NSObjectProtocol for FjordNativeDragSource {}
 
-        unsafe impl NSDraggingSource for FjordRemoteDragSource {
+        unsafe impl NSDraggingSource for FjordNativeDragSource {
             #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
             fn dragging_session_source_operation_mask_for_dragging_context(
                 &self,
@@ -611,8 +742,8 @@ pub(super) fn start_remote_file_promise_drag(
                 context: NSDraggingContext,
             ) -> NSDragOperation {
                 match context {
-                    NSDraggingContext::OutsideApplication => NSDragOperation::Copy,
-                    NSDraggingContext::WithinApplication => NSDragOperation::None,
+                    NSDraggingContext::OutsideApplication
+                    | NSDraggingContext::WithinApplication => NSDragOperation::Copy,
                     _ => NSDragOperation::Copy,
                 }
             }
@@ -624,6 +755,10 @@ pub(super) fn start_remote_file_promise_drag(
                 _screen_point: NSPoint,
                 _operation: NSDragOperation,
             ) {
+                if let Some(overlay) = self.ivars().overlay.borrow_mut().take() {
+                    overlay.removeFromSuperview();
+                }
+                let _ = self.ivars().event_tx.try_send(NativeDragEvent::Ended);
                 let key = self as *const Self as usize;
                 ACTIVE_DRAG_SOURCES.with(|map| {
                     map.borrow_mut().remove(&key);
@@ -632,91 +767,23 @@ pub(super) fn start_remote_file_promise_drag(
         }
     );
 
-    impl FjordRemoteDragSource {
-        fn new(mtm: MainThreadMarker) -> Retained<Self> {
-            let this = mtm.alloc::<Self>().set_ivars(());
+    impl FjordNativeDragSource {
+        fn new(
+            mtm: MainThreadMarker,
+            overlay: Option<Retained<FjordRemoteDropOverlayView>>,
+            event_tx: async_channel::Sender<NativeDragEvent>,
+        ) -> Retained<Self> {
+            let this = mtm.alloc::<Self>().set_ivars(DragSourceIvars {
+                overlay: RefCell::new(overlay),
+                event_tx,
+            });
             // SAFETY: `NSObject::init` initializes the newly allocated dragging source.
             unsafe { objc2::msg_send![super(this), init] }
         }
     }
 
-    let op_queue = NSOperationQueue::new();
-    op_queue.setMaxConcurrentOperationCount(max_concurrent.clamp(1, MAX_WORKER_POOL_CAP) as isize);
-    let session_pool = Arc::new(SessionPool::new(session.clone_for_worker()));
-
-    let location = ns_view.convertPoint_fromView(drag_event.locationInWindow(), None);
-    let base_frame = NSRect::new(
-        NSPoint::new(location.x - 16.0, location.y - 16.0),
-        NSSize::new(32.0, 32.0),
-    );
-
-    let mut dragging_items: Vec<Retained<NSDraggingItem>> = Vec::with_capacity(entries.len());
-    for entry in entries {
-        if entry.is_symlink {
-            continue;
-        }
-        let Ok(safe_name) = sanitize_download_name(&entry.name) else {
-            continue;
-        };
-        let remote_path = join_remote_path(remote_base, &entry.name);
-        let extension = if entry.is_dir {
-            None
-        } else {
-            Path::new(&safe_name)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_string)
-        };
-        let content_type = if entry.is_dir {
-            // SAFETY: `UTTypeFolder` is a static UniformTypeIdentifiers constant.
-            unsafe { UTTypeFolder.retain() }
-        } else {
-            extension
-                .as_deref()
-                .and_then(|ext| UTType::typeWithFilenameExtension(&NSString::from_str(ext)))
-                .filter(|ut| !ut.isDynamic())
-                .unwrap_or_else(|| {
-                    // SAFETY: `UTTypeData` is a static UniformTypeIdentifiers constant.
-                    unsafe { UTTypeData.retain() }
-                })
-        };
-        let file_type_id = content_type.identifier();
-
-        let delegate = FjordFilePromiseDelegate::new(PromiseIvars {
-            remote_path,
-            safe_name,
-            is_dir: entry.is_dir,
-            size: entry.size,
-            mtime: entry.mtime,
-            session_pool: Arc::clone(&session_pool),
-            op_queue: op_queue.clone(),
-            worker_tx: worker_tx.clone(),
-        });
-        let delegate_proto: &ProtocolObject<dyn NSFilePromiseProviderDelegate> =
-            ProtocolObject::from_ref(&*delegate);
-        let provider = NSFilePromiseProvider::initWithFileType_delegate(
-            NSFilePromiseProvider::alloc(),
-            &file_type_id,
-            delegate_proto,
-        );
-        // Keep `delegate` strongly retained by `provider.userInfo` because `provider.delegate` is
-        // weak. `delegate` holds no reference back to `provider`, so there is no retain cycle and
-        // `delegate` lives until AppKit/Finder finishes fulfilling or cancelling the promise.
-        // SAFETY: `delegate` is a valid Objective-C object.
-        unsafe {
-            let delegate_obj: &AnyObject =
-                &*(Retained::as_ptr(&delegate) as *const AnyObject);
-            provider.setUserInfo(Some(delegate_obj));
-        }
-
-        let writer_proto: &ProtocolObject<dyn NSPasteboardWriting> =
-            ProtocolObject::from_ref(&*provider);
-        let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer_proto);
-        item.setDraggingFrame(base_frame);
-
-        let is_dir = entry.is_dir;
-        let icon_ext = extension;
-        let image_provider = RcBlock::new(move || {
+    let make_icon_provider = |is_dir: bool, icon_ext: Option<String>| {
+        RcBlock::new(move || {
             let component = NSDraggingImageComponent::draggingImageComponentWithKey(
                 // SAFETY: `NSDraggingImageComponentIconKey` is a static AppKit constant.
                 unsafe { NSDraggingImageComponentIconKey },
@@ -740,46 +807,977 @@ pub(super) fn start_remote_file_promise_drag(
                 let icon_obj: &AnyObject = &*(Retained::as_ptr(&icon) as *const AnyObject);
                 component.setContents(Some(icon_obj));
             }
-            component.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(32.0, 32.0)));
+            component.setFrame(NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(32.0, 32.0),
+            ));
             let components = NSArray::from_retained_slice(&[component]);
             // SAFETY: `autorelease_return` returns a non-null autoreleased `NSArray*`.
             unsafe { NonNull::new_unchecked(Retained::autorelease_return(components)) }
-        });
-        // SAFETY: `image_provider` returns a valid autoreleased `NSArray<NSDraggingImageComponent>`.
-        unsafe {
-            item.setImageComponentsProvider(Some(&image_provider));
-        }
+        })
+    };
 
-        dragging_items.push(item);
+    let location = ns_view.convertPoint_fromView(drag_event.locationInWindow(), None);
+    let base_frame = NSRect::new(
+        NSPoint::new(location.x - 16.0, location.y - 16.0),
+        NSSize::new(32.0, 32.0),
+    );
+
+    let (event_tx, event_rx) = async_channel::bounded::<NativeDragEvent>(64);
+    let mut dragging_items: Vec<Retained<NSDraggingItem>> = Vec::new();
+    let mut remote_overlay: Option<Retained<FjordRemoteDropOverlayView>> = None;
+
+    match &payload.items {
+        SftpDragItems::Local { paths } => {
+            if paths.is_empty() {
+                return None;
+            }
+            for (path, is_dir) in paths {
+                let Ok(path_bytes) = CString::new(path.as_os_str().as_bytes()) else {
+                    continue;
+                };
+                // SAFETY: `path_bytes` is a valid NUL-terminated C string alive for the call.
+                let url = unsafe {
+                    let raw = NonNull::new_unchecked(path_bytes.as_ptr().cast_mut());
+                    NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
+                        raw, *is_dir, None,
+                    )
+                };
+                let writer_proto: &ProtocolObject<dyn NSPasteboardWriting> =
+                    ProtocolObject::from_ref(&*url);
+                let item =
+                    NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer_proto);
+                item.setDraggingFrame(base_frame);
+
+                let ext = if *is_dir {
+                    None
+                } else {
+                    path.extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_string)
+                };
+                let image_provider = make_icon_provider(*is_dir, ext);
+                // SAFETY: `image_provider` returns a valid autoreleased `NSArray<NSDraggingImageComponent>`.
+                unsafe {
+                    item.setImageComponentsProvider(Some(&image_provider));
+                }
+                dragging_items.push(item);
+            }
+        }
+        SftpDragItems::Remote {
+            remote_base,
+            entries,
+            session,
+            max_concurrent,
+            worker_tx,
+        } => {
+            if entries.is_empty() {
+                return None;
+            }
+            let op_queue = NSOperationQueue::new();
+            op_queue.setMaxConcurrentOperationCount(
+                (*max_concurrent).clamp(1, MAX_WORKER_POOL_CAP) as isize,
+            );
+            let session_pool = Arc::new(SessionPool::new(session.clone_for_worker()));
+
+            for entry in entries {
+                if entry.is_symlink {
+                    continue;
+                }
+                let Ok(safe_name) = sanitize_download_name(&entry.name) else {
+                    continue;
+                };
+                let remote_path = join_remote_path(remote_base, &entry.name);
+                let extension = if entry.is_dir {
+                    None
+                } else {
+                    Path::new(&safe_name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_string)
+                };
+                let content_type = if entry.is_dir {
+                    // SAFETY: `UTTypeFolder` is a static UniformTypeIdentifiers constant.
+                    unsafe { UTTypeFolder.retain() }
+                } else {
+                    extension
+                        .as_deref()
+                        .and_then(|ext| UTType::typeWithFilenameExtension(&NSString::from_str(ext)))
+                        .filter(|ut| !ut.isDynamic())
+                        .unwrap_or_else(|| {
+                            // SAFETY: `UTTypeData` is a static UniformTypeIdentifiers constant.
+                            unsafe { UTTypeData.retain() }
+                        })
+                };
+                let file_type_id = content_type.identifier();
+
+                let delegate = FjordFilePromiseDelegate::new(PromiseIvars {
+                    remote_path,
+                    safe_name,
+                    is_dir: entry.is_dir,
+                    size: entry.size,
+                    mtime: entry.mtime,
+                    session_pool: Arc::clone(&session_pool),
+                    op_queue: op_queue.clone(),
+                    worker_tx: worker_tx.clone(),
+                });
+                let delegate_proto: &ProtocolObject<dyn NSFilePromiseProviderDelegate> =
+                    ProtocolObject::from_ref(&*delegate);
+                let provider = NSFilePromiseProvider::initWithFileType_delegate(
+                    NSFilePromiseProvider::alloc(),
+                    &file_type_id,
+                    delegate_proto,
+                );
+                // Keep `delegate` strongly retained by `provider.userInfo` because
+                // `provider.delegate` is weak.
+                // SAFETY: `delegate` is a valid Objective-C object.
+                unsafe {
+                    let delegate_obj: &AnyObject =
+                        &*(Retained::as_ptr(&delegate) as *const AnyObject);
+                    provider.setUserInfo(Some(delegate_obj));
+                }
+
+                let writer_proto: &ProtocolObject<dyn NSPasteboardWriting> =
+                    ProtocolObject::from_ref(&*provider);
+                let item =
+                    NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer_proto);
+                item.setDraggingFrame(base_frame);
+
+                let image_provider = make_icon_provider(entry.is_dir, extension);
+                // SAFETY: `image_provider` returns a valid autoreleased `NSArray<NSDraggingImageComponent>`.
+                unsafe {
+                    item.setImageComponentsProvider(Some(&image_provider));
+                }
+                dragging_items.push(item);
+            }
+
+            if !dragging_items.is_empty() && local_pane_bounds.is_some() {
+                let overlay = FjordRemoteDropOverlayView::new(
+                    mtm,
+                    ns_view.bounds(),
+                    OverlayIvars {
+                        local_pane_bounds,
+                        payload: RefCell::new(Some(payload.clone())),
+                        count: payload.count,
+                        event_tx: event_tx.clone(),
+                    },
+                );
+                ns_view.addSubview(&overlay);
+                remote_overlay = Some(overlay);
+            }
+        }
     }
 
     if dragging_items.is_empty() {
-        return false;
+        if let Some(overlay) = remote_overlay {
+            overlay.removeFromSuperview();
+        }
+        return None;
     }
 
     let items_array = NSArray::from_retained_slice(&dragging_items);
-    let source = FjordRemoteDragSource::new(mtm);
+    let source = FjordNativeDragSource::new(mtm, remote_overlay, event_tx);
     let source_key = Retained::as_ptr(&source) as usize;
     let source_proto: &ProtocolObject<dyn NSDraggingSource> = ProtocolObject::from_ref(&*source);
     ACTIVE_DRAG_SOURCES.with(|map| {
         map.borrow_mut().insert(source_key, source.clone());
     });
 
-    let _session =
+    let drag_session =
         ns_view.beginDraggingSessionWithItems_event_source(&items_array, &drag_event, source_proto);
-    true
+    drag_session.setAnimatesToStartingPositionsOnCancelOrFail(true);
+    drag_session.setDraggingFormation(NSDraggingFormation::Pile);
+    Some(event_rx)
 }
 
-#[cfg(not(target_os = "macos"))]
-pub(super) fn start_remote_file_promise_drag(
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub(super) fn start_native_drag(
+    window: &Window,
+    payload: SftpDragPayload,
+    local_pane_bounds: Option<Bounds<Pixels>>,
+    cx: &App,
+) -> Option<async_channel::Receiver<NativeDragEvent>> {
+    use std::ffi::c_void;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::mem::{ManuallyDrop, size_of};
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::atomic::AtomicBool;
+
+    use parking_lot::Mutex;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{
+        BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
+        E_NOTIMPL, FILETIME, HGLOBAL, HWND, OLE_E_ADVISENOTSUPPORTED, POINT, S_FALSE, S_OK,
+    };
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+    use windows::Win32::System::Com::{
+        DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
+        IEnumFORMATETC, IEnumSTATDATA, ISequentialStream, ISequentialStream_Impl, IStream,
+        IStream_Impl, LOCKTYPE, STATFLAG, STATSTG, STGC, STGMEDIUM, STGMEDIUM_0, STGTY_STREAM,
+        STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET, TYMED_HGLOBAL,
+        TYMED_ISTREAM,
+    };
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    use windows::Win32::System::Memory::{
+        GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock,
+    };
+    use windows::Win32::System::Ole::{
+        CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, DoDragDrop, IDropSource,
+        IDropSource_Impl, OleInitialize, OleUninitialize,
+    };
+    use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+    use windows::Win32::UI::Shell::{
+        CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, DROPFILES, FD_ATTRIBUTES, FD_FILESIZE,
+        FD_PROGRESSUI, FD_WRITESTIME, FILEDESCRIPTORW, FILEGROUPDESCRIPTORW, SHCreateStdEnumFmtEtc,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, IDC_ARROW, LoadCursorW, SetCursor, WindowFromPoint,
+    };
+    use windows::core::{Error, HRESULT, Ref, implement};
+
+    const MK_LBUTTON: u32 = 0x0001;
+    // Unix epoch (1970-01-01) expressed in 100ns ticks since Windows FILETIME epoch (1601-01-01).
+    const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return None;
+    };
+    let hwnd_raw = win32.hwnd.get() as usize;
+    let scale_factor = window.scale_factor().max(0.5);
+
+    let is_empty = match &payload.items {
+        SftpDragItems::Local { paths } => paths.is_empty(),
+        SftpDragItems::Remote { entries, .. } => entries.is_empty(),
+    };
+    if is_empty {
+        return None;
+    }
+
+    fn unix_secs_to_filetime(secs: Option<u64>) -> FILETIME {
+        let Some(s) = secs else {
+            return FILETIME::default();
+        };
+        let ticks = s.saturating_mul(10_000_000).saturating_add(FILETIME_UNIX_EPOCH);
+        FILETIME {
+            dwLowDateTime: (ticks & 0xffff_ffff) as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        }
+    }
+
+    fn alloc_hglobal_bytes(bytes: &[u8]) -> windows::core::Result<HGLOBAL> {
+        unsafe {
+            let hglobal = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len())?;
+            let ptr = GlobalLock(hglobal);
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(hglobal));
+                return Err(Error::from_win32());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            let _ = GlobalUnlock(hglobal);
+            Ok(hglobal)
+        }
+    }
+
+    fn build_hdrop_bytes(paths: &[(PathBuf, bool)]) -> Vec<u8> {
+        let mut wide: Vec<u16> = Vec::new();
+        for (p, _) in paths {
+            wide.extend(p.as_os_str().encode_wide());
+            wide.push(0);
+        }
+        wide.push(0);
+        let header = DROPFILES {
+            pFiles: size_of::<DROPFILES>() as u32,
+            pt: POINT { x: 0, y: 0 },
+            fNC: BOOL(0),
+            fWide: BOOL(1),
+        };
+        let mut buf = Vec::with_capacity(size_of::<DROPFILES>() + wide.len() * 2);
+        // SAFETY: `DROPFILES` is POD `#[repr(C)]`.
+        let hdr_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&header as *const DROPFILES).cast::<u8>(),
+                size_of::<DROPFILES>(),
+            )
+        };
+        buf.extend_from_slice(hdr_bytes);
+        for u in wide {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        buf
+    }
+
+    #[derive(Clone)]
+    struct RemoteVirtualItem {
+        rel_win_path: String,
+        remote_path: String,
+        is_dir: bool,
+        size: u64,
+        mtime: Option<u64>,
+    }
+
+    #[implement(IDropSource)]
+    struct FjordWinDropSource {
+        hwnd: HWND,
+        scale_factor: f32,
+        local_pane_bounds: Option<Bounds<Pixels>>,
+        remote_payload: Mutex<Option<SftpDragPayload>>,
+        count: usize,
+        hovering_local: AtomicBool,
+        event_tx: async_channel::Sender<NativeDragEvent>,
+    }
+
+    impl FjordWinDropSource {
+        fn cursor_in_local_pane(&self) -> Option<Point<Pixels>> {
+            let bounds = self.local_pane_bounds?;
+            unsafe {
+                let mut screen_pt = POINT::default();
+                if GetCursorPos(&mut screen_pt).is_err() {
+                    return None;
+                }
+                if WindowFromPoint(screen_pt) != self.hwnd {
+                    return None;
+                }
+                let mut client_pt = screen_pt;
+                if !ScreenToClient(self.hwnd, &mut client_pt).as_bool() {
+                    return None;
+                }
+                let pos = point(
+                    px(client_pt.x as f32 / self.scale_factor),
+                    px(client_pt.y as f32 / self.scale_factor),
+                );
+                bounds.contains(&pos).then_some(pos)
+            }
+        }
+    }
+
+    #[allow(non_snake_case)]
+    impl IDropSource_Impl for FjordWinDropSource_Impl {
+        fn QueryContinueDrag(
+            &self,
+            fescapepressed: BOOL,
+            grfkeystate: MODIFIERKEYS_FLAGS,
+        ) -> HRESULT {
+            if fescapepressed.as_bool() {
+                if self.hovering_local.swap(false, Ordering::AcqRel) {
+                    let _ = self.event_tx.try_send(NativeDragEvent::HoverLeave);
+                }
+                return DRAGDROP_S_CANCEL;
+            }
+            let local_pos = self.cursor_in_local_pane();
+            if (grfkeystate.0 & MK_LBUTTON) == 0 {
+                if let Some(pos) = local_pos
+                    && let Some(payload) = self.remote_payload.lock().take()
+                {
+                    let _ = self
+                        .event_tx
+                        .try_send(NativeDragEvent::DropOnLocal {
+                            pos,
+                            payload: Box::new(payload),
+                        });
+                    return DRAGDROP_S_CANCEL;
+                }
+                return DRAGDROP_S_DROP;
+            }
+            if let Some(pos) = local_pos {
+                self.hovering_local.store(true, Ordering::Release);
+                let _ = self.event_tx.try_send(NativeDragEvent::HoverLocal {
+                    pos,
+                    count: self.count,
+                });
+            } else if self.hovering_local.swap(false, Ordering::AcqRel) {
+                let _ = self.event_tx.try_send(NativeDragEvent::HoverLeave);
+            }
+            S_OK
+        }
+
+        fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
+            if self.hovering_local.load(Ordering::Acquire) {
+                unsafe {
+                    if let Ok(cursor) = LoadCursorW(None, IDC_ARROW) {
+                        SetCursor(Some(cursor));
+                    }
+                }
+                return S_OK;
+            }
+            DRAGDROP_S_USEDEFAULTCURSORS
+        }
+    }
+
+    #[implement(IDataObject)]
+    struct FjordLocalDataObject {
+        paths: Vec<(PathBuf, bool)>,
+    }
+
+    #[allow(non_snake_case)]
+    impl IDataObject_Impl for FjordLocalDataObject_Impl {
+        fn GetData(&self, pformatetcin: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+            let fmt = unsafe { pformatetcin.as_ref().ok_or(Error::from(DV_E_FORMATETC))? };
+            if fmt.cfFormat != CF_HDROP.0
+                || (fmt.tymed & (TYMED_HGLOBAL.0 as u32)) == 0
+                || fmt.dwAspect != DVASPECT_CONTENT.0
+            {
+                return Err(Error::from(DV_E_FORMATETC));
+            }
+            let hglobal = alloc_hglobal_bytes(&build_hdrop_bytes(&self.paths))?;
+            Ok(STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as u32,
+                u: STGMEDIUM_0 { hGlobal: hglobal },
+                pUnkForRelease: ManuallyDrop::new(None),
+            })
+        }
+
+        fn GetDataHere(&self, _: *const FORMATETC, _: *mut STGMEDIUM) -> windows::core::Result<()> {
+            Err(Error::from(E_NOTIMPL))
+        }
+
+        fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
+            let Some(fmt) = (unsafe { pformatetc.as_ref() }) else {
+                return DV_E_FORMATETC;
+            };
+            if fmt.cfFormat == CF_HDROP.0
+                && (fmt.tymed & (TYMED_HGLOBAL.0 as u32)) != 0
+                && fmt.dwAspect == DVASPECT_CONTENT.0
+            {
+                S_OK
+            } else {
+                DV_E_FORMATETC
+            }
+        }
+
+        fn GetCanonicalFormatEtc(&self, _: *const FORMATETC, out: *mut FORMATETC) -> HRESULT {
+            if let Some(o) = unsafe { out.as_mut() } {
+                o.ptd = std::ptr::null_mut();
+            }
+            HRESULT(0x0004_0130) // DATA_S_SAMEFORMATETC
+        }
+
+        fn SetData(
+            &self,
+            _: *const FORMATETC,
+            _: *const STGMEDIUM,
+            _: BOOL,
+        ) -> windows::core::Result<()> {
+            Err(Error::from(E_NOTIMPL))
+        }
+
+        fn EnumFormatEtc(&self, dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
+            if dwdirection != DATADIR_GET.0 as u32 {
+                return Err(Error::from(E_NOTIMPL));
+            }
+            let fmts = [FORMATETC {
+                cfFormat: CF_HDROP.0,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            }];
+            unsafe { SHCreateStdEnumFmtEtc(&fmts) }
+        }
+
+        fn DAdvise(
+            &self,
+            _: *const FORMATETC,
+            _: u32,
+            _: Ref<IAdviseSink>,
+        ) -> windows::core::Result<u32> {
+            Err(Error::from(OLE_E_ADVISENOTSUPPORTED))
+        }
+
+        fn DUnadvise(&self, _: u32) -> windows::core::Result<()> {
+            Err(Error::from(OLE_E_ADVISENOTSUPPORTED))
+        }
+
+        fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
+            Err(Error::from(OLE_E_ADVISENOTSUPPORTED))
+        }
+    }
+
+    struct StreamInner {
+        item: RemoteVirtualItem,
+        session: SftpSession,
+        worker_tx: async_channel::Sender<WorkerEvent>,
+        file: Option<std::fs::File>,
+        temp_path: Option<PathBuf>,
+        size: u64,
+    }
+
+    impl Drop for StreamInner {
+        fn drop(&mut self) {
+            self.file = None;
+            if let Some(p) = self.temp_path.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    impl StreamInner {
+        fn ensure_downloaded(&mut self) -> Result<&mut std::fs::File, String> {
+            if self.file.is_none() {
+                let dir = native_menu::remote_preview_temp_dir()?;
+                let tmp = dir.join(format!("win-drop-{}", Uuid::new_v4().simple()));
+                let id = Uuid::new_v4();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let _ = self.worker_tx.send_blocking(WorkerEvent::ExternalStarted {
+                    id,
+                    display_name: self.item.rel_win_path.clone(),
+                    remote_path: self.item.remote_path.clone(),
+                    local_path: tmp.clone(),
+                    total: Some(self.item.size),
+                    source_mtime: self.item.mtime,
+                    cancel_flag: Arc::clone(&cancel),
+                });
+                let progress_tx = self.worker_tx.clone();
+                match self.session.download_file_to_path_streaming(
+                    self.item.remote_path.clone(),
+                    tmp.clone(),
+                    TransferConflictPolicy::Overwrite,
+                    Some(self.item.size),
+                    self.item.mtime,
+                    Arc::clone(&cancel),
+                    |progress| {
+                        let _ = progress_tx.try_send(WorkerEvent::Progress { id, progress });
+                    },
+                ) {
+                    Ok(outcome) => {
+                        let _ = self
+                            .worker_tx
+                            .send_blocking(WorkerEvent::ExternalCompleted { id, outcome });
+                    }
+                    Err(error) => {
+                        let cancelled = cancel.load(Ordering::Acquire)
+                            || error.eq_ignore_ascii_case("Transfer cancelled");
+                        let _ = self.worker_tx.send_blocking(WorkerEvent::ExternalFailed {
+                            id,
+                            error: error.clone(),
+                            cancelled,
+                        });
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(error);
+                    }
+                }
+                let f = std::fs::File::open(&tmp)
+                    .map_err(|e| format!("Failed to open downloaded temp file: {e}"))?;
+                self.size = f.metadata().map(|m| m.len()).unwrap_or(self.item.size);
+                self.temp_path = Some(tmp);
+                self.file = Some(f);
+            }
+            Ok(self.file.as_mut().expect("file opened"))
+        }
+    }
+
+    #[implement(IStream)]
+    struct FjordRemoteFileStream(Mutex<StreamInner>);
+
+    #[allow(non_snake_case)]
+    impl ISequentialStream_Impl for FjordRemoteFileStream_Impl {
+        fn Read(&self, pv: *mut c_void, cb: u32, pcbread: *mut u32) -> HRESULT {
+            if pv.is_null() {
+                return HRESULT(0x8003_0009u32 as i32); // STG_E_INVALIDPOINTER
+            }
+            let mut inner = self.0.lock();
+            let Ok(file) = inner.ensure_downloaded() else {
+                if !pcbread.is_null() {
+                    unsafe { *pcbread = 0 };
+                }
+                return HRESULT(0x8000_4005u32 as i32); // E_FAIL
+            };
+            let buf = unsafe { std::slice::from_raw_parts_mut(pv.cast::<u8>(), cb as usize) };
+            match file.read(buf) {
+                Ok(n) => {
+                    if !pcbread.is_null() {
+                        unsafe { *pcbread = n as u32 };
+                    }
+                    if n < cb as usize { S_FALSE } else { S_OK }
+                }
+                Err(_) => {
+                    if !pcbread.is_null() {
+                        unsafe { *pcbread = 0 };
+                    }
+                    HRESULT(0x8000_4005u32 as i32)
+                }
+            }
+        }
+
+        fn Write(&self, _: *const c_void, _: u32, _: *mut u32) -> HRESULT {
+            E_NOTIMPL
+        }
+    }
+
+    #[allow(non_snake_case)]
+    impl IStream_Impl for FjordRemoteFileStream_Impl {
+        fn Seek(
+            &self,
+            dlibmove: i64,
+            dworigin: STREAM_SEEK,
+            plibnewposition: *mut u64,
+        ) -> windows::core::Result<()> {
+            let mut inner = self.0.lock();
+            let file = inner
+                .ensure_downloaded()
+                .map_err(|_| Error::from(HRESULT(0x8000_4005u32 as i32)))?;
+            let seek_from = if dworigin == STREAM_SEEK_SET {
+                SeekFrom::Start(dlibmove.max(0) as u64)
+            } else if dworigin == STREAM_SEEK_CUR {
+                SeekFrom::Current(dlibmove)
+            } else if dworigin == STREAM_SEEK_END {
+                SeekFrom::End(dlibmove)
+            } else {
+                return Err(Error::from(HRESULT(0x8003_0001u32 as i32)));
+            };
+            let pos = file
+                .seek(seek_from)
+                .map_err(|_| Error::from(HRESULT(0x8000_4005u32 as i32)))?;
+            if !plibnewposition.is_null() {
+                unsafe { *plibnewposition = pos };
+            }
+            Ok(())
+        }
+
+        fn SetSize(&self, _: u64) -> windows::core::Result<()> {
+            Err(Error::from(E_NOTIMPL))
+        }
+
+        fn CopyTo(
+            &self,
+            _: Ref<IStream>,
+            _: u64,
+            _: *mut u64,
+            _: *mut u64,
+        ) -> windows::core::Result<()> {
+            Err(Error::from(E_NOTIMPL))
+        }
+
+        fn Commit(&self, _: &STGC) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn Revert(&self) -> windows::core::Result<()> {
+            Err(Error::from(E_NOTIMPL))
+        }
+
+        fn LockRegion(&self, _: u64, _: u64, _: &LOCKTYPE) -> windows::core::Result<()> {
+            Err(Error::from(E_NOTIMPL))
+        }
+
+        fn UnlockRegion(&self, _: u64, _: u64, _: u32) -> windows::core::Result<()> {
+            Err(Error::from(E_NOTIMPL))
+        }
+
+        fn Stat(&self, pstatstg: *mut STATSTG, _: &STATFLAG) -> windows::core::Result<()> {
+            if let Some(st) = unsafe { pstatstg.as_mut() } {
+                let inner = self.0.lock();
+                *st = STATSTG::default();
+                st.r#type = STGTY_STREAM.0 as u32;
+                st.cbSize = inner.size;
+            }
+            Ok(())
+        }
+
+        fn Clone(&self) -> windows::core::Result<IStream> {
+            Err(Error::from(E_NOTIMPL))
+        }
+    }
+
+    #[implement(IDataObject)]
+    struct FjordRemoteDataObject {
+        cf_file_descriptor: u16,
+        cf_file_contents: u16,
+        remote_base: String,
+        entries: Vec<SftpEntry>,
+        session: SftpSession,
+        worker_tx: async_channel::Sender<WorkerEvent>,
+        expanded: Mutex<Option<Vec<RemoteVirtualItem>>>,
+    }
+
+    impl FjordRemoteDataObject {
+        fn resolve_items(&self) -> Vec<RemoteVirtualItem> {
+            let mut guard = self.expanded.lock();
+            if let Some(existing) = guard.as_ref() {
+                return existing.clone();
+            }
+            let mut items = Vec::new();
+            for entry in &self.entries {
+                if entry.is_symlink {
+                    continue;
+                }
+                let Ok(safe_name) = sanitize_download_name(&entry.name) else {
+                    continue;
+                };
+                let remote_path = join_remote_path(&self.remote_base, &entry.name);
+                if !entry.is_dir {
+                    items.push(RemoteVirtualItem {
+                        rel_win_path: safe_name,
+                        remote_path,
+                        is_dir: false,
+                        size: entry.size,
+                        mtime: entry.mtime,
+                    });
+                } else {
+                    items.push(RemoteVirtualItem {
+                        rel_win_path: safe_name.clone(),
+                        remote_path: remote_path.clone(),
+                        is_dir: true,
+                        size: 0,
+                        mtime: entry.mtime,
+                    });
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let _ = self.session.walk_remote_tree_streaming(
+                        remote_path,
+                        cancel,
+                        |_dir, batch| {
+                            for node in batch {
+                                let mut rel = safe_name.clone();
+                                for seg in &node.rel_components {
+                                    rel.push('\\');
+                                    rel.push_str(seg);
+                                }
+                                items.push(RemoteVirtualItem {
+                                    rel_win_path: rel,
+                                    remote_path: node.remote_path,
+                                    is_dir: node.is_dir,
+                                    size: node.size,
+                                    mtime: node.mtime,
+                                });
+                            }
+                            true
+                        },
+                    );
+                }
+            }
+            *guard = Some(items.clone());
+            items
+        }
+    }
+
+    #[allow(non_snake_case)]
+    impl IDataObject_Impl for FjordRemoteDataObject_Impl {
+        fn GetData(&self, pformatetcin: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+            let fmt = unsafe { pformatetcin.as_ref().ok_or(Error::from(DV_E_FORMATETC))? };
+            if fmt.dwAspect != DVASPECT_CONTENT.0 {
+                return Err(Error::from(DV_E_FORMATETC));
+            }
+            if fmt.cfFormat == self.cf_file_descriptor
+                && (fmt.tymed & (TYMED_HGLOBAL.0 as u32)) != 0
+            {
+                let items = self.resolve_items();
+                let count = items.len();
+                let header_size = size_of::<u32>();
+                let total_bytes = header_size + count * size_of::<FILEDESCRIPTORW>();
+                let mut buf = vec![0u8; total_bytes.max(size_of::<FILEGROUPDESCRIPTORW>())];
+                buf[0..4].copy_from_slice(&(count as u32).to_le_bytes());
+                let flags = (FD_ATTRIBUTES.0 | FD_FILESIZE.0 | FD_PROGRESSUI.0 | FD_WRITESTIME.0)
+                    as u32;
+                for (idx, item) in items.iter().enumerate() {
+                    let mut desc = FILEDESCRIPTORW::default();
+                    desc.dwFlags = flags;
+                    desc.dwFileAttributes = if item.is_dir {
+                        FILE_ATTRIBUTE_DIRECTORY.0
+                    } else {
+                        FILE_ATTRIBUTE_NORMAL.0
+                    };
+                    desc.nFileSizeHigh = (item.size >> 32) as u32;
+                    desc.nFileSizeLow = (item.size & 0xffff_ffff) as u32;
+                    desc.ftLastWriteTime = unix_secs_to_filetime(item.mtime);
+                    let wide: Vec<u16> = item.rel_win_path.encode_utf16().take(259).collect();
+                    desc.cFileName[..wide.len()].copy_from_slice(&wide);
+                    let offset = header_size + idx * size_of::<FILEDESCRIPTORW>();
+                    // SAFETY: `FILEDESCRIPTORW` is POD `#[repr(C)]`.
+                    let raw = unsafe {
+                        std::slice::from_raw_parts(
+                            (&desc as *const FILEDESCRIPTORW).cast::<u8>(),
+                            size_of::<FILEDESCRIPTORW>(),
+                        )
+                    };
+                    buf[offset..offset + size_of::<FILEDESCRIPTORW>()].copy_from_slice(raw);
+                }
+                let hglobal = alloc_hglobal_bytes(&buf)?;
+                return Ok(STGMEDIUM {
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                    u: STGMEDIUM_0 { hGlobal: hglobal },
+                    pUnkForRelease: ManuallyDrop::new(None),
+                });
+            }
+            if fmt.cfFormat == self.cf_file_contents
+                && (fmt.tymed & (TYMED_ISTREAM.0 as u32)) != 0
+                && fmt.lindex >= 0
+            {
+                let items = self.resolve_items();
+                let item = items
+                    .get(fmt.lindex as usize)
+                    .cloned()
+                    .ok_or(Error::from(DV_E_FORMATETC))?;
+                let stream: IStream = FjordRemoteFileStream(Mutex::new(StreamInner {
+                    size: item.size,
+                    item,
+                    session: self.session.clone_for_worker(),
+                    worker_tx: self.worker_tx.clone(),
+                    file: None,
+                    temp_path: None,
+                }))
+                .into();
+                return Ok(STGMEDIUM {
+                    tymed: TYMED_ISTREAM.0 as u32,
+                    u: STGMEDIUM_0 {
+                        pstm: ManuallyDrop::new(Some(stream)),
+                    },
+                    pUnkForRelease: ManuallyDrop::new(None),
+                });
+            }
+            Err(Error::from(DV_E_FORMATETC))
+        }
+
+        fn GetDataHere(&self, _: *const FORMATETC, _: *mut STGMEDIUM) -> windows::core::Result<()> {
+            Err(Error::from(E_NOTIMPL))
+        }
+
+        fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
+            let Some(fmt) = (unsafe { pformatetc.as_ref() }) else {
+                return DV_E_FORMATETC;
+            };
+            if fmt.dwAspect != DVASPECT_CONTENT.0 {
+                return DV_E_FORMATETC;
+            }
+            if fmt.cfFormat == self.cf_file_descriptor
+                && (fmt.tymed & (TYMED_HGLOBAL.0 as u32)) != 0
+            {
+                return S_OK;
+            }
+            if fmt.cfFormat == self.cf_file_contents
+                && (fmt.tymed & (TYMED_ISTREAM.0 as u32)) != 0
+            {
+                return S_OK;
+            }
+            DV_E_FORMATETC
+        }
+
+        fn GetCanonicalFormatEtc(&self, _: *const FORMATETC, out: *mut FORMATETC) -> HRESULT {
+            if let Some(o) = unsafe { out.as_mut() } {
+                o.ptd = std::ptr::null_mut();
+            }
+            HRESULT(0x0004_0130)
+        }
+
+        fn SetData(
+            &self,
+            _: *const FORMATETC,
+            _: *const STGMEDIUM,
+            _: BOOL,
+        ) -> windows::core::Result<()> {
+            Err(Error::from(E_NOTIMPL))
+        }
+
+        fn EnumFormatEtc(&self, dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
+            if dwdirection != DATADIR_GET.0 as u32 {
+                return Err(Error::from(E_NOTIMPL));
+            }
+            let fmts = [
+                FORMATETC {
+                    cfFormat: self.cf_file_descriptor,
+                    ptd: std::ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                },
+                FORMATETC {
+                    cfFormat: self.cf_file_contents,
+                    ptd: std::ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_ISTREAM.0 as u32,
+                },
+            ];
+            unsafe { SHCreateStdEnumFmtEtc(&fmts) }
+        }
+
+        fn DAdvise(
+            &self,
+            _: *const FORMATETC,
+            _: u32,
+            _: Ref<IAdviseSink>,
+        ) -> windows::core::Result<u32> {
+            Err(Error::from(OLE_E_ADVISENOTSUPPORTED))
+        }
+
+        fn DUnadvise(&self, _: u32) -> windows::core::Result<()> {
+            Err(Error::from(OLE_E_ADVISENOTSUPPORTED))
+        }
+
+        fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
+            Err(Error::from(OLE_E_ADVISENOTSUPPORTED))
+        }
+    }
+
+    let (event_tx, event_rx) = async_channel::bounded::<NativeDragEvent>(64);
+    let tx_done = event_tx.clone();
+    cx.foreground_executor()
+        .spawn(async move {
+            unsafe {
+                let ole_hr = OleInitialize(None);
+                let hwnd = HWND(hwnd_raw as *mut c_void);
+                let is_remote = matches!(payload.items, SftpDragItems::Remote { .. });
+                let drop_source: IDropSource = FjordWinDropSource {
+                    hwnd,
+                    scale_factor,
+                    local_pane_bounds: if is_remote { local_pane_bounds } else { None },
+                    remote_payload: Mutex::new(if is_remote {
+                        Some(payload.clone())
+                    } else {
+                        None
+                    }),
+                    count: payload.count,
+                    hovering_local: AtomicBool::new(false),
+                    event_tx,
+                }
+                .into();
+
+                let data_obj: IDataObject = match payload.items {
+                    SftpDragItems::Local { paths } => FjordLocalDataObject { paths }.into(),
+                    SftpDragItems::Remote {
+                        remote_base,
+                        entries,
+                        session,
+                        worker_tx,
+                        ..
+                    } => {
+                        let cf_fd = RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) as u16;
+                        let cf_fc = RegisterClipboardFormatW(CFSTR_FILECONTENTS) as u16;
+                        FjordRemoteDataObject {
+                            cf_file_descriptor: cf_fd,
+                            cf_file_contents: cf_fc,
+                            remote_base,
+                            entries,
+                            session,
+                            worker_tx,
+                            expanded: Mutex::new(None),
+                        }
+                        .into()
+                    }
+                };
+
+                let mut effect = DROPEFFECT_NONE;
+                let _ = DoDragDrop(&data_obj, &drop_source, DROPEFFECT_COPY, &mut effect);
+                if ole_hr == S_OK || ole_hr == S_FALSE {
+                    OleUninitialize();
+                }
+            }
+            let _ = tx_done.try_send(NativeDragEvent::Ended);
+        })
+        .detach();
+
+    Some(event_rx)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(super) fn start_native_drag(
     _window: &Window,
-    _remote_base: &str,
-    _entries: &[SftpEntry],
-    _session: &SftpSession,
-    _max_concurrent: usize,
-    _worker_tx: &async_channel::Sender<WorkerEvent>,
-) -> bool {
-    false
+    _payload: SftpDragPayload,
+    _local_pane_bounds: Option<Bounds<Pixels>>,
+    _cx: &App,
+) -> Option<async_channel::Receiver<NativeDragEvent>> {
+    None
 }
 
 #[cfg(test)]
@@ -846,5 +1844,13 @@ mod tests {
                 (PathBuf::from("/tmp/folder"), true),
             ]
         );
+    }
+
+    #[test]
+    fn native_drag_threshold_distinguishes_jitter_from_drag() {
+        let start = point(px(100.0), px(100.0));
+        assert!(!exceeded_drag_threshold(start, point(px(103.0), px(103.0))));
+        assert!(exceeded_drag_threshold(start, point(px(105.0), px(100.0))));
+        assert!(exceeded_drag_threshold(start, point(px(104.0), px(104.0))));
     }
 }

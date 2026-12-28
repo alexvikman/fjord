@@ -338,107 +338,222 @@ impl SftpBrowserView {
                 self.dialog = None;
                 self.dialog_error = None;
                 self.active_field = ActiveTextField::None;
-                match side {
-                    PaneSide::Local => {
-                        let mut deleted = 0usize;
-                        for (name, is_dir, is_symlink) in items {
-                            let target = self.local_path.join(&name);
-                            let res = if is_dir && !is_symlink {
-                                std::fs::remove_dir_all(&target)
-                            } else {
-                                std::fs::remove_file(&target)
-                            };
-                            match res {
-                                Ok(()) => {
-                                    deleted += 1;
-                                }
-                                Err(err) => {
-                                    let msg = format!("Delete {name} failed: {err}");
-                                    self.local_error = Some(msg.clone());
-                                    self.push_log(LogLevel::Error, msg);
-                                }
-                            }
-                        }
-                        if deleted > 0 {
-                            self.push_log(
-                                LogLevel::Success,
-                                format!(
-                                    "LOCAL DELETE ({deleted} item{})",
-                                    if deleted == 1 { "" } else { "s" }
-                                ),
-                            );
-                        }
-                        self.local_selected.clear();
-                        self.refresh_local();
-                        cx.notify();
-                    }
-                    PaneSide::Remote => {
-                        let base = self.remote_path.clone();
-                        let list_dir = self.remote_path.clone();
-                        self.remote_loading = true;
-                        self.remote_error = None;
-                        self.remote_selected.clear();
-                        cx.notify();
+                self.execute_permanent_delete(side, items, cx);
+            }
+        }
+    }
 
-                        let session = self.browse_session.clone();
-                        let targets: Vec<(String, bool, bool)> = items
-                            .into_iter()
-                            .map(|(name, is_dir, is_symlink)| {
-                                (join_remote_path(&base, &name), is_dir, is_symlink)
-                            })
-                            .collect();
-                        let task = cx.spawn(async move |weak, cx| {
-                            let res = cx
-                                .background_executor()
-                                .spawn(async move {
-                                    session.delete_entries_and_list_blocking(targets, list_dir)
-                                })
-                                .await;
-                            cx.update(|cx| {
-                                if let Some(entity) = weak.upgrade() {
-                                    entity.update(cx, |this, cx| {
-                                        this.remote_loading = false;
-                                        match res {
-                                            Ok((deleted, errors, listing)) => {
-                                                this.remote_path = listing.path;
-                                                this.remote_entries = listing.entries;
-                                                this.remote_view_dirty = true;
-                                                if deleted > 0 {
-                                                    this.push_log(
-                                                        LogLevel::Success,
-                                                        format!(
-                                                            "DELETE ({deleted} remote item{})",
-                                                            if deleted == 1 { "" } else { "s" }
-                                                        ),
-                                                    );
-                                                }
-                                                if !errors.is_empty() {
-                                                    let summary = errors.join("; ");
-                                                    this.remote_error = Some(summary.clone());
-                                                    this.push_log(
-                                                        LogLevel::Error,
-                                                        format!("DELETE failed: {summary}"),
-                                                    );
-                                                }
-                                            }
-                                            Err(err) => {
-                                                this.remote_error = Some(err.clone());
-                                                this.push_log(
-                                                    LogLevel::Error,
-                                                    format!("DELETE failed: {err}"),
-                                                );
-                                            }
-                                        }
-                                        cx.notify();
-                                    });
-                                }
-                            });
-                        });
-                        self._remote_task = Some(task);
+    pub(super) fn execute_permanent_delete(
+        &mut self,
+        side: PaneSide,
+        items: Vec<(String, bool, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        match side {
+            PaneSide::Local => {
+                let mut deleted = 0usize;
+                for (name, is_dir, is_symlink) in items {
+                    let target = self.local_path.join(&name);
+                    let res = if is_dir && !is_symlink {
+                        std::fs::remove_dir_all(&target)
+                    } else {
+                        std::fs::remove_file(&target)
+                    };
+                    match res {
+                        Ok(()) => {
+                            deleted += 1;
+                        }
+                        Err(err) => {
+                            let msg = format!("Delete {name} failed: {err}");
+                            self.local_error = Some(msg.clone());
+                            self.push_log(LogLevel::Error, msg);
+                        }
                     }
+                }
+                if deleted > 0 {
+                    self.push_log(
+                        LogLevel::Success,
+                        format!(
+                            "LOCAL DELETE ({deleted} item{})",
+                            if deleted == 1 { "" } else { "s" }
+                        ),
+                    );
+                }
+                self.local_selected.clear();
+                self.refresh_local();
+                cx.notify();
+            }
+            PaneSide::Remote => {
+                let base = self.remote_path.clone();
+                let list_dir = self.remote_path.clone();
+                self.remote_loading = true;
+                self.remote_error = None;
+                self.remote_selected.clear();
+                cx.notify();
+
+                let session = self.browse_session.clone();
+                let targets: Vec<(String, bool, bool)> = items
+                    .into_iter()
+                    .map(|(name, is_dir, is_symlink)| {
+                        (join_remote_path(&base, &name), is_dir, is_symlink)
+                    })
+                    .collect();
+                let task = cx.spawn(async move |weak, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            session.delete_entries_and_list_blocking(targets, list_dir)
+                        })
+                        .await;
+                    cx.update(|cx| {
+                        if let Some(entity) = weak.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                this.remote_loading = false;
+                                match res {
+                                    Ok((deleted, errors, listing)) => {
+                                        this.remote_path = listing.path;
+                                        this.remote_entries = listing.entries;
+                                        this.remote_view_dirty = true;
+                                        if deleted > 0 {
+                                            this.push_log(
+                                                LogLevel::Success,
+                                                format!(
+                                                    "DELETE ({deleted} remote item{})",
+                                                    if deleted == 1 { "" } else { "s" }
+                                                ),
+                                            );
+                                        }
+                                        if !errors.is_empty() {
+                                            let summary = errors.join("; ");
+                                            this.remote_error = Some(summary.clone());
+                                            this.push_log(
+                                                LogLevel::Error,
+                                                format!("DELETE failed: {summary}"),
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        this.remote_error = Some(err.clone());
+                                        this.push_log(
+                                            LogLevel::Error,
+                                            format!("DELETE failed: {err}"),
+                                        );
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        }
+                    });
+                });
+                self._remote_task = Some(task);
+            }
+        }
+    }
+
+    pub(super) fn trash_local_items(
+        &mut self,
+        items: Vec<(String, bool, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let mut trashed = 0usize;
+        for (name, _, _) in items {
+            let target = self.local_path.join(&name);
+            match native_menu::trash_path(&target) {
+                Ok(()) => {
+                    trashed += 1;
+                }
+                Err(err) => {
+                    let msg = format!("Move {name} to Trash failed: {err}");
+                    self.local_error = Some(msg.clone());
+                    self.push_log(LogLevel::Error, msg);
                 }
             }
         }
+        if trashed > 0 {
+            let bin = if cfg!(target_os = "macos") {
+                "Trash"
+            } else {
+                "Recycle Bin"
+            };
+            self.push_log(
+                LogLevel::Success,
+                format!(
+                    "LOCAL TRASH ({trashed} item{} moved to {bin})",
+                    if trashed == 1 { "" } else { "s" }
+                ),
+            );
+        }
+        self.local_selected.clear();
+        self.refresh_local();
+        cx.notify();
+    }
+
+    /// Show a native OS confirmation alert (`NSAlert` / `TaskDialogIndirect`) before permanently
+    /// deleting files or folders.
+    pub(super) fn prompt_permanent_delete(
+        &mut self,
+        side: PaneSide,
+        items: Vec<(String, bool, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let side_word = match side {
+            PaneSide::Remote => "remote",
+            PaneSide::Local => "local",
+        };
+        let message = if items.len() == 1 {
+            let (ref name, is_dir, is_symlink) = items[0];
+            let kind = if is_dir && !is_symlink {
+                "folder"
+            } else {
+                "file"
+            };
+            format!(
+                "Permanently delete {side_word} {kind} \"{}\"?",
+                sanitize_terminal_text(name)
+            )
+        } else {
+            format!("Permanently delete {} {side_word} items?", items.len())
+        };
+        let detail = if side == PaneSide::Remote {
+            "This cannot be undone. Non-empty folders and all contents inside them will be deleted from the remote server."
+        } else {
+            "This bypasses the Trash/Recycle Bin and cannot be undone."
+        };
+        let rx = window.prompt(
+            gpui::PromptLevel::Warning,
+            &message,
+            Some(detail),
+            &[
+                gpui::PromptButton::ok("Delete Permanently"),
+                gpui::PromptButton::cancel("Cancel"),
+            ],
+            cx,
+        );
+        let task_id = self.alloc_bg_task_id();
+        let task = cx.spawn(async move |weak, cx| {
+            let confirmed = matches!(rx.await, Ok(0));
+            cx.update(|cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.bg_tasks.remove(&task_id);
+                        if confirmed {
+                            this.execute_permanent_delete(side, items, cx);
+                        }
+                    });
+                }
+            });
+        });
+        self.bg_tasks.insert(task_id, task);
     }
 
 

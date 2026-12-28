@@ -551,34 +551,12 @@ impl SftpBrowserView {
             .rounded(px(8.0))
             .overflow_hidden()
             .can_drop(move |dragged, _window, _cx| {
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 if let Some(handle) = dragged.downcast_ref::<SftpDragHandle>() {
-                    handle.source_side != side
-                } else {
-                    is_remote && dragged.is::<ExternalPaths>()
+                    return handle.source_side != side;
                 }
+                is_remote && dragged.is::<ExternalPaths>()
             })
-            .on_drag_move(cx.listener(move |this, event: &gpui::DragMoveEvent<SftpDragHandle>, _, cx| {
-                let handle = event.drag(cx);
-                if handle.source_side == side {
-                    return;
-                }
-                if event.bounds.contains(&event.event.position) {
-                    let count = handle.payload().map_or(1, |p| p.count.max(1));
-                    this.update_drop_target(side, event.event.position, count, cx);
-                } else {
-                    this.clear_drop_target_for(Some(side), cx);
-                }
-            }))
-            .on_drop(cx.listener(move |this, handle: &SftpDragHandle, _, cx| {
-                if handle.source_side == side {
-                    return;
-                }
-                if let Some(payload) = handle.payload() {
-                    this.handle_internal_drop(payload, side, cx);
-                } else {
-                    this.clear_drop_target_for(Some(side), cx);
-                }
-            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -601,6 +579,52 @@ impl SftpBrowserView {
                     cx.stop_propagation();
                 }),
             );
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            pane = pane
+                .on_drag_move(cx.listener(
+                    move |this, event: &gpui::DragMoveEvent<SftpDragHandle>, _, cx| {
+                        let handle = event.drag(cx);
+                        if handle.source_side == side {
+                            return;
+                        }
+                        if event.bounds.contains(&event.event.position) {
+                            let count = handle.payload().map_or(1, |p| p.count.max(1));
+                            this.update_drop_target(side, event.event.position, count, cx);
+                        } else {
+                            this.clear_drop_target_for(Some(side), cx);
+                        }
+                    },
+                ))
+                .on_drop(cx.listener(move |this, handle: &SftpDragHandle, _, cx| {
+                    if handle.source_side == side {
+                        return;
+                    }
+                    if let Some(payload) = handle.payload() {
+                        this.handle_internal_drop(payload, side, cx);
+                    } else {
+                        this.clear_drop_target_for(Some(side), cx);
+                    }
+                }));
+        }
+
+        // Capture live window-space bounds of the Local pane so native OS remote drags can
+        // accept internal drops straight back into Fjord's Local pane (including when empty).
+        if !is_remote {
+            let bounds_slot = Rc::clone(&self.local_pane_bounds);
+            pane = pane.child(
+                div().absolute().inset_0().child(
+                    canvas(
+                        move |bounds, _window, _cx| {
+                            *bounds_slot.borrow_mut() = Some(bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size_full(),
+                ),
+            );
+        }
 
         // Allow dropping files/folders from Finder/Explorer onto the Remote pane to upload them.
         if is_remote {

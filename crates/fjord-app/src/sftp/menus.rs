@@ -534,9 +534,14 @@ impl SftpBrowserView {
             Transfer,
             Open,
             EditAutoUpload,
+            #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
             OpenWith(PathBuf),
+            #[cfg_attr(not(windows), allow(dead_code))]
+            OpenWithDialog,
             #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
             QuickLook,
+            CopyFiles,
+            PasteFiles,
             Rename,
             Chmod,
             Reveal,
@@ -544,6 +549,7 @@ impl SftpBrowserView {
             NewFolder,
             NewFile,
             Refresh,
+            MoveToTrash,
             Delete,
         }
 
@@ -619,6 +625,13 @@ impl SftpBrowserView {
                     }
                     items.push(NativeMenuItem::submenu("Open With", sub_items));
                 }
+                #[cfg(windows)]
+                push_sftp_act(
+                    &mut items,
+                    &mut actions,
+                    "Open With…".to_string(),
+                    SftpMenuAction::OpenWithDialog,
+                );
                 #[cfg(target_os = "macos")]
                 push_sftp_act(
                     &mut items,
@@ -629,6 +642,21 @@ impl SftpBrowserView {
             }
 
             items.push(NativeMenuItem::Separator);
+            if !is_remote {
+                let copy_label = if sel_count > 1 {
+                    format!("Copy {sel_count} Items")
+                } else {
+                    format!("Copy \"{quoted}\"")
+                };
+                push_sftp_act(&mut items, &mut actions, copy_label, SftpMenuAction::CopyFiles);
+            } else if !native_menu::read_clipboard_files().is_empty() {
+                push_sftp_act(
+                    &mut items,
+                    &mut actions,
+                    "Paste Files (Upload)".to_string(),
+                    SftpMenuAction::PasteFiles,
+                );
+            }
             push_sftp_act(&mut items, &mut actions, "Rename…".to_string(), SftpMenuAction::Rename);
             if is_remote {
                 push_sftp_act(
@@ -644,10 +672,17 @@ impl SftpBrowserView {
                     SftpMenuAction::CopyPath,
                 );
             } else {
+                let reveal_label = if cfg!(target_os = "macos") {
+                    "Reveal in Finder"
+                } else if cfg!(windows) {
+                    "Reveal in File Explorer"
+                } else {
+                    "Show in File Manager"
+                };
                 push_sftp_act(
                     &mut items,
                     &mut actions,
-                    "Reveal in Finder".to_string(),
+                    reveal_label.to_string(),
                     SftpMenuAction::Reveal,
                 );
                 push_sftp_act(
@@ -674,8 +709,37 @@ impl SftpBrowserView {
             push_sftp_act(&mut items, &mut actions, "Refresh".to_string(), SftpMenuAction::Refresh);
 
             items.push(NativeMenuItem::Separator);
-            push_sftp_act(&mut items, &mut actions, "Delete…".to_string(), SftpMenuAction::Delete);
+            if !is_remote && native_menu::supports_trash() {
+                let trash_label = if cfg!(target_os = "macos") {
+                    "Move to Trash"
+                } else {
+                    "Move to Recycle Bin"
+                };
+                push_sftp_act(
+                    &mut items,
+                    &mut actions,
+                    trash_label.to_string(),
+                    SftpMenuAction::MoveToTrash,
+                );
+                push_sftp_act(
+                    &mut items,
+                    &mut actions,
+                    "Delete Permanently…".to_string(),
+                    SftpMenuAction::Delete,
+                );
+            } else {
+                push_sftp_act(&mut items, &mut actions, "Delete…".to_string(), SftpMenuAction::Delete);
+            }
         } else {
+            if is_remote && !native_menu::read_clipboard_files().is_empty() {
+                push_sftp_act(
+                    &mut items,
+                    &mut actions,
+                    "Paste Files (Upload)".to_string(),
+                    SftpMenuAction::PasteFiles,
+                );
+                items.push(NativeMenuItem::Separator);
+            }
             push_sftp_act(
                 &mut items,
                 &mut actions,
@@ -769,6 +833,50 @@ impl SftpBrowserView {
                                                     &target,
                                                     Some(&app_path),
                                                 );
+                                            }
+                                        }
+                                    }
+                                    SftpMenuAction::OpenWithDialog => {
+                                        if let Some(name) = entry_name_owned.clone() {
+                                            if is_remote {
+                                                this.open_remote_file_in_os(
+                                                    name, None, false, true, false, cx,
+                                                );
+                                            } else {
+                                                #[cfg(windows)]
+                                                {
+                                                    let target = this.local_path.join(&name);
+                                                    native_menu::open_with_dialog_windows(&target);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    SftpMenuAction::CopyFiles => {
+                                        if !is_remote {
+                                            let paths: Vec<PathBuf> = this
+                                                .filtered_local_entries()
+                                                .into_iter()
+                                                .filter(|e| this.local_selected.contains(&e.name))
+                                                .map(|e| e.path)
+                                                .collect();
+                                            if native_menu::write_clipboard_files(&paths) {
+                                                this.push_log(
+                                                    LogLevel::Info,
+                                                    format!(
+                                                        "Copied {} local item{} to clipboard",
+                                                        paths.len(),
+                                                        if paths.len() == 1 { "" } else { "s" }
+                                                    ),
+                                                );
+                                                cx.notify();
+                                            }
+                                        }
+                                    }
+                                    SftpMenuAction::PasteFiles => {
+                                        if is_remote {
+                                            let paths = native_menu::read_clipboard_files();
+                                            if !paths.is_empty() {
+                                                this.enqueue_local_paths_for_upload(paths, cx);
                                             }
                                         }
                                     }
@@ -873,6 +981,17 @@ impl SftpBrowserView {
                                             cx.notify();
                                         }
                                     }
+                                    SftpMenuAction::MoveToTrash => {
+                                        if !is_remote {
+                                            let items: Vec<(String, bool, bool)> = this
+                                                .local_entries
+                                                .iter()
+                                                .filter(|e| this.local_selected.contains(&e.name))
+                                                .map(|e| (e.name.clone(), e.is_dir, e.is_symlink))
+                                                .collect();
+                                            this.trash_local_items(items, cx);
+                                        }
+                                    }
                                     SftpMenuAction::Delete => {
                                         let items: Vec<(String, bool, bool)> = if is_remote {
                                             this.remote_entries
@@ -887,14 +1006,7 @@ impl SftpBrowserView {
                                                 .map(|e| (e.name.clone(), e.is_dir, e.is_symlink))
                                                 .collect()
                                         };
-                                        if !items.is_empty() {
-                                            this.dialog =
-                                                Some(ModalDialog::ConfirmDelete { side, items });
-                                            this.dialog_error = None;
-                                            this.active_field = ActiveTextField::None;
-                                            this.focus_handle.focus(window, cx);
-                                            cx.notify();
-                                        }
+                                        this.prompt_permanent_delete(side, items, window, cx);
                                     }
                                 }
                             });

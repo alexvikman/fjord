@@ -173,6 +173,106 @@ impl Workspace {
     }
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(super) fn open_native_app_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::native_menu::{self, NativeMenuItem};
+
+        if !native_menu::is_supported() {
+            return false;
+        }
+        let items = vec![
+            NativeMenuItem::submenu(
+                "File",
+                vec![
+                    NativeMenuItem::action(1, "New Local Tab\tCtrl+Shift+T"),
+                    NativeMenuItem::action(2, "New Window\tCtrl+Shift+N"),
+                    NativeMenuItem::Separator,
+                    NativeMenuItem::action(3, "Split Vertically (Right)\tCtrl+Shift+D"),
+                    NativeMenuItem::action(4, "Split Horizontally (Down)\tCtrl+Shift+E"),
+                ],
+            ),
+            NativeMenuItem::submenu(
+                "Connections",
+                vec![
+                    NativeMenuItem::action(10, "Connection Manager…\tCtrl+Shift+O"),
+                    NativeMenuItem::action(11, "Quick Connect SSH…\tCtrl+Shift+S"),
+                    NativeMenuItem::action(12, "Toggle Hosts Sidebar\tCtrl+B"),
+                    NativeMenuItem::Separator,
+                    NativeMenuItem::action(13, "SFTP File Browser…\tCtrl+Alt+F"),
+                    NativeMenuItem::action(14, "Snippets & Port Forwards…\tCtrl+Shift+P"),
+                    NativeMenuItem::action(15, "Import ~/.ssh/config"),
+                ],
+            ),
+            NativeMenuItem::submenu(
+                "Terminal",
+                vec![
+                    NativeMenuItem::action(20, "Find in Terminal…\tCtrl+Shift+F"),
+                    NativeMenuItem::action(21, "Export Scrollback Log…\tCtrl+Alt+E"),
+                    NativeMenuItem::action(22, "Equalize Split Panes\tCtrl+Alt+="),
+                    NativeMenuItem::action(23, "Reopen Closed Tab\tCtrl+Alt+T"),
+                    NativeMenuItem::action(24, "Reset Terminal State\tCtrl+Shift+R"),
+                ],
+            ),
+            NativeMenuItem::Separator,
+            NativeMenuItem::action(30, "Command Palette…\tCtrl+K"),
+            NativeMenuItem::action(31, "Settings…\tCtrl+,"),
+            NativeMenuItem::action(32, "Check for Updates…"),
+            NativeMenuItem::Separator,
+            NativeMenuItem::action(33, "Quit Fjord\tAlt+F4"),
+        ];
+        let pos = gpui::point(px(8.0), px(self.theme.titlebar_height + 2.0));
+        let Some(menu_task) =
+            native_menu::popup_context_menu(window, pos, self.theme.is_ui_dark(), items, cx)
+        else {
+            return false;
+        };
+        self.app_menu_open = false;
+        self.app_menu_submenu = None;
+        self._tab_menu_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            let Some(choice) = menu_task.await else {
+                return;
+            };
+            let _ = cx.update(|window, cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, cx| match choice {
+                        1 => this.add_local_tab(window, cx),
+                        2 => window.dispatch_action(Box::new(NewWindow), cx),
+                        3 => this.split_active_pane_local(SplitAxis::Vertical, window, cx),
+                        4 => this.split_active_pane_local(SplitAxis::Horizontal, window, cx),
+                        10 => this.open_connection_manager(window, cx),
+                        11 => this.open_quick_connect(None, window, cx),
+                        12 => this.on_toggle_sidebar(&ToggleSidebar, window, cx),
+                        13 => this.open_sftp(window, cx),
+                        14 => this.open_tools(window, cx),
+                        15 => this.import_ssh_config(window, cx),
+                        20 => this.on_find(&Find, window, cx),
+                        21 => this.export_active_scrollback(window, cx),
+                        22 => this.equalize_active_splits(window, cx),
+                        23 => this.reopen_closed_tab(window, cx),
+                        24 => {
+                            if let Some(view) = this.active_pane_view() {
+                                view.update(cx, |v, cx| {
+                                    v.reset_terminal_state(cx);
+                                    v.focus(window, cx);
+                                });
+                            }
+                        }
+                        30 => this.open_command_palette(window, cx),
+                        31 => this.open_settings(window, cx),
+                        32 => this.on_check_for_updates(&CheckForUpdates, window, cx),
+                        33 => this.on_quit(&Quit, window, cx),
+                        _ => {}
+                    });
+                }
+            });
+        }));
+        true
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(super) fn render_app_menu_dropdown(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let top_offset = theme.titlebar_height + 4.0;
@@ -980,9 +1080,11 @@ impl Workspace {
                         .hover(|h| h.bg(theme.button_hover_bg))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.app_menu_open = !this.app_menu_open;
-                                this.app_menu_submenu = None;
+                            cx.listener(|this, _, window, cx| {
+                                if !this.open_native_app_menu(window, cx) {
+                                    this.app_menu_open = !this.app_menu_open;
+                                    this.app_menu_submenu = None;
+                                }
                                 cx.notify();
                                 cx.stop_propagation();
                             }),

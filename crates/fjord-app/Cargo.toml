@@ -23,6 +23,7 @@ gpui.workspace = true
 gpui_platform = { workspace = true, features = ["font-kit"] }
 image = { version = "0.25", default-features = false }
 parking_lot.workspace = true
+raw-window-handle = "0.6"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -38,13 +39,12 @@ zip.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAppearance", "NSApplication", "NSCell", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFilePromiseProvider", "NSFont", "NSGraphicsContext", "NSImage", "NSMenu", "NSMenuItem", "NSPasteboard", "NSResponder", "NSView", "NSWindow", "NSWorkspace", "block2", "objc2-core-foundation", "objc2-uniform-type-identifiers"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSDictionary", "NSError", "NSGeometry", "NSObject", "NSOperation", "NSString", "NSURL", "NSUserDefaults"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAppearance", "NSApplication", "NSBitmapImageRep", "NSCell", "NSColor", "NSDockTile", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFilePromiseProvider", "NSFilePromiseReceiver", "NSFont", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSImageView", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSProgressIndicator", "NSResponder", "NSView", "NSWindow", "NSWorkspace", "block2", "objc2-core-foundation", "objc2-uniform-type-identifiers"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSFileManager", "NSGeometry", "NSObject", "NSOperation", "NSProgress", "NSString", "NSURL", "NSUserDefaults", "NSValue"] }
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["UTCoreTypes", "UTType"] }
-raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", default-features = false, features = ["Foundation", "Security_Credentials_UI"] }
+windows = { version = "0.62", default-features = false, features = ["Foundation", "Security_Credentials_UI", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 winreg = "0.56"
 
 [target.'cfg(unix)'.dependencies]

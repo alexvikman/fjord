@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use gpui::{App, Pixels, Point, Task, Window};
 
 /// Declarative menu item for native OS popup menus.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub enum NativeMenuItem {
     Action {
@@ -75,7 +75,7 @@ impl NativeMenuItem {
 /// Whether the current platform supports native OS context menus directly.
 #[inline]
 pub const fn is_supported() -> bool {
-    cfg!(target_os = "macos")
+    cfg!(any(target_os = "macos", target_os = "windows"))
 }
 
 /// Present a native OS context menu at `window_pos` (GPUI window coordinates, top-left origin).
@@ -265,7 +265,148 @@ pub fn popup_context_menu(
     Some(task)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub fn popup_context_menu(
+    window: &Window,
+    window_pos: Point<Pixels>,
+    is_dark: bool,
+    items: Vec<NativeMenuItem>,
+    cx: &App,
+) -> Option<Task<Option<usize>>> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MF_CHECKED, MF_GRAYED, MF_POPUP,
+        MF_SEPARATOR, MF_STRING, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        TrackPopupMenuEx,
+    };
+    use windows::core::{PCSTR, PCWSTR, w};
+
+    if items.is_empty() {
+        return None;
+    }
+
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return None;
+    };
+    let hwnd_raw = win32.hwnd.get() as usize;
+    let scale = window.scale_factor().max(0.5);
+    let client_x = (f32::from(window_pos.x) * scale).round() as i32;
+    let client_y = (f32::from(window_pos.y) * scale).round() as i32;
+
+    fn encode_wide_nul(s: &str) -> Vec<u16> {
+        let mut wide: Vec<u16> = std::ffi::OsStr::new(s).encode_wide().collect();
+        wide.push(0);
+        wide
+    }
+
+    // Apply undocumented Windows 10 1903+ dark mode preference for native Win32 menus
+    // (`uxtheme.dll` ordinal 135 `SetPreferredAppMode` + ordinal 136 `FlushMenuThemes`).
+    fn sync_win32_menu_theme(is_dark: bool) {
+        unsafe {
+            if let Ok(hmod) = GetModuleHandleW(w!("uxtheme.dll")) {
+                let set_mode_ptr = GetProcAddress(hmod, PCSTR(135usize as *const u8));
+                let flush_ptr = GetProcAddress(hmod, PCSTR(136usize as *const u8));
+                if let Some(f) = set_mode_ptr {
+                    let set_preferred_app_mode: unsafe extern "system" fn(i32) -> i32 =
+                        std::mem::transmute(f);
+                    // 2 = ForceDark, 3 = ForceLight
+                    let _ = set_preferred_app_mode(if is_dark { 2 } else { 3 });
+                }
+                if let Some(f) = flush_ptr {
+                    let flush_menu_themes: unsafe extern "system" fn() = std::mem::transmute(f);
+                    flush_menu_themes();
+                }
+            }
+        }
+    }
+
+    fn build_hmenu(items: &[NativeMenuItem]) -> windows::core::Result<HMENU> {
+        unsafe {
+            let menu = CreatePopupMenu()?;
+            for entry in items {
+                match entry {
+                    NativeMenuItem::Separator => {
+                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                    }
+                    NativeMenuItem::Action {
+                        id,
+                        title,
+                        enabled,
+                        checked,
+                        ..
+                    } => {
+                        let mut flags = MF_STRING;
+                        if !*enabled {
+                            flags |= MF_GRAYED;
+                        }
+                        if *checked {
+                            flags |= MF_CHECKED;
+                        }
+                        let wide = encode_wide_nul(title);
+                        // Win32 `TrackPopupMenuEx` returns 0 on dismiss, so encode IDs as 1-based.
+                        let cmd_id = id.saturating_add(1);
+                        let _ = AppendMenuW(menu, flags, cmd_id, PCWSTR(wide.as_ptr()));
+                    }
+                    NativeMenuItem::Submenu { title, items: sub } => {
+                        let wide = encode_wide_nul(title);
+                        if sub.is_empty() {
+                            let _ = AppendMenuW(
+                                menu,
+                                MF_STRING | MF_GRAYED,
+                                0,
+                                PCWSTR(wide.as_ptr()),
+                            );
+                        } else if let Ok(sub_menu) = build_hmenu(sub) {
+                            let _ = AppendMenuW(
+                                menu,
+                                MF_POPUP,
+                                sub_menu.0 as usize,
+                                PCWSTR(wide.as_ptr()),
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(menu)
+        }
+    }
+
+    let task = cx.foreground_executor().spawn(async move {
+        sync_win32_menu_theme(is_dark);
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        let Ok(hmenu) = build_hmenu(&items) else {
+            return None;
+        };
+        unsafe {
+            let mut pt = POINT {
+                x: client_x,
+                y: client_y,
+            };
+            let _ = ClientToScreen(hwnd, &mut pt);
+            let _ = SetForegroundWindow(hwnd);
+            let flags = (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY).0;
+            let chosen = TrackPopupMenuEx(hmenu, flags, pt.x, pt.y, hwnd, None).0;
+            let _ = DestroyMenu(hmenu);
+            if chosen > 0 {
+                Some((chosen as usize).saturating_sub(1))
+            } else {
+                None
+            }
+        }
+    });
+
+    Some(task)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn popup_context_menu(
     _window: &Window,
     _window_pos: Point<Pixels>,
@@ -427,12 +568,20 @@ pub fn open_with_dialog_windows(path: &Path) {
         .spawn();
 }
 
-/// Launch macOS Quick Look (`qlmanage -p`) for a local file.
+/// Toggle macOS native Quick Look (`QLPreviewPanel`) for a local file.
+///
+/// If the panel is already visible and showing the same file, pressing Space / invoking Quick Look
+/// again dismisses it cleanly (matching Finder). Falls back to `qlmanage -p` only if the system
+/// `QuickLookUI` framework class is unavailable.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 pub fn quick_look_path(path: &Path) {
     let Ok(canonical) = std::fs::canonicalize(path) else {
         return;
     };
+    if quick_look_panel_show_or_toggle(&canonical, true) {
+        return;
+    }
     let _ = std::process::Command::new("/usr/bin/qlmanage")
         .arg("-p")
         .arg("--")
@@ -442,6 +591,694 @@ pub fn quick_look_path(path: &Path) {
         .stderr(std::process::Stdio::null())
         .spawn();
 }
+
+/// If the macOS native `QLPreviewPanel` is currently visible, update it in place to preview `path`
+/// so arrowing through files in SFTP follows the selection live.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn update_quick_look_if_visible(path: &Path) {
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return;
+    };
+    let _ = quick_look_panel_show_or_toggle(&canonical, false);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub fn update_quick_look_if_visible(_path: &Path) {}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn quick_look_panel_show_or_toggle(canonical: &Path, open_if_hidden: bool) -> bool {
+    use std::cell::RefCell;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+    use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURL};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(ql_cls) = AnyClass::get(c"QLPreviewPanel") else {
+        return false;
+    };
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "FjordQuickLookDataSource"]
+        #[ivars = RefCell<Option<Retained<NSURL>>>]
+        struct FjordQuickLookDataSource;
+
+        unsafe impl NSObjectProtocol for FjordQuickLookDataSource {}
+
+        impl FjordQuickLookDataSource {
+            #[unsafe(method(numberOfPreviewItemsInPreviewPanel:))]
+            fn number_of_preview_items(&self, _panel: *mut AnyObject) -> isize {
+                if self.ivars().borrow().is_some() { 1 } else { 0 }
+            }
+
+            #[unsafe(method(previewPanel:previewItemAtIndex:))]
+            fn preview_item_at_index(
+                &self,
+                _panel: *mut AnyObject,
+                index: isize,
+            ) -> *mut AnyObject {
+                if index != 0 {
+                    return std::ptr::null_mut();
+                }
+                match self.ivars().borrow().as_ref() {
+                    Some(url) => Retained::as_ptr(url) as *mut AnyObject,
+                    None => std::ptr::null_mut(),
+                }
+            }
+        }
+    );
+
+    impl FjordQuickLookDataSource {
+        fn new(mtm: MainThreadMarker) -> Retained<Self> {
+            let this = mtm.alloc::<Self>().set_ivars(RefCell::new(None));
+            // SAFETY: `NSObject::init` initializes the newly allocated object.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    thread_local! {
+        static QL_STATE: RefCell<Option<(Retained<FjordQuickLookDataSource>, PathBuf)>> =
+            const { RefCell::new(None) };
+    }
+
+    unsafe {
+        let exists: Bool = msg_send![ql_cls, sharedPreviewPanelExists];
+        if !open_if_hidden && !exists.as_bool() {
+            return true;
+        }
+        let panel: *mut AnyObject = msg_send![ql_cls, sharedPreviewPanel];
+        if panel.is_null() {
+            return false;
+        }
+        let visible: Bool = msg_send![panel, isVisible];
+        if !open_if_hidden && !visible.as_bool() {
+            return true;
+        }
+
+        let same_path = QL_STATE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|(_, current)| current == canonical)
+        });
+        if open_if_hidden && visible.as_bool() && same_path {
+            let _: () = msg_send![panel, orderOut: std::ptr::null::<AnyObject>()];
+            return true;
+        }
+
+        let ns_path = NSString::from_str(&canonical.to_string_lossy());
+        let url = NSURL::fileURLWithPath(&ns_path);
+        let ds_ptr: *const AnyObject = QL_STATE.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let ds = match guard.take() {
+                Some((existing_ds, _)) => existing_ds,
+                None => FjordQuickLookDataSource::new(mtm),
+            };
+            *ds.ivars().borrow_mut() = Some(url);
+            let ptr = Retained::as_ptr(&ds) as *const AnyObject;
+            *guard = Some((ds, canonical.to_path_buf()));
+            ptr
+        });
+
+        let _: () = msg_send![panel, setDataSource: ds_ptr];
+        let _: () = msg_send![panel, reloadData];
+        if !visible.as_bool() {
+            let _: () = msg_send![panel, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+        }
+        true
+    }
+}
+
+/// Whether this platform supports moving local files to the OS Trash / Recycle Bin.
+#[inline]
+pub const fn supports_trash() -> bool {
+    cfg!(any(target_os = "macos", target_os = "windows"))
+}
+
+/// Move a local file or directory to the OS Trash (macOS) or Recycle Bin (Windows).
+#[cfg(target_os = "macos")]
+pub fn trash_path(path: &Path) -> Result<(), String> {
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+
+    let ns_path = NSString::from_str(&path.to_string_lossy());
+    let url = NSURL::fileURLWithPath(&ns_path);
+    let fm = NSFileManager::defaultManager();
+    fm.trashItemAtURL_resultingItemURL_error(&url, None)
+        .map_err(|err| err.localizedDescription().to_string())
+}
+
+/// Move a local file or directory to the Windows Recycle Bin via `SHFileOperationW`.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub fn trash_path(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+        SHFileOperationW,
+    };
+    use windows::core::PCWSTR;
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    wide.push(0);
+
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0) as u16,
+        ..Default::default()
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc == 0 && !op.fAnyOperationsAborted.as_bool() {
+        Ok(())
+    } else {
+        Err(format!("Recycle Bin operation failed (code {rc})"))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn trash_path(_path: &Path) -> Result<(), String> {
+    Err("Move to Trash is not supported on this platform".to_string())
+}
+
+/// Rasterize a native OS file-type or folder icon as straight (non-premultiplied) BGRA pixels
+/// `(width, height, bgra_bytes)` ready for `gpui::RenderImage`.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn os_file_type_icon_bgra(
+    is_dir: bool,
+    ext: Option<&str>,
+    size_px: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    use objc2::{AnyThread, Message};
+    use objc2_app_kit::{
+        NSBitmapFormat, NSBitmapImageRep, NSCompositingOperation, NSGraphicsContext, NSWorkspace,
+    };
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
+
+    let side = size_px.clamp(16, 128) as isize;
+    let workspace = NSWorkspace::sharedWorkspace();
+    let ut = if is_dir {
+        // SAFETY: `UTTypeFolder` is a static UniformTypeIdentifiers constant.
+        unsafe { UTTypeFolder.retain() }
+    } else {
+        ext.filter(|e| !e.is_empty() && e.len() <= 16)
+            .and_then(|e| UTType::typeWithFilenameExtension(&NSString::from_str(e)))
+            .unwrap_or_else(|| {
+                // SAFETY: `UTTypeData` is a static UniformTypeIdentifiers constant.
+                unsafe { UTTypeData.retain() }
+            })
+    };
+    let icon = workspace.iconForContentType(&ut);
+    let color_space = NSString::from_str("NSCalibratedRGBColorSpace");
+
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            side,
+            side,
+            8,
+            4,
+            true,
+            false,
+            &color_space,
+            NSBitmapFormat::empty(),
+            side * 4,
+            32,
+        )?
+    };
+    let gfx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+    let prev_ctx = NSGraphicsContext::currentContext();
+    NSGraphicsContext::setCurrentContext(Some(&gfx));
+    icon.drawInRect_fromRect_operation_fraction(
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(side as f64, side as f64)),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+        NSCompositingOperation::SourceOver,
+        1.0,
+    );
+    gfx.flushGraphics();
+    NSGraphicsContext::setCurrentContext(prev_ctx.as_deref());
+
+    let data_ptr = rep.bitmapData();
+    if data_ptr.is_null() {
+        return None;
+    }
+    let byte_len = (side as usize) * (side as usize) * 4;
+    let src = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
+    let mut out = vec![0u8; byte_len];
+    for (dst_px, src_px) in out.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+        let a = src_px[3];
+        let (r, g, b) = if a == 0 {
+            (0, 0, 0)
+        } else if a == 255 {
+            (src_px[0], src_px[1], src_px[2])
+        } else {
+            let a32 = u32::from(a);
+            let half = a32 / 2;
+            (
+                ((u32::from(src_px[0]) * 255 + half) / a32).min(255) as u8,
+                ((u32::from(src_px[1]) * 255 + half) / a32).min(255) as u8,
+                ((u32::from(src_px[2]) * 255 + half) / a32).min(255) as u8,
+            )
+        };
+        dst_px[0] = b;
+        dst_px[1] = g;
+        dst_px[2] = r;
+        dst_px[3] = a;
+    }
+    Some((side as u32, side as u32, out))
+}
+
+/// Rasterize a native Windows Shell file-type or folder icon as straight BGRA pixels.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub fn os_file_type_icon_bgra(
+    is_dir: bool,
+    ext: Option<&str>,
+    size_px: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
+        GetDIBits, GetObjectW, ReleaseDC,
+    };
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+    use windows::Win32::UI::Shell::{
+        SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
+        SHGetFileInfoW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+    use windows::core::PCWSTR;
+
+    let side = size_px.clamp(16, 64);
+    let probe = if is_dir {
+        "folder".to_string()
+    } else if let Some(e) = ext.filter(|e| !e.is_empty() && e.len() <= 16) {
+        format!("file.{e}")
+    } else {
+        "file".to_string()
+    };
+    let mut wide: Vec<u16> = std::ffi::OsStr::new(&probe).encode_wide().collect();
+    wide.push(0);
+
+    let attrs = if is_dir {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
+    let size_flag = if side <= 16 {
+        SHGFI_SMALLICON
+    } else {
+        SHGFI_LARGEICON
+    };
+
+    unsafe {
+        let mut sfi = SHFILEINFOW::default();
+        let res = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            attrs,
+            Some(&mut sfi),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_USEFILEATTRIBUTES | SHGFI_ICON | size_flag,
+        );
+        if res == 0 || sfi.hIcon.is_invalid() {
+            return None;
+        }
+        let hicon = sfi.hIcon;
+        let mut icon_info = ICONINFO::default();
+        if GetIconInfo(hicon, &mut icon_info).is_err() {
+            let _ = DestroyIcon(hicon);
+            return None;
+        }
+
+        let mut bm = BITMAP::default();
+        let got_bm = !icon_info.hbmColor.is_invalid()
+            && GetObjectW(
+                icon_info.hbmColor.into(),
+                size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast::<c_void>()),
+            ) > 0;
+        let w = if got_bm && bm.bmWidth > 0 {
+            bm.bmWidth as u32
+        } else {
+            side
+        };
+        let h = if got_bm && bm.bmHeight > 0 {
+            bm.bmHeight as u32
+        } else {
+            side
+        };
+
+        let hdc = GetDC(None);
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32), // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        let lines = if !icon_info.hbmColor.is_invalid() {
+            GetDIBits(
+                hdc,
+                icon_info.hbmColor,
+                0,
+                h,
+                Some(pixels.as_mut_ptr().cast::<c_void>()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+        ReleaseDC(None, hdc);
+        if !icon_info.hbmColor.is_invalid() {
+            let _ = DeleteObject(icon_info.hbmColor.into());
+        }
+        if !icon_info.hbmMask.is_invalid() {
+            let _ = DeleteObject(icon_info.hbmMask.into());
+        }
+        let _ = DestroyIcon(hicon);
+        if lines <= 0 {
+            return None;
+        }
+        Some((w, h, pixels))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn os_file_type_icon_bgra(
+    _is_dir: bool,
+    _ext: Option<&str>,
+    _size_px: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    None
+}
+
+/// Write local file paths to the OS clipboard as native file objects (compatible with Finder /
+/// Windows File Explorer `Cmd+V` / `Ctrl+V`).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn write_clipboard_files(paths: &[PathBuf]) -> bool {
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};
+    use objc2_foundation::{NSArray, NSString, NSURL};
+
+    if paths.is_empty() {
+        return false;
+    }
+    let urls: Vec<Retained<NSURL>> = paths
+        .iter()
+        .map(|p| {
+            let ns = NSString::from_str(&p.to_string_lossy());
+            NSURL::fileURLWithPath(&ns)
+        })
+        .collect();
+    let writers: Vec<&ProtocolObject<dyn NSPasteboardWriting>> = urls
+        .iter()
+        .map(|u| ProtocolObject::<dyn NSPasteboardWriting>::from_ref(&**u))
+        .collect();
+    let arr = NSArray::from_slice(&writers);
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    pb.writeObjects(&arr)
+}
+
+/// Read local file paths from the OS clipboard (e.g. files copied in Finder).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn read_clipboard_files() -> Vec<PathBuf> {
+    use objc2::ClassType;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardURLReadingFileURLsOnlyKey};
+    use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSURL};
+
+    let pb = NSPasteboard::generalPasteboard();
+    let classes = NSArray::from_slice(&[NSURL::class()]);
+    let yes = NSNumber::new_bool(true);
+    let objects = unsafe {
+        let yes_obj: &AnyObject = &*(objc2::rc::Retained::as_ptr(&yes) as *const AnyObject);
+        let opts = NSDictionary::from_slices(&[NSPasteboardURLReadingFileURLsOnlyKey], &[yes_obj]);
+        pb.readObjectsForClasses_options(&classes, Some(&opts))
+    };
+    let Some(objects) = objects else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for idx in 0..objects.count() {
+        let obj = objects.objectAtIndex(idx);
+        if let Ok(url) = obj.downcast::<NSURL>()
+            && let Some(p) = url.path()
+        {
+            out.push(PathBuf::from(p.to_string()));
+        }
+    }
+    out
+}
+
+/// Write local file paths to the Windows clipboard as `CF_HDROP`.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub fn write_clipboard_files(paths: &[PathBuf]) -> bool {
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::Win32::Foundation::{BOOL, HANDLE, POINT};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock,
+    };
+    use windows::Win32::System::Ole::CF_HDROP;
+    use windows::Win32::UI::Shell::DROPFILES;
+
+    if paths.is_empty() {
+        return false;
+    }
+    let mut wide: Vec<u16> = Vec::new();
+    for p in paths {
+        wide.extend(p.as_os_str().encode_wide());
+        wide.push(0);
+    }
+    wide.push(0);
+
+    let header = DROPFILES {
+        pFiles: size_of::<DROPFILES>() as u32,
+        pt: POINT { x: 0, y: 0 },
+        fNC: BOOL(0),
+        fWide: BOOL(1),
+    };
+    let total = size_of::<DROPFILES>() + wide.len() * 2;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let Ok(hglobal) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(hglobal);
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hglobal));
+            let _ = CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(
+            (&header as *const DROPFILES).cast::<u8>(),
+            ptr.cast::<u8>(),
+            size_of::<DROPFILES>(),
+        );
+        std::ptr::copy_nonoverlapping(
+            wide.as_ptr().cast::<u8>(),
+            ptr.cast::<u8>().add(size_of::<DROPFILES>()),
+            wide.len() * 2,
+        );
+        let _ = GlobalUnlock(hglobal);
+        let ok = SetClipboardData(u32::from(CF_HDROP.0), Some(HANDLE(hglobal.0))).is_ok();
+        if !ok {
+            let _ = GlobalFree(Some(hglobal));
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Read local file paths from the Windows clipboard (`CF_HDROP`).
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub fn read_clipboard_files() -> Vec<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Ole::CF_HDROP;
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    let mut out = Vec::new();
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return out;
+        }
+        if let Ok(handle) = GetClipboardData(u32::from(CF_HDROP.0))
+            && !handle.is_invalid()
+        {
+            let hdrop = HDROP(handle.0);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            for idx in 0..count {
+                let len = DragQueryFileW(hdrop, idx, None) as usize;
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len + 1];
+                let copied = DragQueryFileW(hdrop, idx, Some(&mut buf)) as usize;
+                if copied > 0 {
+                    out.push(PathBuf::from(OsString::from_wide(&buf[..copied])));
+                }
+            }
+        }
+        let _ = CloseClipboard();
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn write_clipboard_files(_paths: &[PathBuf]) -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn read_clipboard_files() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Display or clear a native OS transfer progress bar on the macOS Dock icon or Windows Taskbar
+/// button. Pass `Some(0.0..=1.0)` while transfers are active, or `None` when idle.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn set_transfer_progress(_window: Option<&Window>, fraction: Option<f64>) {
+    use std::cell::RefCell;
+
+    use objc2::MainThreadMarker;
+    use objc2::rc::Retained;
+    use objc2_app_kit::{
+        NSApplication, NSImageView, NSProgressIndicator, NSProgressIndicatorStyle,
+    };
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+
+    thread_local! {
+        static DOCK_BAR: RefCell<Option<Retained<NSProgressIndicator>>> =
+            const { RefCell::new(None) };
+    }
+
+    let app = NSApplication::sharedApplication(mtm);
+    let dock_tile = app.dockTile();
+    match fraction {
+        None => {
+            let had_bar = DOCK_BAR.with(|slot| slot.borrow_mut().take().is_some());
+            if had_bar {
+                dock_tile.setContentView(None);
+                dock_tile.display();
+            }
+        }
+        Some(raw_frac) => {
+            let clamped = raw_frac.clamp(0.0, 1.0);
+            DOCK_BAR.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                if let Some(bar) = guard.as_ref() {
+                    bar.setDoubleValue(clamped);
+                    dock_tile.display();
+                    return;
+                }
+                let size = dock_tile.size();
+                let tile_rect = NSRect::new(NSPoint::new(0.0, 0.0), size);
+                let icon_view = NSImageView::initWithFrame(mtm.alloc(), tile_rect);
+                if let Some(app_icon) = app.applicationIconImage() {
+                    icon_view.setImage(Some(&app_icon));
+                }
+                let pad_x = (size.width * 0.08).max(6.0);
+                let bar_h = (size.height * 0.14).max(12.0);
+                let bar_rect = NSRect::new(
+                    NSPoint::new(pad_x, pad_x),
+                    NSSize::new((size.width - pad_x * 2.0).max(20.0), bar_h),
+                );
+                let bar = NSProgressIndicator::initWithFrame(mtm.alloc(), bar_rect);
+                bar.setStyle(NSProgressIndicatorStyle::Bar);
+                bar.setIndeterminate(false);
+                bar.setMinValue(0.0);
+                bar.setMaxValue(1.0);
+                bar.setDoubleValue(clamped);
+                icon_view.addSubview(&bar);
+                dock_tile.setContentView(Some(&icon_view));
+                dock_tile.display();
+                *guard = Some(bar);
+            });
+        }
+    }
+}
+
+/// Display or clear a native Windows Taskbar progress indicator via `ITaskbarList3`.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub fn set_transfer_progress(window: Option<&Window>, fraction: Option<f64>) {
+    use std::ffi::c_void;
+
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{ITaskbarList3, TBPF_NOPROGRESS, TBPF_NORMAL, TaskbarList};
+
+    let Some(window) = window else {
+        return;
+    };
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut c_void);
+    unsafe {
+        if let Ok(taskbar) = CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER) {
+            let _ = taskbar.HrInit();
+            match fraction {
+                Some(frac) => {
+                    let completed = (frac.clamp(0.0, 1.0) * 1000.0).round() as u64;
+                    let _ = taskbar.SetProgressState(hwnd, TBPF_NORMAL);
+                    let _ = taskbar.SetProgressValue(hwnd, completed, 1000);
+                }
+                None => {
+                    let _ = taskbar.SetProgressState(hwnd, TBPF_NOPROGRESS);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn set_transfer_progress(_window: Option<&Window>, _fraction: Option<f64>) {}
 
 /// Returns `true` when `file_name` has an executable, script, or OS launcher extension that
 /// should never be launched automatically from an untrusted remote SFTP server.
@@ -859,5 +1696,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
         let _ = std::fs::remove_dir_all(&dir_other_host);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn os_file_type_icons_rasterize_non_empty_bgra() {
+        let (fw, fh, folder) = os_file_type_icon_bgra(true, None, 32).expect("folder icon");
+        assert!(fw > 0 && fh > 0);
+        assert_eq!(folder.len(), (fw as usize) * (fh as usize) * 4);
+        assert!(folder.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+
+        let (tw, th, txt) = os_file_type_icon_bgra(false, Some("txt"), 32).expect("txt icon");
+        assert!(tw > 0 && th > 0);
+        assert_eq!(txt.len(), (tw as usize) * (th as usize) * 4);
+        assert!(txt.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
     }
 }

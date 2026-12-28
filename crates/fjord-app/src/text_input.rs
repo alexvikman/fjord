@@ -4,12 +4,14 @@
 //! `Cmd`/`Ctrl` + `A`/`C`/`X`/`V`, `Backspace`/`Delete`).
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, ContentMask, DispatchPhase, ElementId, Font, FontWeight,
-    Hsla, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapedLine,
-    SharedString, TextAlign, TextRun, Window, canvas, div, fill, point, prelude::*, px, size,
+    Hsla, InputHandler, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ShapedLine, SharedString, TextAlign, TextRun, UTF16Selection, Window, canvas, div, fill, point,
+    prelude::*, px, size,
 };
 use zeroize::Zeroize;
 
@@ -37,6 +39,8 @@ struct TextFieldCore {
     cursor: usize,
     /// Selection anchor byte offset in `value` (always on a UTF-8 char boundary).
     anchor: usize,
+    /// Active OS IME composition marked byte range in `value` (when composing accents/CJK).
+    marked_range: Option<Range<usize>>,
     /// Horizontal pixel scroll offset so long values remain editable without clipping the caret.
     scroll_x: f32,
     /// True while the user is drag-selecting with the primary mouse button.
@@ -69,6 +73,7 @@ impl TextFieldState {
                 value,
                 cursor: len,
                 anchor: len,
+                marked_range: None,
                 scroll_x: 0.0,
                 dragging: false,
                 layout: TextFieldLayout::default(),
@@ -96,6 +101,7 @@ impl TextFieldState {
         let len = core.value.len();
         core.cursor = len;
         core.anchor = len;
+        core.marked_range = None;
         core.scroll_x = 0.0;
         core.dragging = false;
     }
@@ -119,6 +125,7 @@ impl TextFieldState {
         core.value.zeroize();
         core.cursor = 0;
         core.anchor = 0;
+        core.marked_range = None;
         core.scroll_x = 0.0;
         core.dragging = false;
     }
@@ -129,6 +136,7 @@ impl TextFieldState {
         core.value.zeroize();
         core.cursor = 0;
         core.anchor = 0;
+        core.marked_range = None;
         core.scroll_x = 0.0;
         core.dragging = false;
     }
@@ -139,6 +147,7 @@ impl TextFieldState {
         let out = std::mem::take(&mut core.value);
         core.cursor = 0;
         core.anchor = 0;
+        core.marked_range = None;
         core.scroll_x = 0.0;
         core.dragging = false;
         out
@@ -248,6 +257,12 @@ impl TextFieldState {
         } else {
             mods.control && !mods.platform && !mods.alt
         };
+
+        // While an OS IME composition (dead key, accent picker, or CJK preedit) is active,
+        // let the OS `InputHandler` own non-shortcut keystrokes until composition commits.
+        if self.core.borrow().marked_range.is_some() && !primary_mod && key != "escape" {
+            return KeyEditOutcome::default();
+        }
         // Never expose word/punctuation boundaries in masked secret fields via word-wise navigation/deletion.
         let word_mod = if masked {
             false
@@ -628,16 +643,20 @@ where
     let placeholder: SharedString = placeholder.into();
     let on_focus: FocusCallback = Rc::new(on_focus);
     let field_for_down = field.clone();
+    let field_for_right = field.clone();
     let field_for_move = field.clone();
     let field_for_up = field.clone();
     let field_for_up_out = field.clone();
     let field_for_canvas = field.clone();
     let focus_for_down = Rc::clone(&on_focus);
+    let focus_for_right = Rc::clone(&on_focus);
     let focus_for_move = Rc::clone(&on_focus);
     let focus_for_up = Rc::clone(&on_focus);
     let focus_for_up_out = Rc::clone(&on_focus);
     let focus_for_canvas = Rc::clone(&on_focus);
     let style_for_canvas = style.clone();
+    let masked_for_right = style.masked;
+    let is_dark_for_right = style.bg.l < 0.5;
 
     div()
         .id(id)
@@ -658,6 +677,67 @@ where
         .on_mouse_down(MouseButton::Left, move |event, window, cx| {
             field_for_down.mouse_down(event.position, event.click_count, event.modifiers.shift);
             focus_for_down(window, cx);
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            use crate::native_menu::{self, NativeMenuItem};
+
+            focus_for_right(window, cx);
+            if !native_menu::is_supported() {
+                cx.stop_propagation();
+                return;
+            }
+            let has_sel = field_for_right.has_selection();
+            let can_cut_copy = has_sel && !masked_for_right;
+            let can_paste = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .is_some_and(|t| !t.is_empty());
+            let has_text = !field_for_right.is_empty();
+            let items = vec![
+                NativeMenuItem::action_enabled(1, "Cut", can_cut_copy),
+                NativeMenuItem::action_enabled(2, "Copy", can_cut_copy),
+                NativeMenuItem::action_enabled(3, "Paste", can_paste),
+                NativeMenuItem::Separator,
+                NativeMenuItem::action_enabled(4, "Select All", has_text),
+            ];
+            if let Some(menu_task) = native_menu::popup_context_menu(
+                window,
+                event.position,
+                is_dark_for_right,
+                items,
+                cx,
+            ) {
+                let field_menu = field_for_right.clone();
+                let focus_menu = Rc::clone(&focus_for_right);
+                window
+                    .spawn(cx, async move |cx| {
+                        let Some(choice) = menu_task.await else {
+                            return;
+                        };
+                        let _ = cx.update(|window, cx| {
+                            match choice {
+                                1 => {
+                                    if field_menu.copy_selection(masked_for_right, cx) {
+                                        field_menu.delete_selection();
+                                    }
+                                }
+                                2 => {
+                                    field_menu.copy_selection(masked_for_right, cx);
+                                }
+                                3 => {
+                                    field_menu.paste_from_clipboard(masked_for_right, cx);
+                                }
+                                4 => {
+                                    field_menu.select_all();
+                                }
+                                _ => {}
+                            }
+                            focus_menu(window, cx);
+                        });
+                    })
+                    .detach();
+            }
             cx.stop_propagation();
         })
         .on_mouse_move(move |event, window, cx| {
@@ -772,6 +852,21 @@ where
                         None
                     };
 
+                    let marked_x = if !is_empty
+                        && let Some(mr) = core.marked_range.as_ref()
+                        && mr.start < mr.end
+                        && mr.end <= len
+                    {
+                        let ms = byte_to_display_byte(&core.value, mr.start, style_for_canvas.masked);
+                        let me = byte_to_display_byte(&core.value, mr.end, style_for_canvas.masked);
+                        Some((
+                            f32::from(shaped.x_for_index(ms)),
+                            f32::from(shaped.x_for_index(me)),
+                        ))
+                    } else {
+                        None
+                    };
+
                     let dragging = core.dragging;
                     core.layout = TextFieldLayout {
                         bounds: Some(bounds),
@@ -786,14 +881,38 @@ where
                         is_empty,
                         cursor_x,
                         sel_range,
+                        marked_x,
                         scroll_x,
                         dragging,
                         style_for_canvas.clone(),
                     )
                 },
                 move |bounds, state, window, cx| {
-                    let (field_ref, shaped, is_empty, cursor_x, sel_range, scroll_x, dragging, st) =
-                        state;
+                    let (
+                        field_ref,
+                        shaped,
+                        is_empty,
+                        cursor_x,
+                        sel_range,
+                        marked_x,
+                        scroll_x,
+                        dragging,
+                        st,
+                    ) = state;
+
+                    // Register OS IME / dead-key / macOS accent-popup input handler on the
+                    // currently focused handle so native text composition works automatically.
+                    if focused && let Some(focus_handle) = window.focused(cx) {
+                        window.handle_input(
+                            &focus_handle,
+                            TextFieldInputHandler {
+                                field: field_ref.clone(),
+                                masked: st.masked,
+                                on_change: Rc::clone(&focus_for_canvas),
+                            },
+                            cx,
+                        );
+                    }
 
                     // Keep drag selection responsive even when the cursor moves outside the input
                     // box, notifying the owning view entity so GPUI repaints the selection quad.
@@ -854,6 +973,17 @@ where
                             );
                         }
 
+                        // Paint IME composition underline when a dead-key or CJK preedit is active.
+                        if focused && let Some((mx0, mx1)) = marked_x {
+                            let u_left = bounds.origin.x + px(mx0 - scroll_x);
+                            let u_w = px((mx1 - mx0).max(2.0));
+                            let u_top = text_origin.y + text_h - px(1.0);
+                            window.paint_quad(fill(
+                                Bounds::new(point(u_left, u_top), size(u_w, px(1.5))),
+                                st.text_color.opacity(0.75),
+                            ));
+                        }
+
                         // Paint crisp vertical caret when focused.
                         if focused {
                             let caret_x =
@@ -870,6 +1000,205 @@ where
             .h_full(),
         )
         .into_any_element()
+}
+
+type TextFieldChangeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+struct TextFieldInputHandler {
+    field: TextFieldState,
+    masked: bool,
+    on_change: TextFieldChangeCallback,
+}
+
+fn utf8_offset_to_utf16(s: &str, byte_offset: usize) -> usize {
+    let clamped = clamp_char_boundary(s, byte_offset);
+    s[..clamped].encode_utf16().count()
+}
+
+fn utf16_offset_to_utf8(s: &str, utf16_offset: usize) -> usize {
+    let mut u16_pos = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if u16_pos >= utf16_offset {
+            return byte_idx;
+        }
+        u16_pos += ch.len_utf16();
+    }
+    s.len()
+}
+
+fn utf16_range_to_utf8_range(s: &str, range_utf16: Range<usize>) -> (Range<usize>, Range<usize>) {
+    let start_b = utf16_offset_to_utf8(s, range_utf16.start);
+    let end_b = utf16_offset_to_utf8(s, range_utf16.end).max(start_b);
+    let adj_start = utf8_offset_to_utf16(s, start_b);
+    let adj_end = utf8_offset_to_utf16(s, end_b);
+    (start_b..end_b, adj_start..adj_end)
+}
+
+impl InputHandler for TextFieldInputHandler {
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<UTF16Selection> {
+        let core = self.field.core.borrow();
+        let (start_b, end_b) = ordered_range(&core.value, core.anchor, core.cursor);
+        Some(UTF16Selection {
+            range: utf8_offset_to_utf16(&core.value, start_b)
+                ..utf8_offset_to_utf16(&core.value, end_b),
+            reversed: core.cursor < core.anchor,
+        })
+    }
+
+    fn marked_text_range(&mut self, _window: &mut Window, _cx: &mut App) -> Option<Range<usize>> {
+        let core = self.field.core.borrow();
+        let mr = core.marked_range.as_ref()?;
+        if mr.start >= mr.end || mr.end > core.value.len() {
+            return None;
+        }
+        Some(utf8_offset_to_utf16(&core.value, mr.start)..utf8_offset_to_utf16(&core.value, mr.end))
+    }
+
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<String> {
+        if self.masked {
+            return None;
+        }
+        let core = self.field.core.borrow();
+        let (utf8_r, adj_u16) = utf16_range_to_utf8_range(&core.value, range_utf16);
+        *adjusted_range = Some(adj_u16);
+        Some(core.value[utf8_r].to_string())
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        replacement_range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut cleaned = sanitize_single_line(text);
+        {
+            let mut core = self.field.core.borrow_mut();
+            let replace_b = if let Some(r_u16) = replacement_range {
+                utf16_range_to_utf8_range(&core.value, r_u16).0
+            } else if let Some(mr) = core.marked_range.take() {
+                let s = clamp_char_boundary(&core.value, mr.start);
+                let e = clamp_char_boundary(&core.value, mr.end).max(s);
+                s..e
+            } else {
+                let (s, e) = ordered_range(&core.value, core.anchor, core.cursor);
+                s..e
+            };
+            core.marked_range = None;
+            let insert_start = replace_b.start;
+            core.value.replace_range(replace_b, &cleaned);
+            let next_pos = insert_start + cleaned.len();
+            core.cursor = next_pos;
+            core.anchor = next_pos;
+        }
+        if self.masked {
+            cleaned.zeroize();
+        }
+        (self.on_change)(window, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut cleaned = sanitize_single_line(new_text);
+        {
+            let mut core = self.field.core.borrow_mut();
+            let replace_b = if let Some(r_u16) = range_utf16 {
+                utf16_range_to_utf8_range(&core.value, r_u16).0
+            } else if let Some(mr) = core.marked_range.take() {
+                let s = clamp_char_boundary(&core.value, mr.start);
+                let e = clamp_char_boundary(&core.value, mr.end).max(s);
+                s..e
+            } else {
+                let (s, e) = ordered_range(&core.value, core.anchor, core.cursor);
+                s..e
+            };
+            let insert_start = replace_b.start;
+            core.value.replace_range(replace_b, &cleaned);
+            let insert_end = insert_start + cleaned.len();
+            core.marked_range = if cleaned.is_empty() {
+                None
+            } else {
+                Some(insert_start..insert_end)
+            };
+            if let Some(sel_u16) = new_selected_range {
+                let sel_s = insert_start + utf16_offset_to_utf8(&cleaned, sel_u16.start);
+                let sel_e = insert_start + utf16_offset_to_utf8(&cleaned, sel_u16.end);
+                core.anchor = sel_s.min(insert_end);
+                core.cursor = sel_e.min(insert_end);
+            } else {
+                core.anchor = insert_end;
+                core.cursor = insert_end;
+            }
+        }
+        if self.masked {
+            cleaned.zeroize();
+        }
+        (self.on_change)(window, cx);
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
+        let had = self.field.core.borrow_mut().marked_range.take().is_some();
+        if had {
+            (self.on_change)(window, cx);
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        let core = self.field.core.borrow();
+        let bounds = core.layout.bounds?;
+        let (utf8_r, _) = utf16_range_to_utf8_range(&core.value, range_utf16);
+        let (x0, x1) = match &core.layout.shaped {
+            Some(shaped) => {
+                let s_disp = byte_to_display_byte(&core.value, utf8_r.start, core.layout.masked);
+                let e_disp = byte_to_display_byte(&core.value, utf8_r.end, core.layout.masked);
+                (
+                    f32::from(shaped.x_for_index(s_disp)),
+                    f32::from(shaped.x_for_index(e_disp)),
+                )
+            }
+            None => (0.0, 0.0),
+        };
+        let left = (bounds.origin.x + px(x0 - core.layout.scroll_x))
+            .clamp(bounds.origin.x, bounds.right());
+        let width = px((x1 - x0).max(2.0));
+        Some(Bounds::new(
+            point(left, bounds.origin.y),
+            size(width, bounds.size.height),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        position: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<usize> {
+        let core = self.field.core.borrow();
+        let byte_idx = hit_test_index(&core, position);
+        Some(utf8_offset_to_utf16(&core.value, byte_idx))
+    }
 }
 
 fn hit_test_index(core: &TextFieldCore, position: Point<Pixels>) -> usize {
@@ -1129,5 +1458,24 @@ mod tests {
         assert_eq!(search_field.text(), "error:404");
         assert!(!search_field.paste_text("\r\n\x00", false));
         assert_eq!(search_field.text(), "error:404");
+    }
+
+    #[test]
+    fn utf16_range_conversion_handles_nordic_and_surrogate_pairs() {
+        // "Å" (2B, 1 u16) + "🚀" (4B, 2 u16) + "é" (2B, 1 u16) = 8 bytes, 4 UTF-16 code units
+        let s = "Å🚀é";
+        assert_eq!(utf8_offset_to_utf16(s, 0), 0);
+        assert_eq!(utf8_offset_to_utf16(s, 2), 1);
+        assert_eq!(utf8_offset_to_utf16(s, 6), 3);
+        assert_eq!(utf8_offset_to_utf16(s, 8), 4);
+
+        assert_eq!(utf16_offset_to_utf8(s, 0), 0);
+        assert_eq!(utf16_offset_to_utf8(s, 1), 2);
+        assert_eq!(utf16_offset_to_utf8(s, 3), 6);
+        assert_eq!(utf16_offset_to_utf8(s, 4), 8);
+
+        let (utf8_r, adj_u16) = utf16_range_to_utf8_range(s, 1..4);
+        assert_eq!(&s[utf8_r], "🚀é");
+        assert_eq!(adj_u16, 1..4);
     }
 }

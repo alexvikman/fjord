@@ -657,9 +657,13 @@ pub struct SftpBrowserView {
     path_menu: Option<PathMenuState>,
     column_menu: Option<Point<Pixels>>,
 
-    // Drag-and-drop state (inter-pane Remote <-> Local, Finder -> Remote, and Fjord -> Finder)
+    // Drag-and-drop state (inter-pane Remote <-> Local, Finder/Explorer <-> Fjord)
     drop_target: Option<DropTargetState>,
+    local_pane_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    native_drag_active: bool,
+    _native_drag_task: Option<Task<()>>,
     pending_plain_click: Option<(PaneSide, String)>,
+    last_os_progress_milli: Option<u16>,
 
     // Background browse / mutation / tree walk / preview / native menu / remote edit watch tasks
     local_scans_in_flight: usize,
@@ -693,6 +697,9 @@ impl Drop for SftpBrowserView {
         }
         for item in &self.queue {
             item.cancel_flag.store(true, Ordering::Release);
+        }
+        if self.last_os_progress_milli.take().is_some() {
+            native_menu::set_transfer_progress(None, None);
         }
     }
 }
@@ -887,7 +894,11 @@ impl SftpBrowserView {
             path_menu: None,
             column_menu: None,
             drop_target: None,
+            local_pane_bounds: Rc::new(RefCell::new(None)),
+            native_drag_active: false,
+            _native_drag_task: None,
             pending_plain_click: None,
+            last_os_progress_milli: None,
             local_scans_in_flight: 0,
             remote_scans_in_flight: 0,
             active_scan_cancels: Vec::new(),
@@ -1860,7 +1871,7 @@ impl SftpBrowserView {
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
 
@@ -1987,10 +1998,44 @@ impl SftpBrowserView {
         if primary_mod
             && key.eq_ignore_ascii_case("c")
             && self.active_field == ActiveTextField::None
-            && self.copy_log_selection(cx)
         {
-            cx.stop_propagation();
-            return;
+            if self.copy_log_selection(cx) {
+                cx.stop_propagation();
+                return;
+            }
+            if self.focused_pane == PaneSide::Local && !self.local_selected.is_empty() {
+                let paths: Vec<PathBuf> = self
+                    .filtered_local_entries()
+                    .into_iter()
+                    .filter(|e| self.local_selected.contains(&e.name))
+                    .map(|e| e.path)
+                    .collect();
+                if native_menu::write_clipboard_files(&paths) {
+                    self.push_log(
+                        LogLevel::Info,
+                        format!(
+                            "Copied {} local item{} to clipboard",
+                            paths.len(),
+                            if paths.len() == 1 { "" } else { "s" }
+                        ),
+                    );
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+        }
+        if primary_mod
+            && key.eq_ignore_ascii_case("v")
+            && self.active_field == ActiveTextField::None
+            && self.focused_pane == PaneSide::Remote
+        {
+            let paths = native_menu::read_clipboard_files();
+            if !paths.is_empty() {
+                self.enqueue_local_paths_for_upload(paths, cx);
+                cx.stop_propagation();
+                return;
+            }
         }
         if primary_mod && key.eq_ignore_ascii_case("a") && self.active_field == ActiveTextField::None
         {
@@ -2045,6 +2090,18 @@ impl SftpBrowserView {
                     cx.notify();
                     cx.stop_propagation();
                 }
+                "backspace" if primary_mod => {
+                    // Cmd+Backspace (macOS) / Ctrl+Backspace: move local files to Trash (or
+                    // confirm permanent delete with Shift or on Remote).
+                    self.type_ahead_buf.clear();
+                    self.trigger_delete_selected(mods.shift, window, cx);
+                    cx.stop_propagation();
+                }
+                "delete" => {
+                    self.type_ahead_buf.clear();
+                    self.trigger_delete_selected(mods.shift, window, cx);
+                    cx.stop_propagation();
+                }
                 "backspace" => {
                     self.type_ahead_buf.clear();
                     match self.focused_pane {
@@ -2085,6 +2142,16 @@ impl SftpBrowserView {
                             && self.type_ahead_side == self.focused_pane;
                         if ch != " " || allow_space {
                             self.handle_type_ahead(ch, cx);
+                            cx.stop_propagation();
+                        } else if ch == " " {
+                            #[cfg(target_os = "macos")]
+                            if self.trigger_quick_look_selected(cx) {
+                                cx.stop_propagation();
+                            }
+                        }
+                    } else if key == "space" {
+                        #[cfg(target_os = "macos")]
+                        if self.trigger_quick_look_selected(cx) {
                             cx.stop_propagation();
                         }
                     }
@@ -2193,14 +2260,93 @@ impl SftpBrowserView {
                 };
                 self.local_selected = selected;
                 self.local_anchor = Some(anchor);
-                self.local_cursor = Some(cursor);
+                self.local_cursor = Some(cursor.clone());
                 let total = items.len();
                 self.local_list_view.update(cx, |list, cx| {
                     list.scroll_to_item_nearest(scroll_idx, total, cx);
                 });
+                let preview_path = self.local_path.join(&cursor);
+                if preview_path.is_file() {
+                    native_menu::update_quick_look_if_visible(&preview_path);
+                }
             }
         }
         cx.notify();
+    }
+
+    fn trigger_delete_selected(
+        &mut self,
+        permanent: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let side = self.focused_pane;
+        let items: Vec<(String, bool, bool)> = match side {
+            PaneSide::Remote => self
+                .remote_entries
+                .iter()
+                .filter(|e| self.remote_selected.contains(&e.name))
+                .map(|e| (e.name.clone(), e.is_dir, e.is_symlink))
+                .collect(),
+            PaneSide::Local => self
+                .local_entries
+                .iter()
+                .filter(|e| self.local_selected.contains(&e.name))
+                .map(|e| (e.name.clone(), e.is_dir, e.is_symlink))
+                .collect(),
+        };
+        if items.is_empty() {
+            return;
+        }
+        if side == PaneSide::Local && !permanent && native_menu::supports_trash() {
+            self.trash_local_items(items, cx);
+        } else {
+            self.prompt_permanent_delete(side, items, window, cx);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn trigger_quick_look_selected(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.focused_pane {
+            PaneSide::Local => {
+                let target_name = self
+                    .local_cursor
+                    .as_ref()
+                    .filter(|n| self.local_selected.contains(*n))
+                    .cloned()
+                    .or_else(|| self.local_selected.iter().next().cloned());
+                let Some(name) = target_name else {
+                    return false;
+                };
+                let path = self.local_path.join(&name);
+                if path.is_file() {
+                    native_menu::quick_look_path(&path);
+                    return true;
+                }
+                false
+            }
+            PaneSide::Remote => {
+                let target_name = self
+                    .remote_cursor
+                    .as_ref()
+                    .filter(|n| self.remote_selected.contains(*n))
+                    .cloned()
+                    .or_else(|| self.remote_selected.iter().next().cloned());
+                let Some(name) = target_name else {
+                    return false;
+                };
+                let is_file = self
+                    .remote_entries
+                    .iter()
+                    .find(|e| e.name == name)
+                    .is_some_and(|e| !e.is_dir);
+                if is_file {
+                    self.open_remote_file_in_os(name, None, true, false, false, cx);
+                    return true;
+                }
+                false
+            }
+        }
     }
 
     fn handle_file_row_left_click(
@@ -2310,6 +2456,9 @@ impl SftpBrowserView {
                     self.local_selected.insert(entry_name.clone());
                     self.local_anchor = Some(entry_name.clone());
                     self.local_cursor = Some(entry_name);
+                    if !entry_is_dir {
+                        native_menu::update_quick_look_if_visible(&entry_path);
+                    }
                 }
             }
         }
@@ -2481,6 +2630,53 @@ impl SftpBrowserView {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn begin_native_drag(
+        &mut self,
+        payload: SftpDragPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.native_drag_active {
+            return;
+        }
+        self.pending_plain_click = None;
+        let local_bounds = *self.local_pane_bounds.borrow();
+        let Some(rx) = start_native_drag(window, payload, local_bounds, cx) else {
+            return;
+        };
+        self.native_drag_active = true;
+        self._native_drag_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let is_end = matches!(ev, NativeDragEvent::Ended);
+                let _ = weak.update(cx, |this, cx| match ev {
+                    NativeDragEvent::HoverLocal { pos, count } => {
+                        this.update_drop_target(PaneSide::Local, pos, count, cx);
+                    }
+                    NativeDragEvent::HoverLeave => {
+                        this.clear_drop_target_for(Some(PaneSide::Local), cx);
+                    }
+                    NativeDragEvent::DropOnLocal { pos, payload } => {
+                        this.update_drop_target(PaneSide::Local, pos, payload.count.max(1), cx);
+                        this.handle_internal_drop(*payload, PaneSide::Local, cx);
+                    }
+                    NativeDragEvent::Ended => {
+                        this.native_drag_active = false;
+                        this.clear_drop_target_for(None, cx);
+                    }
+                });
+                if is_end {
+                    break;
+                }
+            }
+            let _ = weak.update(cx, |this, cx| {
+                this.native_drag_active = false;
+                this.clear_drop_target_for(None, cx);
+            });
+        }));
+        cx.notify();
+    }
+
     fn handle_internal_drop(
         &mut self,
         payload: SftpDragPayload,
@@ -2627,13 +2823,33 @@ impl Render for SftpBrowserView {
             self.needs_initial_focus = false;
             self.focus_handle.focus(window, cx);
         }
-        if !cx.has_active_drag() && self.drop_target.is_some() {
+        if !self.native_drag_active && !cx.has_active_drag() && self.drop_target.is_some() {
             self.drop_target = None;
         }
         self.ensure_filtered_views_fresh();
 
         let theme = self.theme.clone();
         let active_transfers = self.active_transfer_count();
+        let next_progress_milli: Option<u16> = if active_transfers > 0 {
+            self.queue_eta_summary().and_then(|(done, total, _, _)| {
+                if total > 0 {
+                    // Quantize to 0.5% steps (5/1000) so Dock/Taskbar redraws stay lightweight.
+                    let raw = ((done as f64 / total as f64).clamp(0.0, 1.0) * 1000.0).round() as u16;
+                    Some((raw / 5) * 5)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        if next_progress_milli != self.last_os_progress_milli {
+            self.last_os_progress_milli = next_progress_milli;
+            native_menu::set_transfer_progress(
+                Some(window),
+                next_progress_milli.map(|m| f64::from(m) / 1000.0),
+            );
+        }
         let filter_active = self.active_field == ActiveTextField::Filter;
         let filter_weak = cx.entity().downgrade();
 

@@ -14,8 +14,55 @@ const ROW_INNER_PAD_X: f32 = 6.0;
 const ROW_PILL_HEIGHT: f32 = 21.0;
 const COL_GAP: f32 = 8.0;
 const ICON_W: f32 = 16.0;
-const ICON_H: f32 = 15.0;
+const ICON_H: f32 = 16.0;
 const ICON_GAP: f32 = 6.0;
+const OS_ICON_CACHE_CAP: usize = 256;
+const OS_ICON_RASTER_PX: u32 = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum OsIconKey {
+    Folder,
+    Ext(String),
+    GenericFile,
+}
+
+fn lookup_os_file_icon(is_dir: bool, name: &str) -> Option<Arc<gpui::RenderImage>> {
+    thread_local! {
+        static OS_ICON_CACHE: RefCell<HashMap<OsIconKey, Option<Arc<gpui::RenderImage>>>> =
+            RefCell::new(HashMap::new());
+    }
+    let key = if is_dir {
+        OsIconKey::Folder
+    } else {
+        match Path::new(name).extension().and_then(|e| e.to_str()) {
+            Some(ext) if !ext.is_empty() && ext.len() <= 16 => {
+                OsIconKey::Ext(ext.to_ascii_lowercase())
+            }
+            _ => OsIconKey::GenericFile,
+        }
+    };
+    OS_ICON_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(existing) = map.get(&key) {
+            return existing.clone();
+        }
+        if map.len() >= OS_ICON_CACHE_CAP {
+            map.clear();
+        }
+        let ext_opt = match &key {
+            OsIconKey::Ext(e) => Some(e.as_str()),
+            OsIconKey::Folder | OsIconKey::GenericFile => None,
+        };
+        let img = native_menu::os_file_type_icon_bgra(is_dir, ext_opt, OS_ICON_RASTER_PX).and_then(
+            |(w, h, bgra)| {
+                let buf = image::RgbaImage::from_raw(w, h, bgra)?;
+                Some(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buf)])))
+            },
+        );
+        map.insert(key, img.clone());
+        img
+    })
+}
 const SIZE_COL_W: f32 = 74.0;
 const DATE_COL_W_ISO: f32 = 118.0;
 const DATE_COL_W_READABLE: f32 = 144.0;
@@ -28,12 +75,60 @@ const MAX_SHAPED_CACHE_ENTRIES: usize = 4_096;
 struct FileListScrollState {
     scroll_y: f32,
     viewport_h: f32,
+    viewport_w: f32,
     origin: Point<Pixels>,
     last_count: usize,
     pending_scroll_to: Option<usize>,
     pending_scroll_since: Option<Instant>,
     scroll_events_since_paint: u32,
     last_scroll_at: Option<Instant>,
+    scrollbar_hovered: bool,
+    scrollbar_dragging: Option<f32>,
+}
+
+const SCROLLBAR_HIT_W: f32 = 14.0;
+const SCROLLBAR_PAD_Y: f32 = 4.0;
+const SCROLLBAR_MIN_THUMB_H: f32 = 24.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ListScrollbarMetrics {
+    track_top: f32,
+    track_h: f32,
+    thumb_top: f32,
+    thumb_h: f32,
+    max_scroll: f32,
+}
+
+fn compute_list_scrollbar(
+    row_count: usize,
+    scroll_y: f32,
+    viewport_h: f32,
+) -> Option<ListScrollbarMetrics> {
+    let total_h = LIST_PAD_Y * 2.0 + row_count as f32 * ROW_HEIGHT;
+    if total_h <= viewport_h + 1.0 {
+        return None;
+    }
+    let track_h = (viewport_h - SCROLLBAR_PAD_Y * 2.0).max(0.0);
+    if track_h <= 12.0 {
+        return None;
+    }
+    let max_scroll = (total_h - viewport_h).max(1.0);
+    let thumb_h = ((viewport_h / total_h) * track_h).clamp(SCROLLBAR_MIN_THUMB_H, track_h);
+    let ratio = (scroll_y / max_scroll).clamp(0.0, 1.0);
+    let thumb_top = SCROLLBAR_PAD_Y + ratio * (track_h - thumb_h);
+    Some(ListScrollbarMetrics {
+        track_top: SCROLLBAR_PAD_Y,
+        track_h,
+        thumb_top,
+        thumb_h,
+        max_scroll,
+    })
+}
+
+fn list_scroll_for_thumb_top(metrics: ListScrollbarMetrics, target_top: f32) -> f32 {
+    let travel = (metrics.track_h - metrics.thumb_h).max(1.0);
+    let ratio = ((target_top - metrics.track_top) / travel).clamp(0.0, 1.0);
+    ratio * metrics.max_scroll
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,12 +432,18 @@ pub(super) fn compute_scroll_to_item_nearest(
     next.clamp(0.0, max_scroll_for(count, viewport_h))
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+type PendingNativeDragSlot = Rc<RefCell<Option<(Point<Pixels>, SftpDragPayload)>>>;
+
 /// Isolated GPUI view for a single SFTP pane's virtualized file list.
 pub(super) struct SftpFileListView {
     side: PaneSide,
     parent: WeakEntity<SftpBrowserView>,
     state: Rc<RefCell<FileListScrollState>>,
     shape_cache: Rc<RefCell<FileListShapeCache>>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pending_native_drag: PendingNativeDragSlot,
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     drag_candidate: Rc<RefCell<Option<SftpDragPayload>>>,
 }
 
@@ -360,6 +461,9 @@ impl SftpFileListView {
             parent: parent.downgrade(),
             state: Rc::new(RefCell::new(FileListScrollState::default())),
             shape_cache: Rc::new(RefCell::new(FileListShapeCache::default())),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            pending_native_drag: Rc::new(RefCell::new(None)),
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             drag_candidate: Rc::new(RefCell::new(None)),
         }
     }
@@ -499,12 +603,15 @@ impl Render for SftpFileListView {
         self.state.borrow_mut().last_count = count;
 
         let state_left = Rc::clone(&self.state);
+        let state_move = Rc::clone(&self.state);
+        let state_up = Rc::clone(&self.state);
+        let state_up_out = Rc::clone(&self.state);
+        let self_weak_down = cx.entity().downgrade();
+        let self_weak_move = cx.entity().downgrade();
+        let self_weak_up = cx.entity().downgrade();
+        let self_weak_up_out = cx.entity().downgrade();
         let parent_left = self.parent.clone();
-        let candidate_left = Rc::clone(&self.drag_candidate);
-        let candidate_up = Rc::clone(&self.drag_candidate);
         let parent_up = self.parent.clone();
-        let parent_drag_start = self.parent.clone();
-        let parent_ext_drag = self.parent.clone();
         let state_right = Rc::clone(&self.state);
         let parent_right = self.parent.clone();
         let state_prepaint = Rc::clone(&self.state);
@@ -517,126 +624,293 @@ impl Render for SftpFileListView {
         } else {
             "sftp-local-list"
         };
-        let drag_handle = SftpDragHandle::new(side, Rc::clone(&self.drag_candidate));
 
-        div()
+        #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(unused_mut))]
+        let mut outer = div()
             .id(list_id)
             .size_full()
             .overflow_hidden()
             .cursor_default()
-            .on_scroll(cx.listener(Self::on_scroll))
-            .on_drag(drag_handle, move |handle, cursor_offset, _window, cx| {
-                let frozen = handle.freeze_from_candidate();
-                if let Some(parent) = parent_drag_start.upgrade() {
-                    parent.update(cx, |sftp, cx| {
-                        sftp.pending_plain_click = None;
-                        cx.notify();
-                    });
-                }
-                cx.new(|_| match frozen {
-                    Some(payload) => SftpDragPreview::from_payload(&payload, cursor_offset),
-                    None => SftpDragPreview::empty(),
+            .on_scroll(cx.listener(Self::on_scroll));
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let parent_drag_start = self.parent.clone();
+            let parent_ext_drag = self.parent.clone();
+            let drag_handle = SftpDragHandle::new(side, Rc::clone(&self.drag_candidate));
+            outer = outer
+                .on_drag(drag_handle, move |handle, cursor_offset, _window, cx| {
+                    let frozen = handle.freeze_from_candidate();
+                    if let Some(parent) = parent_drag_start.upgrade() {
+                        parent.update(cx, |sftp, cx| {
+                            sftp.pending_plain_click = None;
+                            cx.notify();
+                        });
+                    }
+                    cx.new(|_| match frozen {
+                        Some(payload) => SftpDragPreview::from_payload(&payload, cursor_offset),
+                        None => SftpDragPreview::empty(),
+                    })
                 })
-            })
-            .external_drag_payload::<SftpDragHandle>(move |handle, window, cx| {
-                let payload = handle.payload()?;
-                if let Some(parent) = parent_ext_drag.upgrade() {
-                    parent.update(cx, |sftp, cx| {
-                        sftp.clear_drop_target_for(None, cx);
-                    });
+                .external_drag_payload::<SftpDragHandle>(move |handle, _window, cx| {
+                    let payload = handle.payload()?;
+                    if let Some(parent) = parent_ext_drag.upgrade() {
+                        parent.update(cx, |sftp, cx| {
+                            sftp.clear_drop_target_for(None, cx);
+                        });
+                    }
+                    payload.to_local_external_payload()
+                });
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let (pending_left, pending_move, pending_up, parent_native_drag) = (
+            Rc::clone(&self.pending_native_drag),
+            Rc::clone(&self.pending_native_drag),
+            Rc::clone(&self.pending_native_drag),
+            self.parent.clone(),
+        );
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let (candidate_left, candidate_up) = (
+            Rc::clone(&self.drag_candidate),
+            Rc::clone(&self.drag_candidate),
+        );
+
+        let inner = div()
+            .size_full()
+            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                // Intercept clicks on the vertical scrollbar hit zone before row selection or drag.
+                let scrollbar_hit = {
+                    let mut st = state_left.borrow_mut();
+                    let local_x = f32::from(ev.position.x - st.origin.x);
+                    let local_y = f32::from(ev.position.y - st.origin.y);
+                    if st.viewport_w > SCROLLBAR_HIT_W
+                        && local_x >= st.viewport_w - SCROLLBAR_HIT_W
+                        && local_x <= st.viewport_w
+                        && local_y >= 0.0
+                        && local_y <= st.viewport_h
+                        && let Some(metrics) =
+                            compute_list_scrollbar(st.last_count, st.scroll_y, st.viewport_h)
+                    {
+                        let grab_offset = if local_y >= metrics.thumb_top
+                            && local_y <= metrics.thumb_top + metrics.thumb_h
+                        {
+                            local_y - metrics.thumb_top
+                        } else {
+                            let half = metrics.thumb_h * 0.5;
+                            st.scroll_y = list_scroll_for_thumb_top(metrics, local_y - half);
+                            st.pending_scroll_to = None;
+                            half
+                        };
+                        st.scrollbar_dragging = Some(grab_offset);
+                        st.scrollbar_hovered = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if scrollbar_hit {
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    {
+                        *pending_left.borrow_mut() = None;
+                    }
+                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                    {
+                        *candidate_left.borrow_mut() = None;
+                    }
+                    if let Some(view) = self_weak_down.upgrade() {
+                        view.update(cx, |_, cx| cx.notify());
+                    }
+                    cx.stop_propagation();
+                    return;
                 }
-                match &payload.items {
-                    SftpDragItems::Local { .. } => payload.to_local_external_payload(),
-                    SftpDragItems::Remote {
-                        remote_base,
-                        entries,
-                        session,
-                        max_concurrent,
-                        worker_tx,
-                    } => {
-                        if start_remote_file_promise_drag(
-                            window,
-                            remote_base,
-                            entries,
-                            session,
-                            *max_concurrent,
-                            worker_tx,
-                        ) {
-                            cx.stop_active_drag(window);
-                        }
+
+                let Some(idx) = hit_test_row_at_position(&state_left, ev.position) else {
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    {
+                        *pending_left.borrow_mut() = None;
+                    }
+                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                    {
+                        *candidate_left.borrow_mut() = None;
+                    }
+                    if let Some(parent) = parent_left.upgrade() {
+                        parent.update(cx, |sftp, cx| {
+                            sftp.focus_handle.focus(window, cx);
+                            sftp.focused_pane = side;
+                            sftp.log_focused = false;
+                            sftp.active_field = ActiveTextField::None;
+                            sftp.context_menu = None;
+                            sftp.pending_plain_click = None;
+                            cx.notify();
+                        });
+                    }
+                    cx.stop_propagation();
+                    return;
+                };
+                let Some(parent) = parent_left.upgrade() else {
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    {
+                        *pending_left.borrow_mut() = None;
+                    }
+                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                    {
+                        *candidate_left.borrow_mut() = None;
+                    }
+                    return;
+                };
+                let payload = parent.update(cx, |sftp, cx| {
+                    sftp.handle_file_row_left_click(side, idx, ev, window, cx);
+                    if ev.click_count == 1 {
+                        sftp.build_drag_payload(side)
+                    } else {
                         None
                     }
+                });
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                {
+                    *pending_left.borrow_mut() = payload.map(|p| (ev.position, p));
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                {
+                    *candidate_left.borrow_mut() = payload;
+                }
+                if ev.click_count >= 2 {
+                    cx.stop_propagation();
                 }
             })
-            .child(
-                div()
-                    .size_full()
-                    .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                        let Some(idx) = hit_test_row_at_position(&state_left, ev.position) else {
-                            // Clicked empty space below rows: clear drag candidate and stop
-                            // propagation so the outer `on_drag` never initiates an empty drag.
-                            *candidate_left.borrow_mut() = None;
-                            if let Some(parent) = parent_left.upgrade() {
-                                parent.update(cx, |sftp, cx| {
-                                    sftp.focus_handle.focus(window, cx);
-                                    sftp.focused_pane = side;
-                                    sftp.log_focused = false;
-                                    sftp.active_field = ActiveTextField::None;
-                                    sftp.context_menu = None;
-                                    sftp.pending_plain_click = None;
-                                    cx.notify();
-                                });
-                            }
-                            cx.stop_propagation();
-                            return;
-                        };
-                        let Some(parent) = parent_left.upgrade() else {
-                            *candidate_left.borrow_mut() = None;
-                            return;
-                        };
-                        let payload = parent.update(cx, |sftp, cx| {
-                            sftp.handle_file_row_left_click(side, idx, ev, window, cx);
-                            if ev.click_count == 1 {
-                                sftp.build_drag_payload(side)
-                            } else {
-                                None
-                            }
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                let was_dragging_sb = {
+                    let mut st = state_up.borrow_mut();
+                    st.scrollbar_dragging.take().is_some()
+                };
+                if was_dragging_sb {
+                    if let Some(view) = self_weak_up.upgrade() {
+                        view.update(cx, |_, cx| cx.notify());
+                    }
+                    return;
+                }
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                {
+                    *pending_up.borrow_mut() = None;
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                {
+                    *candidate_up.borrow_mut() = None;
+                }
+                if let Some(parent) = parent_up.upgrade() {
+                    parent.update(cx, |sftp, cx| {
+                        sftp.handle_file_row_left_mouse_up(side, cx);
+                    });
+                }
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                let changed = {
+                    let mut st = state_up_out.borrow_mut();
+                    let d = st.scrollbar_dragging.take().is_some();
+                    let h = st.scrollbar_hovered;
+                    st.scrollbar_hovered = false;
+                    d || h
+                };
+                if changed && let Some(view) = self_weak_up_out.upgrade() {
+                    view.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                dispatch_row_mouse_down(
+                    &state_right,
+                    side,
+                    &parent_right,
+                    ev.position,
+                    cx,
+                    |sftp, side, idx, cx| {
+                        sftp.handle_file_row_right_click(side, idx, ev, window, cx);
+                    },
+                );
+            })
+            .on_mouse_move(move |ev, window, cx| {
+                let (sb_changed, sb_dragging) = {
+                    let mut st = state_move.borrow_mut();
+                    let local_x = f32::from(ev.position.x - st.origin.x);
+                    let local_y = f32::from(ev.position.y - st.origin.y);
+                    if let Some(grab_offset) = st.scrollbar_dragging {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            st.scrollbar_dragging = None;
+                            st.scrollbar_hovered = false;
+                            (true, false)
+                        } else if let Some(metrics) =
+                            compute_list_scrollbar(st.last_count, st.scroll_y, st.viewport_h)
+                        {
+                            let next = list_scroll_for_thumb_top(metrics, local_y - grab_offset);
+                            let moved = (next - st.scroll_y).abs() > 0.01;
+                            st.scroll_y = next;
+                            st.pending_scroll_to = None;
+                            (moved, true)
+                        } else {
+                            (false, true)
+                        }
+                    } else {
+                        let over = st.viewport_w > SCROLLBAR_HIT_W
+                            && local_x >= st.viewport_w - SCROLLBAR_HIT_W
+                            && local_x <= st.viewport_w
+                            && local_y >= 0.0
+                            && local_y <= st.viewport_h
+                            && compute_list_scrollbar(st.last_count, st.scroll_y, st.viewport_h)
+                                .is_some();
+                        let changed = over != st.scrollbar_hovered;
+                        st.scrollbar_hovered = over;
+                        (changed, false)
+                    }
+                };
+                if sb_changed && let Some(view) = self_weak_move.upgrade() {
+                    view.update(cx, |_, cx| cx.notify());
+                }
+                if sb_dragging {
+                    return;
+                }
+
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        if pending_move.borrow().is_some() {
+                            *pending_move.borrow_mut() = None;
+                        }
+                        return;
+                    }
+                    let ready = pending_move
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|(start, _)| exceeded_drag_threshold(*start, ev.position));
+                    if !ready {
+                        return;
+                    }
+                    let Some((_, payload)) = pending_move.borrow_mut().take() else {
+                        return;
+                    };
+                    if let Some(parent) = parent_native_drag.upgrade() {
+                        parent.update(cx, |sftp, cx| {
+                            sftp.begin_native_drag(payload, window, cx);
                         });
-                        *candidate_left.borrow_mut() = payload;
-                        // On single clicks over a row, let `MouseDown` bubble to the outer
-                        // `on_drag` listener so GPUI arms drag recognition. Stop propagation on
-                        // double clicks so opening a folder/file never triggers a drag.
-                        if ev.click_count >= 2 {
-                            cx.stop_propagation();
-                        }
-                    })
-                    .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                        *candidate_up.borrow_mut() = None;
-                        if let Some(parent) = parent_up.upgrade() {
-                            parent.update(cx, |sftp, cx| {
-                                sftp.handle_file_row_left_mouse_up(side, cx);
-                            });
-                        }
-                    })
-                    .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
-                        dispatch_row_mouse_down(
-                            &state_right,
-                            side,
-                            &parent_right,
-                            ev.position,
-                            cx,
-                            |sftp, side, idx, cx| {
-                                sftp.handle_file_row_right_click(side, idx, ev, window, cx);
-                            },
-                        );
-                    })
+                    }
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                {
+                    let _ = window;
+                }
+            });
+
+        outer
+            .child(
+                inner
                     .child(
                         canvas(
                     move |bounds, _window, _cx| {
                         let mut st = state_prepaint.borrow_mut();
                         let vh = f32::from(bounds.size.height).max(0.0);
+                        let vw = f32::from(bounds.size.width).max(0.0);
                         st.origin = bounds.origin;
                         st.viewport_h = vh;
+                        st.viewport_w = vw;
                         st.last_count = count;
                         if let Some(target_idx) = st.pending_scroll_to.take() {
                             st.scroll_y =
@@ -855,11 +1129,12 @@ impl Render for SftpFileListView {
 
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
                             for (vis_offset, idx) in vis_range.enumerate() {
-                                let (kind_label, icon_kind, is_dir, is_symlink, mtime) =
+                                let (entry_name, kind_label, icon_kind, is_dir, is_symlink, mtime) =
                                     match &rows_arc {
                                         RowsArc::Remote(rows) => {
                                             let r = &rows[idx];
                                             (
+                                                r.entry.name.as_str(),
                                                 r.kind_label,
                                                 r.icon_kind,
                                                 r.entry.is_dir,
@@ -870,6 +1145,7 @@ impl Render for SftpFileListView {
                                         RowsArc::Local(rows) => {
                                             let r = &rows[idx];
                                             (
+                                                r.entry.name.as_str(),
                                                 r.kind_label,
                                                 r.icon_kind,
                                                 r.entry.is_dir,
@@ -919,17 +1195,56 @@ impl Render for SftpFileListView {
                                     ));
                                 }
 
-                                // File/folder icon
-                                paint_entry_icon(
-                                    px(icon_x),
-                                    px(row_y + (ROW_HEIGHT - ICON_H) * 0.5),
-                                    icon_kind,
-                                    is_dir,
-                                    is_symlink,
-                                    is_dark,
-                                    active_sel,
-                                    window,
-                                );
+                                // Native OS file/folder icon (cached 32x32 Retina bitmap), with
+                                // custom vector fallback on platforms without OS icon lookup.
+                                let icon_y = row_y + (ROW_HEIGHT - ICON_H) * 0.5;
+                                if let Some(os_icon) = lookup_os_file_icon(is_dir, entry_name) {
+                                    let icon_bounds = Bounds::new(
+                                        point(px(icon_x), px(icon_y)),
+                                        size(px(ICON_W), px(ICON_H)),
+                                    );
+                                    let _ = window.paint_image(
+                                        icon_bounds,
+                                        icon_bounds,
+                                        gpui::Corners::default(),
+                                        os_icon,
+                                        0,
+                                        false,
+                                    );
+                                    if is_symlink {
+                                        // Subtle Finder-style symlink badge at bottom-right corner
+                                        window.paint_quad(gpui::quad(
+                                            Bounds::new(
+                                                point(px(icon_x + 9.0), px(icon_y + 9.0)),
+                                                size(px(7.0), px(7.0)),
+                                            ),
+                                            px(1.5),
+                                            if is_dark {
+                                                rgb(0x1f2430)
+                                            } else {
+                                                rgb(0xffffff)
+                                            },
+                                            px(0.75),
+                                            if is_dark {
+                                                rgb(0x94a3b8)
+                                            } else {
+                                                rgb(0x64748b)
+                                            },
+                                            gpui::BorderStyle::Solid,
+                                        ));
+                                    }
+                                } else {
+                                    paint_entry_icon(
+                                        px(icon_x),
+                                        px(icon_y),
+                                        icon_kind,
+                                        is_dir,
+                                        is_symlink,
+                                        is_dark,
+                                        active_sel,
+                                        window,
+                                    );
+                                }
 
                                 let name_color = if active_sel { accent_fg } else { file_fg };
                                 let col_meta_color = if active_sel { accent_meta_fg } else { meta_fg };
@@ -1075,27 +1390,33 @@ impl Render for SftpFileListView {
                                 }
                             }
 
-                            // Subtle overlay scrollbar thumb when content exceeds viewport
-                            let total_h = LIST_PAD_Y * 2.0 + row_count as f32 * ROW_HEIGHT;
-                            if total_h > vh + 1.0 {
-                                let max_s = (total_h - vh).max(1.0);
-                                let track_h = (vh - 8.0).max(0.0);
-                                if track_h > 12.0 {
-                                    let thumb_h = ((vh / total_h) * track_h).clamp(24.0, track_h);
-                                    let thumb_y =
-                                        y0 + 4.0 + (scroll_y / max_s) * (track_h - thumb_h);
-                                    window.paint_quad(gpui::quad(
-                                        Bounds::new(
-                                            point(px(x0 + vw - 6.0), px(thumb_y)),
-                                            size(px(4.0), px(thumb_h)),
-                                        ),
-                                        px(2.0),
-                                        scrollbar_color,
-                                        px(0.0),
-                                        gpui::transparent_black(),
-                                        gpui::BorderStyle::Solid,
-                                    ));
-                                }
+                            // Interactive overlay scrollbar thumb (widens & highlights on hover/drag)
+                            if let Some(sb) = compute_list_scrollbar(row_count, scroll_y, vh) {
+                                let (sb_hovered, sb_dragging) = {
+                                    let st = state_paint.borrow();
+                                    (st.scrollbar_hovered, st.scrollbar_dragging.is_some())
+                                };
+                                let active = sb_hovered || sb_dragging;
+                                let thumb_w = if active { 6.0 } else { 4.0 };
+                                let thumb_x = x0 + vw - thumb_w - 2.0;
+                                let thumb_color = if sb_dragging {
+                                    scrollbar_color.alpha(0.75)
+                                } else if sb_hovered {
+                                    scrollbar_color.alpha(0.55)
+                                } else {
+                                    scrollbar_color
+                                };
+                                window.paint_quad(gpui::quad(
+                                    Bounds::new(
+                                        point(px(thumb_x), px(y0 + sb.thumb_top)),
+                                        size(px(thumb_w), px(sb.thumb_h)),
+                                    ),
+                                    px(thumb_w * 0.5),
+                                    thumb_color,
+                                    px(0.0),
+                                    gpui::transparent_black(),
+                                    gpui::BorderStyle::Solid,
+                                ));
                             }
                         });
 
@@ -1217,5 +1538,20 @@ mod tests {
         // State borrow must already be dropped so a synchronous scroll reset cannot panic.
         state.borrow_mut().scroll_y = 0.0;
         assert_eq!(state.borrow().scroll_y, 0.0);
+    }
+
+    #[test]
+    fn list_scrollbar_metrics_and_drag_mapping_roundtrip() {
+        assert!(compute_list_scrollbar(2, 0.0, 200.0).is_none());
+        let top = compute_list_scrollbar(100, 0.0, 220.0).expect("scrollable");
+        assert!((top.thumb_top - top.track_top).abs() < 0.01);
+        assert!(top.thumb_h >= SCROLLBAR_MIN_THUMB_H);
+
+        let bottom_scroll = list_scroll_for_thumb_top(top, top.track_top + top.track_h);
+        assert!((bottom_scroll - top.max_scroll).abs() < 0.01);
+
+        let mid_top = top.track_top + (top.track_h - top.thumb_h) * 0.5;
+        let mid_scroll = list_scroll_for_thumb_top(top, mid_top);
+        assert!((mid_scroll - top.max_scroll * 0.5).abs() < 0.5);
     }
 }
