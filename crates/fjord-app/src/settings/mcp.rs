@@ -40,6 +40,8 @@ impl SettingsModal {
                           on_toggle: ToggleHandler| {
             div()
                 .id(id)
+                .w_full()
+                .min_w_0()
                 .p(px(12.0))
                 .rounded(px(8.0))
                 .bg(theme.modal_card_bg())
@@ -60,6 +62,8 @@ impl SettingsModal {
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(3.0))
@@ -103,12 +107,16 @@ impl SettingsModal {
         };
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(16.0))
             // Security note banner
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .p(px(12.0))
                     .rounded(px(8.0))
                     .bg(theme.modal_card_bg())
@@ -145,6 +153,8 @@ impl SettingsModal {
             // Default grant duration
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .p(px(12.0))
                     .rounded(px(8.0))
                     .bg(theme.modal_card_bg())
@@ -240,6 +250,8 @@ impl SettingsModal {
             // Live status & kill switch
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .p(px(12.0))
                     .rounded(px(8.0))
                     .bg(theme.modal_card_bg())
@@ -251,6 +263,8 @@ impl SettingsModal {
                     .gap(px(12.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -273,6 +287,7 @@ impl SettingsModal {
                     .child(
                         div()
                             .id("mcp-settings-revoke-all")
+                            .flex_none()
                             .px(px(10.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
@@ -299,6 +314,8 @@ impl SettingsModal {
             // Client configuration snippet
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .p(px(12.0))
                     .rounded(px(8.0))
                     .bg(theme.modal_card_bg())
@@ -309,19 +326,25 @@ impl SettingsModal {
                     .gap(px(8.0))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(12.0))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_primary)
-                                    .child("MCP Client Configuration (e.g. Antigravity)"),
+                                    .child("MCP Client Configuration"),
                             )
                             .child(
                                 div()
                                     .id("mcp-copy-snippet")
+                                    .flex_none()
                                     .px(px(10.0))
                                     .py(px(4.0))
                                     .rounded(px(6.0))
@@ -351,14 +374,22 @@ impl SettingsModal {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .p(px(10.0))
                             .rounded(px(6.0))
-                            .bg(theme.terminal_bg)
+                            .bg(theme.chrome_bg)
                             .border_1()
                             .border_color(theme.modal_border())
                             .text_size(px(11.0))
-                            .text_color(theme.text_secondary)
-                            .child(config_snippet),
+                            .text_color(theme.text_primary)
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.5))
+                            .children(config_snippet.lines().map(|line| {
+                                div().w_full().min_w_0().child(line.to_string())
+                            })),
                     ),
             )
             .into_any_element()
