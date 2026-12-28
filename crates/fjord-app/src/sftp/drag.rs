@@ -15,6 +15,7 @@ pub(super) enum SftpDragItems {
         remote_base: String,
         entries: Vec<SftpEntry>,
         session: SftpSession,
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
         max_concurrent: usize,
         worker_tx: async_channel::Sender<WorkerEvent>,
     },

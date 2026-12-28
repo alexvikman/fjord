@@ -19,6 +19,7 @@ pub enum NativeMenuItem {
         enabled: bool,
         checked: bool,
         /// Optional local path (app bundle or directory/file) whose 16x16 OS icon is displayed.
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
         icon_path: Option<PathBuf>,
     },
     Submenu {
