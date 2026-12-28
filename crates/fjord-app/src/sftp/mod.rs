@@ -52,6 +52,7 @@ const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const STATE_EMIT_INTERVAL: Duration = Duration::from_millis(150);
 const BATCH_LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const BATCH_LOG_THRESHOLD: usize = 8;
+const STATUS_BAR_THROTTLE: Duration = Duration::from_millis(350);
 const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_millis(850);
 
 /// Events emitted by `SftpBrowserView` up to `Workspace`.
@@ -88,6 +89,22 @@ enum ConnectionStatus {
 enum DockTab {
     Queue,
     Log,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusBarPhase {
+    Idle,
+    Connecting,
+    Listing,
+    Paused,
+    Scanning,
+    Transferring,
+}
+
+struct CachedStatusSnapshot {
+    phase: StatusBarPhase,
+    text: String,
+    updated_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -649,6 +666,7 @@ pub struct SftpBrowserView {
     remote_scans_in_flight: usize,
     active_scan_cancels: Vec<Arc<AtomicBool>>,
     active_scan_label: Option<String>,
+    status_snapshot: RefCell<Option<CachedStatusSnapshot>>,
     barber_pole_epoch: Instant,
     watched_edits: Vec<WatchedRemoteEdit>,
     _edit_watch_task: Option<Task<()>>,
@@ -874,6 +892,7 @@ impl SftpBrowserView {
             remote_scans_in_flight: 0,
             active_scan_cancels: Vec::new(),
             active_scan_label: None,
+            status_snapshot: RefCell::new(None),
             barber_pole_epoch: now,
             watched_edits: Vec::new(),
             _edit_watch_task: None,
@@ -2814,33 +2833,97 @@ impl Render for SftpBrowserView {
                                     }),
                                 ),
                             )
-                            .child(
-                                tool_btn(
-                                    "sftp-queue-toggle",
-                                    if active_transfers > 0 {
-                                        format!("↑↓ Queue ({active_transfers})")
-                                    } else if self.queue_counts.failed > 0 && !self.dock_open {
-                                        format!("↑↓ Queue ({} failed)", self.queue_counts.failed)
-                                    } else {
-                                        "↑↓ Queue".to_string()
-                                    },
-                                    (self.dock_open && self.dock_tab == DockTab::Queue)
-                                        || active_transfers > 0,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        if this.dock_open && this.dock_tab == DockTab::Queue {
-                                            this.dock_open = false;
+                            .child({
+                                let queue_busy = active_transfers > 0
+                                    || self.remote_scans_in_flight > 0
+                                    || self.local_scans_in_flight > 0;
+                                let queue_open =
+                                    self.dock_open && self.dock_tab == DockTab::Queue;
+                                let queue_failed = !queue_busy && self.queue_counts.failed > 0;
+                                let danger_color: Hsla = if theme.is_ui_dark() {
+                                    rgb(0xe06c75).into()
+                                } else {
+                                    rgb(0xdc2626).into()
+                                };
+                                let (q_bg, q_border, q_fg, dot_color) = if queue_busy {
+                                    (
+                                        theme.accent.opacity(0.18),
+                                        theme.accent,
+                                        theme.accent,
+                                        Some(theme.accent),
+                                    )
+                                } else if queue_failed && !queue_open {
+                                    (
+                                        danger_color.opacity(0.14),
+                                        danger_color.opacity(0.75),
+                                        danger_color,
+                                        Some(danger_color),
+                                    )
+                                } else if queue_open {
+                                    (
+                                        theme.button_hover_bg,
+                                        theme.accent.opacity(0.6),
+                                        theme.text_primary,
+                                        None,
+                                    )
+                                } else {
+                                    (
+                                        theme.tab_hover_bg,
+                                        theme.chrome_border,
+                                        theme.text_secondary,
+                                        None,
+                                    )
+                                };
+                                div()
+                                    .id("sftp-queue-toggle")
+                                    .px(px(9.0))
+                                    .h(px(26.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(q_border)
+                                    .bg(q_bg)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.5))
+                                    .text_color(q_fg)
+                                    .cursor_pointer()
+                                    .hover(|h| {
+                                        h.bg(if queue_busy {
+                                            theme.accent.opacity(0.26)
                                         } else {
-                                            this.dock_open = true;
-                                            this.dock_tab = DockTab::Queue;
-                                        }
-                                        cx.notify();
-                                        cx.stop_propagation();
-                                    }),
-                                ),
-                            )
+                                            theme.button_hover_bg
+                                        })
+                                        .text_color(if queue_busy {
+                                            theme.accent
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            if this.dock_open && this.dock_tab == DockTab::Queue {
+                                                this.dock_open = false;
+                                            } else {
+                                                this.dock_open = true;
+                                                this.dock_tab = DockTab::Queue;
+                                            }
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .when_some(dot_color, |btn, color| {
+                                        btn.child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(color),
+                                        )
+                                    })
+                                    .child("↑↓ Queue")
+                            })
                             .child(
                                 tool_btn(
                                     "sftp-log-toggle",

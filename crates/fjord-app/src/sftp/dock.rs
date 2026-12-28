@@ -1140,37 +1140,74 @@ impl SftpBrowserView {
         let theme = self.theme.clone();
         let active_transfers = self.queue_counts.active();
         let failed_count = self.queue_counts.failed;
+        let scanning = self.remote_scans_in_flight > 0 || self.local_scans_in_flight > 0;
 
-        let (status_text, progress_mode, show_cancel, open_queue_on_click) =
-            if self.conn_status == ConnectionStatus::Connecting {
-                (
-                    format!("{} : Connecting…", self.display_host),
-                    ProgressMode::Indeterminate,
-                    false,
-                    false,
-                )
-            } else if active_transfers > 0 {
-                if self.queue_paused {
-                    (
-                        format!(
-                            "Transfers paused ({active_transfers} remaining)"
-                        ),
-                        ProgressMode::Hidden,
-                        true,
-                        true,
-                    )
+        let phase = if self.conn_status == ConnectionStatus::Connecting {
+            StatusBarPhase::Connecting
+        } else if active_transfers > 0 {
+            if self.queue_paused {
+                StatusBarPhase::Paused
+            } else {
+                StatusBarPhase::Transferring
+            }
+        } else if scanning {
+            StatusBarPhase::Scanning
+        } else if self.remote_loading {
+            StatusBarPhase::Listing
+        } else {
+            StatusBarPhase::Idle
+        };
+
+        let (progress_mode, show_cancel, open_queue_on_click) = match phase {
+            StatusBarPhase::Connecting => (ProgressMode::Indeterminate, false, false),
+            StatusBarPhase::Paused => (ProgressMode::Hidden, true, true),
+            StatusBarPhase::Transferring => {
+                // Keep the bar smoothly indeterminate while recursive scanning is still
+                // discovering more files (so the bar never jumps backward as `total` grows).
+                let progress = if scanning {
+                    ProgressMode::Indeterminate
                 } else {
-                    let eta_summary = self.queue_eta_summary();
-                    let progress = match eta_summary {
+                    match self.queue_eta_summary() {
                         Some((transferred, total, _, _)) if total > 0 && transferred > 0 => {
                             ProgressMode::Determinate(
                                 (transferred as f64 / total as f64).clamp(0.02, 1.0) as f32,
                             )
                         }
                         _ => ProgressMode::Indeterminate,
-                    };
+                    }
+                };
+                (progress, true, true)
+            }
+            StatusBarPhase::Scanning => (ProgressMode::Indeterminate, true, true),
+            StatusBarPhase::Listing => (ProgressMode::Indeterminate, false, false),
+            StatusBarPhase::Idle => (ProgressMode::Hidden, false, false),
+        };
 
-                    let label = if active_transfers == 1 {
+        // Throttle rapidly changing active status text (350ms) so high-speed streaming batches
+        // stay calm and readable, while always updating immediately on phase transitions or idle
+        // selection changes.
+        let now = Instant::now();
+        let cached_text = {
+            let snap = self.status_snapshot.borrow();
+            snap.as_ref()
+                .filter(|s| {
+                    phase != StatusBarPhase::Idle
+                        && s.phase == phase
+                        && now.saturating_duration_since(s.updated_at) < STATUS_BAR_THROTTLE
+                })
+                .map(|s| s.text.clone())
+        };
+
+        let status_text = if let Some(text) = cached_text {
+            text
+        } else {
+            let fresh = match phase {
+                StatusBarPhase::Connecting => format!("{} : Connecting…", self.display_host),
+                StatusBarPhase::Paused => {
+                    format!("Transfers paused ({active_transfers} remaining)")
+                }
+                StatusBarPhase::Transferring => {
+                    if active_transfers == 1 && !scanning {
                         if let Some(item) = self.queue.iter().rev().find(|i| {
                             matches!(
                                 i.status,
@@ -1230,114 +1267,114 @@ impl SftpBrowserView {
                             (false, true) => "Downloading",
                             _ => "Transferring",
                         };
-                        match eta_summary {
+                        match self.queue_eta_summary() {
                             Some((transferred, total, speed_bps, eta_secs)) if total > 0 => {
                                 let speed_str = if speed_bps > 1.0 {
                                     format!(" · {}/s", format_bytes(speed_bps as u64))
                                 } else {
                                     String::new()
                                 };
-                                let eta_str = if self.remote_scans_in_flight > 0
-                                    || self.local_scans_in_flight > 0
-                                {
-                                    self.active_scan_label
+                                if scanning {
+                                    let scan_str = self
+                                        .active_scan_label
                                         .as_deref()
                                         .map(|l| format!(" · listing {}", sanitize_terminal_text(l)))
-                                        .unwrap_or_else(|| " · listing…".to_string())
+                                        .unwrap_or_else(|| " · listing…".to_string());
+                                    format!(
+                                        "{verb} — {}{speed_str}{scan_str}",
+                                        format_bytes(transferred)
+                                    )
                                 } else {
-                                    eta_secs
+                                    let eta_str = eta_secs
                                         .map(|s| format!(" · {}", format_eta_seconds(s)))
-                                        .unwrap_or_default()
-                                };
-                                format!(
-                                    "{verb} {active_transfers} items — {} / {}{speed_str}{eta_str}",
-                                    format_bytes(transferred),
-                                    format_bytes(total)
-                                )
+                                        .unwrap_or_default();
+                                    format!(
+                                        "{verb} {active_transfers} items — {} / {}{speed_str}{eta_str}",
+                                        format_bytes(transferred),
+                                        format_bytes(total)
+                                    )
+                                }
                             }
-                            _ => format!("{verb} {active_transfers} items…"),
+                            _ => format!("{verb}…"),
+                        }
+                    }
+                }
+                StatusBarPhase::Scanning => match self.active_scan_label.as_deref() {
+                    Some(dir) => format!("{} : Listing…", sanitize_terminal_text(dir)),
+                    None if self.remote_scans_in_flight > 0 => {
+                        "Listing remote folder…".to_string()
+                    }
+                    None => "Listing local folder…".to_string(),
+                },
+                StatusBarPhase::Listing => {
+                    let dir_label = self
+                        .remote_path
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .filter(|s| !s.is_empty() && *s != ".")
+                        .map(sanitize_terminal_text)
+                        .unwrap_or_else(|| self.display_host.clone());
+                    format!("{dir_label} : Listing…")
+                }
+                StatusBarPhase::Idle => {
+                    // Idle summary of the focused pane.
+                    let (total_count, sel_count, sel_bytes) = match self.focused_pane {
+                        PaneSide::Remote => {
+                            let total = self.cached_remote_view.len();
+                            let mut count = 0usize;
+                            let mut bytes = 0u64;
+                            for row in self.cached_remote_view.iter() {
+                                if self.remote_selected.contains(&row.entry.name) {
+                                    count += 1;
+                                    if !row.entry.is_dir {
+                                        bytes = bytes.saturating_add(row.entry.size);
+                                    }
+                                }
+                            }
+                            (total, count, bytes)
+                        }
+                        PaneSide::Local => {
+                            let total = self.cached_local_view.len();
+                            let mut count = 0usize;
+                            let mut bytes = 0u64;
+                            for row in self.cached_local_view.iter() {
+                                if self.local_selected.contains(&row.entry.name) {
+                                    count += 1;
+                                    if !row.entry.is_dir {
+                                        bytes = bytes.saturating_add(row.entry.size);
+                                    }
+                                }
+                            }
+                            (total, count, bytes)
                         }
                     };
-                    (label, progress, true, true)
-                }
-            } else if self.remote_scans_in_flight > 0 {
-                let label = match self.active_scan_label.as_deref() {
-                    Some(dir) => format!("{} : Listing…", sanitize_terminal_text(dir)),
-                    None => "Listing remote folder…".to_string(),
-                };
-                (label, ProgressMode::Indeterminate, true, true)
-            } else if self.local_scans_in_flight > 0 {
-                let label = match self.active_scan_label.as_deref() {
-                    Some(dir) => format!("{} : Listing…", sanitize_terminal_text(dir)),
-                    None => "Listing local folder…".to_string(),
-                };
-                (label, ProgressMode::Indeterminate, true, true)
-            } else if self.remote_loading {
-                let dir_label = self
-                    .remote_path
-                    .trim_end_matches('/')
-                    .rsplit('/')
-                    .next()
-                    .filter(|s| !s.is_empty() && *s != ".")
-                    .map(sanitize_terminal_text)
-                    .unwrap_or_else(|| self.display_host.clone());
-                (
-                    format!("{dir_label} : Listing…"),
-                    ProgressMode::Indeterminate,
-                    false,
-                    false,
-                )
-            } else {
-                // Idle summary of the focused pane.
-                let (total_count, sel_count, sel_bytes) = match self.focused_pane {
-                    PaneSide::Remote => {
-                        let total = self.cached_remote_view.len();
-                        let mut count = 0usize;
-                        let mut bytes = 0u64;
-                        for row in self.cached_remote_view.iter() {
-                            if self.remote_selected.contains(&row.entry.name) {
-                                count += 1;
-                                if !row.entry.is_dir {
-                                    bytes = bytes.saturating_add(row.entry.size);
-                                }
-                            }
-                        }
-                        (total, count, bytes)
-                    }
-                    PaneSide::Local => {
-                        let total = self.cached_local_view.len();
-                        let mut count = 0usize;
-                        let mut bytes = 0u64;
-                        for row in self.cached_local_view.iter() {
-                            if self.local_selected.contains(&row.entry.name) {
-                                count += 1;
-                                if !row.entry.is_dir {
-                                    bytes = bytes.saturating_add(row.entry.size);
-                                }
-                            }
-                        }
-                        (total, count, bytes)
-                    }
-                };
-                let items_label = if total_count == 1 {
-                    "1 item".to_string()
-                } else {
-                    format!("{total_count} items")
-                };
-                let label = if sel_count > 0 {
-                    if sel_bytes > 0 {
-                        format!(
-                            "{items_label} · {sel_count} selected ({})",
-                            format_bytes(sel_bytes)
-                        )
+                    let items_label = if total_count == 1 {
+                        "1 item".to_string()
                     } else {
-                        format!("{items_label} · {sel_count} selected")
+                        format!("{total_count} items")
+                    };
+                    if sel_count > 0 {
+                        if sel_bytes > 0 {
+                            format!(
+                                "{items_label} · {sel_count} selected ({})",
+                                format_bytes(sel_bytes)
+                            )
+                        } else {
+                            format!("{items_label} · {sel_count} selected")
+                        }
+                    } else {
+                        items_label
                     }
-                } else {
-                    items_label
-                };
-                (label, ProgressMode::Hidden, false, false)
+                }
             };
+            *self.status_snapshot.borrow_mut() = Some(CachedStatusSnapshot {
+                phase,
+                text: fresh.clone(),
+                updated_at: now,
+            });
+            fresh
+        };
 
         let barber_pole_epoch = self.barber_pole_epoch;
         let track_color = theme.chrome_border;
