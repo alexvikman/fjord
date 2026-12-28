@@ -1389,11 +1389,16 @@ impl McpBroker {
             let remote_tmp = format!("/tmp/.fjord-mcp-edit-{suffix}");
             match handle.write_remote_file_private_new(&remote_tmp, new_content.as_bytes()) {
                 Ok(()) => {
+                    let had_sudo_password = sudo_password.is_some();
                     let q_script = shell_single_quote(SUDO_ATOMIC_INSTALL_SCRIPT);
                     let q_tmp = shell_single_quote(&remote_tmp);
                     let q_dst = shell_single_quote(path);
                     let q_suf = shell_single_quote(&suffix);
-                    let cmd = format!("sudo /bin/sh -c {q_script} _ {q_tmp} {q_dst} {q_suf}");
+                    let cmd = if had_sudo_password {
+                        format!("sudo /bin/sh -c {q_script} _ {q_tmp} {q_dst} {q_suf}")
+                    } else {
+                        format!("sudo -n -- /bin/sh -c {q_script} _ {q_tmp} {q_dst} {q_suf}")
+                    };
                     let res = handle
                         .exec_remote(
                             &cmd,
@@ -1414,11 +1419,23 @@ impl McpBroker {
                     }
                     match res {
                         Ok(out) if out.exit_code == Some(0) => Ok(()),
-                        Ok(out) => Err(format!(
-                            "Privileged remote write failed (exit {:?}): {}",
-                            out.exit_code,
-                            out.stderr.trim()
-                        )),
+                        Ok(out) => {
+                            let stderr = out.stderr.trim();
+                            let lower = stderr.to_ascii_lowercase();
+                            let hint = if !had_sudo_password
+                                && (lower.contains("password")
+                                    || lower.contains("terminal")
+                                    || lower.contains("interactive authentication"))
+                            {
+                                " (Enter your sudo password in Fjord's approval prompt and retry.)"
+                            } else {
+                                ""
+                            };
+                            Err(format!(
+                                "Privileged remote write failed (exit {:?}): {stderr}{hint}",
+                                out.exit_code
+                            ))
+                        }
                         Err(err) => Err(err),
                     }
                 }

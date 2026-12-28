@@ -16,10 +16,13 @@ use std::path::{Component, Path, PathBuf};
 /// Constant POSIX `sh` script used for atomic, symlink-refusing privileged file installation.
 ///
 /// Receives `$1 = staged_tmp_file`, `$2 = target_dst_path`, `$3 = random_suffix`.
-/// Refuses symlink targets as `root` (closing TOCTOU), creates a private (`umask 077`) staging
-/// sibling in the destination directory, copies existing mode/ownership if `$2` exists (otherwise
-/// enforces `0600`), and atomically replaces `$2` via `mv -f`.
+/// Immediately closes stdin (`exec </dev/null`) so even on narrow `NOPASSWD` hosts no password
+/// bytes can ever be consumed, refuses symlink targets as `root` (closing TOCTOU), creates a
+/// private (`umask 077`) staging sibling in the destination directory, copies existing
+/// mode/ownership if `$2` exists (otherwise enforces `0600`), and atomically replaces `$2` via
+/// `mv -f`.
 pub const SUDO_ATOMIC_INSTALL_SCRIPT: &str = "\
+exec </dev/null; \
 if [ -L \"$2\" ]; then echo 'Refusing symlink target' >&2; exit 42; fi; \
 dir=$(dirname -- \"$2\"); \
 stage=\"$dir/.fjord-sudo-$3.tmp\"; \
@@ -1023,23 +1026,165 @@ fn is_allowlisted_readonly_filter(tokens: &[String]) -> bool {
         "wc" => parse_strict_flags(args, "lwcmL", "", &["lines", "words", "bytes", "chars"], &[]).is_ok(),
         "cut" => parse_strict_flags(args, "s", "dfcb", &["only-delimited"], &["delimiter", "fields", "characters", "bytes"]).is_ok(),
         "tr" => parse_strict_flags(args, "dsct", "", &["delete", "squeeze-repeats", "complement"], &[]).is_ok(),
+        // `sort` and `uniq` are strictly stdin-only pipe filters (no positional file args, no `-o`,
+        // no `--compress-program`, no `--files0-from`) so they can never write or execute files.
+        "sort" => parse_strict_flags(
+            args,
+            "rnufbhV",
+            "tk",
+            &[
+                "reverse",
+                "numeric-sort",
+                "unique",
+                "ignore-case",
+                "ignore-leading-blanks",
+                "human-numeric-sort",
+                "version-sort",
+            ],
+            &["field-separator", "key"],
+        )
+        .is_ok_and(|p| p.is_empty()),
+        "uniq" => parse_strict_flags(
+            args,
+            "cdiu",
+            "",
+            &["count", "repeated", "ignore-case", "unique"],
+            &[],
+        )
+        .is_ok_and(|p| p.is_empty()),
         _ => false,
     }
+}
+
+/// Strictly allow only read-only `ip` queries (e.g. `ip a`, `ip -br addr show`, `ip route`,
+/// `ip link show dev eth0`, `ip neigh show`). Never allows `add`/`del`/`set`/`change`/`flush`.
+fn is_allowlisted_ip_command(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(
+            a,
+            "-4" | "-6"
+                | "-o"
+                | "-oneline"
+                | "--oneline"
+                | "-br"
+                | "-brief"
+                | "--brief"
+                | "-c"
+                | "-color"
+                | "--color"
+                | "-j"
+                | "-json"
+                | "--json"
+                | "-p"
+                | "-pretty"
+                | "--pretty"
+                | "-s"
+                | "-stats"
+                | "-statistics"
+                | "-d"
+                | "-details"
+                | "-h"
+                | "-human"
+                | "-human-readable"
+        ) {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(obj) = args.get(i).map(String::as_str) else {
+        return false;
+    };
+    if !matches!(
+        obj,
+        "a" | "addr" | "address" | "l" | "link" | "r" | "route" | "n" | "neigh" | "neighbour" | "rule"
+    ) {
+        return false;
+    }
+    let rest: Vec<&str> = args[i + 1..].iter().map(String::as_str).collect();
+    match rest.as_slice() {
+        [] | ["show"] | ["list"] | ["show", "up"] | ["list", "up"] => true,
+        ["show", "dev", dev] | ["list", "dev", dev] | ["dev", dev] => !dev.starts_with('-'),
+        _ => false,
+    }
+}
+
+/// Strictly allow only non-environment `ps` listings (`ps aux`, `ps ax`, `ps -ef`,
+/// `ps -eo pid,user,comm`, `ps -C smbd -o pid,user,args`). Rejects BSD `e` / `auxe` which
+/// dump process environment variables.
+fn is_allowlisted_ps_command(args: &[String]) -> bool {
+    if matches!(
+        args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+        ["aux"] | ["ax"]
+    ) {
+        return true;
+    }
+    parse_strict_flags(
+        args,
+        "efaxwHl",
+        "puoC",
+        &["no-headers", "forest", "headers"],
+        &["pid", "user", "format", "sort"],
+    )
+    .is_ok_and(|p| p.is_empty())
 }
 
 fn is_allowlisted_readonly_primary(tokens: &[String]) -> bool {
     let cmd = tokens[0].as_str();
     let args = &tokens[1..];
 
-    if is_allowlisted_readonly_filter(tokens) {
+    if !matches!(cmd, "sort" | "uniq") && is_allowlisted_readonly_filter(tokens) {
         return true;
     }
 
     match cmd {
-        "whoami" | "pwd" | "mount" => args.is_empty(),
+        "whoami" | "pwd" => args.is_empty(),
+        "mount" => args.is_empty() || matches!(args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), ["-l"]),
         "uptime" => parse_strict_flags(args, "ps", "", &["pretty", "since"], &[]).is_ok_and(|p| p.is_empty()),
         "id" => parse_strict_flags(args, "ugGn", "", &["user", "group", "groups", "name"], &[]).is_ok_and(|p| p.len() <= 1),
+        "groups" => args.len() <= 1 && args.iter().all(|a| !a.starts_with('-')),
         "uname" => parse_strict_flags(args, "asnrvmpio", "", &["all", "kernel-name", "kernel-release", "machine"], &[]).is_ok_and(|p| p.is_empty()),
+        "hostname" => parse_strict_flags(
+            args,
+            "fsiIdA",
+            "",
+            &["fqdn", "short", "ip-address", "all-ip-addresses", "domain", "all-fqdns"],
+            &[],
+        )
+        .is_ok_and(|p| p.is_empty()),
+        "date" => parse_strict_flags(
+            args,
+            "uRI",
+            "",
+            &["utc", "universal", "rfc-email", "iso-8601"],
+            &[],
+        )
+        .is_ok_and(|p| p.is_empty()),
+        "lsb_release" => parse_strict_flags(
+            args,
+            "adscir",
+            "",
+            &["all", "description", "short", "codename", "release", "id"],
+            &[],
+        )
+        .is_ok_and(|p| p.is_empty()),
+        "timedatectl" => {
+            args.is_empty()
+                || matches!(
+                    args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                    ["status"] | ["timesync-status"]
+                )
+        }
+        "which" => parse_strict_flags(args, "a", "", &[], &[]).is_ok_and(|p| !p.is_empty()),
+        "getent" => {
+            matches!(
+                args.first().map(String::as_str),
+                Some("passwd" | "group" | "hosts" | "services" | "protocols" | "networks")
+            ) && args.len() <= 2
+                && args.iter().skip(1).all(|a| !a.starts_with('-'))
+        }
         "ls" => parse_strict_flags(
             args,
             "laAhtrS1dF",
@@ -1048,16 +1193,151 @@ fn is_allowlisted_readonly_primary(tokens: &[String]) -> bool {
             &["color"],
         )
         .is_ok(),
-        "stat" => parse_strict_flags(args, "L", "", &["dereference"], &[]).is_ok_and(|p| !p.is_empty()),
+        "stat" => parse_strict_flags(
+            args,
+            "Lf",
+            "c",
+            &["dereference", "file-system"],
+            &["format"],
+        )
+        .is_ok_and(|p| !p.is_empty()),
         "df" => parse_strict_flags(args, "hHTiPkm", "", &["human-readable", "print-type", "inodes", "portability"], &["type"]).is_ok(),
+        "du" => parse_strict_flags(
+            args,
+            "shckmbxL",
+            "d",
+            &["summarize", "human-readable", "total", "one-file-system"],
+            &["max-depth"],
+        )
+        .is_ok(),
         "free" => parse_strict_flags(args, "hmgkb", "", &["human", "mega", "giga", "kilo", "bytes"], &[]).is_ok_and(|p| p.is_empty()),
         "lsblk" => parse_strict_flags(args, "afplrn", "o", &["all", "fs", "paths", "list", "raw", "noheadings"], &["output"]).is_ok(),
-        "findmnt" => parse_strict_flags(args, "lnru", "t", &["list", "noheadings", "raw", "uniq"], &["types", "target"]).is_ok(),
+        "blkid" => parse_strict_flags(
+            args,
+            "pi",
+            "os",
+            &["probe", "info"],
+            &["output", "match-tag"],
+        )
+        .is_ok(),
+        "findmnt" => parse_strict_flags(
+            args,
+            "lnruDa",
+            "toTS",
+            &["list", "noheadings", "raw", "uniq", "df", "ascii"],
+            &["types", "target", "output", "source"],
+        )
+        .is_ok(),
+        "getfacl" => parse_strict_flags(
+            args,
+            "adceEnptLPR",
+            "",
+            &[
+                "access",
+                "default",
+                "omit-header",
+                "all-effective",
+                "no-effective",
+                "numeric",
+                "absolute-names",
+                "tabular",
+                "logical",
+                "physical",
+                "recursive",
+            ],
+            &[],
+        )
+        .is_ok_and(|p| !p.is_empty()),
+        "getfattr" => parse_strict_flags(
+            args,
+            "dh",
+            "mne",
+            &["dump", "no-dereference", "absolute-names", "only-values"],
+            &["match", "name", "encoding"],
+        )
+        .is_ok_and(|p| !p.is_empty()),
         "cat" => parse_strict_flags(args, "nbs", "", &["number", "number-nonblank", "squeeze-blank"], &[])
             .is_ok_and(|p| !p.is_empty()),
         "exportfs" => parse_strict_flags(args, "vs", "", &[], &[]).is_ok_and(|p| p.is_empty()),
         "showmount" => parse_strict_flags(args, "ead", "", &["exports", "all", "directories"], &[])
             .is_ok_and(|p| p.len() <= 1),
+        // Excludes `-z`/`--zero` (which resets counters).
+        "nfsstat" => parse_strict_flags(
+            args,
+            "csnm234lorv",
+            "",
+            &["client", "server", "nfs", "mounts", "list", "rpc", "verbose", "all"],
+            &[],
+        )
+        .is_ok_and(|p| p.is_empty()),
+        // Excludes `-d` (delete registration) and `-b` (broadcast).
+        "rpcinfo" => parse_strict_flags(args, "psm", "", &[], &[]).is_ok_and(|p| p.len() <= 1),
+        // Samba read-only diagnostics: `smbd` only prints version/build info (never starts daemon),
+        // `testparm` only validates default `/etc/samba/smb.conf` (no positional file override),
+        // and `smbstatus` only reads current share/lock state.
+        "smbd" => matches!(
+            args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+            ["--version"] | ["-V"] | ["-b"]
+        ),
+        "testparm" => parse_strict_flags(
+            args,
+            "svVl",
+            "",
+            &[
+                "suppress-prompt",
+                "verbose",
+                "version",
+                "skip-logic-checks",
+                "show-all-parameters",
+            ],
+            &["parameter-name", "section-name"],
+        )
+        .is_ok_and(|p| p.is_empty()),
+        "smbstatus" => parse_strict_flags(
+            args,
+            "bvSpLNnVfj",
+            "",
+            &[
+                "brief",
+                "verbose",
+                "shares",
+                "processes",
+                "locks",
+                "notify",
+                "numeric",
+                "version",
+                "fast",
+                "json",
+            ],
+            &[],
+        )
+        .is_ok_and(|p| p.is_empty()),
+        "ip" => is_allowlisted_ip_command(args),
+        // Excludes `-K`/`--kill` (kills sockets) and `-F`/`--filter` (reads filter file).
+        "ss" => parse_strict_flags(
+            args,
+            "tulnpaeomr46Hs",
+            "",
+            &[
+                "tcp",
+                "udp",
+                "listening",
+                "numeric",
+                "processes",
+                "all",
+                "extended",
+                "options",
+                "memory",
+                "resolve",
+                "ipv4",
+                "ipv6",
+                "no-header",
+                "summary",
+            ],
+            &[],
+        )
+        .is_ok_and(|p| p.is_empty()),
+        "ps" => is_allowlisted_ps_command(args),
         // Note: `cat` intentionally excluded from `systemctl` verbs to avoid exposing inline
         // `Environment=` secrets in unit files without user approval.
         "systemctl" => {
@@ -1100,8 +1380,8 @@ fn is_allowlisted_readonly_primary(tokens: &[String]) -> bool {
         ),
         "dpkg" => matches!(
             args.first().map(String::as_str),
-            Some("-l" | "--list" | "-s" | "--status")
-        ) && parse_strict_flags(args, "ls", "", &["list", "status"], &[]).is_ok(),
+            Some("-l" | "--list" | "-s" | "--status" | "-L" | "--listfiles")
+        ) && parse_strict_flags(args, "lsL", "", &["list", "status", "listfiles"], &[]).is_ok(),
         "apt-cache" => matches!(args.first().map(String::as_str), Some("policy" | "show"))
             && args.iter().skip(1).all(|a| !a.starts_with('-')),
         "docker" => match args.first().map(String::as_str) {
@@ -1275,6 +1555,29 @@ mod tests {
             "exportfs -v",
             "exportfs -s",
             "showmount -e localhost",
+            "nfsstat -m",
+            "rpcinfo -p localhost",
+            "smbd --version",
+            "testparm -s",
+            "testparm -sv | grep -i fruit",
+            "smbstatus -b",
+            "df -Th",
+            "mount | grep apfs",
+            "findmnt -T /srv/share",
+            "blkid -o list",
+            "getfacl /srv/share",
+            "getfattr -d /srv/share",
+            "du -sh /srv/share",
+            "ip -br addr show",
+            "ip route",
+            "ss -tulnp",
+            "ps aux | grep smbd",
+            "ps -ef",
+            "hostname -I",
+            "lsb_release -a",
+            "getent group sambashare",
+            "groups alexander",
+            "ls -la /srv/nfs | sort -r | uniq -c",
             "systemctl status nfs-kernel-server",
             "systemctl status --no-pager nfs-kernel-server",
             "cat /etc/exports",
@@ -1316,6 +1619,32 @@ mod tests {
             "cat /etc/ssl//private/ca.crt",
             // Round 2 #12: systemctl cat exposes Environment= secrets
             "systemctl cat my-secret.service",
+            // Newly added diagnostic commands: dangerous flags/subcommands MUST require approval
+            "smbd -D",
+            "smbd",
+            "testparm -s /etc/shadow",
+            "smbstatus -s /etc/shadow",
+            "nfsstat -z",
+            "rpcinfo -d 100003 3",
+            "rpcinfo -b 100003 3",
+            "blkid -w /tmp/cache",
+            "ip addr add 10.0.0.1/24 dev eth0",
+            "ip link set eth0 down",
+            "ip route flush all",
+            "ss -K",
+            "ss -F /etc/shadow",
+            "ps auxe",
+            "ps e",
+            "hostname evil-host",
+            "date -s 2026-01-01",
+            "getent shadow",
+            "getent gshadow",
+            "mount /dev/sda1 /mnt",
+            "ls | sort -o /tmp/out",
+            "ls | sort --compress-program=sh",
+            "ls | uniq /tmp/in /tmp/out",
+            "sort /etc/hosts",
+            "uniq /etc/hosts",
             // Round 1 bypasses
             "uniq /dev/null /tmp/important.file",
             "sort -o/tmp/x /etc/hosts",

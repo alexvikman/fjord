@@ -217,7 +217,8 @@ pub struct ExecOptions {
     pub max_stdout_bytes: usize,
     /// Maximum bytes captured from stderr before truncation.
     pub max_stderr_bytes: usize,
-    /// Optional password entered locally by the user in Fjord for `sudo -k -S -v` authentication.
+    /// Optional password entered locally by the user in Fjord for `sudo -k -S` authentication
+    /// (skipped automatically if `sudo -n true` succeeds on a `NOPASSWD` host).
     /// Never logged, echoed, or returned to MCP clients.
     pub sudo_password: Option<Zeroizing<String>>,
 }

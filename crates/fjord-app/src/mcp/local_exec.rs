@@ -7,8 +7,9 @@
 //!   drain waits so orphaned grandchildren can never hang the MCP worker thread indefinitely.
 //! - Sensitive agent/cloud/API token environment variables are scrubbed before spawning.
 //! - Privileged file writes pass paths strictly as positional `argv` parameters, refuse symlinks
-//!   as `root`, write atomically in the destination directory (`0600` for new files), and separate
-//!   `sudo -k -S -v` authentication from `sudo -n ... </dev/null` execution.
+//!   as `root`, write atomically in the destination directory (`0600` for new files), probe
+//!   `sudo -n true` first so `NOPASSWD` hosts never receive a password on stdin, and otherwise use
+//!   a single `sudo -k -S -p '' --` invocation (compatible with `sudo-rs` and `tty_tickets`).
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use fjord_ssh::ssh::prepare_sudo_noninteractive_command;
 use fjord_ssh::ssh::{prepare_sudo_stdin_command, redact_secret_from_output};
 use fjord_ssh::{ExecOptions, ExecOutput, SessionFileContent};
 use zeroize::Zeroizing;
@@ -36,18 +39,45 @@ pub enum LocalFileReadOutcome {
     Error(String),
 }
 
+#[cfg(unix)]
+fn probe_local_sudo_nopasswd() -> bool {
+    Command::new("sudo")
+        .args(["-n", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Execute an approved command locally in `cwd` as an isolated child process.
 pub fn exec_local_command(
     command: &str,
     cwd: Option<&Path>,
-    opts: ExecOptions,
+    #[cfg_attr(not(unix), allow(unused_mut))] mut opts: ExecOptions,
     cancel: Arc<AtomicBool>,
 ) -> Result<ExecOutput, String> {
     if command.contains('\0') {
         return Err("Command must not contain NUL bytes".to_string());
     }
     let effective_cmd = if opts.sudo_password.is_some() {
-        prepare_sudo_stdin_command(command)
+        #[cfg(unix)]
+        {
+            let is_leading_sudo = command
+                .trim_start()
+                .strip_prefix("sudo")
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+            if is_leading_sudo && probe_local_sudo_nopasswd() {
+                opts.sudo_password = None;
+                prepare_sudo_noninteractive_command(command)
+            } else {
+                prepare_sudo_stdin_command(command)
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            prepare_sudo_stdin_command(command)
+        }
     } else {
         command.to_string()
     };
@@ -357,7 +387,8 @@ pub fn read_local_file(
 /// Atomically write a local file after explicit user diff approval (optionally via `sudo`).
 ///
 /// Privileged writes refuse symlink targets (both pre-check and inside `root`), pass all paths
-/// strictly as positional `argv` parameters, authenticate via `sudo -k -S -v`, and atomically
+/// strictly as positional `argv` parameters, probe `sudo -n true` first (skipping stdin on
+/// `NOPASSWD` hosts) or authenticate via a single `sudo -k -S -p '' --` invocation, and atomically
 /// swap a `0600`-born temp file in the destination directory via `mv -f`.
 pub fn write_local_file(
     raw_path: &str,
@@ -396,25 +427,31 @@ pub fn write_local_file(
             let tmp_path = std::env::temp_dir().join(format!(".fjord-mcp-edit-{suffix}"));
             write_private_temp_file(&tmp_path, content)?;
 
-            let cmd = if sudo_password.is_some() {
-                let mut c = Command::new("/bin/sh");
+            let (cmd, effective_sudo_pwd) = if sudo_password.is_some() && !probe_local_sudo_nopasswd()
+            {
+                let mut c = Command::new("sudo");
                 c.args([
+                    "-k",
+                    "-S",
+                    "-p",
+                    "",
+                    "--",
+                    "/bin/sh",
                     "-c",
-                    "sudo -k -S -p '' -v && sudo -n /bin/sh -c \"$1\" _ \"$2\" \"$3\" \"$4\" </dev/null",
-                    "_",
                     SUDO_ATOMIC_INSTALL_SCRIPT,
+                    "_",
                 ])
                 .arg(&tmp_path)
                 .arg(&resolved)
                 .arg(&suffix);
-                c
+                (c, sudo_password)
             } else {
                 let mut c = Command::new("sudo");
-                c.args(["--", "/bin/sh", "-c", SUDO_ATOMIC_INSTALL_SCRIPT, "_"])
+                c.args(["-n", "--", "/bin/sh", "-c", SUDO_ATOMIC_INSTALL_SCRIPT, "_"])
                     .arg(&tmp_path)
                     .arg(&resolved)
                     .arg(&suffix);
-                c
+                (c, None)
             };
 
             let res = run_local_command_inner(
@@ -422,7 +459,7 @@ pub fn write_local_file(
                 cwd,
                 ExecOptions {
                     timeout: Duration::from_secs(30),
-                    sudo_password,
+                    sudo_password: effective_sudo_pwd,
                     ..ExecOptions::default()
                 },
                 cancel,

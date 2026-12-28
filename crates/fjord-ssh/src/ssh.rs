@@ -1341,11 +1341,13 @@ impl SessionTransport for SshSession {
     }
 }
 
-/// Rewrite leading `sudo <args>` to `sudo -k -S -p '' -v && sudo -n <args> < /dev/null` when
+/// Rewrite leading `sudo <args>` to a single `sudo -k -S -p '' -- <args>` invocation when
 /// feeding a user-entered password over stdin.
 ///
-/// Separating authentication (`sudo -v`) from execution (`sudo -n ... < /dev/null`) guarantees
-/// that even on `NOPASSWD` hosts the password on stdin is NEVER delivered to the target command.
+/// Uses a single `sudo` invocation (no `-v && sudo -n` timestamp split) so non-TTY executions
+/// work reliably under `sudo-rs` (Ubuntu 25.10+/26.04+), classic `sudo` with `tty_tickets`,
+/// macOS, and non-POSIX remote login shells (`fish`, `csh`). Callers separately probe
+/// `sudo -n true` beforehand so `NOPASSWD` hosts never receive the password over stdin.
 pub fn prepare_sudo_stdin_command(command: &str) -> String {
     let trimmed = command.trim_start();
     if let Some(rest) = trimmed.strip_prefix("sudo")
@@ -1355,9 +1357,64 @@ pub fn prepare_sudo_stdin_command(command: &str) -> String {
         if after.starts_with("-k -S") {
             return command.to_string();
         }
-        return format!("sudo -k -S -p '' -v && sudo -n {after} </dev/null");
+        if after.starts_with("-- ") || after == "--" {
+            return format!("sudo -k -S -p '' {after}");
+        }
+        return format!("sudo -k -S -p '' -- {after}");
     }
     command.to_string()
+}
+
+/// Rewrite leading `sudo <args>` to `sudo -n -- <args>` for non-interactive execution when
+/// `NOPASSWD` or a cached credential is already available (never reads stdin).
+pub fn prepare_sudo_noninteractive_command(command: &str) -> String {
+    let trimmed = command.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("sudo")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let after = rest.trim_start();
+        if after.starts_with("-n ") || after == "-n" {
+            return command.to_string();
+        }
+        if after.starts_with("-- ") || after == "--" {
+            return format!("sudo -n {after}");
+        }
+        return format!("sudo -n -- {after}");
+    }
+    command.to_string()
+}
+
+/// Probe whether `sudo -n true` succeeds on the remote host without sending any password.
+///
+/// Used before feeding a user-supplied sudo password over stdin so `NOPASSWD: ALL` hosts
+/// execute via `sudo -n` without the password ever leaving Fjord.
+async fn probe_remote_sudo_nopasswd(handle: &Arc<Handle<FjordClientHandler>>) -> bool {
+    let Ok(Ok(mut ch)) =
+        tokio::time::timeout(Duration::from_secs(5), handle.channel_open_session()).await
+    else {
+        return false;
+    };
+    if tokio::time::timeout(Duration::from_secs(5), ch.exec(true, b"sudo -n true"))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_none()
+    {
+        return false;
+    }
+    let _ = tokio::time::timeout(SSH_CHANNEL_CLOSE_TIMEOUT, ch.eof()).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let Ok(msg) = tokio::time::timeout_at(deadline, ch.wait()).await else {
+            let _ = ch.close().await;
+            return false;
+        };
+        match msg {
+            Some(ChannelMsg::ExitStatus { exit_status }) => return exit_status == 0,
+            Some(ChannelMsg::Close) | None => return false,
+            _ => {}
+        }
+    }
 }
 
 /// Scrub any accidental echo/reflection of a user-supplied sudo password from command output.
@@ -1401,18 +1458,29 @@ async fn exec_on_handle(
     let max_stdout = opts.max_stdout_bytes.clamp(1024, 512 * 1024);
     let max_stderr = opts.max_stderr_bytes.clamp(1024, 256 * 1024);
 
+    let is_leading_sudo = {
+        let t = command.trim_start();
+        t.strip_prefix("sudo")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    };
+    let (effective_cmd, send_password) = if opts.sudo_password.is_some() && is_leading_sudo {
+        if probe_remote_sudo_nopasswd(&handle).await {
+            (prepare_sudo_noninteractive_command(command), false)
+        } else {
+            (prepare_sudo_stdin_command(command), true)
+        }
+    } else if opts.sudo_password.is_some() {
+        (prepare_sudo_stdin_command(command), true)
+    } else {
+        (command.to_string(), false)
+    };
+
     let mut channel = tokio::time::timeout(SSH_AUTH_RPC_TIMEOUT, handle.channel_open_session())
         .await
         .map_err(|_| SessionError::Unsupported("Timed out opening SSH exec channel".to_string()))?
         .map_err(|err| {
             SessionError::Unsupported(format!("Failed to open SSH exec channel: {err}"))
         })?;
-
-    let effective_cmd = if opts.sudo_password.is_some() {
-        prepare_sudo_stdin_command(command)
-    } else {
-        command.to_string()
-    };
 
     record_ssh_event(
         &event_log,
@@ -1429,7 +1497,7 @@ async fn exec_on_handle(
             SessionError::Unsupported(format!("Failed to start remote exec command: {err}"))
         })?;
 
-    if let Some(ref pwd) = opts.sudo_password {
+    if send_password && let Some(ref pwd) = opts.sudo_password {
         let mut payload = Zeroizing::new(Vec::with_capacity(pwd.len() + 1));
         payload.extend_from_slice(pwd.as_bytes());
         payload.push(b'\n');
@@ -5169,5 +5237,26 @@ mod tests {
         assert!(entries.last().unwrap().contains("event-275"));
         assert!(!entries.last().unwrap().contains('\x1b'));
         assert!(!entries.last().unwrap().contains('\u{202E}'));
+    }
+
+    #[test]
+    fn rewrites_sudo_commands_for_single_invocation_and_noninteractive_modes() {
+        assert_eq!(
+            prepare_sudo_stdin_command("sudo systemctl restart smbd"),
+            "sudo -k -S -p '' -- systemctl restart smbd"
+        );
+        assert_eq!(
+            prepare_sudo_stdin_command("sudo -- /bin/sh -c 'true'"),
+            "sudo -k -S -p '' -- /bin/sh -c 'true'"
+        );
+        assert_eq!(
+            prepare_sudo_noninteractive_command("sudo systemctl restart smbd"),
+            "sudo -n -- systemctl restart smbd"
+        );
+        assert_eq!(
+            prepare_sudo_noninteractive_command("sudo -- /bin/sh -c 'true'"),
+            "sudo -n -- /bin/sh -c 'true'"
+        );
+        assert_eq!(prepare_sudo_stdin_command("ls -la"), "ls -la");
     }
 }

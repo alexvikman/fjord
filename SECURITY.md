@@ -85,7 +85,9 @@ Only the latest release gets fixes.
   Entry, is restricted to standalone non-interpreter `sudo` invocations and
   privileged file edits (which refuse symlinks as `root`, stage to `0600`
   `O_CREAT|O_EXCL` temp files, install atomically with positional arguments,
-  and separate `sudo -k -S -v` authentication from `sudo -n ... </dev/null`),
+  and probe `sudo -n true` beforehand so `NOPASSWD` hosts never receive the
+  password over stdin, otherwise running a single `sudo -k -S -p '' --`
+  invocation with `exec </dev/null` inside the privileged install script),
   and scrubs the password from output and `Debug` logs. Optional per-session
   read-only auto-approval (disabled for Windows local sessions) enforces strict
   per-command flag allowlists and a shell-agnostic safe character subset

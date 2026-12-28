@@ -291,7 +291,7 @@ impl McpApprovalModal {
                             .text_size(px(10.5))
                             .text_color(theme.text_muted)
                             .child(if allows_password_input {
-                                "Uses `sudo -k -S -v` + `sudo -n </dev/null`; password scrubbed"
+                                "Probes `sudo -n`, else `sudo -k -S`; password scrubbed"
                             } else {
                                 "Password input disabled for compound/interpreter commands"
                             }),
