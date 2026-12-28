@@ -384,25 +384,16 @@ pub fn evaluate_read_file(
         return PolicyVerdict::HardDenied { reason };
     }
     if is_local {
-        #[cfg(windows)]
-        {
-            // Never auto-approve local reads on Windows (keep manual confirmation).
-            match resolve_local_path(raw_path, cwd) {
-                Ok(resolved) => {
-                    if let Some(reason) = protected.check_denied(&resolved) {
-                        return PolicyVerdict::HardDenied { reason };
-                    }
-                }
-                Err(reason) => return PolicyVerdict::HardDenied { reason },
-            }
-            return PolicyVerdict::RequiresApproval {
-                reason: "Local read-only auto-approval is disabled on Windows".to_string(),
-            };
-        }
         match resolve_local_path(raw_path, cwd) {
             Ok(resolved) => {
                 if let Some(reason) = protected.check_denied(&resolved) {
                     return PolicyVerdict::HardDenied { reason };
+                }
+                // Never auto-approve local file reads on Windows (keep manual confirmation).
+                if cfg!(windows) {
+                    return PolicyVerdict::RequiresApproval {
+                        reason: "Local read-only auto-approval is disabled on Windows".to_string(),
+                    };
                 }
                 let canon = canonicalize_best_effort(&resolved);
                 if is_sensitive_path(&resolved.to_string_lossy())

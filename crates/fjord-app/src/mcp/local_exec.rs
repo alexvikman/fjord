@@ -22,7 +22,9 @@ use fjord_ssh::ssh::{prepare_sudo_stdin_command, redact_secret_from_output};
 use fjord_ssh::{ExecOptions, ExecOutput, SessionFileContent};
 use zeroize::Zeroizing;
 
-use super::policy::{LocalProtectedPaths, SUDO_ATOMIC_INSTALL_SCRIPT, resolve_local_path};
+#[cfg(unix)]
+use super::policy::SUDO_ATOMIC_INSTALL_SCRIPT;
+use super::policy::{LocalProtectedPaths, resolve_local_path};
 
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
 

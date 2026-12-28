@@ -1040,6 +1040,8 @@ mod platform {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
 
+        info!("Started local Windows MCP loopback server");
+
         std::thread::Builder::new()
             .name("fjord-mcp-server".to_string())
             .spawn(move || {
