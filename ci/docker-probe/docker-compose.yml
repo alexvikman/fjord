@@ -131,3 +131,23 @@ services:
       interval: 1s
       timeout: 2s
       retries: 20
+
+  ubuntu-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile.ubuntu-mcp
+    image: fjord-docker-probe-ubuntu-mcp:local
+    environment:
+      PROBE_USER: probe
+      PROBE_PASS: ${FJORD_DOCKER_PASS}
+    volumes:
+      - ${FJORD_DOCKER_KEYS_DIR}:/run/probe-keys:ro
+    ports:
+      - "127.0.0.1:22217:22"
+    networks:
+      - edge
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 1s
+      timeout: 2s
+      retries: 20

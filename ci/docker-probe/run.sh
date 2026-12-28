@@ -37,7 +37,7 @@ export FJORD_DOCKER_OUT_DIR="${OUT_DIR}"
 
 ssh-keygen -q -t ed25519 -N "" -C "fjord-probe-ca" -f "${KEYS_DIR}/ca_ed25519"
 ssh-keygen -q -t ed25519 -N "" -C "fjord-probe-client" -f "${KEYS_DIR}/client_ed25519"
-for role in openssh bastion internal openssh-netem; do
+for role in openssh bastion internal openssh-netem ubuntu-mcp; do
   ssh-keygen -q -t ed25519 -N "" -C "fjord-${role}" -f "${KEYS_DIR}/${role}_host_ed25519_key"
 done
 
@@ -49,8 +49,8 @@ ssh-keygen -q -s "${KEYS_DIR}/ca_ed25519" \
   -V "-5m:+1h" \
   "${KEYS_DIR}/openssh_host_ed25519_key.pub"
 
-echo "==> Building & starting Fjord Docker interop lab (OpenSSH, Bastion->Internal, Dropbear, HTTP/SOCKS5 Proxy, tc netem)"
-docker compose --progress=quiet -f "${COMPOSE_DIR}/docker-compose.yml" build openssh
+echo "==> Building & starting Fjord Docker interop lab (OpenSSH, Bastion->Internal, Dropbear, HTTP/SOCKS5 Proxy, tc netem, Ubuntu 26.04 sudo-rs MCP)"
+docker compose --progress=quiet -f "${COMPOSE_DIR}/docker-compose.yml" build openssh ubuntu-mcp
 docker compose --progress=quiet -f "${COMPOSE_DIR}/docker-compose.yml" up -d --wait
 
 # Build isolated known_hosts file covering all containers without touching ~/.ssh/known_hosts.
@@ -59,6 +59,7 @@ OPENSSH_PUB="$(awk '{print $1 " " $2}' "${KEYS_DIR}/openssh_host_ed25519_key.pub
 BASTION_PUB="$(awk '{print $1 " " $2}' "${KEYS_DIR}/bastion_host_ed25519_key.pub")"
 INTERNAL_PUB="$(awk '{print $1 " " $2}' "${KEYS_DIR}/internal_host_ed25519_key.pub")"
 NETEM_PUB="$(awk '{print $1 " " $2}' "${KEYS_DIR}/openssh-netem_host_ed25519_key.pub")"
+UBUNTU_MCP_PUB="$(awk '{print $1 " " $2}' "${KEYS_DIR}/ubuntu-mcp_host_ed25519_key.pub")"
 DROPBEAR_PUB="$(cat "${OUT_DIR}/dropbear_host.pub")"
 
 cat > "${KNOWN_HOSTS}" <<EOF
@@ -69,6 +70,7 @@ openssh ${OPENSSH_PUB}
 internal ${INTERNAL_PUB}
 [127.0.0.1]:22213 ${DROPBEAR_PUB}
 [127.0.0.1]:22216 ${NETEM_PUB}
+[127.0.0.1]:22217 ${UBUNTU_MCP_PUB}
 EOF
 chmod 600 "${KNOWN_HOSTS}"
 
@@ -81,6 +83,7 @@ export FJORD_DOCKER_DROPBEAR_PORT="22213"
 export FJORD_DOCKER_HTTP_PROXY_PORT="22214"
 export FJORD_DOCKER_SOCKS5_PROXY_PORT="22215"
 export FJORD_DOCKER_NETEM_PORT="22216"
+export FJORD_DOCKER_UBUNTU_MCP_PORT="22217"
 export FJORD_DOCKER_PROXY_USER="fjordproxy"
 
 CARGO_FEATURES="fjord-app/probe"

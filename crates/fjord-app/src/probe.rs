@@ -3114,6 +3114,7 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
     let http_proxy_port = docker_port("FJORD_DOCKER_HTTP_PROXY_PORT", 22214);
     let socks5_proxy_port = docker_port("FJORD_DOCKER_SOCKS5_PROXY_PORT", 22215);
     let netem_port = docker_port("FJORD_DOCKER_NETEM_PORT", 22216);
+    let ubuntu_mcp_port = docker_port("FJORD_DOCKER_UBUNTU_MCP_PORT", 22217);
     let proxy_user = std::env::var("FJORD_DOCKER_PROXY_USER").unwrap_or_else(|_| "fjordproxy".into());
     let proxy_pass = std::env::var("FJORD_DOCKER_PROXY_PASS").unwrap_or_default();
 
@@ -3842,7 +3843,7 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
         let mut tui_fps = 0.0f64;
         let mut snap_us: Vec<u64> = Vec::with_capacity(256);
 
-        let mut bench_cfg = mk_cfg("127.0.0.1", openssh_port, SshAuth::password(pass));
+        let mut bench_cfg = mk_cfg("127.0.0.1", openssh_port, SshAuth::password(pass.clone()));
         bench_cfg.size = SessionSize::new(120, 40);
         let connected = Arc::new(AtomicBool::new(false));
         let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
@@ -4025,6 +4026,341 @@ fn run_docker_interop_phases() -> Vec<PhaseReport> {
                 "snapshot_p50_us": snap_p50,
                 "snapshot_p95_us": snap_p95,
                 "snapshot_max_us": snap_max,
+            }),
+            diagnostics,
+            failures,
+        });
+    }
+
+    // --- D8: Real Ubuntu 26.04 `sudo-rs` + `fish` + `NOPASSWD` + MCP End-to-End Probe ---
+    {
+        use crate::mcp::local_exec::shell_single_quote;
+        use crate::mcp::policy::{
+            LocalProtectedPaths, PolicyVerdict, SUDO_ATOMIC_INSTALL_SCRIPT, evaluate_command,
+            evaluate_read_file,
+        };
+        use fjord_ssh::ExecOptions;
+
+        let t0 = Instant::now();
+        let mut diagnostics = Vec::new();
+        let mut failures = Vec::new();
+        let mut sudo_version = String::new();
+        let mut cases_passed = 0u32;
+
+        let spawn_mcp_term = |username: &str, failures: &mut Vec<String>| -> Option<Terminal> {
+            let mut cfg = mk_cfg("127.0.0.1", ubuntu_mcp_port, SshAuth::password(pass.clone()));
+            cfg.username = username.to_string();
+            let connected = Arc::new(AtomicBool::new(false));
+            let exit_slot: Arc<Mutex<Option<SessionExit>>> = Arc::new(Mutex::new(None));
+            let conn_cb = Arc::clone(&connected);
+            let exit_cb = Arc::clone(&exit_slot);
+            match Terminal::spawn_ssh(cfg, move |ev| match ev {
+                TerminalEvent::Connected => conn_cb.store(true, Ordering::Release),
+                TerminalEvent::Exit(exit) => *exit_cb.lock() = Some(exit),
+                _ => {}
+            }) {
+                Ok(term) => {
+                    if !wait_until(Duration::from_secs(10), || {
+                        connected.load(Ordering::Acquire) || exit_slot.lock().is_some()
+                    }) || !connected.load(Ordering::Acquire)
+                    {
+                        failures.push(format!(
+                            "D8 ({username}): SSH connect failed: {:?}",
+                            exit_slot.lock().clone()
+                        ));
+                        term.close();
+                        None
+                    } else {
+                        Some(term)
+                    }
+                }
+                Err(err) => {
+                    failures.push(format!("D8 ({username}): spawn_ssh failed: {err}"));
+                    None
+                }
+            }
+        };
+
+        let protected = LocalProtectedPaths::default();
+        let never_cancel = Arc::new(AtomicBool::new(false));
+
+        // D8a: bash user with password-authenticated `sudo-rs`
+        if let Some(term) = spawn_mcp_term(&user, &mut failures) {
+            let handle = term.mcp_handle();
+
+            // 1. Confirm Ubuntu 26.04 runs `sudo-rs`
+            match handle.exec_remote("sudo --version", ExecOptions::default(), Arc::clone(&never_cancel)) {
+                Ok(out) => {
+                    sudo_version = out.stdout.lines().next().unwrap_or("").trim().to_string();
+                    if !sudo_version.contains("sudo-rs") {
+                        failures.push(format!("D8a: expected sudo-rs, got `{sudo_version}`"));
+                    } else {
+                        cases_passed += 1;
+                    }
+                }
+                Err(err) => failures.push(format!("D8a: `sudo --version` failed: {err}")),
+            }
+
+            // 2. Allowlisted RO commands (`df -Th`, `ip -br addr show`, `mount | grep /`)
+            for cmd in ["df -Th", "ip -br addr show", "mount | grep /"] {
+                if evaluate_command(cmd, false, None, &protected) != PolicyVerdict::SafeReadOnly {
+                    failures.push(format!("D8a: expected `{cmd}` to classify as SafeReadOnly"));
+                } else {
+                    match handle.exec_remote(cmd, ExecOptions::default(), Arc::clone(&never_cancel)) {
+                        Ok(out) if out.exit_code == Some(0) && !out.stdout.trim().is_empty() => {
+                            cases_passed += 1;
+                        }
+                        Ok(out) => failures.push(format!(
+                            "D8a: RO `{cmd}` unexpected exit={:?} stderr={:?}",
+                            out.exit_code, out.stderr
+                        )),
+                        Err(err) => failures.push(format!("D8a: RO `{cmd}` failed: {err}")),
+                    }
+                }
+            }
+
+            // 3. Remote SFTP `realpath` resolves symlink `/tmp/fjord-mcp-symlink` -> `/etc/shadow`
+            match handle.realpath_remote("/tmp/fjord-mcp-symlink") {
+                Ok(canon) => {
+                    let v = evaluate_read_file(
+                        "/tmp/fjord-mcp-symlink",
+                        false,
+                        None,
+                        &protected,
+                        Some(&canon),
+                    );
+                    if !matches!(v, PolicyVerdict::RequiresApproval { .. }) {
+                        failures.push(format!(
+                            "D8a: symlink to `{canon}` should require approval, got {v:?}"
+                        ));
+                    } else {
+                        cases_passed += 1;
+                    }
+                }
+                Err(err) => failures.push(format!("D8a: realpath_remote failed: {err}")),
+            }
+
+            // 4. Single-invocation `sudo -k -S -p '' -- id` over non-TTY SSH exec
+            match handle.exec_remote(
+                "sudo id",
+                ExecOptions {
+                    timeout: Duration::from_secs(15),
+                    sudo_password: Some(Zeroizing::new(pass.clone())),
+                    ..ExecOptions::default()
+                },
+                Arc::clone(&never_cancel),
+            ) {
+                Ok(out) => {
+                    if out.exit_code != Some(0) || !out.stdout.contains("uid=0(root)") {
+                        failures.push(format!(
+                            "D8a: `sudo id` failed: exit={:?} stdout={:?} stderr={:?}",
+                            out.exit_code, out.stdout, out.stderr
+                        ));
+                    } else if out.stdout.contains(&pass) || out.stderr.contains(&pass) {
+                        failures.push("D8a: sudo password leaked into command output!".to_string());
+                    } else {
+                        cases_passed += 1;
+                    }
+                }
+                Err(err) => failures.push(format!("D8a: `sudo id` exec_remote failed: {err}")),
+            }
+
+            // 5. Privileged atomic file edit (`SUDO_ATOMIC_INSTALL_SCRIPT`) preserving 0644 root:root
+            let suf = uuid::Uuid::new_v4().simple().to_string();
+            let tmp = format!("/tmp/.fjord-mcp-edit-{suf}");
+            let new_body = b"updated-via-docker-mcp-probe\n";
+            if let Err(err) = handle.write_remote_file_private_new(&tmp, new_body) {
+                failures.push(format!("D8a: SFTP stage private temp failed: {err}"));
+            } else {
+                let cmd = format!(
+                    "sudo /bin/sh -c {} _ {} {} {}",
+                    shell_single_quote(SUDO_ATOMIC_INSTALL_SCRIPT),
+                    shell_single_quote(&tmp),
+                    shell_single_quote("/etc/fjord-mcp-test.conf"),
+                    shell_single_quote(&suf),
+                );
+                let res = handle.exec_remote(
+                    &cmd,
+                    ExecOptions {
+                        timeout: Duration::from_secs(20),
+                        sudo_password: Some(Zeroizing::new(pass.clone())),
+                        ..ExecOptions::default()
+                    },
+                    Arc::clone(&never_cancel),
+                );
+                let _ = handle.remove_remote_file(&tmp);
+                match res {
+                    Ok(out) if out.exit_code == Some(0) => {
+                        match handle.read_remote_file("/etc/fjord-mcp-test.conf", 4096) {
+                            Ok(fc) if fc.bytes == new_body => {
+                                match handle.lstat_remote("/etc/fjord-mcp-test.conf") {
+                                    Ok(Some(st)) if (st.permissions & 0o777) == 0o644 => {
+                                        cases_passed += 1;
+                                    }
+                                    other => failures.push(format!(
+                                        "D8a: expected mode 0644 preserved, got {other:?}"
+                                    )),
+                                }
+                            }
+                            other => failures.push(format!(
+                                "D8a: updated file readback mismatch: {other:?}"
+                            )),
+                        }
+                    }
+                    Ok(out) => failures.push(format!(
+                        "D8a: privileged edit failed: exit={:?} stderr={:?}",
+                        out.exit_code, out.stderr
+                    )),
+                    Err(err) => failures.push(format!("D8a: privileged edit error: {err}")),
+                }
+            }
+
+            // 6. Privileged creation of brand-new root file enforces `0600` permissions
+            let suf_new = uuid::Uuid::new_v4().simple().to_string();
+            let tmp_new = format!("/tmp/.fjord-mcp-edit-{suf_new}");
+            if let Err(err) = handle.write_remote_file_private_new(&tmp_new, b"new-secret\n") {
+                failures.push(format!("D8a: SFTP stage new temp failed: {err}"));
+            } else {
+                let cmd = format!(
+                    "sudo /bin/sh -c {} _ {} {} {}",
+                    shell_single_quote(SUDO_ATOMIC_INSTALL_SCRIPT),
+                    shell_single_quote(&tmp_new),
+                    shell_single_quote("/etc/fjord-mcp-new.conf"),
+                    shell_single_quote(&suf_new),
+                );
+                let res = handle.exec_remote(
+                    &cmd,
+                    ExecOptions {
+                        timeout: Duration::from_secs(20),
+                        sudo_password: Some(Zeroizing::new(pass.clone())),
+                        ..ExecOptions::default()
+                    },
+                    Arc::clone(&never_cancel),
+                );
+                let _ = handle.remove_remote_file(&tmp_new);
+                match res {
+                    Ok(out) if out.exit_code == Some(0) => {
+                        match handle.lstat_remote("/etc/fjord-mcp-new.conf") {
+                            Ok(Some(st)) if (st.permissions & 0o777) == 0o600 => {
+                                cases_passed += 1;
+                            }
+                            other => failures.push(format!(
+                                "D8a: expected new root file mode 0600, got {other:?}"
+                            )),
+                        }
+                    }
+                    Ok(out) => failures.push(format!(
+                        "D8a: new root file create failed: exit={:?} stderr={:?}",
+                        out.exit_code, out.stderr
+                    )),
+                    Err(err) => failures.push(format!("D8a: new root file error: {err}")),
+                }
+            }
+
+            // 7. Privileged write refuses symlink target as root (exit 42)
+            let suf_sym = uuid::Uuid::new_v4().simple().to_string();
+            let tmp_sym = format!("/tmp/.fjord-mcp-edit-{suf_sym}");
+            if handle
+                .write_remote_file_private_new(&tmp_sym, b"evil\n")
+                .is_ok()
+            {
+                let cmd = format!(
+                    "sudo /bin/sh -c {} _ {} {} {}",
+                    shell_single_quote(SUDO_ATOMIC_INSTALL_SCRIPT),
+                    shell_single_quote(&tmp_sym),
+                    shell_single_quote("/tmp/fjord-mcp-symlink"),
+                    shell_single_quote(&suf_sym),
+                );
+                let res = handle.exec_remote(
+                    &cmd,
+                    ExecOptions {
+                        timeout: Duration::from_secs(20),
+                        sudo_password: Some(Zeroizing::new(pass.clone())),
+                        ..ExecOptions::default()
+                    },
+                    Arc::clone(&never_cancel),
+                );
+                let _ = handle.remove_remote_file(&tmp_sym);
+                match res {
+                    Ok(out) if out.exit_code == Some(42) => cases_passed += 1,
+                    other => failures.push(format!(
+                        "D8a: expected symlink target refusal exit=42, got {other:?}"
+                    )),
+                }
+            }
+
+            term.close();
+        }
+
+        // D8b: non-POSIX `fish` login shell + password-authenticated `sudo-rs`
+        if let Some(term) = spawn_mcp_term("fishprobe", &mut failures) {
+            let handle = term.mcp_handle();
+            match handle.exec_remote(
+                "sudo id",
+                ExecOptions {
+                    timeout: Duration::from_secs(15),
+                    sudo_password: Some(Zeroizing::new(pass.clone())),
+                    ..ExecOptions::default()
+                },
+                Arc::clone(&never_cancel),
+            ) {
+                Ok(out) if out.exit_code == Some(0) && out.stdout.contains("uid=0(root)") => {
+                    cases_passed += 1;
+                }
+                other => failures.push(format!("D8b (fish): `sudo id` failed: {other:?}")),
+            }
+            term.close();
+        }
+
+        // D8c: `NOPASSWD: ALL` host — password MUST NOT be sent on stdin even if supplied!
+        if let Some(term) = spawn_mcp_term("nopassprobe", &mut failures) {
+            let handle = term.mcp_handle();
+            let canary = "FJORD_NOPASSWD_CANARY_MUST_NOT_LEAK";
+            match handle.exec_remote(
+                "sudo /bin/sh -c 'cat; id'",
+                ExecOptions {
+                    timeout: Duration::from_secs(15),
+                    sudo_password: Some(Zeroizing::new(canary.to_string())),
+                    ..ExecOptions::default()
+                },
+                Arc::clone(&never_cancel),
+            ) {
+                Ok(out) => {
+                    if out.exit_code != Some(0) || !out.stdout.contains("uid=0(root)") {
+                        failures.push(format!(
+                            "D8c (NOPASSWD): command failed: exit={:?} stdout={:?} stderr={:?}",
+                            out.exit_code, out.stdout, out.stderr
+                        ));
+                    } else if out.stdout.contains(canary)
+                        || out.stderr.contains(canary)
+                        || out.stdout.contains("[REDACTED]")
+                    {
+                        failures.push(format!(
+                            "D8c (NOPASSWD): password canary reached child stdin! stdout={:?}",
+                            out.stdout
+                        ));
+                    } else {
+                        cases_passed += 1;
+                    }
+                }
+                Err(err) => failures.push(format!("D8c (NOPASSWD): exec_remote failed: {err}")),
+            }
+            term.close();
+        }
+
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        if failures.is_empty() {
+            diagnostics.push(format!(
+                "OK: Real Ubuntu 26.04 MCP probe passed ({sudo_version} | {cases_passed}/11 checks: RO auto, SFTP realpath symlink, password sudo-rs, atomic 0644/0600 root edits, root symlink exit 42, fish shell, NOPASSWD zero-stdin-leak)"
+            ));
+        }
+        reports.push(PhaseReport {
+            phase: "docker_ubuntu_mcp_sudo_rs".to_string(),
+            passed: failures.is_empty(),
+            elapsed_ms,
+            metrics: serde_json::json!({
+                "sudo_version": sudo_version,
+                "cases_passed": cases_passed,
             }),
             diagnostics,
             failures,

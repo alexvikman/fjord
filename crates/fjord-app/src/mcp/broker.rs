@@ -870,6 +870,7 @@ impl McpBroker {
         }
         self.notify_ui();
 
+        let had_sudo_password = sudo_password.is_some();
         let opts = ExecOptions {
             timeout: Duration::from_secs(timeout_secs),
             max_stdout_bytes: 64 * 1024,
@@ -910,7 +911,24 @@ impl McpBroker {
                     audit_outcome,
                     Some(summary_detail),
                 );
-                let payload = json!({
+                let stderr_lower = clean_stderr.to_ascii_lowercase();
+                let sudo_auth_failed = uses_sudo
+                    && out.exit_code != Some(0)
+                    && (stderr_lower.contains("password")
+                        || stderr_lower.contains("terminal")
+                        || stderr_lower.contains("interactive authentication"));
+                let sudo_hint: Option<&'static str> = if sudo_auth_failed && !allows_sudo_password_input {
+                    Some(
+                        "Fjord disabled local sudo password entry because this command chains operators (`&&`, `;`, `|`), uses quotes, or invokes a shell/interpreter. Re-run as a single standalone `sudo <binary> <args>` command (without chaining) so the user can enter their sudo password in Fjord's approval modal.",
+                    )
+                } else if sudo_auth_failed && !had_sudo_password {
+                    Some(
+                        "The sudo password field was left blank in Fjord's approval prompt. Re-run the command so the user can enter their sudo password in Fjord.",
+                    )
+                } else {
+                    None
+                };
+                let mut payload = json!({
                     "target_type": kind.as_str(),
                     "target_label": label,
                     "exit_code": out.exit_code,
@@ -921,6 +939,11 @@ impl McpBroker {
                     "untrusted_stdout": clean_stdout,
                     "untrusted_stderr": clean_stderr,
                 });
+                if let Some(hint) = sudo_hint
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("fjord_hint".to_string(), json!(hint));
+                }
                 let is_err = out.cancelled || out.timed_out;
                 tool_text_result(
                     serde_json::to_string_pretty(&payload).unwrap_or_default(),

@@ -1,0 +1,22 @@
+FROM ubuntu:26.04
+
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+        ca-certificates \
+        fish \
+        iproute2 \
+        netcat-openbsd \
+        openssh-server \
+        sudo-rs \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /run/sshd \
+    && useradd -m -s /bin/bash probe \
+    && useradd -m -s /usr/bin/fish fishprobe \
+    && useradd -m -s /bin/bash nopassprobe \
+    && usermod -aG sudo probe \
+    && usermod -aG sudo fishprobe
+
+COPY entrypoint-ubuntu-mcp.sh /usr/local/bin/fjord-ubuntu-mcp-entrypoint.sh
+RUN chmod +x /usr/local/bin/fjord-ubuntu-mcp-entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/fjord-ubuntu-mcp-entrypoint.sh"]
