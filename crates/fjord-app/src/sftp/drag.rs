@@ -1073,7 +1073,7 @@ pub(super) fn start_native_drag(
             let ptr = GlobalLock(hglobal);
             if ptr.is_null() {
                 let _ = GlobalFree(Some(hglobal));
-                return Err(Error::from_win32());
+                return Err(Error::from_thread());
             }
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
             let _ = GlobalUnlock(hglobal);
@@ -1124,7 +1124,7 @@ pub(super) fn start_native_drag(
         scale_factor: f32,
         local_pane_bounds: Option<Bounds<Pixels>>,
         remote_payload: Mutex<Option<SftpDragPayload>>,
-        count: usize,
+        item_count: usize,
         hovering_local: AtomicBool,
         event_tx: async_channel::Sender<NativeDragEvent>,
     }
@@ -1185,7 +1185,7 @@ pub(super) fn start_native_drag(
                 self.hovering_local.store(true, Ordering::Release);
                 let _ = self.event_tx.try_send(NativeDragEvent::HoverLocal {
                     pos,
-                    count: self.count,
+                    count: self.item_count,
                 });
             } else if self.hovering_local.swap(false, Ordering::AcqRel) {
                 let _ = self.event_tx.try_send(NativeDragEvent::HoverLeave);
@@ -1573,7 +1573,10 @@ pub(super) fn start_native_drag(
                 let flags = (FD_ATTRIBUTES.0 | FD_FILESIZE.0 | FD_PROGRESSUI.0 | FD_WRITESTIME.0)
                     as u32;
                 for (idx, item) in items.iter().enumerate() {
-                    let mut desc = FILEDESCRIPTORW {
+                    let wide: Vec<u16> = item.rel_win_path.encode_utf16().take(259).collect();
+                    let mut c_file_name = [0u16; 260];
+                    c_file_name[..wide.len()].copy_from_slice(&wide);
+                    let desc = FILEDESCRIPTORW {
                         dwFlags: flags,
                         dwFileAttributes: if item.is_dir {
                             FILE_ATTRIBUTE_DIRECTORY.0
@@ -1583,10 +1586,9 @@ pub(super) fn start_native_drag(
                         nFileSizeHigh: (item.size >> 32) as u32,
                         nFileSizeLow: (item.size & 0xffff_ffff) as u32,
                         ftLastWriteTime: unix_secs_to_filetime(item.mtime),
+                        cFileName: c_file_name,
                         ..Default::default()
                     };
-                    let wide: Vec<u16> = item.rel_win_path.encode_utf16().take(259).collect();
-                    desc.cFileName[..wide.len()].copy_from_slice(&wide);
                     let offset = header_size + idx * size_of::<FILEDESCRIPTORW>();
                     // SAFETY: `FILEDESCRIPTORW` is POD `#[repr(C)]`.
                     let raw = unsafe {
@@ -1731,7 +1733,7 @@ pub(super) fn start_native_drag(
                     } else {
                         None
                     }),
-                    count: payload.count,
+                    item_count: payload.count,
                     hovering_local: AtomicBool::new(false),
                     event_tx,
                 }
@@ -1763,7 +1765,7 @@ pub(super) fn start_native_drag(
 
                 let mut effect = DROPEFFECT_NONE;
                 let _ = DoDragDrop(&data_obj, &drop_source, DROPEFFECT_COPY, &mut effect);
-                if ole_hr == S_OK || ole_hr == S_FALSE {
+                if ole_hr.is_ok() {
                     OleUninitialize();
                 }
             }
