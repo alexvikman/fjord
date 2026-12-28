@@ -1007,21 +1007,21 @@ pub(super) fn start_native_drag(
     use parking_lot::Mutex;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::{
-        BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
-        E_NOTIMPL, FILETIME, HGLOBAL, HWND, OLE_E_ADVISENOTSUPPORTED, POINT, S_FALSE, S_OK,
+        DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
+        E_NOTIMPL, FILETIME, GlobalFree, HGLOBAL, HWND, OLE_E_ADVISENOTSUPPORTED, POINT, S_FALSE,
+        S_OK,
     };
     use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
     use windows::Win32::System::Com::{
         DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
-        IEnumFORMATETC, IEnumSTATDATA, ISequentialStream, ISequentialStream_Impl, IStream,
-        IStream_Impl, LOCKTYPE, STATFLAG, STATSTG, STGC, STGMEDIUM, STGMEDIUM_0, STGTY_STREAM,
-        STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET, TYMED_HGLOBAL,
-        TYMED_ISTREAM,
+        IEnumFORMATETC, IEnumSTATDATA, ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE,
+        STATFLAG, STATSTG, STGC, STGMEDIUM, STGMEDIUM_0, STGTY_STREAM, STREAM_SEEK,
+        STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET, TYMED_HGLOBAL, TYMED_ISTREAM,
     };
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
     use windows::Win32::System::Memory::{
-        GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock,
+        GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
     };
     use windows::Win32::System::Ole::{
         CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, DoDragDrop, IDropSource,
@@ -1035,7 +1035,7 @@ pub(super) fn start_native_drag(
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, IDC_ARROW, LoadCursorW, SetCursor, WindowFromPoint,
     };
-    use windows::core::{Error, HRESULT, Ref, implement};
+    use windows::core::{BOOL, Error, HRESULT, Ref, implement};
 
     const MK_LBUTTON: u32 = 0x0001;
     // Unix epoch (1970-01-01) expressed in 100ns ticks since Windows FILETIME epoch (1601-01-01).
@@ -1469,9 +1469,11 @@ pub(super) fn start_native_drag(
         fn Stat(&self, pstatstg: *mut STATSTG, _: &STATFLAG) -> windows::core::Result<()> {
             if let Some(st) = unsafe { pstatstg.as_mut() } {
                 let inner = self.0.lock();
-                *st = STATSTG::default();
-                st.r#type = STGTY_STREAM.0 as u32;
-                st.cbSize = inner.size;
+                *st = STATSTG {
+                    r#type: STGTY_STREAM.0 as u32,
+                    cbSize: inner.size,
+                    ..Default::default()
+                };
             }
             Ok(())
         }
@@ -1571,16 +1573,18 @@ pub(super) fn start_native_drag(
                 let flags = (FD_ATTRIBUTES.0 | FD_FILESIZE.0 | FD_PROGRESSUI.0 | FD_WRITESTIME.0)
                     as u32;
                 for (idx, item) in items.iter().enumerate() {
-                    let mut desc = FILEDESCRIPTORW::default();
-                    desc.dwFlags = flags;
-                    desc.dwFileAttributes = if item.is_dir {
-                        FILE_ATTRIBUTE_DIRECTORY.0
-                    } else {
-                        FILE_ATTRIBUTE_NORMAL.0
+                    let mut desc = FILEDESCRIPTORW {
+                        dwFlags: flags,
+                        dwFileAttributes: if item.is_dir {
+                            FILE_ATTRIBUTE_DIRECTORY.0
+                        } else {
+                            FILE_ATTRIBUTE_NORMAL.0
+                        },
+                        nFileSizeHigh: (item.size >> 32) as u32,
+                        nFileSizeLow: (item.size & 0xffff_ffff) as u32,
+                        ftLastWriteTime: unix_secs_to_filetime(item.mtime),
+                        ..Default::default()
                     };
-                    desc.nFileSizeHigh = (item.size >> 32) as u32;
-                    desc.nFileSizeLow = (item.size & 0xffff_ffff) as u32;
-                    desc.ftLastWriteTime = unix_secs_to_filetime(item.mtime);
                     let wide: Vec<u16> = item.rel_win_path.encode_utf16().take(259).collect();
                     desc.cFileName[..wide.len()].copy_from_slice(&wide);
                     let offset = header_size + idx * size_of::<FILEDESCRIPTORW>();

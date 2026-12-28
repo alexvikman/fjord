@@ -315,13 +315,18 @@ pub fn popup_context_menu(
                 let set_mode_ptr = GetProcAddress(hmod, PCSTR(135usize as *const u8));
                 let flush_ptr = GetProcAddress(hmod, PCSTR(136usize as *const u8));
                 if let Some(f) = set_mode_ptr {
-                    let set_preferred_app_mode: unsafe extern "system" fn(i32) -> i32 =
-                        std::mem::transmute(f);
+                    let set_preferred_app_mode = std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        unsafe extern "system" fn(i32) -> i32,
+                    >(f);
                     // 2 = ForceDark, 3 = ForceLight
                     let _ = set_preferred_app_mode(if is_dark { 2 } else { 3 });
                 }
                 if let Some(f) = flush_ptr {
-                    let flush_menu_themes: unsafe extern "system" fn() = std::mem::transmute(f);
+                    let flush_menu_themes = std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        unsafe extern "system" fn(),
+                    >(f);
                     flush_menu_themes();
                 }
             }
@@ -943,14 +948,16 @@ pub fn os_file_type_icon_bgra(
         };
 
         let hdc = GetDC(None);
-        let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w as i32,
-            biHeight: -(h as i32), // top-down DIB
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
@@ -1060,15 +1067,16 @@ pub fn write_clipboard_files(paths: &[PathBuf]) -> bool {
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
 
-    use windows::Win32::Foundation::{BOOL, HANDLE, POINT};
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, POINT};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
-        GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock,
+        GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
     };
     use windows::Win32::System::Ole::CF_HDROP;
     use windows::Win32::UI::Shell::DROPFILES;
+    use windows::core::BOOL;
 
     if paths.is_empty() {
         return false;
