@@ -22,8 +22,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fjord_ssh::sftp::{
-    SftpEntry, SftpSession, TransferConflictPolicy, TransferOutcome, TransferProgress,
-    format_bytes, format_unix_mode, join_remote_path, parent_remote_path,
+    SMALL_FILE_BATCH_MAX_BYTES, SMALL_FILE_BATCH_MAX_ITEMS, SftpEntry, SftpSession,
+    SmallDownloadRequest, SmallUploadRequest, TransferConflictPolicy, TransferOutcome,
+    TransferProgress, format_bytes, format_unix_mode, join_remote_path, parent_remote_path,
     sanitize_download_name, validate_remote_entry_name,
 };
 use fjord_ssh::ssh::{SshConfig, sanitize_terminal_text};
@@ -288,6 +289,7 @@ impl QueueCounts {
 
 #[derive(Debug, Clone)]
 struct BatchLogSummary {
+    started_at: Instant,
     uploads: usize,
     downloads: usize,
     bytes: u64,
@@ -304,6 +306,7 @@ impl BatchLogSummary {
     fn new() -> Self {
         let now = Instant::now();
         Self {
+            started_at: now,
             uploads: 0,
             downloads: 0,
             bytes: 0,
@@ -314,6 +317,15 @@ impl BatchLogSummary {
             total_skipped: 0,
             active_elapsed_ms: 0,
             last_flushed: now,
+        }
+    }
+
+    fn wall_speed_bps(&self) -> f64 {
+        let secs = self.started_at.elapsed().as_secs_f64();
+        if secs > 0.1 && self.total_bytes > 0 {
+            self.total_bytes as f64 / secs
+        } else {
+            0.0
         }
     }
 
@@ -400,25 +412,24 @@ impl BatchLogSummary {
     }
 }
 
+enum BatchItemResult {
+    Completed(TransferOutcome),
+    Failed { error: String, cancelled: bool },
+}
+
 enum WorkerEvent {
+    BatchStarted {
+        ids: Vec<Uuid>,
+    },
     Progress {
         id: Uuid,
         progress: TransferProgress,
     },
     Conflict {
-        worker_slot: usize,
         info: ConflictInfo,
     },
-    Completed {
-        worker_slot: usize,
-        id: Uuid,
-        outcome: TransferOutcome,
-    },
-    Failed {
-        worker_slot: usize,
-        id: Uuid,
-        error: String,
-        cancelled: bool,
+    BatchFinished {
+        results: Vec<(Uuid, BatchItemResult)>,
     },
     /// Download initiated externally via macOS `NSFilePromiseProvider` (Remote -> Finder).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -579,12 +590,11 @@ pub struct SftpBrowserView {
     local_error: Option<String>,
     local_list_view: Entity<SftpFileListView>,
 
-    // Transfer queue & conflict handling (O(1) lookup, persistent worker pool, virtualized list)
+    // Transfer queue & conflict handling (O(1) lookup, decoupled pipelined worker pool, virtualized list)
     worker_sessions: Vec<SftpSession>,
-    worker_busy: Vec<bool>,
+    dispatch: Arc<queue::TransferDispatchState>,
     queue: Vec<TransferItem>,
     queue_index: HashMap<Uuid, usize>,
-    next_queued_cursor: usize,
     queue_counts: QueueCounts,
     queue_scroll: UniformListScrollHandle,
     queue_paused: bool,
@@ -658,7 +668,8 @@ impl Focusable for SftpBrowserView {
 
 impl Drop for SftpBrowserView {
     fn drop(&mut self) {
-        // Cancel any in-flight folder scans and queue transfers cleanly when closing the SFTP tab.
+        // Cancel any in-flight folder scans, stop persistent workers, and abort active transfers.
+        self.dispatch.shutdown();
         for cancel in &self.active_scan_cancels {
             cancel.store(true, Ordering::Release);
         }
@@ -701,11 +712,11 @@ impl SftpBrowserView {
         let worker_sessions: Vec<SftpSession> = (0..MAX_WORKER_POOL_CAP)
             .map(|_| browse_session.clone_for_worker())
             .collect();
-        let worker_busy = vec![false; MAX_WORKER_POOL_CAP];
         let local_home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
 
         // Coalesce high-frequency progress/completion bursts to ~30 Hz so thousands of tiny files
         // never starve the GPUI main thread, while keeping idle first-event & conflict latency 0ms.
+        // Transfer workers pull directly from `TransferDispatchState` and NEVER wait on this UI loop.
         let (worker_tx, worker_rx) = async_channel::bounded::<WorkerEvent>(2048);
         let worker_rx_task = cx.spawn(async move |weak, cx| {
             let mut last_flush = Instant::now() - Duration::from_secs(1);
@@ -754,6 +765,20 @@ impl SftpBrowserView {
         browse_session.set_scp_fallback(prefs.allow_scp_fallback);
         let initial_show_hidden = prefs.show_hidden;
         let initial_conflict_policy = parse_default_conflict_policy(&prefs.conflict_policy);
+        let initial_max_concurrent = (prefs.max_concurrent as usize).clamp(1, MAX_WORKER_POOL_CAP);
+        let dispatch = Arc::new(queue::TransferDispatchState::new(
+            initial_max_concurrent,
+            initial_conflict_policy,
+        ));
+        for (slot, session) in worker_sessions.iter().enumerate() {
+            queue::spawn_persistent_worker(
+                slot,
+                session.clone(),
+                Arc::clone(&dispatch),
+                worker_tx.clone(),
+                cx,
+            );
+        }
         let now = Instant::now();
         let parent_entity = cx.entity();
         let remote_list_view = cx.new(|cx| SftpFileListView::new(PaneSide::Remote, &parent_entity, cx));
@@ -804,10 +829,9 @@ impl SftpBrowserView {
             local_error: None,
             local_list_view,
             worker_sessions,
-            worker_busy,
+            dispatch,
             queue: Vec::new(),
             queue_index: HashMap::new(),
-            next_queued_cursor: 0,
             queue_counts: QueueCounts::default(),
             queue_scroll: UniformListScrollHandle::new(),
             queue_paused: false,
@@ -882,6 +906,7 @@ impl SftpBrowserView {
     /// Immediately zeroize any RAM-cached session password, cancel queued/active transfers,
     /// and disconnect all live SFTP channels/transports (called whenever the encrypted vault locks).
     pub fn purge_cached_credentials(&mut self, cx: &mut Context<Self>) {
+        self.dispatch.clear_pending();
         for cancel in &self.active_scan_cancels {
             cancel.store(true, Ordering::Release);
         }
@@ -907,7 +932,6 @@ impl SftpBrowserView {
         let view_changed = self.prefs.folders_first != prefs.folders_first
             || self.prefs.date_format != prefs.date_format
             || self.prefs.show_hidden != prefs.show_hidden;
-        let concurrency_increased = prefs.max_concurrent > self.prefs.max_concurrent;
         if self.prefs.show_hidden != prefs.show_hidden {
             self.show_hidden = prefs.show_hidden;
         }
@@ -918,13 +942,16 @@ impl SftpBrowserView {
             self.browse_session.set_scp_fallback(prefs.allow_scp_fallback);
         }
         self.prefs = prefs;
+        self.dispatch.sync_config(
+            self.queue_paused,
+            self.max_concurrent_transfers(),
+            self.default_conflict_policy,
+        );
         if view_changed {
             self.remote_view_dirty = true;
             self.local_view_dirty = true;
         }
-        if concurrency_increased {
-            self.pump_queue(cx);
-        }
+        self.pump_queue(cx);
         cx.notify();
     }
 
@@ -1003,6 +1030,11 @@ impl SftpBrowserView {
             }
         }
         let remaining = total.saturating_sub(transferred);
+        if speed_bps <= 1.0
+            && let Some(batch) = &self.batch_log
+        {
+            speed_bps = batch.wall_speed_bps();
+        }
         let eta_secs = if speed_bps > 64.0 && remaining > 0 {
             Some((remaining as f64 / speed_bps).ceil() as u64)
         } else {
@@ -1179,17 +1211,15 @@ impl SftpBrowserView {
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
-        self.push_transfer(
+        self.push_transfer_with_override(
             TransferDirection::Upload,
             local_path,
             remote_path,
             display_name.clone(),
             size,
             mtime,
+            Some(TransferConflictPolicy::Overwrite),
         );
-        if let Some(last) = self.queue.last_mut() {
-            last.conflict_override = Some(TransferConflictPolicy::Overwrite);
-        }
         let prefix = if is_auto { "AUTO-UPLOAD" } else { "UPLOAD EDIT" };
         self.push_log(
             LogLevel::Info,

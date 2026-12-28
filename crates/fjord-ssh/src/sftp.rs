@@ -75,6 +75,10 @@ const SFTP_STREAM_BUF_BYTES: usize = 128 * 1024;
 const SFTP_PIPELINE_DEPTH: usize = 32;
 const SFTP_UPLOAD_ACK_BATCH: usize = 4;
 const SFTP_READ_REFILL_BATCH: usize = 8;
+/// Maximum size of a file eligible for pipelined multi-file small-transfer batching.
+pub const SMALL_FILE_BATCH_MAX_BYTES: u64 = CHUNK_SIZE as u64;
+/// Maximum number of small files pipelined together on a single SFTP channel per round.
+pub const SMALL_FILE_BATCH_MAX_ITEMS: usize = 16;
 const MAX_PENDING_SFTP_REPLIES: usize = SFTP_PIPELINE_DEPTH * 2 + 8;
 const LOCAL_IO_BUF_BYTES: usize = 256 * 1024;
 const SFTP_OP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -150,6 +154,26 @@ pub struct TransferProgress {
     pub session_transferred: u64,
     /// Active byte-transfer elapsed milliseconds (excludes connection, auth prompts, conflicts, and retry backoff).
     pub elapsed_ms: u64,
+}
+
+/// Descriptor for a single small file (`<= SMALL_FILE_BATCH_MAX_BYTES`) in a pipelined
+/// multi-file SFTP download batch.
+#[derive(Debug, Clone)]
+pub struct SmallDownloadRequest {
+    pub remote_path: String,
+    pub dest_path: PathBuf,
+    pub known_size: u64,
+    pub known_mtime: Option<u64>,
+    pub policy: TransferConflictPolicy,
+}
+
+/// Descriptor for a single small local file (`<= SMALL_FILE_BATCH_MAX_BYTES`) in a pipelined
+/// multi-file SFTP upload batch.
+#[derive(Debug, Clone)]
+pub struct SmallUploadRequest {
+    pub local_path: PathBuf,
+    pub remote_path: String,
+    pub policy: TransferConflictPolicy,
 }
 
 /// Outcome of a completed streaming file transfer.
@@ -1332,6 +1356,78 @@ impl SftpSession {
                     }
                 }
             }
+        })
+    }
+
+    /// Pipelined `SSH_FXP_STAT` for a batch of remote paths in a single network round-trip.
+    pub fn stat_paths_batch(
+        &self,
+        remote_paths: Vec<String>,
+    ) -> Result<Vec<Result<Option<SftpStat>, String>>, String> {
+        if remote_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let client = this.ensure_client(&mut slot).await?;
+            let res = stat_paths_batch_with_client(client, &remote_paths).await;
+            if let Err(ref err) = res
+                && is_transport_error(err)
+            {
+                this.drop_broken_client(&mut slot).await;
+            }
+            res
+        })
+    }
+
+    /// Download a batch of small remote files (`<= SMALL_FILE_BATCH_MAX_BYTES`) pipelined across
+    /// a single SFTP channel: all `OPEN`s in RTT 1, all `READ` + EOF probes in RTT 2, and all
+    /// `CLOSE`s in RTT 3 overlapped with atomic local disk writes.
+    pub fn download_small_files_batch(
+        &self,
+        items: Vec<SmallDownloadRequest>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<Result<TransferOutcome, String>>, String> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let client = this.ensure_client(&mut slot).await?;
+            let res = download_small_files_batch_with_client(client, &items, &cancel).await;
+            if let Err(ref err) = res
+                && is_transport_error(err)
+            {
+                this.drop_broken_client(&mut slot).await;
+            }
+            res
+        })
+    }
+
+    /// Upload a batch of small local files (`<= SMALL_FILE_BATCH_MAX_BYTES`) pipelined across a
+    /// single SFTP channel: all `OPEN`s in RTT 1, all `WRITE` + `CLOSE` + `SETSTAT` in RTT 2,
+    /// and all `posix-rename` commits in RTT 3.
+    pub fn upload_small_files_batch(
+        &self,
+        items: Vec<SmallUploadRequest>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<Result<TransferOutcome, String>>, String> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let this = self.clone();
+        runtime().block_on(async move {
+            let mut slot = this.inner.client.lock().await;
+            let client = this.ensure_client(&mut slot).await?;
+            let res = upload_small_files_batch_with_client(client, &items, &cancel).await;
+            if let Err(ref err) = res
+                && is_transport_error(err)
+            {
+                this.drop_broken_client(&mut slot).await;
+            }
+            res
         })
     }
 
@@ -2806,6 +2902,15 @@ where
                     if let Some(total) = total_size
                         && next_request_offset >= total
                     {
+                        // Pipeline an EOF probe right behind the final chunk for small files so
+                        // we avoid an extra full network RTT just to confirm `SSH_FX_EOF`.
+                        if total > 0 && in_flight.len() < SFTP_PIPELINE_DEPTH {
+                            let eof_id = client
+                                .send_read_request(&handle, total, CHUNK_SIZE as u32)
+                                .await?;
+                            in_flight.push_back((eof_id, total));
+                            next_request_offset = total.saturating_add(CHUNK_SIZE as u64);
+                        }
                         break;
                     }
                 }
@@ -2862,13 +2967,19 @@ where
                         }
 
                         // A short read does not guarantee EOF (servers may cap read sizes or the
-                        // file may have grown). Drain speculative higher-offset requests and
-                        // continue sequentially from `written_offset` until `SSH_FX_EOF`.
+                        // file may have grown). If our next pipelined request already targets
+                        // `written_offset` (the EOF probe), keep it in flight; otherwise drain
+                        // speculative higher-offset requests and continue from `written_offset`.
                         if bytes.len() < CHUNK_SIZE {
-                            while let Some((drain_id, _)) = in_flight.pop_front() {
-                                client.recv_read_response(drain_id).await?;
+                            let next_matches_written = in_flight
+                                .front()
+                                .is_some_and(|&(_, off)| off == written_offset);
+                            if !next_matches_written {
+                                while let Some((drain_id, _)) = in_flight.pop_front() {
+                                    client.recv_read_response(drain_id).await?;
+                                }
+                                next_request_offset = written_offset;
                             }
-                            next_request_offset = written_offset;
                         }
                     }
                 }
@@ -2951,6 +3062,827 @@ where
         skip_reason: None,
         elapsed_ms,
     })
+}
+
+async fn stat_paths_batch_with_client(
+    client: &mut SftpClient,
+    remote_paths: &[String],
+) -> Result<Vec<Result<Option<SftpStat>, String>>, String> {
+    let mut ids = Vec::with_capacity(remote_paths.len());
+    for path in remote_paths {
+        let id = client.send_stat_request(path).await?;
+        ids.push(id);
+    }
+    client.flush_stream().await?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        match client.recv_stat_response(id).await {
+            Ok(st) => out.push(Ok(st)),
+            Err(err) if is_transport_error(&err) => return Err(err),
+            Err(err) => out.push(Err(err)),
+        }
+    }
+    Ok(out)
+}
+
+fn write_small_file_atomic_blocking(
+    dest_dir: &Path,
+    safe_name: &str,
+    direct_dest: &Path,
+    bytes: &[u8],
+    mtime: Option<u64>,
+    rename_if_exists: bool,
+) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+
+    // Helper for allocating a unique private file without following symlinks.
+    let create_private = |dir: &Path, base_name: &str| -> Result<(std::fs::File, PathBuf), String> {
+        let (stem, ext) = match base_name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+            _ => (base_name, None),
+        };
+        let pid = std::process::id();
+        for attempt in 0..1024u32 {
+            let candidate_name = if attempt == 0 {
+                base_name.to_string()
+            } else {
+                let seq = ATOMIC_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+                match ext {
+                    Some(e) => format!("{stem}-{pid:x}-{seq:x}.{e}"),
+                    None => format!("{stem}-{pid:x}-{seq:x}"),
+                }
+            };
+            let candidate = dir.join(candidate_name);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            match opts.open(&candidate) {
+                Ok(f) => return Ok((f, candidate)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!("Could not create {}: {err}", candidate.display()));
+                }
+            }
+        }
+        Err(format!("Could not allocate unique file in {}", dir.display()))
+    };
+
+    if rename_if_exists && std::fs::symlink_metadata(direct_dest).is_ok() {
+        let (mut f, chosen) = create_private(dest_dir, safe_name)?;
+        f.write_all(bytes)
+            .map_err(|e| format!("Local write failed: {e}"))?;
+        if let Some(ts) = mtime {
+            let _ = f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(ts));
+        }
+        drop(f);
+        return Ok(chosen);
+    }
+
+    let seq = ATOMIC_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part_name = format!(".{safe_name}.{:x}-{seq:x}.fjord.part", std::process::id());
+    let (mut f, part_path) = create_private(dest_dir, &part_name)?;
+    if let Err(err) = f.write_all(bytes) {
+        drop(f);
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("Local write failed: {err}"));
+    }
+    if let Some(ts) = mtime {
+        let _ = f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(ts));
+    }
+    drop(f);
+
+    if let Ok(meta) = std::fs::symlink_metadata(direct_dest)
+        && meta.file_type().is_symlink()
+    {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("Refusing to overwrite symlink at destination".to_string());
+    }
+    if let Err(err) = std::fs::rename(&part_path, direct_dest) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("Could not finalize downloaded file: {err}"));
+    }
+    Ok(direct_dest.to_path_buf())
+}
+
+async fn download_small_files_batch_with_client(
+    client: &mut SftpClient,
+    items: &[SmallDownloadRequest],
+    cancel: &AtomicBool,
+) -> Result<Vec<Result<TransferOutcome, String>>, String> {
+    let batch_start = Instant::now();
+    let n = items.len();
+    let mut outcomes: Vec<Option<Result<TransferOutcome, String>>> = vec![None; n];
+
+    // Pre-flight destination validation & local conflict policy in ONE blocking task.
+    struct PreflightOk {
+        idx: usize,
+        dest_dir: PathBuf,
+        safe_name: String,
+        direct_dest: PathBuf,
+        rename_if_exists: bool,
+    }
+    enum PreflightEntry {
+        Ready(PreflightOk),
+        Done(Result<TransferOutcome, String>),
+    }
+
+    let preflight_items: Vec<(PathBuf, u64, Option<u64>, TransferConflictPolicy)> = items
+        .iter()
+        .map(|it| (it.dest_path.clone(), it.known_size, it.known_mtime, it.policy))
+        .collect();
+    let preflight_results = tokio::task::spawn_blocking(move || {
+        let mut checked_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut out = Vec::with_capacity(preflight_items.len());
+        for (idx, (dest_path, known_size, known_mtime, policy)) in
+            preflight_items.into_iter().enumerate()
+        {
+            let Some(dest_dir) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                out.push(PreflightEntry::Done(Err(format!(
+                    "Invalid download destination path: {}",
+                    dest_path.display()
+                ))));
+                continue;
+            };
+            let dest_dir = dest_dir.to_path_buf();
+            let Some(raw_name) = dest_path.file_name().and_then(|s| s.to_str()) else {
+                out.push(PreflightEntry::Done(Err(format!(
+                    "Invalid download filename: {}",
+                    dest_path.display()
+                ))));
+                continue;
+            };
+            let safe_name = match sanitize_download_name(raw_name) {
+                Ok(s) => s,
+                Err(e) => {
+                    out.push(PreflightEntry::Done(Err(e)));
+                    continue;
+                }
+            };
+            if !checked_dirs.contains(&dest_dir) {
+                match std::fs::symlink_metadata(&dest_dir) {
+                    Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                        out.push(PreflightEntry::Done(Err(format!(
+                            "Refusing symlinked or non-directory download folder: {}",
+                            dest_dir.display()
+                        ))));
+                        continue;
+                    }
+                    Ok(_) => {
+                        checked_dirs.insert(dest_dir.clone());
+                    }
+                    Err(err) => {
+                        out.push(PreflightEntry::Done(Err(format!(
+                            "Download folder unavailable ({}): {err}",
+                            dest_dir.display()
+                        ))));
+                        continue;
+                    }
+                }
+            }
+            let direct_dest = dest_dir.join(&safe_name);
+            if let Ok(lmeta) = std::fs::symlink_metadata(&direct_dest) {
+                if !matches!(
+                    policy,
+                    TransferConflictPolicy::Skip | TransferConflictPolicy::Rename
+                ) {
+                    if lmeta.file_type().is_dir() {
+                        out.push(PreflightEntry::Done(Err(format!(
+                            "Cannot overwrite local directory with file: {}",
+                            direct_dest.display()
+                        ))));
+                        continue;
+                    }
+                    if lmeta.file_type().is_symlink() {
+                        out.push(PreflightEntry::Done(Err(
+                            "Refusing to overwrite symlink at destination".to_string(),
+                        )));
+                        continue;
+                    }
+                }
+                let local_mtime = lmeta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs());
+                if should_skip_by_policy(
+                    policy,
+                    Some(known_size),
+                    known_mtime,
+                    lmeta.len(),
+                    local_mtime,
+                ) {
+                    let reason = match policy {
+                        TransferConflictPolicy::Skip => "already exists",
+                        TransferConflictPolicy::OverwriteIfNewer => "local file is newer or same",
+                        TransferConflictPolicy::OverwriteIfDifferentSizeOrNewer => {
+                            "same size and not newer"
+                        }
+                        _ => "skipped",
+                    };
+                    out.push(PreflightEntry::Done(Ok(TransferOutcome {
+                        bytes_transferred: 0,
+                        dest_path: direct_dest.display().to_string(),
+                        skipped: true,
+                        resumed_from: 0,
+                        retries: 0,
+                        skip_reason: Some(reason.to_string()),
+                        elapsed_ms: 0,
+                    })));
+                    continue;
+                }
+            }
+            out.push(PreflightEntry::Ready(PreflightOk {
+                idx,
+                dest_dir,
+                safe_name,
+                direct_dest,
+                rename_if_exists: policy == TransferConflictPolicy::Rename,
+            }));
+        }
+        out
+    })
+    .await
+    .map_err(|e| format!("Local preflight task failed: {e}"))?;
+
+    let mut ready = Vec::with_capacity(n);
+    for (idx, entry) in preflight_results.into_iter().enumerate() {
+        match entry {
+            PreflightEntry::Done(res) => outcomes[idx] = Some(res),
+            PreflightEntry::Ready(ok) => ready.push(ok),
+        }
+    }
+
+    if ready.is_empty() {
+        return Ok(outcomes
+            .into_iter()
+            .map(|o| o.unwrap_or_else(|| Err("Internal batch error".to_string())))
+            .collect());
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err("Transfer cancelled".to_string());
+    }
+
+    // RTT 1: Pipeline `SSH_FXP_OPEN` for every ready file in ONE flush.
+    let mut open_reqs: Vec<(PreflightOk, u32)> = Vec::with_capacity(ready.len());
+    for ok in ready {
+        let req_id = client
+            .send_open_request(&items[ok.idx].remote_path, SSH_FXF_READ, None)
+            .await?;
+        open_reqs.push((ok, req_id));
+    }
+    client.flush_stream().await?;
+
+    struct OpenedFile {
+        ok: PreflightOk,
+        handle: Vec<u8>,
+        read1_id: u32,
+        eof_probe_id: Option<u32>,
+    }
+    let mut opened = Vec::with_capacity(open_reqs.len());
+    for (ok, req_id) in open_reqs {
+        match client.recv_open_response(req_id).await {
+            Ok(handle) => opened.push((ok, handle)),
+            Err(err) if is_transport_error(&err) => return Err(err),
+            Err(err) => outcomes[ok.idx] = Some(Err(err)),
+        }
+    }
+    if opened.is_empty() {
+        return Ok(outcomes
+            .into_iter()
+            .map(|o| o.unwrap_or_else(|| Err("Internal batch error".to_string())))
+            .collect());
+    }
+
+    // RTT 2: Pipeline `SSH_FXP_READ(0, 32K)` + `SSH_FXP_READ(known_size, 32K)` (EOF probe)
+    // for EVERY opened file in ONE flush.
+    let mut read_reqs: Vec<OpenedFile> = Vec::with_capacity(opened.len());
+    for (ok, handle) in opened {
+        let known_size = items[ok.idx].known_size;
+        let read1_id = client
+            .send_read_request(&handle, 0, CHUNK_SIZE as u32)
+            .await?;
+        let eof_probe_id = if known_size > 0 {
+            Some(
+                client
+                    .send_read_request(&handle, known_size, CHUNK_SIZE as u32)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        read_reqs.push(OpenedFile {
+            ok,
+            handle,
+            read1_id,
+            eof_probe_id,
+        });
+    }
+    client.flush_stream().await?;
+
+    struct DownloadedFile {
+        ok: PreflightOk,
+        handle: Vec<u8>,
+        bytes: Result<Vec<u8>, String>,
+    }
+    let mut downloaded = Vec::with_capacity(read_reqs.len());
+    for rf in read_reqs {
+        let known_size = items[rf.ok.idx].known_size;
+        let mut buf: Vec<u8> = Vec::with_capacity(known_size as usize);
+        let mut file_err: Option<String> = None;
+        let mut hit_eof = false;
+
+        match client.recv_read_response(rf.read1_id).await {
+            Ok(Some((reply, range))) if !range.is_empty() => {
+                buf.extend_from_slice(&reply[range]);
+            }
+            Ok(_) => {
+                hit_eof = true;
+            }
+            Err(err) if is_transport_error(&err) => return Err(err),
+            Err(err) => file_err = Some(err),
+        }
+
+        if let Some(eof_id) = rf.eof_probe_id {
+            match client.recv_read_response(eof_id).await {
+                Ok(Some((reply, range))) if !range.is_empty() => {
+                    // Only append if this probe offset matches our exact buffer length (grown file);
+                    // if the server short-read the first chunk, discard and drain sequentially below.
+                    if file_err.is_none() && !hit_eof && buf.len() as u64 == known_size {
+                        buf.extend_from_slice(&reply[range]);
+                    }
+                }
+                Ok(_) => {
+                    if buf.len() as u64 == known_size {
+                        hit_eof = true;
+                    }
+                }
+                Err(err) if is_transport_error(&err) => return Err(err),
+                Err(err) => {
+                    if file_err.is_none() {
+                        file_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        // If the server capped chunk sizes (short read) or the file grew past `known_size`,
+        // drain any remaining bytes until explicit `SSH_FX_EOF` so no file is ever truncated.
+        while file_err.is_none() && !hit_eof {
+            if cancel.load(Ordering::Acquire) {
+                file_err = Some("Transfer cancelled".to_string());
+                break;
+            }
+            let next_id = client
+                .send_read_request(&rf.handle, buf.len() as u64, CHUNK_SIZE as u32)
+                .await?;
+            client.flush_stream().await?;
+            match client.recv_read_response(next_id).await {
+                Ok(Some((reply, range))) if !range.is_empty() => {
+                    buf.extend_from_slice(&reply[range]);
+                }
+                Ok(_) => hit_eof = true,
+                Err(err) if is_transport_error(&err) => return Err(err),
+                Err(err) => file_err = Some(err),
+            }
+        }
+
+        downloaded.push(DownloadedFile {
+            ok: rf.ok,
+            handle: rf.handle,
+            bytes: match file_err {
+                Some(e) => Err(e),
+                None => Ok(buf),
+            },
+        });
+    }
+
+    // RTT 3: Pipeline ALL `SSH_FXP_CLOSE` requests in ONE flush AND overlap local atomic disk
+    // writes while the close packets are in flight over the network!
+    let mut close_ids = Vec::with_capacity(downloaded.len());
+    for df in &downloaded {
+        close_ids.push(client.send_close_request(&df.handle).await?);
+    }
+    client.flush_stream().await?;
+
+    struct DiskWriteJob {
+        idx: usize,
+        dest_dir: PathBuf,
+        safe_name: String,
+        direct_dest: PathBuf,
+        mtime: Option<u64>,
+        rename_if_exists: bool,
+        bytes_res: Result<Vec<u8>, String>,
+    }
+
+    let write_jobs: Vec<DiskWriteJob> = downloaded
+        .into_iter()
+        .map(|df| {
+            let idx = df.ok.idx;
+            DiskWriteJob {
+                idx,
+                dest_dir: df.ok.dest_dir,
+                safe_name: df.ok.safe_name,
+                direct_dest: df.ok.direct_dest,
+                mtime: items[idx].known_mtime,
+                rename_if_exists: df.ok.rename_if_exists,
+                bytes_res: df.bytes,
+            }
+        })
+        .collect();
+
+    let disk_results = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(write_jobs.len());
+        for job in write_jobs {
+            let res = match job.bytes_res {
+                Ok(bytes) => {
+                    let len = bytes.len() as u64;
+                    write_small_file_atomic_blocking(
+                        &job.dest_dir,
+                        &job.safe_name,
+                        &job.direct_dest,
+                        &bytes,
+                        job.mtime,
+                        job.rename_if_exists,
+                    )
+                    .map(|final_path| (final_path, len))
+                }
+                Err(err) => Err(err),
+            };
+            out.push((job.idx, res));
+        }
+        out
+    })
+    .await
+    .map_err(|e| format!("Local batch write task failed: {e}"))?;
+
+    for close_id in close_ids {
+        client
+            .recv_status_ignoring_app_err(close_id, "close")
+            .await?;
+    }
+
+    let elapsed_ms = batch_start.elapsed().as_millis() as u64;
+    let per_file_ms = (elapsed_ms / (disk_results.len().max(1) as u64)).max(1);
+    for (idx, res) in disk_results {
+        match res {
+            Ok((final_path, len)) => {
+                crate::profiler::record_sftp_transfer(
+                    "download",
+                    len,
+                    per_file_ms,
+                    SMALL_FILE_BATCH_MAX_ITEMS,
+                    0,
+                );
+                outcomes[idx] = Some(Ok(TransferOutcome {
+                    bytes_transferred: len,
+                    dest_path: final_path.display().to_string(),
+                    skipped: false,
+                    resumed_from: 0,
+                    retries: 0,
+                    skip_reason: None,
+                    elapsed_ms: per_file_ms,
+                }));
+            }
+            Err(err) => outcomes[idx] = Some(Err(err)),
+        }
+    }
+
+    Ok(outcomes
+        .into_iter()
+        .map(|o| o.unwrap_or_else(|| Err("Internal batch error".to_string())))
+        .collect())
+}
+
+async fn upload_small_files_batch_with_client(
+    client: &mut SftpClient,
+    items: &[SmallUploadRequest],
+    cancel: &AtomicBool,
+) -> Result<Vec<Result<TransferOutcome, String>>, String> {
+    let batch_start = Instant::now();
+    let n = items.len();
+    let mut outcomes: Vec<Option<Result<TransferOutcome, String>>> = vec![None; n];
+
+    struct LoadedUpload {
+        idx: usize,
+        bytes: Vec<u8>,
+        mtime: Option<u64>,
+        mode: Option<u32>,
+    }
+
+    let paths: Vec<PathBuf> = items.iter().map(|i| i.local_path.clone()).collect();
+    let loaded_raw = tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+        let mut out = Vec::with_capacity(paths.len());
+        for (idx, path) in paths.into_iter().enumerate() {
+            let lmeta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    out.push((idx, Err(format!("Could not stat {}: {e}", path.display()))));
+                    continue;
+                }
+            };
+            if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+                out.push((
+                    idx,
+                    Err(format!(
+                        "Refusing symlink or non-regular file: {}",
+                        path.display()
+                    )),
+                ));
+                continue;
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut f = match opts.open(&path) {
+                Ok(f) => f,
+                Err(e) => {
+                    out.push((idx, Err(format!("Could not open {}: {e}", path.display()))));
+                    continue;
+                }
+            };
+            let meta = match f.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    out.push((idx, Err(format!("Could not stat {}: {e}", path.display()))));
+                    continue;
+                }
+            };
+            let mut bytes = Vec::with_capacity(meta.len().min(SMALL_FILE_BATCH_MAX_BYTES) as usize);
+            if let Err(e) = f.read_to_end(&mut bytes) {
+                out.push((idx, Err(format!("Local read failed: {e}"))));
+                continue;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                Some(meta.permissions().mode() & 0o777)
+            };
+            #[cfg(not(unix))]
+            let mode: Option<u32> = None;
+            out.push((idx, Ok((bytes, mtime, mode))));
+        }
+        out
+    })
+    .await
+    .map_err(|e| format!("Local batch read task failed: {e}"))?;
+
+    let mut loaded = Vec::with_capacity(n);
+    for (idx, res) in loaded_raw {
+        match res {
+            Ok((bytes, mtime, mode)) => loaded.push(LoadedUpload {
+                idx,
+                bytes,
+                mtime,
+                mode,
+            }),
+            Err(err) => outcomes[idx] = Some(Err(err)),
+        }
+    }
+    if loaded.is_empty() {
+        return Ok(outcomes
+            .into_iter()
+            .map(|o| o.unwrap_or_else(|| Err("Internal batch error".to_string())))
+            .collect());
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err("Transfer cancelled".to_string());
+    }
+
+    // Ensure unique remote parent directories once (leveraging `known_remote_dirs` cache).
+    let mut ensured_parents: HashSet<String> = HashSet::new();
+    for item in &loaded {
+        let parent = parent_remote_path(&items[item.idx].remote_path);
+        if ensured_parents.insert(parent) {
+            ensure_remote_parent_dirs(client, &items[item.idx].remote_path).await?;
+        }
+    }
+
+    let use_part = client.supports_posix_rename;
+    let open_flags = SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC;
+
+    struct OpenUploadReq {
+        loaded: LoadedUpload,
+        write_remote: String,
+        target_remote: String,
+        req_id: u32,
+    }
+    // RTT 1: Pipeline `SSH_FXP_OPEN` for every file in ONE flush.
+    let mut open_reqs = Vec::with_capacity(loaded.len());
+    for lu in loaded {
+        let target_remote = items[lu.idx].remote_path.clone();
+        let write_remote = if use_part {
+            let parent = parent_remote_path(&target_remote);
+            let orig_name = target_remote.rsplit('/').next().unwrap_or("upload");
+            let seq = ATOMIC_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+            let part_name = format!(".{orig_name}.{:x}-{seq:x}.fjord.part", std::process::id());
+            join_remote_path(&parent, &part_name)
+        } else {
+            target_remote.clone()
+        };
+        let req_id = client
+            .send_open_request(&write_remote, open_flags, lu.mode)
+            .await?;
+        open_reqs.push(OpenUploadReq {
+            loaded: lu,
+            write_remote,
+            target_remote,
+            req_id,
+        });
+    }
+    client.flush_stream().await?;
+
+    struct OpenedUpload {
+        loaded: LoadedUpload,
+        write_remote: String,
+        target_remote: String,
+        handle: Vec<u8>,
+    }
+    let mut opened = Vec::with_capacity(open_reqs.len());
+    for req in open_reqs {
+        match client.recv_open_response(req.req_id).await {
+            Ok(handle) => opened.push(OpenedUpload {
+                loaded: req.loaded,
+                write_remote: req.write_remote,
+                target_remote: req.target_remote,
+                handle,
+            }),
+            Err(err) if is_transport_error(&err) => return Err(err),
+            Err(err) => outcomes[req.loaded.idx] = Some(Err(err)),
+        }
+    }
+    if opened.is_empty() {
+        return Ok(outcomes
+            .into_iter()
+            .map(|o| o.unwrap_or_else(|| Err("Internal batch error".to_string())))
+            .collect());
+    }
+
+    // RTT 2: Pipeline `SSH_FXP_WRITE` + `SSH_FXP_CLOSE` + `SSH_FXP_SETSTAT(mtime)` for EVERY
+    // opened file in ONE flush!
+    struct WriteUploadReq {
+        idx: usize,
+        bytes_len: u64,
+        write_remote: String,
+        target_remote: String,
+        write_ids: Vec<u32>,
+        close_id: u32,
+        mtime_id: Option<u32>,
+    }
+    let write_chunk = if client.supports_posix_rename {
+        OPENSSH_WRITE_CHUNK_SIZE
+    } else {
+        CHUNK_SIZE
+    };
+    let mut write_reqs = Vec::with_capacity(opened.len());
+    for ou in opened {
+        let mut write_ids = Vec::new();
+        let mut off = 0usize;
+        while off < ou.loaded.bytes.len() {
+            let end = (off + write_chunk).min(ou.loaded.bytes.len());
+            let wid = client
+                .send_write_request(&ou.handle, off as u64, &ou.loaded.bytes[off..end])
+                .await?;
+            write_ids.push(wid);
+            off = end;
+        }
+        let close_id = client.send_close_request(&ou.handle).await?;
+        let mtime_id = if let Some(mtime) = ou.loaded.mtime {
+            Some(
+                client
+                    .send_setstat_mtime_request(&ou.write_remote, mtime)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        write_reqs.push(WriteUploadReq {
+            idx: ou.loaded.idx,
+            bytes_len: ou.loaded.bytes.len() as u64,
+            write_remote: ou.write_remote,
+            target_remote: ou.target_remote,
+            write_ids,
+            close_id,
+            mtime_id,
+        });
+    }
+    client.flush_stream().await?;
+
+    struct ReadyToCommit {
+        idx: usize,
+        bytes_len: u64,
+        write_remote: String,
+        target_remote: String,
+    }
+    let mut to_commit = Vec::with_capacity(write_reqs.len());
+    for wr in write_reqs {
+        let mut first_err: Option<String> = None;
+        for wid in wr.write_ids {
+            match client.expect_ok_status(wid, "write").await {
+                Ok(()) => {}
+                Err(err) if is_transport_error(&err) => return Err(err),
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        client
+            .recv_status_ignoring_app_err(wr.close_id, "close")
+            .await?;
+        if let Some(mid) = wr.mtime_id {
+            client
+                .recv_status_ignoring_app_err(mid, "setstat")
+                .await?;
+        }
+        if let Some(err) = first_err {
+            outcomes[wr.idx] = Some(Err(err));
+        } else {
+            to_commit.push(ReadyToCommit {
+                idx: wr.idx,
+                bytes_len: wr.bytes_len,
+                write_remote: wr.write_remote,
+                target_remote: wr.target_remote,
+            });
+        }
+    }
+
+    // RTT 3: Pipeline `posix-rename@openssh.com` for all staged files in ONE flush.
+    let elapsed_ms = batch_start.elapsed().as_millis() as u64;
+    let per_file_ms = (elapsed_ms / (to_commit.len().max(1) as u64)).max(1);
+    if use_part && !to_commit.is_empty() {
+        let mut rename_reqs = Vec::with_capacity(to_commit.len());
+        for c in to_commit {
+            let rid = client
+                .send_posix_rename_request(&c.write_remote, &c.target_remote)
+                .await?;
+            rename_reqs.push((c, rid));
+        }
+        client.flush_stream().await?;
+        for (c, rid) in rename_reqs {
+            match client.expect_ok_status(rid, "rename").await {
+                Ok(()) => {
+                    crate::profiler::record_sftp_transfer(
+                        "upload",
+                        c.bytes_len,
+                        per_file_ms,
+                        SMALL_FILE_BATCH_MAX_ITEMS,
+                        0,
+                    );
+                    outcomes[c.idx] = Some(Ok(TransferOutcome {
+                        bytes_transferred: c.bytes_len,
+                        dest_path: c.target_remote,
+                        skipped: false,
+                        resumed_from: 0,
+                        retries: 0,
+                        skip_reason: None,
+                        elapsed_ms: per_file_ms,
+                    }));
+                }
+                Err(err) if is_transport_error(&err) => return Err(err),
+                Err(err) => outcomes[c.idx] = Some(Err(err)),
+            }
+        }
+    } else {
+        for c in to_commit {
+            crate::profiler::record_sftp_transfer(
+                "upload",
+                c.bytes_len,
+                per_file_ms,
+                SMALL_FILE_BATCH_MAX_ITEMS,
+                0,
+            );
+            outcomes[c.idx] = Some(Ok(TransferOutcome {
+                bytes_transferred: c.bytes_len,
+                dest_path: c.target_remote,
+                skipped: false,
+                resumed_from: 0,
+                retries: 0,
+                skip_reason: None,
+                elapsed_ms: per_file_ms,
+            }));
+        }
+    }
+
+    Ok(outcomes
+        .into_iter()
+        .map(|o| o.unwrap_or_else(|| Err("Internal batch error".to_string())))
+        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4019,6 +4951,103 @@ impl SftpClient {
             }
             other => Err(format!("Unexpected SFTP readdir packet: {other}")),
         }
+    }
+
+    async fn send_open_request(
+        &mut self,
+        path: &str,
+        pflags: u32,
+        mode: Option<u32>,
+    ) -> Result<u32, String> {
+        if path.contains('\0') {
+            return Err("Refusing SFTP path containing NUL byte".to_string());
+        }
+        let id = self.take_id();
+        let mut pkt = Vec::with_capacity(24 + path.len());
+        pkt.push(SSH_FXP_OPEN);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_str(&mut pkt, path);
+        pkt.extend_from_slice(&pflags.to_be_bytes());
+        if let Some(perms) = mode {
+            pkt.extend_from_slice(&SSH_FILEXFER_ATTR_PERMISSIONS.to_be_bytes());
+            pkt.extend_from_slice(&(perms & 0o777).to_be_bytes());
+        } else {
+            pkt.extend_from_slice(&0u32.to_be_bytes());
+        }
+        self.write_packet_raw(&pkt, false).await?;
+        Ok(id)
+    }
+
+    async fn recv_open_response(&mut self, expected_id: u32) -> Result<Vec<u8>, String> {
+        let reply = self.read_packet_for_id(expected_id).await?;
+        let mut rd = PacketReader::new(&reply);
+        let ptype = rd.u8()?;
+        let _rid = rd.u32()?;
+        match ptype {
+            SSH_FXP_HANDLE => rd.bytes(),
+            SSH_FXP_STATUS => Err(parse_status_error(&mut rd)),
+            other => Err(format!("Unexpected SFTP open packet: {other}")),
+        }
+    }
+
+    async fn send_stat_request(&mut self, path: &str) -> Result<u32, String> {
+        if path.contains('\0') {
+            return Err("Refusing SFTP path containing NUL byte".to_string());
+        }
+        let id = self.take_id();
+        let mut pkt = Vec::with_capacity(12 + path.len());
+        pkt.push(SSH_FXP_STAT);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_str(&mut pkt, path);
+        self.write_packet_raw(&pkt, false).await?;
+        Ok(id)
+    }
+
+    async fn recv_stat_response(&mut self, expected_id: u32) -> Result<Option<SftpStat>, String> {
+        let reply = self.read_packet_for_id(expected_id).await?;
+        let mut rd = PacketReader::new(&reply);
+        let ptype = rd.u8()?;
+        let _rid = rd.u32()?;
+        match ptype {
+            SSH_FXP_ATTRS => {
+                let attrs = rd.attrs()?;
+                Ok(Some(SftpStat {
+                    size: attrs.size,
+                    permissions: attrs.permissions,
+                    mtime: attrs.mtime,
+                    is_dir: (attrs.permissions & 0o170000) == 0o040000,
+                    is_symlink: (attrs.permissions & 0o170000) == 0o120000,
+                }))
+            }
+            SSH_FXP_STATUS => {
+                let code = rd.u32()?;
+                if code == SSH_FX_NO_SUCH_FILE {
+                    Ok(None)
+                } else if code == SSH_FX_PERMISSION_DENIED {
+                    Err("Permission denied".to_string())
+                } else {
+                    let msg = rd.string().unwrap_or_else(|_| format!("status {code}"));
+                    Err(format!("SFTP stat error ({code}): {msg}"))
+                }
+            }
+            other => Err(format!("Unexpected SFTP stat packet: {other}")),
+        }
+    }
+
+    async fn send_posix_rename_request(
+        &mut self,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<u32, String> {
+        let id = self.take_id();
+        let mut pkt = Vec::with_capacity(48 + old_path.len() + new_path.len());
+        pkt.push(SSH_FXP_EXTENDED);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        put_str(&mut pkt, "posix-rename@openssh.com");
+        put_str(&mut pkt, old_path);
+        put_str(&mut pkt, new_path);
+        self.write_packet_raw(&pkt, false).await?;
+        Ok(id)
     }
 
     async fn open_file(&mut self, path: &str, pflags: u32) -> Result<Vec<u8>, String> {

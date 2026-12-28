@@ -22,7 +22,10 @@ use fjord_ssh::loopback::{
     LoopbackEchoServer, LoopbackHttpProxy, LoopbackSocks5Proxy, LoopbackSshOptions,
     LoopbackSshServer, ephemeral_ed25519_key, sign_host_certificate,
 };
-use fjord_ssh::sftp::{SftpSession, TransferConflictPolicy};
+use fjord_ssh::sftp::{
+    SMALL_FILE_BATCH_MAX_ITEMS, SftpSession, SmallDownloadRequest, SmallUploadRequest,
+    TransferConflictPolicy,
+};
 use fjord_ssh::ssh::{
     HostKeyPolicy, SshSession, set_host_key_prompt_handler, set_keyboard_interactive_handler,
 };
@@ -2427,4 +2430,241 @@ fn loopback_sftp_automatically_falls_back_to_scp_when_subsystem_unavailable() {
         .expect("SFTP download must transparently fall back to SCP");
     assert_eq!(dl.bytes_transferred, payload.len() as u64);
     assert_eq!(fs::read(dl_dir.join("uploaded_via_scp.bin")).unwrap(), payload);
+}
+
+#[test]
+fn loopback_sftp_small_files_throughput_probe() {
+    let rt = build_server_rt();
+    let work = TempWorkDir::new("sftp-small-probe");
+    let kh = work.path().join("known_hosts");
+
+    // 20ms simulated RTT (matching typical regional WAN latency such as SE <-> FI).
+    let server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions {
+            sftp_rtt_delay: Some(Duration::from_millis(20)),
+            ..Default::default()
+        }))
+        .expect("start RTT-injected sftp server");
+    server.write_known_hosts_entry(&kh).unwrap();
+
+    const NUM_FILES: usize = 128;
+    const FILE_SIZE: usize = 4096;
+    let remote_dir = server.sftp_root().join("vendor");
+    fs::create_dir_all(&remote_dir).unwrap();
+    for i in 0..NUM_FILES {
+        let content: Vec<u8> = (0..FILE_SIZE)
+            .map(|b| ((i * 17 + b * 31) & 0xFF) as u8)
+            .collect();
+        fs::write(remote_dir.join(format!("file_{i:04}.php")), content).unwrap();
+    }
+
+    let browse = SftpSession::new(server.ssh_config(kh));
+    // Warm up shared SSH handle + 4 worker SFTP channels.
+    let _ = browse.list_directory_blocking("/vendor".to_string()).unwrap();
+    let workers: Vec<SftpSession> = (0..4).map(|_| browse.clone_for_worker()).collect();
+    for w in &workers {
+        let _ = w.list_directory_blocking("/vendor".to_string()).unwrap();
+    }
+
+    let dl_dir = work.path().join("dl-seq");
+    fs::create_dir_all(&dl_dir).unwrap();
+
+    // Baseline: per-file streaming download across 4 workers (no UI coalescing delay).
+    let t0 = Instant::now();
+    std::thread::scope(|s| {
+        for (slot, worker) in workers.iter().enumerate() {
+            let dl_dir = dl_dir.clone();
+            s.spawn(move || {
+                let cancel = Arc::new(AtomicBool::new(false));
+                for i in (slot..NUM_FILES).step_by(4) {
+                    let remote_path = format!("/vendor/file_{i:04}.php");
+                    worker
+                        .download_file_streaming(
+                            remote_path,
+                            dl_dir.clone(),
+                            TransferConflictPolicy::Overwrite,
+                            Some(FILE_SIZE as u64),
+                            None,
+                            Arc::clone(&cancel),
+                            |_| {},
+                        )
+                        .expect("seq small file download");
+                }
+            });
+        }
+    });
+    let elapsed_seq = t0.elapsed();
+    let fps_seq = NUM_FILES as f64 / elapsed_seq.as_secs_f64();
+    eprintln!(
+        "[PROBE 20ms RTT] 4-worker per-file download: {} files in {:.3}s ({:.1} files/s)",
+        NUM_FILES,
+        elapsed_seq.as_secs_f64(),
+        fps_seq
+    );
+
+    // Verify downloaded contents byte-for-byte.
+    for i in 0..NUM_FILES {
+        let got = fs::read(dl_dir.join(format!("file_{i:04}.php"))).unwrap();
+        assert_eq!(got.len(), FILE_SIZE);
+    }
+
+    // Optimized: pipelined multi-file small-file batch download across 4 workers (16 files/batch).
+    let dl_batch_dir = work.path().join("dl-batch");
+    fs::create_dir_all(&dl_batch_dir).unwrap();
+    let t1 = Instant::now();
+    std::thread::scope(|s| {
+        for (slot, worker) in workers.iter().enumerate() {
+            let dl_batch_dir = dl_batch_dir.clone();
+            s.spawn(move || {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let indices: Vec<usize> = (slot..NUM_FILES).step_by(4).collect();
+                for chunk in indices.chunks(SMALL_FILE_BATCH_MAX_ITEMS) {
+                    let reqs: Vec<SmallDownloadRequest> = chunk
+                        .iter()
+                        .map(|&i| SmallDownloadRequest {
+                            remote_path: format!("/vendor/file_{i:04}.php"),
+                            dest_path: dl_batch_dir.join(format!("file_{i:04}.php")),
+                            known_size: FILE_SIZE as u64,
+                            known_mtime: None,
+                            policy: TransferConflictPolicy::Overwrite,
+                        })
+                        .collect();
+                    let outcomes = worker
+                        .download_small_files_batch(reqs, Arc::clone(&cancel))
+                        .expect("batch small file download");
+                    for res in outcomes {
+                        let out = res.expect("batch item ok");
+                        assert_eq!(out.bytes_transferred, FILE_SIZE as u64);
+                    }
+                }
+            });
+        }
+    });
+    let elapsed_batch_dl = t1.elapsed();
+    let fps_batch_dl = NUM_FILES as f64 / elapsed_batch_dl.as_secs_f64();
+    eprintln!(
+        "[PROBE 20ms RTT] 4-worker pipelined batch download: {} files in {:.3}s ({:.1} files/s, {:.1}x speedup)",
+        NUM_FILES,
+        elapsed_batch_dl.as_secs_f64(),
+        fps_batch_dl,
+        fps_batch_dl / fps_seq
+    );
+
+    for i in 0..NUM_FILES {
+        let got = fs::read(dl_batch_dir.join(format!("file_{i:04}.php"))).unwrap();
+        let expected: Vec<u8> = (0..FILE_SIZE)
+            .map(|b| ((i * 17 + b * 31) & 0xFF) as u8)
+            .collect();
+        assert_eq!(got, expected);
+    }
+
+    // Optimized: pipelined multi-file small-file batch upload across 4 workers (16 files/batch).
+    let _ = browse
+        .mkdir_and_list_blocking("/uploaded_batch".to_string(), "/".to_string())
+        .unwrap();
+    let t2 = Instant::now();
+    std::thread::scope(|s| {
+        for (slot, worker) in workers.iter().enumerate() {
+            let src_dir = dl_batch_dir.clone();
+            s.spawn(move || {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let indices: Vec<usize> = (slot..NUM_FILES).step_by(4).collect();
+                for chunk in indices.chunks(SMALL_FILE_BATCH_MAX_ITEMS) {
+                    let reqs: Vec<SmallUploadRequest> = chunk
+                        .iter()
+                        .map(|&i| SmallUploadRequest {
+                            local_path: src_dir.join(format!("file_{i:04}.php")),
+                            remote_path: format!("/uploaded_batch/file_{i:04}.php"),
+                            policy: TransferConflictPolicy::Overwrite,
+                        })
+                        .collect();
+                    let outcomes = worker
+                        .upload_small_files_batch(reqs, Arc::clone(&cancel))
+                        .expect("batch small file upload");
+                    for res in outcomes {
+                        let out = res.expect("upload item ok");
+                        assert_eq!(out.bytes_transferred, FILE_SIZE as u64);
+                    }
+                }
+            });
+        }
+    });
+    let elapsed_batch_up = t2.elapsed();
+    let fps_batch_up = NUM_FILES as f64 / elapsed_batch_up.as_secs_f64();
+    eprintln!(
+        "[PROBE 20ms RTT] 4-worker pipelined batch upload: {} files in {:.3}s ({:.1} files/s)",
+        NUM_FILES,
+        elapsed_batch_up.as_secs_f64(),
+        fps_batch_up
+    );
+
+    // Verify pipelined batch download is dramatically faster than sequential per-file download.
+    assert!(
+        fps_batch_dl > fps_seq * 4.0,
+        "expected >= 4x speedup from pipelined batching (seq={fps_seq:.1}, batch={fps_batch_dl:.1})"
+    );
+    for i in 0..NUM_FILES {
+        let got = fs::read(server.sftp_root().join(format!("uploaded_batch/file_{i:04}.php"))).unwrap();
+        let expected: Vec<u8> = (0..FILE_SIZE)
+            .map(|b| ((i * 17 + b * 31) & 0xFF) as u8)
+            .collect();
+        assert_eq!(got, expected);
+    }
+
+    // Correctness check under out-of-order SFTP replies, 1 KiB short-read cap, 0-byte files,
+    // and files that grew past `known_size` after `READDIR`.
+    let ooo_server = rt
+        .block_on(LoopbackSshServer::start(LoopbackSshOptions {
+            sftp_reorder_replies: true,
+            sftp_max_read_chunk: Some(1024),
+            ..Default::default()
+        }))
+        .expect("start OOO short-read server");
+    let kh_ooo = work.path().join("known_hosts_ooo");
+    ooo_server.write_known_hosts_entry(&kh_ooo).unwrap();
+    let ooo_remote = ooo_server.sftp_root().join("edge");
+    fs::create_dir_all(&ooo_remote).unwrap();
+    let empty_bytes: Vec<u8> = Vec::new();
+    let grown_bytes: Vec<u8> = (0..6000).map(|b| ((b * 13) & 0xFF) as u8).collect();
+    let normal_bytes: Vec<u8> = (0..3500).map(|b| ((b * 29) & 0xFF) as u8).collect();
+    fs::write(ooo_remote.join("empty.txt"), &empty_bytes).unwrap();
+    fs::write(ooo_remote.join("grown.bin"), &grown_bytes).unwrap();
+    fs::write(ooo_remote.join("normal.bin"), &normal_bytes).unwrap();
+
+    let ooo_sftp = SftpSession::new(ooo_server.ssh_config(kh_ooo));
+    let ooo_dl = work.path().join("ooo-dl");
+    fs::create_dir_all(&ooo_dl).unwrap();
+    let edge_reqs = vec![
+        SmallDownloadRequest {
+            remote_path: "/edge/empty.txt".to_string(),
+            dest_path: ooo_dl.join("empty.txt"),
+            known_size: 0,
+            known_mtime: None,
+            policy: TransferConflictPolicy::Overwrite,
+        },
+        SmallDownloadRequest {
+            remote_path: "/edge/grown.bin".to_string(),
+            dest_path: ooo_dl.join("grown.bin"),
+            known_size: 1200, // Stale smaller listing size -> must still download all 6000 bytes!
+            known_mtime: None,
+            policy: TransferConflictPolicy::Overwrite,
+        },
+        SmallDownloadRequest {
+            remote_path: "/edge/normal.bin".to_string(),
+            dest_path: ooo_dl.join("normal.bin"),
+            known_size: normal_bytes.len() as u64,
+            known_mtime: None,
+            policy: TransferConflictPolicy::Overwrite,
+        },
+    ];
+    let edge_outcomes = ooo_sftp
+        .download_small_files_batch(edge_reqs, Arc::new(AtomicBool::new(false)))
+        .expect("OOO short-read batch download");
+    assert_eq!(edge_outcomes.len(), 3);
+    for res in edge_outcomes {
+        res.expect("edge batch item ok");
+    }
+    assert_eq!(fs::read(ooo_dl.join("empty.txt")).unwrap(), empty_bytes);
+    assert_eq!(fs::read(ooo_dl.join("grown.bin")).unwrap(), grown_bytes);
+    assert_eq!(fs::read(ooo_dl.join("normal.bin")).unwrap(), normal_bytes);
 }

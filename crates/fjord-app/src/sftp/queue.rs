@@ -1,6 +1,683 @@
-//! Concurrent SFTP transfer queue, 4-worker pump, recursive directory staging, and conflict resolution.
+//! Decoupled concurrent SFTP transfer queue, persistent worker pool with multi-file small-file
+//! pipelining, streaming recursive directory discovery, and conflict resolution.
 
 use super::*;
+use std::sync::atomic::AtomicUsize;
+
+#[derive(Debug, Clone)]
+pub(super) struct QueuedTransferJob {
+    pub(super) id: Uuid,
+    pub(super) direction: TransferDirection,
+    pub(super) local_path: PathBuf,
+    pub(super) remote_path: String,
+    pub(super) display_name: String,
+    pub(super) source_size: Option<u64>,
+    pub(super) source_mtime: Option<u64>,
+    pub(super) cancel_flag: Arc<AtomicBool>,
+    pub(super) conflict_override: Option<TransferConflictPolicy>,
+}
+
+/// Lock-light work queue shared directly by the persistent background SFTP workers so transfers
+/// proceed continuously at full network speed without ever blocking on the GPUI UI thread,
+/// the 33ms UI coalescing interval, or Activity Log formatting.
+pub(super) struct TransferDispatchState {
+    pending: parking_lot::Mutex<VecDeque<QueuedTransferJob>>,
+    paused: AtomicBool,
+    active_limit: AtomicUsize,
+    default_conflict_policy: parking_lot::Mutex<Option<TransferConflictPolicy>>,
+    shutdown: AtomicBool,
+    wake_tx: async_channel::Sender<()>,
+    wake_rx: async_channel::Receiver<()>,
+}
+
+impl TransferDispatchState {
+    pub(super) fn new(
+        max_concurrent: usize,
+        default_conflict_policy: Option<TransferConflictPolicy>,
+    ) -> Self {
+        let (wake_tx, wake_rx) = async_channel::bounded(MAX_WORKER_POOL_CAP * 2);
+        Self {
+            pending: parking_lot::Mutex::new(VecDeque::new()),
+            paused: AtomicBool::new(false),
+            active_limit: AtomicUsize::new(max_concurrent.clamp(1, MAX_WORKER_POOL_CAP)),
+            default_conflict_policy: parking_lot::Mutex::new(default_conflict_policy),
+            shutdown: AtomicBool::new(false),
+            wake_tx,
+            wake_rx,
+        }
+    }
+
+    pub(super) fn sync_config(
+        &self,
+        paused: bool,
+        max_concurrent: usize,
+        default_conflict_policy: Option<TransferConflictPolicy>,
+    ) {
+        self.paused.store(paused, Ordering::Release);
+        self.active_limit
+            .store(max_concurrent.clamp(1, MAX_WORKER_POOL_CAP), Ordering::Release);
+        *self.default_conflict_policy.lock() = default_conflict_policy;
+    }
+
+    pub(super) fn push_job(&self, job: QueuedTransferJob) {
+        self.pending.lock().push_back(job);
+    }
+
+    pub(super) fn clear_pending(&self) {
+        self.pending.lock().clear();
+    }
+
+    pub(super) fn wake_workers(&self) {
+        if self.paused.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let limit = self.active_limit.load(Ordering::Acquire);
+        for _ in 0..limit {
+            if self.wake_tx.try_send(()).is_err() {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.pending.lock().clear();
+        self.wake_tx.close();
+    }
+
+    fn is_small_batch_eligible(
+        job: &QueuedTransferJob,
+        default_policy: Option<TransferConflictPolicy>,
+    ) -> bool {
+        let Some(size) = job.source_size else {
+            return false;
+        };
+        if size > SMALL_FILE_BATCH_MAX_BYTES {
+            return false;
+        }
+        let eff_policy = job.conflict_override.or(default_policy);
+        !matches!(eff_policy, Some(TransferConflictPolicy::Resume))
+    }
+
+    /// Pop either a batch of up to `SMALL_FILE_BATCH_MAX_ITEMS` small files of the same direction
+    /// or a single regular job. Any already-cancelled jobs encountered at the head are returned
+    /// separately so the UI marks them cancelled without touching the network.
+    fn pop_next_work(
+        &self,
+        worker_slot: usize,
+    ) -> (Vec<QueuedTransferJob>, Vec<Uuid>) {
+        if self.paused.load(Ordering::Acquire)
+            || self.shutdown.load(Ordering::Acquire)
+            || worker_slot >= self.active_limit.load(Ordering::Acquire)
+        {
+            return (Vec::new(), Vec::new());
+        }
+        let default_policy = *self.default_conflict_policy.lock();
+        let mut q = self.pending.lock();
+        let mut cancelled_ids = Vec::new();
+        let first = loop {
+            let Some(job) = q.pop_front() else {
+                return (Vec::new(), cancelled_ids);
+            };
+            if job.cancel_flag.load(Ordering::Acquire) {
+                cancelled_ids.push(job.id);
+                continue;
+            }
+            break job;
+        };
+
+        let mut batch = vec![first];
+        if Self::is_small_batch_eligible(&batch[0], default_policy) {
+            let dir = batch[0].direction;
+            while batch.len() < SMALL_FILE_BATCH_MAX_ITEMS {
+                let Some(front) = q.front() else {
+                    break;
+                };
+                if front.cancel_flag.load(Ordering::Acquire) {
+                    if let Some(c) = q.pop_front() {
+                        cancelled_ids.push(c.id);
+                    }
+                    continue;
+                }
+                if front.direction != dir || !Self::is_small_batch_eligible(front, default_policy)
+                {
+                    break;
+                }
+                if let Some(next) = q.pop_front() {
+                    batch.push(next);
+                }
+            }
+        }
+        (batch, cancelled_ids)
+    }
+}
+
+pub(super) fn spawn_persistent_worker(
+    worker_slot: usize,
+    session: SftpSession,
+    dispatch: Arc<TransferDispatchState>,
+    tx: async_channel::Sender<WorkerEvent>,
+    cx: &mut Context<SftpBrowserView>,
+) {
+    cx.background_executor()
+        .spawn(async move {
+            loop {
+                if dispatch.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                let (batch, cancelled_ids) = dispatch.pop_next_work(worker_slot);
+                if !cancelled_ids.is_empty() {
+                    let results = cancelled_ids
+                        .into_iter()
+                        .map(|id| {
+                            (
+                                id,
+                                BatchItemResult::Failed {
+                                    error: "Transfer cancelled".to_string(),
+                                    cancelled: true,
+                                },
+                            )
+                        })
+                        .collect();
+                    let _ = tx.send(WorkerEvent::BatchFinished { results }).await;
+                }
+                if batch.is_empty() {
+                    if dispatch.wake_rx.recv().await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
+                let default_policy = *dispatch.default_conflict_policy.lock();
+                if batch.len() >= 2 {
+                    run_small_file_batch(&session, batch, default_policy, &tx).await;
+                } else if let Some(job) = batch.into_iter().next() {
+                    run_single_transfer_job(&session, job, default_policy, &tx).await;
+                }
+            }
+        })
+        .detach();
+}
+
+async fn run_small_file_batch(
+    session: &SftpSession,
+    batch: Vec<QueuedTransferJob>,
+    default_policy: Option<TransferConflictPolicy>,
+    tx: &async_channel::Sender<WorkerEvent>,
+) {
+    let ids: Vec<Uuid> = batch.iter().map(|j| j.id).collect();
+    let _ = tx.try_send(WorkerEvent::BatchStarted { ids });
+
+    let direction = batch[0].direction;
+    match direction {
+        TransferDirection::Download => {
+            let mut ready_jobs: Vec<QueuedTransferJob> = Vec::with_capacity(batch.len());
+            let mut ready_reqs: Vec<SmallDownloadRequest> = Vec::with_capacity(batch.len());
+            let mut immediate_results: Vec<(Uuid, BatchItemResult)> = Vec::new();
+            let mut conflicts: Vec<ConflictInfo> = Vec::new();
+
+            for job in batch {
+                if job.cancel_flag.load(Ordering::Acquire) {
+                    immediate_results.push((
+                        job.id,
+                        BatchItemResult::Failed {
+                            error: "Transfer cancelled".to_string(),
+                            cancelled: true,
+                        },
+                    ));
+                    continue;
+                }
+                let policy = match job.conflict_override.or(default_policy) {
+                    Some(p) => p,
+                    None => {
+                        if let Ok(meta) = std::fs::symlink_metadata(&job.local_path) {
+                            if meta.file_type().is_dir() {
+                                immediate_results.push((
+                                    job.id,
+                                    BatchItemResult::Failed {
+                                        error: format!(
+                                            "Cannot overwrite local directory with file: {}",
+                                            job.local_path.display()
+                                        ),
+                                        cancelled: false,
+                                    },
+                                ));
+                                continue;
+                            }
+                            if meta.file_type().is_symlink() {
+                                immediate_results.push((
+                                    job.id,
+                                    BatchItemResult::Failed {
+                                        error: "Refusing to overwrite symlink at destination"
+                                            .to_string(),
+                                        cancelled: false,
+                                    },
+                                ));
+                                continue;
+                            }
+                            let dest_size = Some(meta.len());
+                            let dest_mtime = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs());
+                            let can_resume = meta.is_file()
+                                && job.source_size.is_some_and(|s| meta.len() < s);
+                            conflicts.push(ConflictInfo {
+                                item_id: job.id,
+                                direction: job.direction,
+                                file_name: job.display_name,
+                                source_size: job.source_size,
+                                dest_size,
+                                source_mtime: job.source_mtime,
+                                dest_mtime,
+                                can_resume,
+                            });
+                            continue;
+                        }
+                        TransferConflictPolicy::Overwrite
+                    }
+                };
+                ready_reqs.push(SmallDownloadRequest {
+                    remote_path: job.remote_path.clone(),
+                    dest_path: job.local_path.clone(),
+                    known_size: job.source_size.unwrap_or(0),
+                    known_mtime: job.source_mtime,
+                    policy,
+                });
+                ready_jobs.push(job);
+            }
+
+            for info in conflicts {
+                let _ = tx.send(WorkerEvent::Conflict { info }).await;
+            }
+            if !immediate_results.is_empty() {
+                let _ = tx
+                    .send(WorkerEvent::BatchFinished {
+                        results: immediate_results,
+                    })
+                    .await;
+            }
+            if ready_jobs.is_empty() {
+                return;
+            }
+
+            let batch_cancel = Arc::new(AtomicBool::new(false));
+            match session.download_small_files_batch(ready_reqs, Arc::clone(&batch_cancel)) {
+                Ok(outcomes) => {
+                    let mut results = Vec::with_capacity(outcomes.len());
+                    for (job, res) in ready_jobs.into_iter().zip(outcomes) {
+                        let item_res = match res {
+                            Ok(outcome) => BatchItemResult::Completed(outcome),
+                            Err(error) => {
+                                let cancelled = job.cancel_flag.load(Ordering::Acquire)
+                                    || error.eq_ignore_ascii_case("Transfer cancelled");
+                                BatchItemResult::Failed { error, cancelled }
+                            }
+                        };
+                        results.push((job.id, item_res));
+                    }
+                    let _ = tx.send(WorkerEvent::BatchFinished { results }).await;
+                }
+                Err(_) => {
+                    // Transport drop or SCP-only server: fall back cleanly to per-file streaming
+                    // (which includes automatic retry + resume + SCP fallback).
+                    for job in ready_jobs {
+                        run_single_transfer_job(session, job, default_policy, tx).await;
+                    }
+                }
+            }
+        }
+        TransferDirection::Upload => {
+            // If any jobs need conflict checking, pipeline a single `SSH_FXP_STAT` batch!
+            let mut need_stat_indices = Vec::new();
+            let mut stat_paths = Vec::new();
+            for (i, job) in batch.iter().enumerate() {
+                if !job.cancel_flag.load(Ordering::Acquire)
+                    && job.conflict_override.or(default_policy).is_none()
+                {
+                    need_stat_indices.push(i);
+                    stat_paths.push(job.remote_path.clone());
+                }
+            }
+            let stat_map: HashMap<usize, Result<Option<fjord_ssh::sftp::SftpStat>, String>> =
+                if stat_paths.is_empty() {
+                    HashMap::new()
+                } else {
+                    match session.stat_paths_batch(stat_paths) {
+                        Ok(res) => need_stat_indices.into_iter().zip(res).collect(),
+                        Err(_) => {
+                            for job in batch {
+                                run_single_transfer_job(session, job, default_policy, tx).await;
+                            }
+                            return;
+                        }
+                    }
+                };
+
+            let mut ready_jobs = Vec::with_capacity(batch.len());
+            let mut ready_reqs = Vec::with_capacity(batch.len());
+            let mut fallback_jobs = Vec::new();
+            let mut immediate_results = Vec::new();
+            let mut conflicts = Vec::new();
+
+            for (i, job) in batch.into_iter().enumerate() {
+                if job.cancel_flag.load(Ordering::Acquire) {
+                    immediate_results.push((
+                        job.id,
+                        BatchItemResult::Failed {
+                            error: "Transfer cancelled".to_string(),
+                            cancelled: true,
+                        },
+                    ));
+                    continue;
+                }
+                let eff_policy = match job.conflict_override.or(default_policy) {
+                    Some(p) => p,
+                    None => match stat_map.get(&i) {
+                        Some(Ok(Some(stat))) if stat.is_dir => {
+                            immediate_results.push((
+                                job.id,
+                                BatchItemResult::Failed {
+                                    error: format!(
+                                        "Cannot overwrite remote directory with file: {}",
+                                        job.remote_path
+                                    ),
+                                    cancelled: false,
+                                },
+                            ));
+                            continue;
+                        }
+                        Some(Ok(Some(stat))) => {
+                            let can_resume =
+                                job.source_size.is_some_and(|s| stat.size < s);
+                            conflicts.push(ConflictInfo {
+                                item_id: job.id,
+                                direction: job.direction,
+                                file_name: job.display_name,
+                                source_size: job.source_size,
+                                dest_size: Some(stat.size),
+                                source_mtime: job.source_mtime,
+                                dest_mtime: stat.mtime,
+                                can_resume,
+                            });
+                            continue;
+                        }
+                        Some(Ok(None)) => TransferConflictPolicy::Overwrite,
+                        Some(Err(err)) => {
+                            immediate_results.push((
+                                job.id,
+                                BatchItemResult::Failed {
+                                    error: err.clone(),
+                                    cancelled: false,
+                                },
+                            ));
+                            continue;
+                        }
+                        None => TransferConflictPolicy::Overwrite,
+                    },
+                };
+
+                // Batch uploader handles unconditional overwrites (including newly verified missing
+                // targets); conditional policies (`Skip` / `Rename` / `OverwriteIfNewer`) use the
+                // single-file streaming path.
+                if eff_policy == TransferConflictPolicy::Overwrite {
+                    ready_reqs.push(SmallUploadRequest {
+                        local_path: job.local_path.clone(),
+                        remote_path: job.remote_path.clone(),
+                        policy: eff_policy,
+                    });
+                    ready_jobs.push(job);
+                } else {
+                    fallback_jobs.push(job);
+                }
+            }
+
+            for info in conflicts {
+                let _ = tx.send(WorkerEvent::Conflict { info }).await;
+            }
+            if !immediate_results.is_empty() {
+                let _ = tx
+                    .send(WorkerEvent::BatchFinished {
+                        results: immediate_results,
+                    })
+                    .await;
+            }
+            if !ready_jobs.is_empty() {
+                let batch_cancel = Arc::new(AtomicBool::new(false));
+                match session.upload_small_files_batch(ready_reqs, Arc::clone(&batch_cancel)) {
+                    Ok(outcomes) => {
+                        let mut results = Vec::with_capacity(outcomes.len());
+                        for (job, res) in ready_jobs.into_iter().zip(outcomes) {
+                            let item_res = match res {
+                                Ok(outcome) => BatchItemResult::Completed(outcome),
+                                Err(error) => {
+                                    let cancelled = job.cancel_flag.load(Ordering::Acquire)
+                                        || error.eq_ignore_ascii_case("Transfer cancelled");
+                                    BatchItemResult::Failed { error, cancelled }
+                                }
+                            };
+                            results.push((job.id, item_res));
+                        }
+                        let _ = tx.send(WorkerEvent::BatchFinished { results }).await;
+                    }
+                    Err(_) => {
+                        for job in ready_jobs {
+                            run_single_transfer_job(session, job, default_policy, tx).await;
+                        }
+                    }
+                }
+            }
+            for job in fallback_jobs {
+                run_single_transfer_job(session, job, default_policy, tx).await;
+            }
+        }
+    }
+}
+
+async fn run_single_transfer_job(
+    session: &SftpSession,
+    job: QueuedTransferJob,
+    default_policy: Option<TransferConflictPolicy>,
+    tx: &async_channel::Sender<WorkerEvent>,
+) {
+    let id = job.id;
+    let cancel = job.cancel_flag;
+    if cancel.load(Ordering::Acquire) {
+        let _ = tx
+            .send(WorkerEvent::BatchFinished {
+                results: vec![(
+                    id,
+                    BatchItemResult::Failed {
+                        error: "Transfer cancelled".to_string(),
+                        cancelled: true,
+                    },
+                )],
+            })
+            .await;
+        return;
+    }
+
+    let _ = tx.try_send(WorkerEvent::BatchStarted { ids: vec![id] });
+
+    let policy = job.conflict_override.or(default_policy);
+    let resolved_policy = match policy {
+        Some(p) => p,
+        None => match job.direction {
+            TransferDirection::Download => {
+                if let Ok(meta) = std::fs::symlink_metadata(&job.local_path) {
+                    if meta.file_type().is_dir() {
+                        let _ = tx
+                            .send(WorkerEvent::BatchFinished {
+                                results: vec![(
+                                    id,
+                                    BatchItemResult::Failed {
+                                        error: format!(
+                                            "Cannot overwrite local directory with file: {}",
+                                            job.local_path.display()
+                                        ),
+                                        cancelled: false,
+                                    },
+                                )],
+                            })
+                            .await;
+                        return;
+                    }
+                    if meta.file_type().is_symlink() {
+                        let _ = tx
+                            .send(WorkerEvent::BatchFinished {
+                                results: vec![(
+                                    id,
+                                    BatchItemResult::Failed {
+                                        error: "Refusing to overwrite symlink at destination"
+                                            .to_string(),
+                                        cancelled: false,
+                                    },
+                                )],
+                            })
+                            .await;
+                        return;
+                    }
+                    let dest_size = Some(meta.len());
+                    let dest_mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs());
+                    let can_resume =
+                        meta.is_file() && job.source_size.is_some_and(|s| meta.len() < s);
+                    let _ = tx
+                        .send(WorkerEvent::Conflict {
+                            info: ConflictInfo {
+                                item_id: id,
+                                direction: job.direction,
+                                file_name: job.display_name,
+                                source_size: job.source_size,
+                                dest_size,
+                                source_mtime: job.source_mtime,
+                                dest_mtime,
+                                can_resume,
+                            },
+                        })
+                        .await;
+                    return;
+                }
+                TransferConflictPolicy::Overwrite
+            }
+            TransferDirection::Upload => match session.stat_blocking(job.remote_path.clone()) {
+                _ if cancel.load(Ordering::Acquire) => {
+                    let _ = tx
+                        .send(WorkerEvent::BatchFinished {
+                            results: vec![(
+                                id,
+                                BatchItemResult::Failed {
+                                    error: "Transfer cancelled".to_string(),
+                                    cancelled: true,
+                                },
+                            )],
+                        })
+                        .await;
+                    return;
+                }
+                Ok(Some(stat)) if stat.is_dir => {
+                    let _ = tx
+                        .send(WorkerEvent::BatchFinished {
+                            results: vec![(
+                                id,
+                                BatchItemResult::Failed {
+                                    error: format!(
+                                        "Cannot overwrite remote directory with file: {}",
+                                        job.remote_path
+                                    ),
+                                    cancelled: false,
+                                },
+                            )],
+                        })
+                        .await;
+                    return;
+                }
+                Ok(Some(stat)) => {
+                    let can_resume = job.source_size.is_some_and(|s| stat.size < s);
+                    let _ = tx
+                        .send(WorkerEvent::Conflict {
+                            info: ConflictInfo {
+                                item_id: id,
+                                direction: job.direction,
+                                file_name: job.display_name,
+                                source_size: job.source_size,
+                                dest_size: Some(stat.size),
+                                source_mtime: job.source_mtime,
+                                dest_mtime: stat.mtime,
+                                can_resume,
+                            },
+                        })
+                        .await;
+                    return;
+                }
+                Ok(None) => TransferConflictPolicy::Overwrite,
+                Err(error) => {
+                    let _ = tx
+                        .send(WorkerEvent::BatchFinished {
+                            results: vec![(
+                                id,
+                                BatchItemResult::Failed {
+                                    error,
+                                    cancelled: false,
+                                },
+                            )],
+                        })
+                        .await;
+                    return;
+                }
+            },
+        },
+    };
+
+    let progress_tx = tx.clone();
+    let result = match job.direction {
+        TransferDirection::Download => {
+            let dest_dir = job
+                .local_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            session.download_file_streaming(
+                job.remote_path,
+                dest_dir,
+                resolved_policy,
+                job.source_size,
+                job.source_mtime,
+                Arc::clone(&cancel),
+                |progress| {
+                    let _ = progress_tx.try_send(WorkerEvent::Progress { id, progress });
+                },
+            )
+        }
+        TransferDirection::Upload => session.upload_file_streaming(
+            job.local_path,
+            job.remote_path,
+            resolved_policy,
+            Arc::clone(&cancel),
+            |progress| {
+                let _ = progress_tx.try_send(WorkerEvent::Progress { id, progress });
+            },
+        ),
+    };
+
+    let item_res = match result {
+        Ok(outcome) => BatchItemResult::Completed(outcome),
+        Err(error) => {
+            let cancelled =
+                cancel.load(Ordering::Acquire) || error.eq_ignore_ascii_case("Transfer cancelled");
+            BatchItemResult::Failed { error, cancelled }
+        }
+    };
+    let _ = tx
+        .send(WorkerEvent::BatchFinished {
+            results: vec![(id, item_res)],
+        })
+        .await;
+}
 
 impl SftpBrowserView {
     pub(super) fn enqueue_local_paths_for_upload(
@@ -476,8 +1153,42 @@ impl SftpBrowserView {
         total: Option<u64>,
         source_mtime: Option<u64>,
     ) {
+        self.push_transfer_with_override(
+            direction,
+            local_path,
+            remote_path,
+            display_name,
+            total,
+            source_mtime,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_transfer_with_override(
+        &mut self,
+        direction: TransferDirection,
+        local_path: PathBuf,
+        remote_path: String,
+        display_name: String,
+        total: Option<u64>,
+        source_mtime: Option<u64>,
+        conflict_override: Option<TransferConflictPolicy>,
+    ) {
         let id = Uuid::new_v4();
         let idx = self.queue.len();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.dispatch.push_job(QueuedTransferJob {
+            id,
+            direction,
+            local_path: local_path.clone(),
+            remote_path: remote_path.clone(),
+            display_name: display_name.clone(),
+            source_size: total,
+            source_mtime,
+            cancel_flag: Arc::clone(&cancel_flag),
+            conflict_override,
+        });
         self.queue.push(TransferItem {
             id,
             direction,
@@ -489,251 +1200,63 @@ impl SftpBrowserView {
             total,
             source_mtime,
             speed_bps: 0.0,
-            cancel_flag: Arc::new(AtomicBool::new(false)),
-            conflict_override: None,
+            cancel_flag,
+            conflict_override,
             detail: None,
         });
         self.queue_index.insert(id, idx);
         self.queue_counts.inc(&TransferStatus::Queued);
     }
 
-    pub(super) fn pump_queue(&mut self, cx: &mut Context<Self>) {
-        if self.queue_paused {
-            return;
-        }
-        let limit = self.max_concurrent_transfers();
-        while let Some(worker_slot) = self
-            .worker_busy
-            .iter()
-            .take(limit)
-            .position(|busy| !*busy)
+    fn dispatch_existing_item(&mut self, idx: usize) {
+        let item = &mut self.queue[idx];
+        item.transferred = 0;
+        item.speed_bps = 0.0;
+        item.detail = None;
+        item.cancel_flag = Arc::new(AtomicBool::new(false));
+        self.dispatch.push_job(QueuedTransferJob {
+            id: item.id,
+            direction: item.direction,
+            local_path: item.local_path.clone(),
+            remote_path: item.remote_path.clone(),
+            display_name: item.display_name.clone(),
+            source_size: item.total,
+            source_mtime: item.source_mtime,
+            cancel_flag: Arc::clone(&item.cancel_flag),
+            conflict_override: item.conflict_override,
+        });
+    }
+
+    pub(super) fn requeue_transfer_item(&mut self, item_id: Uuid) {
+        if let Some(&idx) = self.queue_index.get(&item_id)
+            && idx < self.queue.len()
         {
-            // Advance O(1) amortized cursor to the next Queued item.
-            while self.next_queued_cursor < self.queue.len()
-                && self.queue[self.next_queued_cursor].status != TransferStatus::Queued
-            {
-                self.next_queued_cursor += 1;
-            }
-            if self.next_queued_cursor >= self.queue.len() {
-                break;
-            }
-            let idx = self.next_queued_cursor;
-            self.next_queued_cursor += 1;
-
-            self.set_item_status(idx, TransferStatus::Running);
-            let item = &mut self.queue[idx];
-            item.speed_bps = 0.0;
-            item.detail = None;
-            item.cancel_flag = Arc::new(AtomicBool::new(false));
-
-            let id = item.id;
-            let direction = item.direction;
-            let local_path = item.local_path.clone();
-            let remote_path = item.remote_path.clone();
-            let display_name = item.display_name.clone();
-            let source_size = item.total;
-            let source_mtime = item.source_mtime;
-            let cancel = Arc::clone(&item.cancel_flag);
-            let policy = item.conflict_override.or(self.default_conflict_policy);
-            // Reuse this worker slot's persistent SFTP session (zero extra SSH channel opens!).
-            let session = self.worker_sessions[worker_slot].clone();
-            let tx = self.worker_tx.clone();
-            self.worker_busy[worker_slot] = true;
-
-            cx.background_executor()
-                .spawn(async move {
-                    // Pre-flight conflict check when no conflict policy has been chosen yet.
-                    if cancel.load(Ordering::Acquire) {
-                        let _ = tx
-                            .send(WorkerEvent::Failed {
-                                worker_slot,
-                                id,
-                                error: "Transfer cancelled".to_string(),
-                                cancelled: true,
-                            })
-                            .await;
-                        return;
-                    }
-                    let resolved_policy = match policy {
-                        Some(p) => p,
-                        None => match direction {
-                            TransferDirection::Download => {
-                                if let Ok(meta) = std::fs::symlink_metadata(&local_path) {
-                                    if meta.file_type().is_dir() {
-                                        let _ = tx
-                                            .send(WorkerEvent::Failed {
-                                                worker_slot,
-                                                id,
-                                                error: format!(
-                                                    "Cannot overwrite local directory with file: {}",
-                                                    local_path.display()
-                                                ),
-                                                cancelled: false,
-                                            })
-                                            .await;
-                                        return;
-                                    }
-                                    if meta.file_type().is_symlink() {
-                                        let _ = tx
-                                            .send(WorkerEvent::Failed {
-                                                worker_slot,
-                                                id,
-                                                error: "Refusing to overwrite symlink at destination"
-                                                    .to_string(),
-                                                cancelled: false,
-                                            })
-                                            .await;
-                                        return;
-                                    }
-                                    let dest_size = Some(meta.len());
-                                    let dest_mtime = meta
-                                        .modified()
-                                        .ok()
-                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                        .map(|d| d.as_secs());
-                                    let can_resume = meta.is_file()
-                                        && source_size.is_some_and(|s| meta.len() < s);
-                                    let _ = tx
-                                        .send(WorkerEvent::Conflict {
-                                            worker_slot,
-                                            info: ConflictInfo {
-                                                item_id: id,
-                                                direction,
-                                                file_name: display_name,
-                                                source_size,
-                                                dest_size,
-                                                source_mtime,
-                                                dest_mtime,
-                                                can_resume,
-                                            },
-                                        })
-                                        .await;
-                                    return;
-                                }
-                                TransferConflictPolicy::Overwrite
-                            }
-                            TransferDirection::Upload => {
-                                match session.stat_blocking(remote_path.clone()) {
-                                    _ if cancel.load(Ordering::Acquire) => {
-                                        let _ = tx
-                                            .send(WorkerEvent::Failed {
-                                                worker_slot,
-                                                id,
-                                                error: "Transfer cancelled".to_string(),
-                                                cancelled: true,
-                                            })
-                                            .await;
-                                        return;
-                                    }
-                                    Ok(Some(stat)) if stat.is_dir => {
-                                        let _ = tx
-                                            .send(WorkerEvent::Failed {
-                                                worker_slot,
-                                                id,
-                                                error: format!(
-                                                    "Cannot overwrite remote directory with file: {remote_path}"
-                                                ),
-                                                cancelled: false,
-                                            })
-                                            .await;
-                                        return;
-                                    }
-                                    Ok(Some(stat)) => {
-                                        let can_resume =
-                                            source_size.is_some_and(|s| stat.size < s);
-                                        let _ = tx
-                                            .send(WorkerEvent::Conflict {
-                                                worker_slot,
-                                                info: ConflictInfo {
-                                                    item_id: id,
-                                                    direction,
-                                                    file_name: display_name,
-                                                    source_size,
-                                                    dest_size: Some(stat.size),
-                                                    source_mtime,
-                                                    dest_mtime: stat.mtime,
-                                                    can_resume,
-                                                },
-                                            })
-                                            .await;
-                                        return;
-                                    }
-                                    Ok(None) => TransferConflictPolicy::Overwrite,
-                                    Err(err) => {
-                                        let _ = tx
-                                            .send(WorkerEvent::Failed {
-                                                worker_slot,
-                                                id,
-                                                error: err,
-                                                cancelled: false,
-                                            })
-                                            .await;
-                                        return;
-                                    }
-                                }
-                            }
-                        },
-                    };
-
-                    let progress_tx = tx.clone();
-                    let result = match direction {
-                        TransferDirection::Download => {
-                            let dest_dir = local_path
-                                .parent()
-                                .unwrap_or_else(|| Path::new("."))
-                                .to_path_buf();
-                            session.download_file_streaming(
-                                remote_path,
-                                dest_dir,
-                                resolved_policy,
-                                source_size,
-                                source_mtime,
-                                Arc::clone(&cancel),
-                                |progress| {
-                                    let _ = progress_tx
-                                        .try_send(WorkerEvent::Progress { id, progress });
-                                },
-                            )
-                        }
-                        TransferDirection::Upload => session.upload_file_streaming(
-                            local_path,
-                            remote_path,
-                            resolved_policy,
-                            Arc::clone(&cancel),
-                            |progress| {
-                                let _ =
-                                    progress_tx.try_send(WorkerEvent::Progress { id, progress });
-                            },
-                        ),
-                    };
-
-                    // Always await delivery of terminal events so a full channel can never leak a worker slot!
-                    match result {
-                        Ok(outcome) => {
-                            let _ = tx
-                                .send(WorkerEvent::Completed {
-                                    worker_slot,
-                                    id,
-                                    outcome,
-                                })
-                                .await;
-                        }
-                        Err(error) => {
-                            let cancelled = cancel.load(Ordering::Acquire)
-                                || error.eq_ignore_ascii_case("Transfer cancelled");
-                            let _ = tx
-                                .send(WorkerEvent::Failed {
-                                    worker_slot,
-                                    id,
-                                    error,
-                                    cancelled,
-                                })
-                                .await;
-                        }
-                    }
-                })
-                .detach();
+            self.set_item_status(idx, TransferStatus::Queued);
+            self.queue[idx].conflict_override = None;
+            self.dispatch_existing_item(idx);
         }
+    }
+
+    pub(super) fn retry_all_failed_transfers(&mut self, cx: &mut Context<Self>) {
+        for idx in 0..self.queue.len() {
+            if matches!(self.queue[idx].status, TransferStatus::Failed(_)) {
+                self.set_item_status(idx, TransferStatus::Queued);
+                self.queue[idx].conflict_override = None;
+                self.dispatch_existing_item(idx);
+            }
+        }
+        self.pump_queue(cx);
+        cx.emit(SftpViewEvent::StateChanged);
+        cx.notify();
+    }
+
+    pub(super) fn pump_queue(&mut self, _cx: &mut Context<Self>) {
+        self.dispatch.sync_config(
+            self.queue_paused,
+            self.max_concurrent_transfers(),
+            self.default_conflict_policy,
+        );
+        self.dispatch.wake_workers();
     }
 
     pub(super) fn handle_worker_events(&mut self, events: Vec<WorkerEvent>, cx: &mut Context<Self>) {
@@ -748,6 +1271,16 @@ impl SftpBrowserView {
 
         for ev in events {
             match ev {
+                WorkerEvent::BatchStarted { ids } => {
+                    for id in ids {
+                        if let Some(&idx) = self.queue_index.get(&id)
+                            && idx < self.queue.len()
+                            && self.queue[idx].status == TransferStatus::Queued
+                        {
+                            self.set_item_status(idx, TransferStatus::Running);
+                        }
+                    }
+                }
                 WorkerEvent::Progress { id, progress } => {
                     if let Some(&idx) = self.queue_index.get(&id)
                         && let Some(item) = self.queue.get_mut(idx)
@@ -762,10 +1295,7 @@ impl SftpBrowserView {
                         }
                     }
                 }
-                WorkerEvent::Conflict { worker_slot, info } => {
-                    if let Some(slot) = self.worker_busy.get_mut(worker_slot) {
-                        *slot = false;
-                    }
+                WorkerEvent::Conflict { info } => {
                     let already_cancelled = self
                         .queue_index
                         .get(&info.item_id)
@@ -779,7 +1309,6 @@ impl SftpBrowserView {
                             self.set_item_status(idx, TransferStatus::Cancelled);
                             self.queue[idx].detail = Some("Cancelled".to_string());
                         }
-                        need_pump = true;
                         state_changed = true;
                         continue;
                     }
@@ -793,122 +1322,111 @@ impl SftpBrowserView {
                     } else {
                         self.pending_conflicts.push_back(info);
                     }
-                    need_pump = true;
                     state_changed = true;
                 }
-                WorkerEvent::Completed {
-                    worker_slot,
-                    id,
-                    outcome,
-                } => {
-                    if let Some(slot) = self.worker_busy.get_mut(worker_slot) {
-                        *slot = false;
-                    }
-                    need_pump = true;
+                WorkerEvent::BatchFinished { results } => {
                     state_changed = true;
-                    if let Some(&idx) = self.queue_index.get(&id)
-                        && idx < self.queue.len()
-                    {
-                        let dir = self.queue[idx].direction;
-                        let name = self.queue[idx].display_name.clone();
-                        let elapsed = outcome.elapsed_ms as f64 / 1000.0;
-                        if outcome.skipped {
-                            let reason = outcome
-                                .skip_reason
-                                .unwrap_or_else(|| "already exists".to_string());
-                            self.set_item_status(idx, TransferStatus::Skipped);
-                            self.queue[idx].detail = Some(format!("Skipped ({reason})"));
-                            if let Some(batch) = self.batch_log.as_mut() {
-                                batch.record_skip();
-                            } else {
-                                self.push_log(
-                                    LogLevel::Warn,
-                                    format!("SKIP {name} ({reason})"),
-                                );
-                            }
-                        } else {
-                            self.set_item_status(idx, TransferStatus::Completed);
-                            if let Some(total) = self.queue[idx].total {
-                                self.queue[idx].transferred = total;
-                            } else {
-                                self.queue[idx].transferred =
-                                    outcome.bytes_transferred + outcome.resumed_from;
-                            }
-                            let mut notes = Vec::new();
-                            if outcome.resumed_from > 0 {
-                                notes.push(format!(
-                                    "resumed from {}",
-                                    format_bytes(outcome.resumed_from)
-                                ));
-                            }
-                            if outcome.retries > 0 {
-                                notes.push(format!(
-                                    "reconnected ×{}",
-                                    outcome.retries
-                                ));
-                            }
-                            let suffix = if notes.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" ({})", notes.join(", "))
-                            };
-                            self.queue[idx].detail = Some(format!(
-                                "{} in {:.1}s{suffix}",
-                                format_bytes(outcome.bytes_transferred),
-                                elapsed.max(0.1)
-                            ));
-                            if let Some(batch) = self.batch_log.as_mut() {
-                                batch.record_transfer(
-                                    dir,
-                                    outcome.bytes_transferred,
-                                    outcome.elapsed_ms,
-                                );
-                            } else {
-                                let verb = match dir {
-                                    TransferDirection::Upload => "UPLOAD",
-                                    TransferDirection::Download => "DOWNLOAD",
-                                };
-                                self.push_log(
-                                    LogLevel::Success,
-                                    format!(
-                                        "{verb} {name} -> {} ({} in {:.1}s){suffix}",
-                                        outcome.dest_path,
+                    for (id, item_res) in results {
+                        let Some(&idx) = self.queue_index.get(&id) else {
+                            continue;
+                        };
+                        if idx >= self.queue.len() {
+                            continue;
+                        }
+                        match item_res {
+                            BatchItemResult::Completed(outcome) => {
+                                let dir = self.queue[idx].direction;
+                                let name = self.queue[idx].display_name.clone();
+                                let elapsed = outcome.elapsed_ms as f64 / 1000.0;
+                                if outcome.skipped {
+                                    let reason = outcome
+                                        .skip_reason
+                                        .unwrap_or_else(|| "already exists".to_string());
+                                    self.set_item_status(idx, TransferStatus::Skipped);
+                                    self.queue[idx].detail = Some(format!("Skipped ({reason})"));
+                                    if let Some(batch) = self.batch_log.as_mut() {
+                                        batch.record_skip();
+                                    } else {
+                                        self.push_log(
+                                            LogLevel::Warn,
+                                            format!("SKIP {name} ({reason})"),
+                                        );
+                                    }
+                                } else {
+                                    self.set_item_status(idx, TransferStatus::Completed);
+                                    if let Some(total) = self.queue[idx].total {
+                                        self.queue[idx].transferred = total;
+                                    } else {
+                                        self.queue[idx].transferred =
+                                            outcome.bytes_transferred + outcome.resumed_from;
+                                    }
+                                    let mut notes = Vec::new();
+                                    if outcome.resumed_from > 0 {
+                                        notes.push(format!(
+                                            "resumed from {}",
+                                            format_bytes(outcome.resumed_from)
+                                        ));
+                                    }
+                                    if outcome.retries > 0 {
+                                        notes.push(format!("reconnected ×{}", outcome.retries));
+                                    }
+                                    let suffix = if notes.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" ({})", notes.join(", "))
+                                    };
+                                    self.queue[idx].detail = Some(format!(
+                                        "{} in {:.1}s{suffix}",
                                         format_bytes(outcome.bytes_transferred),
                                         elapsed.max(0.1)
-                                    ),
-                                );
+                                    ));
+                                    if let Some(batch) = self.batch_log.as_mut() {
+                                        batch.record_transfer(
+                                            dir,
+                                            outcome.bytes_transferred,
+                                            outcome.elapsed_ms,
+                                        );
+                                    } else {
+                                        let verb = match dir {
+                                            TransferDirection::Upload => "UPLOAD",
+                                            TransferDirection::Download => "DOWNLOAD",
+                                        };
+                                        self.push_log(
+                                            LogLevel::Success,
+                                            format!(
+                                                "{verb} {name} -> {} ({} in {:.1}s){suffix}",
+                                                outcome.dest_path,
+                                                format_bytes(outcome.bytes_transferred),
+                                                elapsed.max(0.1)
+                                            ),
+                                        );
+                                    }
+                                    match dir {
+                                        TransferDirection::Download => {
+                                            self.pending_local_refresh = true
+                                        }
+                                        TransferDirection::Upload => {
+                                            self.pending_remote_refresh = true
+                                        }
+                                    }
+                                }
                             }
-                            match dir {
-                                TransferDirection::Download => self.pending_local_refresh = true,
-                                TransferDirection::Upload => self.pending_remote_refresh = true,
+                            BatchItemResult::Failed { error, cancelled } => {
+                                let name = self.queue[idx].display_name.clone();
+                                if cancelled {
+                                    self.set_item_status(idx, TransferStatus::Cancelled);
+                                    self.queue[idx].detail = Some("Cancelled".to_string());
+                                    self.push_log(LogLevel::Warn, format!("CANCELLED {name}"));
+                                } else {
+                                    self.set_item_status(idx, TransferStatus::Failed(error.clone()));
+                                    self.queue[idx].detail = Some(error.clone());
+                                    // Always log individual failures immediately even in batch mode.
+                                    self.push_log(
+                                        LogLevel::Error,
+                                        format!("FAILED {name}: {error}"),
+                                    );
+                                }
                             }
-                        }
-                    }
-                }
-                WorkerEvent::Failed {
-                    worker_slot,
-                    id,
-                    error,
-                    cancelled,
-                } => {
-                    if let Some(slot) = self.worker_busy.get_mut(worker_slot) {
-                        *slot = false;
-                    }
-                    need_pump = true;
-                    state_changed = true;
-                    if let Some(&idx) = self.queue_index.get(&id)
-                        && idx < self.queue.len()
-                    {
-                        let name = self.queue[idx].display_name.clone();
-                        if cancelled {
-                            self.set_item_status(idx, TransferStatus::Cancelled);
-                            self.queue[idx].detail = Some("Cancelled".to_string());
-                            self.push_log(LogLevel::Warn, format!("CANCELLED {name}"));
-                        } else {
-                            self.set_item_status(idx, TransferStatus::Failed(error.clone()));
-                            self.queue[idx].detail = Some(error.clone());
-                            // Always log individual failures immediately even in batch mode.
-                            self.push_log(LogLevel::Error, format!("FAILED {name}: {error}"));
                         }
                     }
                 }
@@ -1056,8 +1574,13 @@ impl SftpBrowserView {
             && self.remote_scans_in_flight == 0
             && self.local_scans_in_flight == 0;
         if all_idle && self.active_conflict.is_none() && self.pending_conflicts.is_empty() {
-            // Reset batch-scoped "Apply to all" once the batch finishes so future transfers ask again.
-            self.default_conflict_policy = None;
+            // Reset batch-scoped "Apply to all" once the batch finishes back to the configured pref.
+            self.default_conflict_policy = parse_default_conflict_policy(&self.prefs.conflict_policy);
+            self.dispatch.sync_config(
+                self.queue_paused,
+                self.max_concurrent_transfers(),
+                self.default_conflict_policy,
+            );
         }
 
         // Flush periodic or final batch-summary log line.
@@ -1158,7 +1681,7 @@ impl SftpBrowserView {
                     self.queue[idx].conflict_override = Some(policy);
                     if self.queue[idx].status == TransferStatus::AwaitingConflict {
                         self.set_item_status(idx, TransferStatus::Queued);
-                        self.next_queued_cursor = self.next_queued_cursor.min(idx);
+                        self.dispatch_existing_item(idx);
                     }
                 }
             }
@@ -1168,7 +1691,7 @@ impl SftpBrowserView {
             self.queue[idx].conflict_override = Some(policy);
             if self.queue[idx].status == TransferStatus::AwaitingConflict {
                 self.set_item_status(idx, TransferStatus::Queued);
-                self.next_queued_cursor = self.next_queued_cursor.min(idx);
+                self.dispatch_existing_item(idx);
             }
         }
         self.conflict_apply_all = false;
@@ -1179,6 +1702,7 @@ impl SftpBrowserView {
 
     pub(super) fn cancel_all_active_transfers(&mut self, cx: &mut Context<Self>) {
         let mut cancelled_any = false;
+        self.dispatch.clear_pending();
         for cancel in &self.active_scan_cancels {
             if !cancel.swap(true, Ordering::AcqRel) {
                 cancelled_any = true;
@@ -1212,6 +1736,7 @@ impl SftpBrowserView {
     /// transfer queue in one click.
     pub(super) fn clear_all_transfers(&mut self, cx: &mut Context<Self>) {
         let removed = self.queue.len();
+        self.dispatch.clear_pending();
         let mut cancelled_scans = false;
         for cancel in &self.active_scan_cancels {
             if !cancel.swap(true, Ordering::AcqRel) {
@@ -1231,12 +1756,16 @@ impl SftpBrowserView {
         self.queue.clear();
         self.queue_index.clear();
         self.queue_counts = QueueCounts::default();
-        self.next_queued_cursor = 0;
         self.active_conflict = None;
         self.pending_conflicts.clear();
-        self.default_conflict_policy = None;
+        self.default_conflict_policy = parse_default_conflict_policy(&self.prefs.conflict_policy);
         self.batch_log = None;
         self.queue_paused = false;
+        self.dispatch.sync_config(
+            false,
+            self.max_concurrent_transfers(),
+            self.default_conflict_policy,
+        );
 
         if removed > 0 || cancelled_scans {
             self.push_log(

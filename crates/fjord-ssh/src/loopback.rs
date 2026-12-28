@@ -119,6 +119,9 @@ pub struct LoopbackSshOptions {
     /// When true, reverse batches of >= 2 pipelined SFTP responses before sending them back
     /// to test out-of-order response matching per `draft-ietf-secsh-filexfer-02`.
     pub sftp_reorder_replies: bool,
+    /// Optional artificial round-trip delay injected once per flushed SFTP request batch to
+    /// model real WAN RTT (e.g. 20ms) when benchmarking small-file pipelining.
+    pub sftp_rtt_delay: Option<Duration>,
     /// When true, bind on `[::1]:0` (IPv6 loopback) instead of `127.0.0.1:0`.
     pub bind_ipv6: bool,
 }
@@ -144,6 +147,7 @@ impl Default for LoopbackSshOptions {
             sftp_drop_once_after_reads: None,
             sftp_drop_once_after_writes: None,
             sftp_reorder_replies: false,
+            sftp_rtt_delay: None,
             bind_ipv6: false,
         }
     }
@@ -286,6 +290,7 @@ impl LoopbackSshServer {
             sftp_drop_once_after_reads: opts.sftp_drop_once_after_reads,
             sftp_drop_once_after_writes: opts.sftp_drop_once_after_writes,
             sftp_reorder_replies: opts.sftp_reorder_replies,
+            sftp_rtt_delay: opts.sftp_rtt_delay,
             sftp_read_drop_fired: AtomicBool::new(false),
             sftp_write_drop_fired: AtomicBool::new(false),
             active_sessions: Arc::clone(&active_sessions),
@@ -437,6 +442,7 @@ struct SharedServerState {
     sftp_drop_once_after_reads: Option<u64>,
     sftp_drop_once_after_writes: Option<u64>,
     sftp_reorder_replies: bool,
+    sftp_rtt_delay: Option<Duration>,
     sftp_read_drop_fired: AtomicBool,
     sftp_write_drop_fired: AtomicBool,
     active_sessions: Arc<Mutex<Vec<server::Handle>>>,
@@ -1010,11 +1016,26 @@ impl Handler for LoopbackClientHandler {
             if self.shared.sftp_reorder_replies && responses.len() >= 2 {
                 responses.reverse();
             }
-            for resp in responses {
-                let mut framed = Vec::with_capacity(4 + resp.len());
-                framed.extend_from_slice(&(resp.len() as u32).to_be_bytes());
-                framed.extend_from_slice(&resp);
-                session.data(channel, framed)?;
+            if let Some(delay) = self.shared.sftp_rtt_delay
+                && !responses.is_empty()
+            {
+                let mut combined = Vec::new();
+                for resp in responses {
+                    combined.extend_from_slice(&(resp.len() as u32).to_be_bytes());
+                    combined.extend_from_slice(&resp);
+                }
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = handle.data(channel, combined).await;
+                });
+            } else {
+                for resp in responses {
+                    let mut framed = Vec::with_capacity(4 + resp.len());
+                    framed.extend_from_slice(&(resp.len() as u32).to_be_bytes());
+                    framed.extend_from_slice(&resp);
+                    session.data(channel, framed)?;
+                }
             }
             if trigger_drop {
                 let _ = session.disconnect(

@@ -520,29 +520,7 @@ impl SftpBrowserView {
                                                         .on_mouse_down(
                                                             MouseButton::Left,
                                                             cx.listener(move |this, _, _, cx| {
-                                                                if let Some(&idx) =
-                                                                    this.queue_index.get(&item_id)
-                                                                    && idx < this.queue.len()
-                                                                {
-                                                                    this.set_item_status(
-                                                                        idx,
-                                                                        TransferStatus::Queued,
-                                                                    );
-                                                                    this.queue[idx].transferred = 0;
-                                                                    this.queue[idx].speed_bps = 0.0;
-                                                                    this.queue[idx].detail = None;
-                                                                    this.queue[idx]
-                                                                        .conflict_override = None;
-                                                                    this.queue[idx]
-                                                                        .cancel_flag
-                                                                        .store(
-                                                                            false,
-                                                                            Ordering::Release,
-                                                                        );
-                                                                    this.next_queued_cursor =
-                                                                        this.next_queued_cursor
-                                                                            .min(idx);
-                                                                }
+                                                                this.requeue_transfer_item(item_id);
                                                                 this.pump_queue(cx);
                                                                 cx.emit(SftpViewEvent::StateChanged);
                                                                 cx.notify();
@@ -933,6 +911,11 @@ impl SftpBrowserView {
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
                                                 this.queue_paused = !this.queue_paused;
+                                                this.dispatch.sync_config(
+                                                    this.queue_paused,
+                                                    this.max_concurrent_transfers(),
+                                                    this.default_conflict_policy,
+                                                );
                                                 if !this.queue_paused {
                                                     this.pump_queue(cx);
                                                 }
@@ -961,30 +944,7 @@ impl SftpBrowserView {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
-                                                    for idx in 0..this.queue.len() {
-                                                        if matches!(
-                                                            this.queue[idx].status,
-                                                            TransferStatus::Failed(_)
-                                                        ) {
-                                                            this.set_item_status(
-                                                                idx,
-                                                                TransferStatus::Queued,
-                                                            );
-                                                            this.queue[idx].transferred = 0;
-                                                            this.queue[idx].speed_bps = 0.0;
-                                                            this.queue[idx].detail = None;
-                                                            this.queue[idx].conflict_override =
-                                                                None;
-                                                            this.queue[idx]
-                                                                .cancel_flag
-                                                                .store(false, Ordering::Release);
-                                                            this.next_queued_cursor =
-                                                                this.next_queued_cursor.min(idx);
-                                                        }
-                                                    }
-                                                    this.pump_queue(cx);
-                                                    cx.emit(SftpViewEvent::StateChanged);
-                                                    cx.notify();
+                                                    this.retry_all_failed_transfers(cx);
                                                     cx.stop_propagation();
                                                 }),
                                             )
@@ -1020,9 +980,16 @@ impl SftpBrowserView {
                                                         this.queue_index.insert(item.id, i);
                                                         this.queue_counts.inc(&item.status);
                                                     }
-                                                    this.next_queued_cursor = 0;
                                                     if this.queue.is_empty() {
-                                                        this.default_conflict_policy = None;
+                                                        this.default_conflict_policy =
+                                                            parse_default_conflict_policy(
+                                                                &this.prefs.conflict_policy,
+                                                            );
+                                                        this.dispatch.sync_config(
+                                                            this.queue_paused,
+                                                            this.max_concurrent_transfers(),
+                                                            this.default_conflict_policy,
+                                                        );
                                                     }
                                                     cx.notify();
                                                     cx.stop_propagation();
