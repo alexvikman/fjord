@@ -267,10 +267,7 @@ impl TextFieldState {
                 };
             }
             if !mods.shift && key.eq_ignore_ascii_case("c") {
-                if !masked && self.has_selection() {
-                    let text = self.selected_text();
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
+                self.copy_selection(masked, cx);
                 return KeyEditOutcome {
                     handled: true,
                     text_changed: false,
@@ -278,9 +275,7 @@ impl TextFieldState {
             }
             if !mods.shift && key.eq_ignore_ascii_case("x") {
                 let mut changed = false;
-                if !masked && self.has_selection() {
-                    let text = self.selected_text();
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                if self.copy_selection(masked, cx) {
                     changed = self.delete_selection();
                 }
                 return KeyEditOutcome {
@@ -289,20 +284,7 @@ impl TextFieldState {
                 };
             }
             if key.eq_ignore_ascii_case("v") {
-                let mut changed = false;
-                if let Some(item) = cx.read_from_clipboard()
-                    && let Some(mut raw) = item.text()
-                {
-                    let mut sanitized = sanitize_single_line(&raw);
-                    if !sanitized.is_empty() {
-                        self.replace_selection_with(&sanitized);
-                        changed = true;
-                    }
-                    if masked {
-                        raw.zeroize();
-                        sanitized.zeroize();
-                    }
-                }
+                let changed = self.paste_from_clipboard(masked, cx);
                 return KeyEditOutcome {
                     handled: true,
                     text_changed: changed,
@@ -495,6 +477,47 @@ impl TextFieldState {
         let new_pos = start + insert.len();
         core.cursor = new_pos;
         core.anchor = new_pos;
+    }
+
+    /// Copy the currently selected text to the system clipboard (no-op for masked fields or empty selection).
+    pub fn copy_selection(&self, masked: bool, cx: &mut App) -> bool {
+        if masked || !self.has_selection() {
+            return false;
+        }
+        let text = self.selected_text();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+
+    /// Insert sanitized single-line clipboard text, replacing any active selection.
+    /// Returns `true` if any sanitized characters were inserted.
+    pub fn paste_text(&self, raw: &str, masked: bool) -> bool {
+        let mut sanitized = sanitize_single_line(raw);
+        let changed = if !sanitized.is_empty() {
+            self.replace_selection_with(&sanitized);
+            true
+        } else {
+            false
+        };
+        if masked {
+            sanitized.zeroize();
+        }
+        changed
+    }
+
+    /// Read text from the system clipboard and paste it as sanitized single-line input.
+    /// Returns `true` if the field text changed.
+    pub fn paste_from_clipboard(&self, masked: bool, cx: &mut App) -> bool {
+        let mut changed = false;
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(mut raw) = item.text()
+        {
+            changed = self.paste_text(&raw, masked);
+            if masked {
+                raw.zeroize();
+            }
+        }
+        changed
     }
 
     pub fn delete_selection(&self) -> bool {
@@ -1098,5 +1121,13 @@ mod tests {
         // ordered_range always clamps mid-UTF-8 byte offsets safely to char boundaries.
         let multi = "Åäö🚀";
         assert_eq!(ordered_range(multi, 1, 7), (0, 6));
+
+        // paste_text sanitizes control/newline characters and replaces active selection.
+        let search_field = TextFieldState::with_text("old query");
+        search_field.select_all();
+        assert!(search_field.paste_text("error:\n404\r\n", false));
+        assert_eq!(search_field.text(), "error:404");
+        assert!(!search_field.paste_text("\r\n\x00", false));
+        assert_eq!(search_field.text(), "error:404");
     }
 }

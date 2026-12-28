@@ -127,8 +127,34 @@ impl TerminalView {
         }
     }
 
-    pub(super) fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn on_search_copy(
+        &mut self,
+        _: &Copy,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_query.copy_selection(false, cx);
+    }
+
+    pub(super) fn on_search_paste(
+        &mut self,
+        _: &Paste,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_query.paste_from_clipboard(false, cx) {
+            self.run_search(true);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn render_search_bar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = self.theme.clone();
+        let search_focused = window.is_window_active() && self.search_focus_handle.is_focused(window);
         let query_empty = self.search_query.is_empty();
         let count_text: SharedString = if self.search_error.is_some() {
             "Invalid regex".into()
@@ -147,6 +173,8 @@ impl TerminalView {
             .id(("term-search-bar", self.id.as_u128() as usize))
             .occlude()
             .track_focus(&self.search_focus_handle)
+            .on_action(cx.listener(Self::on_search_copy))
+            .on_action(cx.listener(Self::on_search_paste))
             .on_key_down(cx.listener(Self::on_search_key_down))
             .on_mouse_down(
                 MouseButton::Left,
@@ -155,6 +183,8 @@ impl TerminalView {
                     cx.stop_propagation();
                 }),
             )
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .absolute()
             .top(px(10.0))
             .right(px(20.0))
@@ -166,8 +196,10 @@ impl TerminalView {
             .border_1()
             .border_color(if self.search_error.is_some() {
                 rgb(0xe06c75).into()
-            } else {
+            } else if search_focused {
                 theme.accent
+            } else {
+                theme.tab_border
             })
             .flex()
             .items_center()
@@ -178,7 +210,7 @@ impl TerminalView {
                 ("term-search-input", self.id.as_u128() as usize),
                 &self.search_query,
                 "Find in scrollback…",
-                true,
+                search_focused,
                 TextFieldStyle {
                     font_family: self.font_config.family.clone(),
                     font_size: px(12.0),

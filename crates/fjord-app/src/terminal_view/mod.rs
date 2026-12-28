@@ -1690,69 +1690,74 @@ impl Render for TerminalView {
         let entity = cx.entity().clone();
 
         div()
-            .id(("terminal-view", self.id.as_u128() as usize))
-            .key_context("Terminal")
-            .track_focus(&self.focus_handle)
+            .id(("terminal-pane", self.id.as_u128() as usize))
             .relative()
             .size_full()
             .overflow_hidden()
             .bg(theme.terminal_bg)
-            .cursor(if context_menu.is_some()
-                || self.scrollbar_hovered
-                || self.scrollbar_dragging.is_some()
-            {
-                CursorStyle::Arrow
-            } else if hovered_url.is_some() {
-                CursorStyle::PointingHand
-            } else if self.is_selecting {
-                CursorStyle::IBeam
-            } else if self.terminal.mouse_reporting_active() && !self.shift_held {
-                CursorStyle::Arrow
-            } else {
-                CursorStyle::IBeam
-            })
-            .on_action(cx.listener(Self::copy))
-            .on_action(cx.listener(Self::copy_last_command_output))
-            .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(Self::clear_terminal))
-            .on_action(cx.listener(Self::reset_terminal))
-            .on_action(cx.listener(Self::scroll_page_up))
-            .on_action(cx.listener(Self::scroll_page_down))
-            .on_action(cx.listener(Self::scroll_to_bottom))
-            .on_action(cx.listener(Self::prev_prompt))
-            .on_action(cx.listener(Self::next_prompt))
-            .on_key_down(cx.listener(Self::on_key_down))
-            .on_key_up(cx.listener(Self::on_key_up))
-            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if !*hovered {
-                    let mut changed = false;
-                    this.last_mouse_pos = None;
-                    if this.hovered_url.take().is_some() {
-                        changed = true;
-                    }
-                    if this.scrollbar_hovered && this.scrollbar_dragging.is_none() {
-                        this.scrollbar_hovered = false;
-                        changed = true;
-                    }
-                    if changed {
-                        cx.notify();
-                    }
-                }
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
-            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
-            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_mouse_up))
-            .on_scroll(cx.listener(Self::on_scroll))
-            .on_drop(cx.listener(Self::on_drop_paths))
-            .child(TerminalElement { view: entity })
+            .child(
+                div()
+                    .id(("terminal-view", self.id.as_u128() as usize))
+                    .key_context("Terminal")
+                    .track_focus(&self.focus_handle)
+                    .size_full()
+                    .cursor(if context_menu.is_some()
+                        || self.scrollbar_hovered
+                        || self.scrollbar_dragging.is_some()
+                    {
+                        CursorStyle::Arrow
+                    } else if hovered_url.is_some() {
+                        CursorStyle::PointingHand
+                    } else if self.is_selecting {
+                        CursorStyle::IBeam
+                    } else if self.terminal.mouse_reporting_active() && !self.shift_held {
+                        CursorStyle::Arrow
+                    } else {
+                        CursorStyle::IBeam
+                    })
+                    .on_action(cx.listener(Self::copy))
+                    .on_action(cx.listener(Self::copy_last_command_output))
+                    .on_action(cx.listener(Self::paste))
+                    .on_action(cx.listener(Self::clear_terminal))
+                    .on_action(cx.listener(Self::reset_terminal))
+                    .on_action(cx.listener(Self::scroll_page_up))
+                    .on_action(cx.listener(Self::scroll_page_down))
+                    .on_action(cx.listener(Self::scroll_to_bottom))
+                    .on_action(cx.listener(Self::prev_prompt))
+                    .on_action(cx.listener(Self::next_prompt))
+                    .on_key_down(cx.listener(Self::on_key_down))
+                    .on_key_up(cx.listener(Self::on_key_up))
+                    .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                    .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_mouse_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+                    .on_mouse_move(cx.listener(Self::on_mouse_move))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !*hovered {
+                            let mut changed = false;
+                            this.last_mouse_pos = None;
+                            if this.hovered_url.take().is_some() {
+                                changed = true;
+                            }
+                            if this.scrollbar_hovered && this.scrollbar_dragging.is_none() {
+                                this.scrollbar_hovered = false;
+                                changed = true;
+                            }
+                            if changed {
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+                    .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                    .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+                    .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_mouse_up))
+                    .on_scroll(cx.listener(Self::on_scroll))
+                    .on_drop(cx.listener(Self::on_drop_paths))
+                    .child(TerminalElement { view: entity }),
+            )
             .when_some(context_menu, |this, pos| {
                 const MENU_W: f32 = 208.0;
                 const MENU_H: f32 = 344.0;
@@ -2244,7 +2249,9 @@ impl Render for TerminalView {
                         ),
                 )
             })
-            .when(self.search_open, |this| this.child(self.render_search_bar(cx)))
+            .when(self.search_open, |this| {
+                this.child(self.render_search_bar(window, cx))
+            })
             .when_some(self.toast_message.clone(), |this, toast| {
                 let t = theme.clone();
                 this.child(
