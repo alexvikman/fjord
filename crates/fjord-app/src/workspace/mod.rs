@@ -48,6 +48,11 @@ use crate::connection_manager::{
 use crate::ipc::{
     CommandOrigin, DispatchedCommand, IpcCommand, SplitDirection, resolve_existing_cwd,
 };
+use crate::mcp::broker::global_broker;
+use crate::mcp::ui::{
+    McpActivityModal, McpActivityModalEvent, McpApprovalModal, McpApprovalModalEvent,
+};
+use crate::mcp::{ApprovalKind, McpPolicyConfig, SessionTargetKind};
 use crate::mfa_modal::{MfaModal, MfaModalEvent};
 use crate::native_menu::{self, NativeMenuItem};
 use crate::pane_tree::{MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneDropZone, PaneNode, SplitAxis};
@@ -343,6 +348,11 @@ struct ActiveMfa {
     _done_tx: async_channel::Sender<()>,
 }
 
+struct ActiveMcpApproval {
+    view: Entity<McpApprovalModal>,
+    _sub: Subscription,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) enum SshLaunchTarget {
     NewTab,
@@ -365,6 +375,10 @@ enum ActiveOverlay {
     },
     SshEventLog {
         view: Entity<SshEventLogModal>,
+        _sub: Subscription,
+    },
+    McpActivityLog {
+        view: Entity<McpActivityModal>,
         _sub: Subscription,
     },
 }
@@ -405,6 +419,7 @@ pub struct Workspace {
     setup_screen: Option<ActiveSetup>,
     overlay: Option<ActiveOverlay>,
     mfa_modal: Option<ActiveMfa>,
+    mcp_modal: Option<ActiveMcpApproval>,
     app_menu_open: bool,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     app_menu_submenu: Option<AppMenuSubmenu>,
@@ -439,6 +454,14 @@ pub struct Workspace {
 
 impl Drop for Workspace {
     fn drop(&mut self) {
+        let broker = global_broker();
+        for tab in &self.tabs {
+            if let Some(root) = &tab.root {
+                for pane_id in root.leaf_ids() {
+                    broker.revoke_session(pane_id);
+                }
+            }
+        }
         set_window_secure_keyboard_entry(self.window_secure_id, false);
         unregister_dropped_window(self.window_id);
     }
@@ -624,6 +647,7 @@ impl Workspace {
             setup_screen: None,
             overlay: None,
             mfa_modal: None,
+            mcp_modal: None,
             app_menu_open: false,
             app_menu_submenu: None,
             tab_context_menu: None,
@@ -1114,6 +1138,10 @@ impl Render for Workspace {
             .when_some(overlay, |root, ov| root.child(ov))
             .when_some(
                 self.mfa_modal.as_ref().map(|m| m.view.clone()),
+                |root, modal| root.child(modal),
+            )
+            .when_some(
+                self.mcp_modal.as_ref().map(|m| m.view.clone()),
                 |root, modal| root.child(modal),
             )
             .when(self.app_menu_open, |root| {

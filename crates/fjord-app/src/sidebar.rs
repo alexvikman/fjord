@@ -201,6 +201,7 @@ impl VaultSidebar {
         self._watch_task = None;
         self.store.lock(false);
         fjord_ssh::ssh::clear_pooled_sessions();
+        crate::mcp::broker::global_broker().revoke_all("Vault locked");
         self.mode = SidebarMode::Browse;
         self.active_input = ActiveInput::Passphrase;
         if broadcast {

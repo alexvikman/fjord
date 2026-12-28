@@ -12,7 +12,7 @@ impl Workspace {
         cx.activate(true);
         window.activate_window();
 
-        if self.setup_screen.is_some() || self.mfa_modal.is_some() {
+        if self.setup_screen.is_some() || self.mfa_modal.is_some() || self.mcp_modal.is_some() {
             warn!("Ignoring IPC command while setup or authentication modal is active");
             return;
         }
@@ -151,7 +151,10 @@ impl Workspace {
     /// True while a high-priority modal (first-run setup, MFA challenge, or tab rename) owns
     /// keyboard focus and must block background tab/pane shortcuts.
     pub(super) fn has_blocking_modal(&self) -> bool {
-        self.setup_screen.is_some() || self.mfa_modal.is_some() || self.renaming_tab.is_some()
+        self.setup_screen.is_some()
+            || self.mfa_modal.is_some()
+            || self.mcp_modal.is_some()
+            || self.renaming_tab.is_some()
     }
 
     /// True while any modal overlay or blocking dialog is open.
@@ -417,7 +420,7 @@ impl Workspace {
     }
 
     pub(super) fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.setup_screen.is_some() || self.mfa_modal.is_some() {
+        if self.setup_screen.is_some() || self.mfa_modal.is_some() || self.mcp_modal.is_some() {
             return;
         }
         if self.renaming_tab.is_some() {

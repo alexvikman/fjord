@@ -1126,6 +1126,24 @@ impl Workspace {
             PaletteCommand::ClosePane => self.close_active_pane(window, cx),
             PaletteCommand::RenameTab => self.start_rename_active_tab(window, cx),
             PaletteCommand::OpenSettings => self.open_settings(window, cx),
+            PaletteCommand::ToggleSharePaneWithMcp => {
+                if let Some(pane_id) = self
+                    .tabs
+                    .get(self.active_tab)
+                    .filter(|t| !t.is_special() && t.root.is_some())
+                    .map(|t| t.active_pane)
+                {
+                    self.toggle_share_pane_with_mcp(pane_id, window, cx);
+                }
+            }
+            PaletteCommand::OpenMcpActivityLog => self.open_mcp_activity_log(window, cx),
+            PaletteCommand::OpenMcpSettings => {
+                self.open_settings_at(SettingsSection::Mcp, window, cx);
+            }
+            PaletteCommand::RevokeAllMcp => {
+                global_broker().revoke_all("Revoked via Command Palette");
+                cx.notify();
+            }
             PaletteCommand::CheckForUpdates => {
                 self.on_check_for_updates(&CheckForUpdates, window, cx);
             }
@@ -1318,7 +1336,7 @@ impl Workspace {
     }
 
     /// Find a live terminal pane entity anywhere in this window by its `pane_id`.
-    fn find_pane_view(&self, pane_id: Uuid) -> Option<Entity<TerminalView>> {
+    pub(super) fn find_pane_view(&self, pane_id: Uuid) -> Option<Entity<TerminalView>> {
         self.tabs
             .iter()
             .find_map(|t| t.root.as_ref().and_then(|r| r.find(pane_id)).map(|e| e.view.clone()))

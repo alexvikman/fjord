@@ -109,6 +109,7 @@ pub enum TerminalViewEvent {
     RequestShowSshEventLog,
     RequestRestartSession,
     RequestTriggerSshRekey,
+    RequestToggleShareMcp,
     SplitRight,
     SplitDown,
     Bell,
@@ -984,6 +985,14 @@ impl TerminalView {
 
     pub fn ssh_config(&self) -> Option<&SshConfig> {
         self.ssh_config.as_ref()
+    }
+
+    pub fn session_kind(&self) -> SessionKind {
+        self.kind
+    }
+
+    pub fn mcp_handle(&self) -> fjord_term::TerminalMcpHandle {
+        self.terminal.mcp_handle()
     }
 
     pub fn is_exited(&self) -> bool {
@@ -1948,6 +1957,34 @@ impl Render for TerminalView {
                                             }),
                                         )
                                         .child("Restart Session"),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-toggle-mcp-share")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .text_color(menu_theme.accent)
+                                        .cursor_default()
+                                        .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.context_menu = None;
+                                                cx.emit(TerminalViewEvent::RequestToggleShareMcp);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(
+                                            if crate::mcp::broker::global_broker()
+                                                .shared_session_info(self.id)
+                                                .is_some()
+                                            {
+                                                "Revoke MCP Access"
+                                            } else {
+                                                "Share Pane with MCP…"
+                                            },
+                                        ),
                                 )
                                 .when(self.kind == SessionKind::Ssh, |menu| {
                                     menu.child(

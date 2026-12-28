@@ -457,6 +457,13 @@ impl Workspace {
 
         self.forwards
             .set_auto_reconnect(self.config.ssh_auto_reconnect);
+        global_broker().update_config(McpPolicyConfig {
+            enabled: self.config.mcp_enabled,
+            default_grant_mins: self.config.mcp_default_grant_mins,
+            allow_local_sessions: self.config.mcp_allow_local_sessions,
+            allow_readonly_auto_approve: self.config.mcp_allow_readonly_auto_approve,
+            vault_dir: self.config.vault_dir.clone(),
+        });
         let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
         let copy_on_select = self.config.copy_on_select;
         let min_contrast = self.config.minimum_contrast;
@@ -572,6 +579,7 @@ impl Workspace {
             .is_some_and(|c| c.view.read(cx).is_entering_secret(cx));
         let sensitive_overlay = self.setup_screen.is_some()
             || self.mfa_modal.is_some()
+            || self.mcp_modal.is_some()
             || settings_entering_secret
             || conn_mgr_entering_secret
             || (self.sidebar_open && !vault_unlocked)
@@ -674,6 +682,8 @@ impl Workspace {
                 MfaModalEvent::Closed => {
                     this.mfa_modal = None;
                     this.focus_active_terminal(window, cx);
+                    // Wake any MCP approval that was deferred while MFA was open.
+                    global_broker().notify_ui();
                     cx.notify();
                 }
             }
@@ -687,6 +697,162 @@ impl Workspace {
         done_rx
     }
 
+    pub(crate) fn active_mcp_approval_id(&self, cx: &App) -> Option<Uuid> {
+        self.mcp_modal
+            .as_ref()
+            .map(|m| m.view.read(cx).approval_id())
+    }
+
+    pub(crate) fn dismiss_stale_mcp_approval(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mcp_modal.take().is_some() {
+            self.focus_active_terminal(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn show_mcp_approval(
+        &mut self,
+        approval_id: Uuid,
+        client_label: String,
+        kind: ApprovalKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Defer MCP approval modals while first-run setup or an SSH MFA/password prompt is active
+        // so keystrokes meant for SSH/vault credentials can never land in an MCP modal.
+        if self.setup_screen.is_some() || self.mfa_modal.is_some() {
+            return;
+        }
+        if self.active_mcp_approval_id(cx) == Some(approval_id) {
+            return;
+        }
+        let theme = self.theme.clone();
+        let ui_font = self.ui_font_family.clone();
+        let mono_font = self.mono_font_family.clone();
+        let view = cx.new(|cx| {
+            McpApprovalModal::new(
+                approval_id,
+                client_label,
+                kind,
+                theme,
+                ui_font,
+                mono_font,
+                window,
+                cx,
+            )
+        });
+        let sub = cx.subscribe_in(
+            &view,
+            window,
+            |this, _view, event: &McpApprovalModalEvent, window, cx| match event {
+                McpApprovalModalEvent::Closed => {
+                    this.mcp_modal = None;
+                    this.focus_active_terminal(window, cx);
+                    // Immediately pop the next queued approval if one is waiting.
+                    if let Some((next_id, next_client, next_kind)) =
+                        global_broker().peek_pending_approval()
+                    {
+                        this.show_mcp_approval(next_id, next_client, next_kind, window, cx);
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        self.mcp_modal = Some(ActiveMcpApproval { view, _sub: sub });
+        // Intentionally do NOT steal OS window focus from other apps (prevents accidental Enter
+        // approval while typing in another window). Notify via desktop notification instead.
+        if self.config.desktop_notifications {
+            send_desktop_notification(
+                "Fjord MCP Approval Required".to_string(),
+                "An MCP client is waiting for your approval in Fjord.".to_string(),
+            );
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_mcp_activity_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup_screen.is_some() {
+            return;
+        }
+        let theme = self.theme.clone();
+        let ui_font = self.ui_font_family.clone();
+        let mono_font = self.mono_font_family.clone();
+        let modal = cx.new(|cx| McpActivityModal::new(theme, ui_font, mono_font, window, cx));
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _, event: &McpActivityModalEvent, window, cx| match event {
+                McpActivityModalEvent::Closed => this.close_overlay(window, cx),
+            },
+        );
+        self.overlay = Some(ActiveOverlay::McpActivityLog {
+            view: modal,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn toggle_share_pane_with_mcp(
+        &mut self,
+        pane_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let broker = global_broker();
+        if broker.shared_session_info(pane_id).is_some() {
+            broker.revoke_session(pane_id);
+            if let Some(view) = self.find_pane_view(pane_id) {
+                view.update(cx, |v, cx| v.show_toast("MCP access revoked for this pane", cx));
+            }
+            cx.notify();
+            return;
+        }
+
+        if !self.config.mcp_enabled {
+            self.open_settings_at(SettingsSection::Mcp, window, cx);
+            return;
+        }
+
+        let Some(view) = self.find_pane_view(pane_id) else {
+            return;
+        };
+        let (kind, label, handle) = {
+            let v = view.read(cx);
+            let k = match v.session_kind() {
+                SessionKind::Local => SessionTargetKind::Local,
+                SessionKind::Ssh => SessionTargetKind::Ssh,
+            };
+            let lbl = v
+                .ssh_config()
+                .map(|c| c.display_target())
+                .unwrap_or_else(|| v.pane_header_info().app_name.to_string());
+            (k, lbl, v.mcp_handle())
+        };
+        let mins = self.config.mcp_default_grant_mins.clamp(1, 120);
+        match broker.share_session(
+            pane_id,
+            kind,
+            label,
+            handle,
+            Duration::from_secs(u64::from(mins) * 60),
+            false,
+        ) {
+            Ok(()) => {
+                view.update(cx, |v, cx| {
+                    v.show_toast(format!("Shared pane with MCP for {mins} min"), cx);
+                });
+            }
+            Err(err) => {
+                view.update(cx, |v, cx| v.show_toast(err, cx));
+            }
+        }
+        cx.notify();
+    }
+
     /// Scrub decrypted UI overlays, active MFA/Quick Connect modals, port forwards, closed-tab
     /// SSH passwords, and SFTP cached session passwords/channels in this window when vault locks.
     pub(super) fn cleanup_unlocked_ui_state(&mut self, cx: &mut Context<Self>) {
@@ -694,6 +860,7 @@ impl Workspace {
         // prompts so entered secrets and decrypted vault views never linger after auto-lock.
         self.overlay = None;
         self.mfa_modal = None;
+        self.mcp_modal = None;
         self.forwards.stop_all();
         self.pane_forwards.clear();
         for tab in &self.tabs {

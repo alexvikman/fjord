@@ -1618,6 +1618,351 @@ pub fn sanitize_download_name(remote_path: &str) -> Result<String, String> {
     Ok(candidate.to_string())
 }
 
+async fn open_sftp_on_existing_handle(
+    handle: Arc<Handle<FjordClientHandler>>,
+) -> Result<SftpClient, String> {
+    if handle.is_closed() {
+        return Err("SSH session is closed".to_string());
+    }
+    let mut channel = tokio::time::timeout(SFTP_OP_TIMEOUT, handle.channel_open_session())
+        .await
+        .map_err(|_| "Timed out opening multiplexed SFTP channel".to_string())?
+        .map_err(|err| format!("Failed to open multiplexed SFTP channel: {err}"))?;
+
+    if let Err(err) = tokio::time::timeout(SFTP_OP_TIMEOUT, channel.request_subsystem(true, "sftp"))
+        .await
+        .map_err(|_| "Timed out starting SFTP subsystem".to_string())?
+    {
+        return Err(format!("{SFTP_UNAVAILABLE_PREFIX} {err}"));
+    }
+
+    let subsys_ok = tokio::time::timeout(SFTP_OP_TIMEOUT, async {
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::Success => return Ok(()),
+                russh::ChannelMsg::Failure => {
+                    return Err(format!(
+                        "{SFTP_UNAVAILABLE_PREFIX} remote server rejected sftp subsystem"
+                    ));
+                }
+                russh::ChannelMsg::Close | russh::ChannelMsg::Eof => {
+                    return Err(format!(
+                        "{SFTP_UNAVAILABLE_PREFIX} remote sftp subsystem channel closed"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Err(format!(
+            "{SFTP_UNAVAILABLE_PREFIX} remote sftp subsystem channel closed"
+        ))
+    })
+    .await
+    .map_err(|_| "Timed out waiting for SFTP subsystem confirmation".to_string())?;
+    if let Err(err) = subsys_ok {
+        let _ = channel.close().await;
+        return Err(err);
+    }
+
+    let acquired = AcquiredSession {
+        handle,
+        pool_ref: None,
+        reused: true,
+    };
+    let mut client = SftpClient {
+        acquired,
+        stream: Some(BufStream::with_capacity(
+            SFTP_STREAM_BUF_BYTES,
+            SFTP_STREAM_BUF_BYTES,
+            channel.into_stream(),
+        )),
+        write_buf: Vec::with_capacity(OPENSSH_WRITE_CHUNK_SIZE + 64),
+        io_buf: vec![0u8; OPENSSH_WRITE_CHUNK_SIZE],
+        next_id: 1,
+        supports_posix_rename: false,
+        known_remote_dirs: HashSet::with_capacity(64),
+        pending_replies: HashMap::new(),
+    };
+
+    let mut init = Vec::with_capacity(5);
+    init.push(SSH_FXP_INIT);
+    init.extend_from_slice(&3u32.to_be_bytes());
+    if let Err(err) = client.write_packet(&init).await {
+        return Err(format!("{SFTP_UNAVAILABLE_PREFIX} {err}"));
+    }
+    let reply = match client.read_packet().await {
+        Ok(r) => r,
+        Err(err) => return Err(format!("{SFTP_UNAVAILABLE_PREFIX} {err}")),
+    };
+    if reply.first() != Some(&SSH_FXP_VERSION) {
+        return Err("Unexpected SFTP server handshake response".to_string());
+    }
+    let mut rd = PacketReader::new(&reply[1..]);
+    let _server_version = rd.u32().unwrap_or(3);
+    while rd.remaining() >= 8 {
+        let Ok(ext_name) = rd.string() else {
+            break;
+        };
+        let Ok(_ext_data) = rd.bytes() else {
+            break;
+        };
+        if ext_name == "posix-rename@openssh.com" {
+            client.supports_posix_rename = true;
+        }
+    }
+    Ok(client)
+}
+
+/// Read up to `max_bytes` from a remote file over a multiplexed SFTP channel on an active SSH handle.
+pub(crate) async fn read_file_on_handle(
+    handle: Arc<Handle<FjordClientHandler>>,
+    path: &str,
+    max_bytes: usize,
+) -> Result<crate::SessionFileContent, String> {
+    let cap = max_bytes.clamp(1, 1024 * 1024);
+    let mut client = open_sftp_on_existing_handle(handle).await?;
+    let stat = client.stat_optional(path).await?;
+    if let Some(st) = stat
+        && st.is_dir
+    {
+        return Err(format!("Remote path `{path}` is a directory"));
+    }
+    let total_size = stat.map(|s| s.size);
+
+    let file_handle = client.open_file(path, SSH_FXF_READ).await?;
+
+    let mut out = Vec::with_capacity(cap.min(64 * 1024));
+    let mut offset = 0u64;
+    let mut truncated = false;
+    let read_res: Result<(), String> = async {
+        while out.len() < cap {
+            let remaining = cap - out.len();
+            let req_len = remaining.min(CHUNK_SIZE) as u32;
+            let id = client.send_read_request(&file_handle, offset, req_len).await?;
+            client.flush_stream().await?;
+            match client.recv_read_response(id).await? {
+                Some((buf, range)) => {
+                    if range.is_empty() {
+                        break;
+                    }
+                    let slice = &buf[range];
+                    out.extend_from_slice(slice);
+                    offset += slice.len() as u64;
+                }
+                None => break,
+            }
+        }
+        if let Some(sz) = total_size
+            && (out.len() as u64) < sz
+        {
+            truncated = true;
+        } else if out.len() >= cap {
+            // Probe 1 extra byte to accurately report truncation on pseudo-files (e.g. /proc).
+            let id = client.send_read_request(&file_handle, offset, 1).await?;
+            client.flush_stream().await?;
+            if let Some((_, range)) = client.recv_read_response(id).await?
+                && !range.is_empty()
+            {
+                truncated = true;
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    let _ = client.close_handle(&file_handle).await;
+    drop(client);
+    read_res?;
+    Ok(crate::SessionFileContent {
+        bytes: out,
+        truncated,
+        total_size,
+    })
+}
+
+/// Write `content` to a remote file atomically (via `0600` temp file + rename when possible)
+/// over a multiplexed SFTP channel on an active SSH handle.
+pub(crate) async fn write_file_on_handle(
+    handle: Arc<Handle<FjordClientHandler>>,
+    path: &str,
+    content: &[u8],
+) -> Result<(), String> {
+    if content.len() > 2 * 1024 * 1024 {
+        return Err("Refusing remote file write exceeding 2 MiB".to_string());
+    }
+    let mut client = open_sftp_on_existing_handle(handle).await?;
+    let existing_mode = client
+        .stat_optional(path)
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.permissions & 0o777);
+
+    // Prefer atomic write via a cryptographically random private sibling temp file + POSIX rename
+    // so interruptions never leave a half-written target file and temp names cannot be squatted.
+    if let Some((parent, name)) = path.rsplit_once('/')
+        && !name.is_empty()
+    {
+        let mut rnd = [0u8; 16];
+        let rand_hex = if getrandom::fill(&mut rnd).is_ok() {
+            let mut hex = String::with_capacity(32);
+            for b in rnd {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            hex
+        } else {
+            format!("{}", ATOMIC_PART_SEQ.fetch_add(1, Ordering::Relaxed))
+        };
+        let tmp_path = if parent.is_empty() {
+            format!("/.fjord-mcp-tmp-{rand_hex}")
+        } else {
+            format!("{parent}/.fjord-mcp-tmp-{rand_hex}")
+        };
+        let mode = existing_mode.unwrap_or(0o600);
+        if let Ok(fh) = client
+            .open_file_with_mode(
+                &tmp_path,
+                SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL,
+                Some(mode),
+            )
+            .await
+        {
+            let write_res: Result<(), String> = async {
+                let mut offset = 0u64;
+                for chunk in content.chunks(OPENSSH_WRITE_CHUNK_SIZE) {
+                    let id = client.send_write_request(&fh, offset, chunk).await?;
+                    client.flush_stream().await?;
+                    client.expect_ok_status(id, "write").await?;
+                    offset += chunk.len() as u64;
+                }
+                Ok(())
+            }
+            .await;
+            let close_res = client.close_handle(&fh).await;
+            if write_res.is_ok() && close_res.is_ok() {
+                if client.rename_file_same_dir(&tmp_path, path).await.is_ok() {
+                    drop(client);
+                    return Ok(());
+                }
+                // Rename not supported (e.g. non-POSIX server with existing file): clean up temp
+                // file and fall back to direct write below.
+                let _ = client.remove(&tmp_path).await;
+            } else {
+                let _ = client.remove(&tmp_path).await;
+                drop(client);
+                write_res?;
+                return close_res;
+            }
+        }
+    }
+
+    let file_handle = client
+        .open_file_with_mode(
+            path,
+            SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
+            existing_mode.or(Some(0o600)),
+        )
+        .await?;
+
+    let write_res: Result<(), String> = async {
+        let mut offset = 0u64;
+        for chunk in content.chunks(OPENSSH_WRITE_CHUNK_SIZE) {
+            let id = client.send_write_request(&file_handle, offset, chunk).await?;
+            client.flush_stream().await?;
+            client.expect_ok_status(id, "write").await?;
+            offset += chunk.len() as u64;
+        }
+        Ok(())
+    }
+    .await;
+
+    let close_res = client.close_handle(&file_handle).await;
+    drop(client);
+    write_res?;
+    close_res
+}
+
+/// Create a brand-new `0600` (`O_CREAT | O_EXCL`) remote file over SFTP (used for private sudo
+/// staging files so other local users on the remote host can never read staged content).
+pub(crate) async fn write_file_private_new_on_handle(
+    handle: Arc<Handle<FjordClientHandler>>,
+    path: &str,
+    content: &[u8],
+) -> Result<(), String> {
+    if content.len() > 2 * 1024 * 1024 {
+        return Err("Refusing remote file write exceeding 2 MiB".to_string());
+    }
+    let mut client = open_sftp_on_existing_handle(handle).await?;
+    let file_handle = client
+        .open_file_with_mode(
+            path,
+            SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_EXCL,
+            Some(0o600),
+        )
+        .await?;
+
+    let write_res: Result<(), String> = async {
+        let mut offset = 0u64;
+        for chunk in content.chunks(OPENSSH_WRITE_CHUNK_SIZE) {
+            let id = client.send_write_request(&file_handle, offset, chunk).await?;
+            client.flush_stream().await?;
+            client.expect_ok_status(id, "write").await?;
+            offset += chunk.len() as u64;
+        }
+        Ok(())
+    }
+    .await;
+
+    let close_res = client.close_handle(&file_handle).await;
+    if write_res.is_err() || close_res.is_err() {
+        let _ = client.remove(path).await;
+    }
+    drop(client);
+    write_res?;
+    close_res
+}
+
+/// Remove a remote file over a multiplexed SFTP channel.
+pub(crate) async fn remove_file_on_handle(
+    handle: Arc<Handle<FjordClientHandler>>,
+    path: &str,
+) -> Result<(), String> {
+    let mut client = open_sftp_on_existing_handle(handle).await?;
+    let res = client.remove(path).await;
+    drop(client);
+    res
+}
+
+/// Resolve a remote path canonically via SFTP `SSH_FXP_REALPATH`.
+pub(crate) async fn realpath_on_handle(
+    handle: Arc<Handle<FjordClientHandler>>,
+    path: &str,
+) -> Result<String, String> {
+    let mut client = open_sftp_on_existing_handle(handle).await?;
+    let res = client.realpath(path).await;
+    drop(client);
+    res
+}
+
+/// Query remote path metadata via SFTP `SSH_FXP_LSTAT` (`Ok(None)` strictly on `SSH_FX_NO_SUCH_FILE`).
+pub(crate) async fn lstat_on_handle(
+    handle: Arc<Handle<FjordClientHandler>>,
+    path: &str,
+) -> Result<Option<crate::RemoteFileStat>, String> {
+    let mut client = open_sftp_on_existing_handle(handle).await?;
+    let res = client.lstat_optional(path).await.map(|opt| {
+        opt.map(|s| crate::RemoteFileStat {
+            size: s.size,
+            permissions: s.permissions,
+            is_dir: s.is_dir,
+            is_symlink: s.is_symlink,
+        })
+    });
+    drop(client);
+    res
+}
+
 async fn open_sftp(config: &SshConfig) -> Result<SftpClient, String> {
     let (client, _) = open_sftp_with_shared(config, None, None).await?;
     Ok(client)

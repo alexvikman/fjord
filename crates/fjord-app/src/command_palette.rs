@@ -30,6 +30,10 @@ pub enum PaletteCommand {
     ClosePane,
     RenameTab,
     OpenSettings,
+    ToggleSharePaneWithMcp,
+    OpenMcpActivityLog,
+    OpenMcpSettings,
+    RevokeAllMcp,
     CheckForUpdates,
     CopyDebugInfo,
     OpenLogsFolder,
@@ -157,6 +161,30 @@ impl CommandPalette {
             "Open Settings",
             "Configure themes, color schemes, fonts, vault sync, and SSH",
             PaletteCommand::OpenSettings,
+        ));
+        entries.push(PaletteEntry::new(
+            "MCP",
+            "Share / Revoke Active Pane with MCP",
+            "Toggle timed MCP access for the currently focused terminal pane",
+            PaletteCommand::ToggleSharePaneWithMcp,
+        ));
+        entries.push(PaletteEntry::new(
+            "MCP",
+            "MCP Activity & Shared Sessions",
+            "View recent MCP tool calls, shared panes, and emergency kill switch",
+            PaletteCommand::OpenMcpActivityLog,
+        ));
+        entries.push(PaletteEntry::new(
+            "MCP",
+            "MCP Server Settings",
+            "Configure local MCP server policy and copy client JSON config",
+            PaletteCommand::OpenMcpSettings,
+        ));
+        entries.push(PaletteEntry::new(
+            "MCP",
+            "Revoke All MCP Access",
+            "Immediately stop active MCP operations and revoke all shared panes",
+            PaletteCommand::RevokeAllMcp,
         ));
         entries.push(PaletteEntry::new(
             "ACTION",

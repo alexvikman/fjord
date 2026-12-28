@@ -144,6 +144,7 @@ COMMANDS:
     sftp <TARGET>                           Open the SFTP browser for a host
     focus                                   Bring the running Fjord window to the front
     open <URL>                              Handle a fjord:// URL
+    mcp                                     Run the stdio MCP bridge to a running Fjord instance
     --profile                               Launch with flight-recorder profiler enabled
     help, -h, --help                        Show this help message
     -V, --version                           Show version information

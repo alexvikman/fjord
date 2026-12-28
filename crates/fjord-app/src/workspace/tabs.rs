@@ -14,6 +14,10 @@ impl Workspace {
             mfa.view.read(cx).focus_handle(cx).focus(window, cx);
             return;
         }
+        if let Some(mcp) = &self.mcp_modal {
+            mcp.view.read(cx).focus_handle(cx).focus(window, cx);
+            return;
+        }
         if let Some(settings) = self
             .tabs
             .get(self.active_tab)
@@ -150,6 +154,10 @@ impl Workspace {
                 TerminalViewEvent::RequestTriggerSshRekey => {
                     this.focus_pane_by_id(tab_id, pane_id, window, cx);
                     this.trigger_active_ssh_rekey(window, cx);
+                }
+                TerminalViewEvent::RequestToggleShareMcp => {
+                    this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                    this.toggle_share_pane_with_mcp(pane_id, window, cx);
                 }
                 TerminalViewEvent::SplitRight => {
                     this.focus_pane_by_id(tab_id, pane_id, window, cx);
@@ -779,6 +787,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         crate::diagnostics::record_breadcrumb("pane:close");
+        global_broker().revoke_session(pane_id);
         let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
@@ -1089,6 +1098,15 @@ impl Workspace {
             let saved_scheme = self.config.color_scheme.clone();
             let saved_sftp = self.config.sftp_theme.clone();
             self.apply_theme_preview(&saved_ui, &saved_scheme, saved_sftp.as_deref(), window, cx);
+        } else {
+            if let Some(root) = self.tabs[index].root.as_ref() {
+                for pane_id in root.leaf_ids() {
+                    global_broker().revoke_session(pane_id);
+                }
+            }
+        }
+        if self.tabs[index].is_settings() {
+            // Already handled above.
         } else if self.tabs.len() > 1
             && let Some(root) = self.tabs[index].root.as_ref()
         {
@@ -1590,6 +1608,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
+        global_broker().revoke_session(pane_id);
         let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id && !t.is_special()) else {
             return self.add_ssh_tab_with_env(config, None, host_color, tags, window, cx);
         };
@@ -1678,6 +1697,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        global_broker().revoke_session(pane_id);
         let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id && !t.is_special()) else {
             return;
         };

@@ -3587,6 +3587,183 @@ impl Terminal {
     pub fn ssh_event_log(&self) -> Vec<String> {
         self.current_transport().ssh_event_log()
     }
+
+    /// Execute a non-interactive command over a multiplexed SSH `exec` channel on this active session.
+    pub fn exec_command(
+        &self,
+        command: &str,
+        opts: fjord_ssh::ExecOptions,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<fjord_ssh::ExecOutput, SessionError> {
+        self.current_transport().exec_command(command, opts, cancel)
+    }
+
+    /// Read a remote file over a multiplexed SFTP channel on this active SSH session.
+    pub fn read_remote_file(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<fjord_ssh::SessionFileContent, SessionError> {
+        self.current_transport().read_remote_file(path, max_bytes)
+    }
+
+    /// Write a remote file over a multiplexed SFTP channel on this active SSH session.
+    pub fn write_remote_file(&self, path: &str, content: &[u8]) -> Result<(), SessionError> {
+        self.current_transport().write_remote_file(path, content)
+    }
+
+    /// Create a thread-safe handle usable by the MCP broker off the UI thread.
+    pub fn mcp_handle(&self) -> TerminalMcpHandle {
+        TerminalMcpHandle {
+            term: Arc::clone(&self.term),
+            transport: Arc::clone(&self.transport),
+            osc_cwd: Arc::clone(&self.current_working_dir),
+            initial_cwd: self.initial_working_dir.clone(),
+            exited: Arc::clone(&self.exited),
+        }
+    }
+}
+
+/// Thread-safe handle allowing Fjord's MCP broker to inspect and run approved commands on an
+/// explicitly shared terminal pane without blocking the GPUI main thread.
+#[derive(Clone)]
+pub struct TerminalMcpHandle {
+    term: Arc<Mutex<Term<EventProxy>>>,
+    transport: Arc<Mutex<Arc<dyn SessionTransport>>>,
+    osc_cwd: Arc<Mutex<Option<PathBuf>>>,
+    initial_cwd: Option<PathBuf>,
+    exited: Arc<AtomicBool>,
+}
+
+impl TerminalMcpHandle {
+    pub fn is_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
+
+    /// Return the last `max_lines` lines from scrollback + visible screen as plain UTF-8 text.
+    pub fn recent_output(&self, max_lines: usize) -> String {
+        let cap = max_lines.clamp(1, 500);
+        let term = self.term.lock();
+        let grid = term.grid();
+        let history = grid.history_size() as i32;
+        let screen_lines = grid.screen_lines() as i32;
+        let cols = grid.columns();
+        let start_line = (-history).max(screen_lines - cap as i32);
+        let mut lines = Vec::new();
+        for row_idx in start_line..screen_lines {
+            let row = &grid[Line(row_idx)];
+            let mut s = String::new();
+            for col in 0..cols {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                s.push(cell.c);
+                if let Some(zw) = cell.zerowidth() {
+                    for &ch in zw {
+                        s.push(ch);
+                    }
+                }
+            }
+            let trimmed = s.trim_end_matches(' ');
+            lines.push(trimmed.to_string());
+        }
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        if lines.len() > cap {
+            lines.drain(..lines.len() - cap);
+        }
+        lines.join("\n")
+    }
+
+    /// Best-effort current working directory of a local pane.
+    ///
+    /// Prefers the OS-level process CWD (`transport.working_dir()`) over terminal-emitted OSC 7
+    /// so untrusted terminal output cannot forge OSC 7 to redirect local MCP commands or paths.
+    pub fn working_dir(&self) -> Option<PathBuf> {
+        let transport = Arc::clone(&*self.transport.lock());
+        transport
+            .working_dir()
+            .or_else(|| self.osc_cwd.lock().clone())
+            .or_else(|| self.initial_cwd.clone())
+    }
+
+    /// Execute a command on an active SSH transport via a multiplexed `exec` channel.
+    pub fn exec_remote(
+        &self,
+        command: &str,
+        opts: fjord_ssh::ExecOptions,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<fjord_ssh::ExecOutput, SessionError> {
+        if self.is_exited() {
+            return Err(SessionError::Closed);
+        }
+        let transport = Arc::clone(&*self.transport.lock());
+        transport.exec_command(command, opts, cancel)
+    }
+
+    /// Read a remote file over a multiplexed SFTP channel.
+    pub fn read_remote_file(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<fjord_ssh::SessionFileContent, SessionError> {
+        if self.is_exited() {
+            return Err(SessionError::Closed);
+        }
+        let transport = Arc::clone(&*self.transport.lock());
+        transport.read_remote_file(path, max_bytes)
+    }
+
+    /// Write a remote file over a multiplexed SFTP channel.
+    pub fn write_remote_file(&self, path: &str, content: &[u8]) -> Result<(), SessionError> {
+        if self.is_exited() {
+            return Err(SessionError::Closed);
+        }
+        let transport = Arc::clone(&*self.transport.lock());
+        transport.write_remote_file(path, content)
+    }
+
+    /// Create a brand-new `0600` (`O_CREAT | O_EXCL`) remote file over SFTP.
+    pub fn write_remote_file_private_new(
+        &self,
+        path: &str,
+        content: &[u8],
+    ) -> Result<(), SessionError> {
+        if self.is_exited() {
+            return Err(SessionError::Closed);
+        }
+        let transport = Arc::clone(&*self.transport.lock());
+        transport.write_remote_file_private_new(path, content)
+    }
+
+    /// Remove a remote file over SFTP.
+    pub fn remove_remote_file(&self, path: &str) -> Result<(), SessionError> {
+        if self.is_exited() {
+            return Err(SessionError::Closed);
+        }
+        let transport = Arc::clone(&*self.transport.lock());
+        transport.remove_remote_file(path)
+    }
+
+    /// Resolve a remote path canonically via SFTP `SSH_FXP_REALPATH`.
+    pub fn realpath_remote(&self, path: &str) -> Result<String, SessionError> {
+        if self.is_exited() {
+            return Err(SessionError::Closed);
+        }
+        let transport = Arc::clone(&*self.transport.lock());
+        transport.realpath_remote(path)
+    }
+
+    /// Query remote path metadata via SFTP `SSH_FXP_LSTAT`.
+    pub fn lstat_remote(&self, path: &str) -> Result<Option<fjord_ssh::RemoteFileStat>, SessionError> {
+        if self.is_exited() {
+            return Err(SessionError::Closed);
+        }
+        let transport = Arc::clone(&*self.transport.lock());
+        transport.lstat_remote(path)
+    }
 }
 
 impl Drop for Terminal {

@@ -3,6 +3,7 @@
 
 mod appearance;
 mod keybindings;
+mod mcp;
 mod sftp;
 mod ssh;
 mod terminal;
@@ -77,6 +78,7 @@ pub enum SettingsSection {
     Vault,
     Ssh,
     Sftp,
+    Mcp,
     Updates,
 }
 
@@ -781,6 +783,7 @@ impl Render for SettingsModal {
         let nav_vault = self.render_nav_item("Vault & Sync", SettingsSection::Vault, cx);
         let nav_ssh = self.render_nav_item("SSH & Agent", SettingsSection::Ssh, cx);
         let nav_sftp = self.render_nav_item("SFTP", SettingsSection::Sftp, cx);
+        let nav_mcp = self.render_nav_item("MCP Server", SettingsSection::Mcp, cx);
         let nav_updates = self.render_nav_item("Updates", SettingsSection::Updates, cx);
 
         let body = match self.section {
@@ -790,6 +793,7 @@ impl Render for SettingsModal {
             SettingsSection::Vault => self.render_vault(cx),
             SettingsSection::Ssh => self.render_ssh(cx),
             SettingsSection::Sftp => self.render_sftp(cx),
+            SettingsSection::Mcp => self.render_mcp(cx),
             SettingsSection::Updates => self.render_updates(cx),
         };
 
@@ -800,6 +804,7 @@ impl Render for SettingsModal {
             SettingsSection::Vault => "Vault & Sync",
             SettingsSection::Ssh => "SSH & Agent",
             SettingsSection::Sftp => "SFTP",
+            SettingsSection::Mcp => "MCP Server",
             SettingsSection::Updates => "Updates",
         };
 
@@ -909,6 +914,7 @@ impl Render for SettingsModal {
                             .child(nav_vault)
                             .child(nav_ssh)
                             .child(nav_sftp)
+                            .child(nav_mcp)
                             .child(nav_updates),
                     )
                     .child(

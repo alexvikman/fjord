@@ -64,6 +64,39 @@ Only the latest release gets fixes.
   the IPC socket lives in a `0700` directory with `0600` permissions and
   verifies the peer UID (`getpeereid` / `SO_PEERCRED`); on Windows, it binds
   to `127.0.0.1` with a per-session 256-bit random token.
+- **Built-in MCP server is opt-in, isolated, and human-in-the-loop.** Fjord's
+  Model Context Protocol server (`fjord-app mcp`) is disabled by default and
+  configured exclusively in machine-local `0600` `config.json` (never synced
+  dotfiles). The private MCP listener (`mcp.sock` with `0700`/`0600`
+  permissions, symlink refusal, kernel peer-UID & peer-PID verification with
+  OS-derived parent-process lookup, and 5 s pre-auth hello timeout on Unix; a
+  separate `127.0.0.1` listener with mutual SHA-256 challenge-response
+  authentication and atomic `mcp.token` descriptor on Windows) only binds while
+  MCP is enabled and is completely isolated from `fjord://` URLs and CLI IPC.
+  Connected clients cannot browse the vault or open unshared SSH connections —
+  they only see terminal panes explicitly shared by the user with a timed grant
+  (tunnel-only `-N` SSH sessions do not expose exec/SFTP handles). Approval
+  dialogs never steal OS window focus, are deferred while setup/MFA modals are
+  active, enforce a 1 s anti-misclick grace period on both clicks and
+  `Cmd/Ctrl+Enter` (never approving on bare Enter), display exact multiline
+  commands and full scrollable diffs with visible control/hidden/bidi Unicode
+  escapes, and mark `LOCAL` (with resolved CWD/path) vs `SSH` targets
+  unmistakably. Optional local `sudo` password entry activates Secure Keyboard
+  Entry, is restricted to standalone non-interpreter `sudo` invocations and
+  privileged file edits (which refuse symlinks as `root`, stage to `0600`
+  `O_CREAT|O_EXCL` temp files, install atomically with positional arguments,
+  and separate `sudo -k -S -v` authentication from `sudo -n ... </dev/null`),
+  and scrubs the password from output and `Debug` logs. Optional per-session
+  read-only auto-approval (disabled for Windows local sessions) enforces strict
+  per-command flag allowlists and a shell-agnostic safe character subset
+  (no quotes, globs, escapes, or shell operators), normalizes paths and
+  resolves local symlinks & remote SFTP `realpath` before sensitive-path
+  matching, rejects UNC/device paths, and hard-denies local access to Fjord's
+  config/vault/runtime directories (case-insensitively on macOS/Windows).
+  Revoking a pane, closing/replacing a pane or window, or locking the vault
+  immediately revokes grants, kills local child process groups (`killpg`), and
+  closes active remote SSH exec channels (sending `SIGTERM` on servers that
+  honor RFC 4254 signals).
 - **SSH, SFTP, and port forwards are locked down.** Unseen SSH host keys
   prompt interactively with their SHA-256 fingerprint before being saved to
   `known_hosts` (or are rejected outright in Strict mode), `ProxyJump` depth

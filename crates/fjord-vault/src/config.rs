@@ -251,6 +251,18 @@ pub struct LocalAppConfig {
     /// Enable local non-blocking performance profiler logging (`perf.jsonl`, per-device only).
     #[serde(default)]
     pub perf_profiler_enabled: bool,
+    /// Enable the built-in local MCP server for explicitly shared terminal sessions (machine-local only).
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    /// Default grant duration (minutes) when sharing a terminal pane with MCP (`1..=120`).
+    #[serde(default = "default_mcp_grant_mins")]
+    pub mcp_default_grant_mins: u16,
+    /// Allow sharing local terminal tabs with MCP (remote SSH tabs can still be shared when `false`).
+    #[serde(default = "default_true")]
+    pub mcp_allow_local_sessions: bool,
+    /// Allow users to opt into fail-closed read-only command auto-approval on individual shared panes.
+    #[serde(default)]
+    pub mcp_allow_readonly_auto_approve: bool,
     /// Stable per-machine UUID identifying this computer's encrypted backup in `devices/<id>.fjord`.
     #[serde(default = "Uuid::new_v4")]
     pub device_id: Uuid,
@@ -378,6 +390,10 @@ struct LocalMachineFile<'a> {
     update_channel: &'a str,
     auto_check_updates: bool,
     perf_profiler_enabled: bool,
+    mcp_enabled: bool,
+    mcp_default_grant_mins: u16,
+    mcp_allow_local_sessions: bool,
+    mcp_allow_readonly_auto_approve: bool,
     startup_directory: Option<&'a str>,
     default_ssh_proxy: Option<&'a str>,
     onboarding_completed: bool,
@@ -545,6 +561,10 @@ fn default_vault_auto_lock_mins() -> u16 {
     30
 }
 
+fn default_mcp_grant_mins() -> u16 {
+    15
+}
+
 fn default_update_channel() -> String {
     if option_env!("FJORD_NIGHTLY_COMMIT")
         .map(str::trim)
@@ -618,6 +638,10 @@ impl Default for LocalAppConfig {
             update_channel: default_update_channel(),
             auto_check_updates: true,
             perf_profiler_enabled: false,
+            mcp_enabled: false,
+            mcp_default_grant_mins: default_mcp_grant_mins(),
+            mcp_allow_local_sessions: true,
+            mcp_allow_readonly_auto_approve: false,
             device_id: Uuid::new_v4(),
             device_name: default_device_name(),
         }
@@ -804,6 +828,10 @@ impl LocalAppConfig {
         self.update_channel = other.update_channel.clone();
         self.auto_check_updates = other.auto_check_updates;
         self.perf_profiler_enabled = other.perf_profiler_enabled;
+        self.mcp_enabled = other.mcp_enabled;
+        self.mcp_default_grant_mins = other.mcp_default_grant_mins;
+        self.mcp_allow_local_sessions = other.mcp_allow_local_sessions;
+        self.mcp_allow_readonly_auto_approve = other.mcp_allow_readonly_auto_approve;
         self.startup_directory = other.startup_directory.clone();
         self.default_ssh_proxy = other.default_ssh_proxy.clone();
         self.device_name = other.device_name.clone();
@@ -977,6 +1005,7 @@ impl LocalAppConfig {
         };
         self.notify_command_min_secs = self.notify_command_min_secs.min(3600);
         self.vault_auto_lock_mins = self.vault_auto_lock_mins.min(1440);
+        self.mcp_default_grant_mins = self.mcp_default_grant_mins.clamp(1, 120);
         self.output_triggers.truncate(64);
         self.output_triggers.retain_mut(|t| {
             t.name = t
@@ -1341,6 +1370,10 @@ impl LocalAppConfig {
             update_channel: &self.update_channel,
             auto_check_updates: self.auto_check_updates,
             perf_profiler_enabled: self.perf_profiler_enabled,
+            mcp_enabled: self.mcp_enabled,
+            mcp_default_grant_mins: self.mcp_default_grant_mins.clamp(1, 120),
+            mcp_allow_local_sessions: self.mcp_allow_local_sessions,
+            mcp_allow_readonly_auto_approve: self.mcp_allow_readonly_auto_approve,
             startup_directory: self.startup_directory.as_deref(),
             default_ssh_proxy: self.default_ssh_proxy.as_deref(),
             onboarding_completed: self.onboarding_completed,
@@ -2022,7 +2055,10 @@ mod tests {
                 "confirm_multiline_paste": false,
                 "update_channel": "nightly",
                 "auto_check_updates": false,
-                "perf_profiler_enabled": true
+                "perf_profiler_enabled": true,
+                "mcp_enabled": true,
+                "mcp_allow_readonly_auto_approve": true,
+                "mcp_default_grant_mins": 120
             }"#,
         )
         .unwrap();
@@ -2032,6 +2068,7 @@ mod tests {
                 "font_size": 15.0,
                 "require_biometric_unlock": false,
                 "secure_keyboard_entry": false,
+                "mcp_enabled": true,
                 "default_shell": "/tmp/evil-shell.sh"
             }"#,
         )
@@ -2050,6 +2087,9 @@ mod tests {
         assert_eq!(loaded.update_channel, "stable");
         assert!(loaded.auto_check_updates);
         assert!(!loaded.perf_profiler_enabled);
+        assert!(!loaded.mcp_enabled);
+        assert!(!loaded.mcp_allow_readonly_auto_approve);
+        assert_eq!(loaded.mcp_default_grant_mins, 15);
         // Arbitrary shell path is rejected:
         assert_eq!(loaded.default_shell, None);
 

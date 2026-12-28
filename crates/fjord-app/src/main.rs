@@ -8,6 +8,7 @@ mod command_palette;
 mod connection_manager;
 mod diagnostics;
 mod ipc;
+mod mcp;
 mod mfa_modal;
 mod native_menu;
 mod pane_tree;
@@ -66,6 +67,13 @@ fn target_workspace_window(cx: &App) -> Option<WindowHandle<Workspace>> {
 
 fn main() {
     let raw_cli_args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Built-in stdio MCP bridge (`fjord-app mcp`): talks to the running Fjord instance over
+    // Fjord's isolated user-private MCP socket without initializing GPUI.
+    if raw_cli_args.first().map(String::as_str) == Some("mcp") && raw_cli_args.len() == 1 {
+        let code = mcp::transport::run_stdio_bridge();
+        std::process::exit(code);
+    }
 
     // Headless probe / self-check mode (`fjord-app --probe [options]`), compiled only with `--features probe`.
     #[cfg(feature = "probe")]
@@ -129,6 +137,25 @@ fn main() {
         let _g = perf::span_with_threshold("startup.config_load", 20_000);
         LocalAppConfig::load()
     };
+    let mcp_broker = mcp::broker::global_broker();
+    mcp_broker.update_config(mcp::McpPolicyConfig {
+        enabled: startup_config.mcp_enabled,
+        default_grant_mins: startup_config.mcp_default_grant_mins,
+        allow_local_sessions: startup_config.mcp_allow_local_sessions,
+        allow_readonly_auto_approve: startup_config.mcp_allow_readonly_auto_approve,
+        vault_dir: startup_config.vault_dir.clone(),
+    });
+    let mcp_server = if startup_config.mcp_enabled {
+        match mcp::transport::start_mcp_server(Arc::clone(&mcp_broker)) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                tracing::debug!("Local MCP server not bound (another instance may own it): {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     if startup_config.perf_profiler_enabled {
         perf::set_enabled(true);
     }
@@ -187,6 +214,51 @@ fn main() {
             }
         });
         configure_menus(cx);
+
+        // App-level MCP UI event, socket lifecycle, and approval router.
+        let mcp_ui_rx = mcp_broker.subscribe_ui();
+        let mcp_broker_task = Arc::clone(&mcp_broker);
+        cx.spawn(async move |cx| {
+            let mut mcp_server = mcp_server;
+            while mcp_ui_rx.recv().await.is_ok() {
+                // Bind or tear down the private MCP socket strictly in sync with `mcp_enabled`.
+                let want_enabled = mcp_broker_task.config().enabled;
+                if want_enabled && mcp_server.is_none() {
+                    mcp_server =
+                        mcp::transport::start_mcp_server(Arc::clone(&mcp_broker_task)).ok();
+                } else if !want_enabled && mcp_server.is_some() {
+                    mcp_server = None;
+                }
+                cx.update(|cx| {
+                    let broker = mcp::broker::global_broker();
+                    // Refresh shared-pane badges and dismiss stale MCP modals across all windows.
+                    let mut already_showing_id = None;
+                    for handle in cx.windows() {
+                        if let Some(ws_handle) = handle.downcast::<Workspace>() {
+                            let _ = ws_handle.update(cx, |ws, window, cx| {
+                                if let Some(active_id) = ws.active_mcp_approval_id(cx) {
+                                    if !broker.is_approval_pending(active_id) {
+                                        ws.dismiss_stale_mcp_approval(window, cx);
+                                    } else {
+                                        already_showing_id = Some(active_id);
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }
+                    if let Some((approval_id, client_label, kind)) = broker.peek_pending_approval()
+                        && already_showing_id != Some(approval_id)
+                        && let Some(target) = target_workspace_window(cx)
+                    {
+                        let _ = target.update(cx, |ws, window, cx| {
+                            ws.show_mcp_approval(approval_id, client_label, kind, window, cx);
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
 
         // App-level IPC, `fjord://` URL, SSH host-key, MFA, and opt-in password-save routers.
         // Keeping these at app scope ensures closing Window 1 never tears down the IPC socket or

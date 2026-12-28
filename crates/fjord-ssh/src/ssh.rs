@@ -33,7 +33,10 @@ use crate::known_hosts::{
 };
 use crate::profiler;
 use crate::proxy::{SshProxyConfig, SshProxyKind, connect_via_proxy};
-use crate::{SessionError, SessionExit, SessionExitKind, SessionSize, SessionTransport, SshSignal};
+use crate::{
+    ExecOptions, ExecOutput, RemoteFileStat, SessionError, SessionExit, SessionExitKind,
+    SessionFileContent, SessionSize, SessionTransport, SshSignal,
+};
 
 static SSH_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
@@ -1073,6 +1076,7 @@ pub struct SshSession {
     closed: Arc<AtomicBool>,
     label: String,
     event_log: Arc<Mutex<Vec<String>>>,
+    live_handle: Arc<Mutex<Option<Arc<Handle<FjordClientHandler>>>>>,
 }
 
 impl SshSession {
@@ -1111,6 +1115,9 @@ impl SshSession {
         let task_closed = Arc::clone(&closed);
         let event_log = Arc::new(Mutex::new(Vec::with_capacity(24)));
         let task_event_log = Arc::clone(&event_log);
+        let live_handle: Arc<Mutex<Option<Arc<Handle<FjordClientHandler>>>>> =
+            Arc::new(Mutex::new(None));
+        let task_live_handle = Arc::clone(&live_handle);
 
         runtime().spawn(async move {
             let exit = run_ssh_session(
@@ -1121,8 +1128,10 @@ impl SshSession {
                 on_connected,
                 &task_closed,
                 task_event_log,
+                Arc::clone(&task_live_handle),
             )
             .await;
+            *task_live_handle.lock() = None;
             task_closed.store(true, Ordering::SeqCst);
             on_exit(exit);
         });
@@ -1132,6 +1141,7 @@ impl SshSession {
             closed,
             label,
             event_log,
+            live_handle,
         }))
     }
 }
@@ -1185,6 +1195,365 @@ impl SessionTransport for SshSession {
     fn ssh_event_log(&self) -> Vec<String> {
         self.event_log.lock().clone()
     }
+
+    fn exec_command(
+        &self,
+        command: &str,
+        opts: ExecOptions,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<ExecOutput, SessionError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(SessionError::Closed);
+        }
+        let handle = self
+            .live_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| SessionError::Unsupported("SSH session is not connected yet".to_string()))?;
+        if handle.is_closed() {
+            return Err(SessionError::Closed);
+        }
+        let cmd_owned = command.to_string();
+        let event_log = Arc::clone(&self.event_log);
+        runtime().block_on(exec_on_handle(handle, &cmd_owned, opts, cancel, event_log))
+    }
+
+    fn read_remote_file(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<SessionFileContent, SessionError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(SessionError::Closed);
+        }
+        let handle = self
+            .live_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| SessionError::Unsupported("SSH session is not connected yet".to_string()))?;
+        if handle.is_closed() {
+            return Err(SessionError::Closed);
+        }
+        let path_owned = path.to_string();
+        runtime()
+            .block_on(crate::sftp::read_file_on_handle(handle, &path_owned, max_bytes))
+            .map_err(SessionError::Unsupported)
+    }
+
+    fn write_remote_file(&self, path: &str, content: &[u8]) -> Result<(), SessionError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(SessionError::Closed);
+        }
+        let handle = self
+            .live_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| SessionError::Unsupported("SSH session is not connected yet".to_string()))?;
+        if handle.is_closed() {
+            return Err(SessionError::Closed);
+        }
+        let path_owned = path.to_string();
+        let bytes = content.to_vec();
+        runtime()
+            .block_on(crate::sftp::write_file_on_handle(handle, &path_owned, &bytes))
+            .map_err(SessionError::Unsupported)
+    }
+
+    fn write_remote_file_private_new(
+        &self,
+        path: &str,
+        content: &[u8],
+    ) -> Result<(), SessionError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(SessionError::Closed);
+        }
+        let handle = self
+            .live_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| SessionError::Unsupported("SSH session is not connected yet".to_string()))?;
+        if handle.is_closed() {
+            return Err(SessionError::Closed);
+        }
+        let path_owned = path.to_string();
+        let bytes = content.to_vec();
+        runtime()
+            .block_on(crate::sftp::write_file_private_new_on_handle(
+                handle,
+                &path_owned,
+                &bytes,
+            ))
+            .map_err(SessionError::Unsupported)
+    }
+
+    fn remove_remote_file(&self, path: &str) -> Result<(), SessionError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(SessionError::Closed);
+        }
+        let handle = self
+            .live_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| SessionError::Unsupported("SSH session is not connected yet".to_string()))?;
+        if handle.is_closed() {
+            return Err(SessionError::Closed);
+        }
+        let path_owned = path.to_string();
+        runtime()
+            .block_on(crate::sftp::remove_file_on_handle(handle, &path_owned))
+            .map_err(SessionError::Unsupported)
+    }
+
+    fn realpath_remote(&self, path: &str) -> Result<String, SessionError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(SessionError::Closed);
+        }
+        let handle = self
+            .live_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| SessionError::Unsupported("SSH session is not connected yet".to_string()))?;
+        if handle.is_closed() {
+            return Err(SessionError::Closed);
+        }
+        let path_owned = path.to_string();
+        runtime()
+            .block_on(crate::sftp::realpath_on_handle(handle, &path_owned))
+            .map_err(SessionError::Unsupported)
+    }
+
+    fn lstat_remote(&self, path: &str) -> Result<Option<RemoteFileStat>, SessionError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(SessionError::Closed);
+        }
+        let handle = self
+            .live_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| SessionError::Unsupported("SSH session is not connected yet".to_string()))?;
+        if handle.is_closed() {
+            return Err(SessionError::Closed);
+        }
+        let path_owned = path.to_string();
+        runtime()
+            .block_on(crate::sftp::lstat_on_handle(handle, &path_owned))
+            .map_err(SessionError::Unsupported)
+    }
+}
+
+/// Rewrite leading `sudo <args>` to `sudo -k -S -p '' -v && sudo -n <args> < /dev/null` when
+/// feeding a user-entered password over stdin.
+///
+/// Separating authentication (`sudo -v`) from execution (`sudo -n ... < /dev/null`) guarantees
+/// that even on `NOPASSWD` hosts the password on stdin is NEVER delivered to the target command.
+pub fn prepare_sudo_stdin_command(command: &str) -> String {
+    let trimmed = command.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("sudo")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let after = rest.trim_start();
+        if after.starts_with("-k -S") {
+            return command.to_string();
+        }
+        return format!("sudo -k -S -p '' -v && sudo -n {after} </dev/null");
+    }
+    command.to_string()
+}
+
+/// Scrub any accidental echo/reflection of a user-supplied sudo password from command output.
+pub fn redact_secret_from_output(text: String, secret: Option<&Zeroizing<String>>) -> String {
+    if let Some(pwd) = secret
+        && !pwd.is_empty()
+        && text.contains(pwd.as_str())
+    {
+        return text.replace(pwd.as_str(), "[REDACTED]");
+    }
+    text
+}
+
+async fn exec_on_handle(
+    handle: Arc<Handle<FjordClientHandler>>,
+    command: &str,
+    opts: ExecOptions,
+    cancel: Arc<AtomicBool>,
+    event_log: Arc<Mutex<Vec<String>>>,
+) -> Result<ExecOutput, SessionError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(ExecOutput {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: None,
+            signal: None,
+            truncated: false,
+            timed_out: false,
+            cancelled: true,
+        });
+    }
+    if command.contains('\0') {
+        return Err(SessionError::Unsupported(
+            "Command must not contain NUL bytes".to_string(),
+        ));
+    }
+
+    let timeout = opts
+        .timeout
+        .clamp(Duration::from_secs(1), Duration::from_secs(300));
+    let max_stdout = opts.max_stdout_bytes.clamp(1024, 512 * 1024);
+    let max_stderr = opts.max_stderr_bytes.clamp(1024, 256 * 1024);
+
+    let mut channel = tokio::time::timeout(SSH_AUTH_RPC_TIMEOUT, handle.channel_open_session())
+        .await
+        .map_err(|_| SessionError::Unsupported("Timed out opening SSH exec channel".to_string()))?
+        .map_err(|err| {
+            SessionError::Unsupported(format!("Failed to open SSH exec channel: {err}"))
+        })?;
+
+    let effective_cmd = if opts.sudo_password.is_some() {
+        prepare_sudo_stdin_command(command)
+    } else {
+        command.to_string()
+    };
+
+    record_ssh_event(
+        &event_log,
+        format!(
+            "MCP exec channel opened ({} bytes)",
+            effective_cmd.len()
+        ),
+    );
+
+    tokio::time::timeout(SSH_AUTH_RPC_TIMEOUT, channel.exec(true, effective_cmd.as_bytes()))
+        .await
+        .map_err(|_| SessionError::Unsupported("Timed out starting remote exec command".to_string()))?
+        .map_err(|err| {
+            SessionError::Unsupported(format!("Failed to start remote exec command: {err}"))
+        })?;
+
+    if let Some(ref pwd) = opts.sudo_password {
+        let mut payload = Zeroizing::new(Vec::with_capacity(pwd.len() + 1));
+        payload.extend_from_slice(pwd.as_bytes());
+        payload.push(b'\n');
+        let _ = tokio::time::timeout(SSH_DATA_WRITE_TIMEOUT, channel.data(payload.as_slice())).await;
+        let _ = tokio::time::timeout(SSH_CHANNEL_CLOSE_TIMEOUT, channel.eof()).await;
+    } else {
+        let _ = tokio::time::timeout(SSH_CHANNEL_CLOSE_TIMEOUT, channel.eof()).await;
+    }
+
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let mut truncated = false;
+    let mut exit_code: Option<u32> = None;
+    let mut signal: Option<String> = None;
+    let mut timed_out = false;
+    let mut cancelled = false;
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut cancel_poll = tokio::time::interval(Duration::from_millis(100));
+    cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut eof_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            let _ = tokio::time::timeout(
+                SSH_CHANNEL_CLOSE_TIMEOUT,
+                channel.signal(russh::Sig::TERM),
+            )
+            .await;
+            let _ = tokio::time::timeout(SSH_CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                timed_out = true;
+                let _ = tokio::time::timeout(
+                    SSH_CHANNEL_CLOSE_TIMEOUT,
+                    channel.signal(russh::Sig::TERM),
+                ).await;
+                let _ = tokio::time::timeout(SSH_CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+                break;
+            }
+            () = async {
+                match eof_deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                break;
+            }
+            _ = cancel_poll.tick() => {}
+            msg = channel.wait() => {
+                match msg {
+                    Some(ChannelMsg::Data { data }) => {
+                        let avail = max_stdout.saturating_sub(stdout_buf.len());
+                        if avail > 0 {
+                            let take = avail.min(data.len());
+                            stdout_buf.extend_from_slice(&data[..take]);
+                            if take < data.len() {
+                                truncated = true;
+                            }
+                        } else if !data.is_empty() {
+                            truncated = true;
+                        }
+                    }
+                    Some(ChannelMsg::ExtendedData { data, ext }) => {
+                        if ext == 1 {
+                            let avail = max_stderr.saturating_sub(stderr_buf.len());
+                            if avail > 0 {
+                                let take = avail.min(data.len());
+                                stderr_buf.extend_from_slice(&data[..take]);
+                                if take < data.len() {
+                                    truncated = true;
+                                }
+                            } else if !data.is_empty() {
+                                truncated = true;
+                            }
+                        }
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        exit_code = Some(exit_status);
+                    }
+                    Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                        signal = Some(format!("{signal_name:?}"));
+                    }
+                    Some(ChannelMsg::Eof) => {
+                        eof_deadline.get_or_insert_with(|| tokio::time::Instant::now() + SSH_EOF_CLOSE_GRACE);
+                    }
+                    Some(ChannelMsg::Close) | None => {
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    record_ssh_event(
+        &event_log,
+        format!(
+            "MCP exec channel finished (exit={:?}, timed_out={}, cancelled={})",
+            exit_code, timed_out, cancelled
+        ),
+    );
+
+    let stdout_str = redact_secret_from_output(
+        String::from_utf8_lossy(&stdout_buf).into_owned(),
+        opts.sudo_password.as_ref(),
+    );
+    let stderr_str = redact_secret_from_output(
+        String::from_utf8_lossy(&stderr_buf).into_owned(),
+        opts.sudo_password.as_ref(),
+    );
+
+    Ok(ExecOutput {
+        stdout: stdout_str,
+        stderr: stderr_str,
+        exit_code,
+        signal,
+        truncated,
+        timed_out,
+        cancelled,
+    })
 }
 
 impl Drop for SshSession {
@@ -2712,6 +3081,7 @@ fn push_log(logs: &mut Vec<String>, line: String) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ssh_session<F, C>(
     mut config: SshConfig,
     quiet_connecting: bool,
@@ -2720,6 +3090,7 @@ async fn run_ssh_session<F, C>(
     on_connected: C,
     closed: &AtomicBool,
     event_log: Arc<Mutex<Vec<String>>>,
+    live_handle: Arc<Mutex<Option<Arc<Handle<FjordClientHandler>>>>>,
 ) -> SessionExit
 where
     F: FnMut(&[u8]),
@@ -2831,6 +3202,7 @@ where
                 ),
             );
         }
+        // Tunnel-only (-N) sessions intentionally do NOT expose `live_handle` to MCP exec/SFTP.
         on_connected();
 
         let mut user_closed_cleanly = false;
@@ -2868,6 +3240,7 @@ where
                 }
             }
         }
+        *live_handle.lock() = None;
         let transport_closed = acquired.handle.is_closed();
         if transport_closed {
             acquired.mark_broken();
@@ -3111,6 +3484,7 @@ where
         config.env_vars.len(),
         if config.forward_agent { "on" } else { "off" },
     ));
+    *live_handle.lock() = Some(Arc::clone(&acquired.handle));
     on_connected();
 
     let mut write_timed_out = false;
@@ -3367,6 +3741,7 @@ where
         let _ = tx.send(true);
     }
 
+    *live_handle.lock() = None;
     let transport_closed = acquired.handle.is_closed();
     if transport_closed || write_timed_out {
         acquired.mark_broken();

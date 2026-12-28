@@ -39,6 +39,151 @@ impl Workspace {
 
         let host_accent: Option<gpui::Hsla> = host_color_rgb.map(|hex| rgb(hex).into());
         let pane_bounds_ref = Rc::clone(&self.pane_bounds);
+        let mcp_share = global_broker().shared_session_info(pane_id);
+        let mcp_banner: Option<AnyElement> = mcp_share.as_ref().map(|info| {
+            let is_local = info.kind == SessionTargetKind::Local;
+            let mins = info.remaining_secs().div_ceil(60);
+            let ro_auto = info.allow_readonly_auto_approve;
+            let ro_allowed = self.config.mcp_allow_readonly_auto_approve;
+            let accent_hex = if is_local { 0xd97706 } else { 0x2563eb };
+            div()
+                .flex_none()
+                .h(px(26.0))
+                .px(px(10.0))
+                .bg(if is_local {
+                    rgba(0xd9770624)
+                } else {
+                    rgba(0x2563eb24)
+                })
+                .border_b_1()
+                .border_color(rgb(accent_hex))
+                .font_family(self.ui_font_family.clone())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(accent_hex))
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0xffffff))
+                                .child(if is_local { "MCP · LOCAL" } else { "MCP · SSH" }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_primary)
+                                .child(format!("Shared with MCP ({mins}m left)")),
+                        )
+                        .when(info.active_ops > 0, |row| {
+                            row.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(0x4ade80))
+                                    .child(format!("· {} running", info.active_ops)),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(ro_allowed, |row| {
+                            row.child(
+                                div()
+                                    .id(("mcp-banner-ro", pane_id.as_u128() as usize))
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(if ro_auto {
+                                        gpui::Hsla::from(rgba(0x22c55e30))
+                                    } else {
+                                        theme.chrome_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if ro_auto {
+                                        gpui::Hsla::from(rgb(0x22c55e))
+                                    } else {
+                                        theme.chrome_border
+                                    })
+                                    .text_size(px(10.0))
+                                    .text_color(if ro_auto {
+                                        gpui::Hsla::from(rgb(0x4ade80))
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |_, _, _, cx| {
+                                            global_broker()
+                                                .set_session_readonly_auto_approve(pane_id, !ro_auto);
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(if ro_auto {
+                                        "RO Auto: ON"
+                                    } else {
+                                        "RO Auto: OFF"
+                                    }),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(("mcp-banner-log", pane_id.as_u128() as usize))
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(theme.chrome_bg)
+                                .border_1()
+                                .border_color(theme.chrome_border)
+                                .text_size(px(10.0))
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_mcp_activity_log(window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Activity"),
+                        )
+                        .child(
+                            div()
+                                .id(("mcp-banner-revoke", pane_id.as_u128() as usize))
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(rgb(0xdc2626))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xffffff))
+                                .cursor_pointer()
+                                .hover(|h| h.opacity(0.9))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.toggle_share_pane_with_mcp(pane_id, window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Revoke"),
+                        ),
+                )
+                .into_any_element()
+        });
 
         // Single-pane tabs render full-bleed directly under the tab bar without an extra card
         // border or redundant pane header; splitting (or right-clicking to split) introduces
@@ -73,6 +218,7 @@ impl Workspace {
                     .inset_0()
                     .size_full(),
                 )
+                .when_some(mcp_banner, |el, banner| el.child(banner))
                 .child(
                     div()
                         .flex_1()
@@ -505,6 +651,7 @@ impl Workspace {
                             ),
                     ),
             )
+            .when_some(mcp_banner, |el, banner| el.child(banner))
             .child(
                 div()
                     .flex_1()
@@ -1456,6 +1603,9 @@ impl Workspace {
             }
             Some(ActiveOverlay::Tools { view, .. }) => Some(view.clone().into_any_element()),
             Some(ActiveOverlay::SshEventLog { view, .. }) => Some(view.clone().into_any_element()),
+            Some(ActiveOverlay::McpActivityLog { view, .. }) => {
+                Some(view.clone().into_any_element())
+            }
             None => None,
         }
     }

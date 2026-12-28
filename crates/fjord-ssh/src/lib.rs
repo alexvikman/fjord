@@ -23,7 +23,11 @@ pub use proxy::{SshProxyConfig, SshProxyKind};
 pub use ssh::sanitize_terminal_text;
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 /// Terminal dimensions in cells and pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +208,74 @@ impl SshSignal {
     }
 }
 
+/// Options controlling a non-interactive remote `exec` command over an active SSH session.
+#[derive(Clone)]
+pub struct ExecOptions {
+    /// Hard wall-clock timeout before the channel is aborted.
+    pub timeout: Duration,
+    /// Maximum bytes captured from stdout before truncation.
+    pub max_stdout_bytes: usize,
+    /// Maximum bytes captured from stderr before truncation.
+    pub max_stderr_bytes: usize,
+    /// Optional password entered locally by the user in Fjord for `sudo -k -S -v` authentication.
+    /// Never logged, echoed, or returned to MCP clients.
+    pub sudo_password: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for ExecOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExecOptions")
+            .field("timeout", &self.timeout)
+            .field("max_stdout_bytes", &self.max_stdout_bytes)
+            .field("max_stderr_bytes", &self.max_stderr_bytes)
+            .field(
+                "sudo_password",
+                &self.sudo_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// Lightweight remote `lstat` metadata returned over SFTP (distinguishing NotFound vs symlink).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteFileStat {
+    pub size: u64,
+    pub permissions: u32,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+}
+
+impl Default for ExecOptions {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(30),
+            max_stdout_bytes: 64 * 1024,
+            max_stderr_bytes: 32 * 1024,
+            sudo_password: None,
+        }
+    }
+}
+
+/// Result of executing a command over a multiplexed SSH `exec` channel or local subprocess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<u32>,
+    pub signal: Option<String>,
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+}
+
+/// Bounded file contents read over an active session (SFTP or local filesystem).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFileContent {
+    pub bytes: Vec<u8>,
+    pub truncated: bool,
+    pub total_size: Option<u64>,
+}
+
 /// Errors produced by session transports.
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -273,5 +345,68 @@ pub trait SessionTransport: Send + Sync {
     /// `cargo test`, `docker compose`).
     fn foreground_process(&self) -> Option<String> {
         None
+    }
+
+    /// Execute a non-interactive command over a multiplexed SSH `exec` channel on this active session.
+    fn exec_command(
+        &self,
+        _command: &str,
+        _opts: ExecOptions,
+        _cancel: Arc<AtomicBool>,
+    ) -> Result<ExecOutput, SessionError> {
+        Err(SessionError::Unsupported(
+            "Multiplexed remote exec is only supported on active SSH sessions".to_string(),
+        ))
+    }
+
+    /// Read a remote file over a multiplexed SFTP channel on this active SSH session.
+    fn read_remote_file(
+        &self,
+        _path: &str,
+        _max_bytes: usize,
+    ) -> Result<SessionFileContent, SessionError> {
+        Err(SessionError::Unsupported(
+            "Multiplexed SFTP file read is only supported on active SSH sessions".to_string(),
+        ))
+    }
+
+    /// Write a remote file over a multiplexed SFTP channel on this active SSH session.
+    fn write_remote_file(&self, _path: &str, _content: &[u8]) -> Result<(), SessionError> {
+        Err(SessionError::Unsupported(
+            "Multiplexed SFTP file write is only supported on active SSH sessions".to_string(),
+        ))
+    }
+
+    /// Create a brand-new `0600` (`O_CREAT | O_EXCL`) remote file over SFTP.
+    fn write_remote_file_private_new(
+        &self,
+        _path: &str,
+        _content: &[u8],
+    ) -> Result<(), SessionError> {
+        Err(SessionError::Unsupported(
+            "Multiplexed SFTP private file creation is only supported on active SSH sessions"
+                .to_string(),
+        ))
+    }
+
+    /// Remove a remote file over SFTP (used to guarantee cleanup of temporary staging files).
+    fn remove_remote_file(&self, _path: &str) -> Result<(), SessionError> {
+        Err(SessionError::Unsupported(
+            "Multiplexed SFTP file removal is only supported on active SSH sessions".to_string(),
+        ))
+    }
+
+    /// Resolve a remote path canonically via SFTP `SSH_FXP_REALPATH`.
+    fn realpath_remote(&self, _path: &str) -> Result<String, SessionError> {
+        Err(SessionError::Unsupported(
+            "Multiplexed SFTP realpath is only supported on active SSH sessions".to_string(),
+        ))
+    }
+
+    /// Query remote path metadata via SFTP `SSH_FXP_LSTAT` (`Ok(None)` strictly on `SSH_FX_NO_SUCH_FILE`).
+    fn lstat_remote(&self, _path: &str) -> Result<Option<RemoteFileStat>, SessionError> {
+        Err(SessionError::Unsupported(
+            "Multiplexed SFTP lstat is only supported on active SSH sessions".to_string(),
+        ))
     }
 }
