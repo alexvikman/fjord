@@ -767,6 +767,9 @@ impl TerminalView {
         if native_menu::is_supported() {
             let has_selection = self.terminal.has_selection();
             let logging_active = self.is_logging();
+            let mcp_shared = crate::mcp::broker::global_broker()
+                .shared_session_info(self.id)
+                .is_some();
             let items = vec![
                 NativeMenuItem::action_enabled(0, "Copy", has_selection),
                 NativeMenuItem::action(9, "Copy Last Command Output"),
@@ -775,6 +778,14 @@ impl TerminalView {
                 NativeMenuItem::Separator,
                 NativeMenuItem::action(11, "Connect SSH in This Pane…"),
                 NativeMenuItem::action(12, "Quick Connect SSH…"),
+                NativeMenuItem::action(
+                    13,
+                    if mcp_shared {
+                        "Revoke MCP Access"
+                    } else {
+                        "Share Pane with MCP"
+                    },
+                ),
                 NativeMenuItem::Separator,
                 NativeMenuItem::action(3, "Split Right"),
                 NativeMenuItem::action(4, "Split Down"),
@@ -818,6 +829,7 @@ impl TerminalView {
                         10 => cx.emit(TerminalViewEvent::RequestToggleSessionLog),
                         11 => cx.emit(TerminalViewEvent::RequestConnectSsh),
                         12 => cx.emit(TerminalViewEvent::RequestQuickConnectSsh),
+                        13 => cx.emit(TerminalViewEvent::RequestToggleShareMcp),
                         _ => {}
                     });
                 }));

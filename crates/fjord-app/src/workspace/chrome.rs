@@ -1157,6 +1157,71 @@ impl Workspace {
                         }),
                 )
             })
+            .when(self.config.mcp_enabled, |bar| {
+                let active_pane_id = self
+                    .tabs
+                    .get(self.active_tab)
+                    .filter(|t| !t.is_special() && t.root.is_some())
+                    .map(|t| t.active_pane);
+                let active_shared = active_pane_id
+                    .and_then(|id| global_broker().shared_session_info(id))
+                    .is_some();
+                bar.child(
+                    div()
+                        .id("toggle-mcp-share-button")
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(24.0))
+                        .px(px(9.0))
+                        .mr(px(6.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .when(active_shared, |b| {
+                            b.bg(theme.accent)
+                                .border_color(theme.accent)
+                                .text_color(theme.accent_fg)
+                        })
+                        .when(!active_shared, |b| {
+                            b.bg(theme.chrome_bg)
+                                .border_color(theme.tab_border)
+                                .text_color(theme.text_secondary)
+                                .hover(|h| {
+                                    h.bg(theme.button_hover_bg)
+                                        .text_color(theme.text_primary)
+                                })
+                        })
+                        .tooltip(action_tooltip(
+                            if active_shared {
+                                "Revoke MCP Access for Active Pane"
+                            } else {
+                                "Share Active Pane with MCP"
+                            },
+                            Option::<&str>::None,
+                            theme.clone(),
+                            self.ui_font_family.clone(),
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                if let Some(pane_id) = active_pane_id {
+                                    this.toggle_share_pane_with_mcp(pane_id, window, cx);
+                                } else {
+                                    this.open_mcp_activity_log(window, cx);
+                                }
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(if active_shared {
+                            "MCP Shared"
+                        } else {
+                            "Share MCP"
+                        }),
+                )
+            })
             .child(
                 div()
                     .id("toggle-hosts-button")
