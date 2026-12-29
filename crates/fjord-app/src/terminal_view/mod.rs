@@ -1446,7 +1446,7 @@ impl TerminalView {
         self.bell_flash_active = true;
         let task = cx.spawn(async move |weak, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(240))
+                .timer(Duration::from_millis(120))
                 .await;
             cx.update(|cx| {
                 if let Some(view) = weak.upgrade() {

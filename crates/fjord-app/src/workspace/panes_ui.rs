@@ -189,9 +189,7 @@ impl Workspace {
         // border or redundant pane header; splitting (or right-clicking to split) introduces
         // rounded pane cards and headers only when multiple panes are visible.
         if !multi_pane {
-            let top_accent: Option<gpui::Hsla> = if bell_flash {
-                Some(theme.accent)
-            } else if broadcast_active {
+            let top_accent: Option<gpui::Hsla> = if broadcast_active {
                 Some(rgb(0xf0a040).into())
             } else {
                 host_accent.map(|c| c.opacity(0.85))
@@ -206,7 +204,6 @@ impl Workspace {
                 .min_h_0()
                 .overflow_hidden()
                 .bg(theme.terminal_bg)
-                .when_some(top_accent, |el, accent| el.border_t_2().border_color(accent))
                 .child(
                     canvas(
                         move |bounds, _, _| {
@@ -227,6 +224,25 @@ impl Workspace {
                         .overflow_hidden()
                         .child(entry.view.clone()),
                 )
+                .when_some(top_accent, |el, accent| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.0))
+                            .bg(accent),
+                    )
+                })
+                .when(bell_flash, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(theme.text_primary.opacity(0.055)),
+                    )
+                })
                 .into_any_element();
         }
 
@@ -654,11 +670,20 @@ impl Workspace {
             .when_some(mcp_banner, |el, banner| el.child(banner))
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .w_full()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(entry.view.clone()),
+                    .child(entry.view.clone())
+                    .when(bell_flash, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(theme.text_primary.opacity(0.055)),
+                        )
+                    }),
             )
             .into_any_element()
     }
