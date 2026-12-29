@@ -466,6 +466,7 @@ impl Workspace {
         });
         let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
         let copy_on_select = self.config.copy_on_select;
+        let right_click_copy_paste = self.config.right_click_copy_paste;
         let min_contrast = self.config.minimum_contrast;
         let word_selection_mode = self.config.word_selection_mode.clone();
         let cursor_blink = self.config.cursor_blink;
@@ -511,6 +512,7 @@ impl Workspace {
                     view.set_confirm_multiline_paste(self.config.confirm_multiline_paste);
                     view.set_ssh_auto_reconnect(self.config.ssh_auto_reconnect);
                     view.set_copy_on_select(copy_on_select);
+                    view.set_right_click_copy_paste(right_click_copy_paste);
                     view.set_option_as_alt(option_as_alt);
                     view.set_minimum_contrast(min_contrast, cx);
                     view.set_word_selection_mode(&word_selection_mode);

@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// Decide whether an empty `Copy` action (no active selection) should propagate back to
+/// `on_key_down` so the underlying keystroke reaches the terminal.
+///
+/// On Windows, `Copy` is bound to `Ctrl+C` (plus `Ctrl+Shift+C` / `Ctrl+Insert`): when nothing is
+/// selected, plain `Ctrl+C` must fall through to send `SIGINT` (`0x03`), whereas `Ctrl+Shift+C`
+/// stays consumed so an accidental shifted copy with no selection never interrupts a process.
+pub(super) fn should_propagate_empty_copy(is_windows: bool, mods: gpui::Modifiers) -> bool {
+    is_windows && !mods.shift
+}
+
 impl TerminalView {
     /// Open and focus the inline scrollback search bar (`Cmd+F` / `Ctrl+Shift+F`), pre-filling
     /// from any single-line terminal selection.
@@ -430,6 +440,21 @@ impl TerminalView {
             self.context_menu = None;
         }
 
+        // On Windows, unmodified Escape clears an active selection without forwarding ESC to the shell.
+        if cfg!(target_os = "windows")
+            && event.keystroke.key == "escape"
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.shift
+            && !event.keystroke.modifiers.platform
+            && self.terminal.selection_text().is_some()
+        {
+            self.terminal.clear_selection();
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
         if self.exited.is_some()
             || !matches!(self.ssh_reconnect, SshReconnectState::Idle)
         {
@@ -755,7 +780,12 @@ impl TerminalView {
                 self.last_mouse_cell = Some((col, row));
                 cx.stop_propagation();
             }
+            return;
         }
+
+        // Standard terminal middle-click paste when mouse reporting is inactive (or bypassed with Shift).
+        self.paste(&Paste, window, cx);
+        cx.stop_propagation();
     }
 
     pub(super) fn on_right_mouse_down(
@@ -796,6 +826,20 @@ impl TerminalView {
             }
         }
 
+        // Optional right-click smart copy/paste (hold Shift+Right-click to open the context menu).
+        if self.right_click_copy_paste && !event.modifiers.shift {
+            self.context_menu = None;
+            if let Some(selected) = self.terminal.selection_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                self.terminal.clear_selection();
+                cx.notify();
+            } else {
+                self.paste(&Paste, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         if native_menu::is_supported() {
             let has_selection = self.terminal.has_selection();
             let logging_active = self.is_logging();
@@ -806,6 +850,7 @@ impl TerminalView {
                 NativeMenuItem::action_enabled(0, "Copy", has_selection),
                 NativeMenuItem::action(9, "Copy Last Command Output"),
                 NativeMenuItem::action(1, "Paste"),
+                NativeMenuItem::action(14, "Select All"),
                 NativeMenuItem::action(2, "Clear Terminal"),
                 NativeMenuItem::Separator,
                 NativeMenuItem::action(11, "Connect SSH in This Pane…"),
@@ -862,6 +907,7 @@ impl TerminalView {
                         11 => cx.emit(TerminalViewEvent::RequestConnectSsh),
                         12 => cx.emit(TerminalViewEvent::RequestQuickConnectSsh),
                         13 => cx.emit(TerminalViewEvent::RequestToggleShareMcp),
+                        14 => this.select_all(&SelectAll, window, cx),
                         _ => {}
                     });
                 }));
@@ -1159,7 +1205,7 @@ impl TerminalView {
     pub(super) fn on_scroll(
         &mut self,
         event: &ScrollEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let _perf = crate::perf::span("terminal.scroll");
@@ -1176,6 +1222,44 @@ impl TerminalView {
             self.scroll_line_remainder_x = 0.0;
         }
         self.last_scroll_at = Some(now);
+
+        // Ctrl+Wheel (Windows/Linux) or Cmd+Wheel (macOS) zooms terminal font size.
+        let zoom_mod = if cfg!(target_os = "macos") {
+            event.modifiers.platform
+                && !event.modifiers.control
+                && !event.modifiers.alt
+                && !event.modifiers.shift
+        } else {
+            event.modifiers.control
+                && !event.modifiers.platform
+                && !event.modifiers.alt
+                && !event.modifiers.shift
+        };
+        if zoom_mod {
+            let step = match event.delta {
+                ScrollDelta::Lines(delta) => {
+                    if delta.y > 0.0 {
+                        1
+                    } else if delta.y < 0.0 {
+                        -1
+                    } else {
+                        0
+                    }
+                }
+                ScrollDelta::Pixels(delta) => {
+                    accumulate_scroll_step(&mut self.scroll_pixel_remainder, f32::from(delta.y), 24.0)
+                }
+            };
+            if step > 0 {
+                window.dispatch_action(Box::new(ZoomIn), cx);
+            } else if step < 0 {
+                window.dispatch_action(Box::new(ZoomOut), cx);
+            }
+            if step != 0 {
+                cx.stop_propagation();
+            }
+            return;
+        }
 
         let mouse_reporting = self.terminal.mouse_reporting_active() && !event.modifiers.shift;
         let (lines_x, lines_y) = match event.delta {
@@ -1261,9 +1345,15 @@ impl TerminalView {
         self.perform_paste(formatted, cx);
     }
 
-    pub(super) fn copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn copy(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(selected) = self.terminal.selection_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            if cfg!(target_os = "windows") {
+                self.terminal.clear_selection();
+                cx.notify();
+            }
+        } else if should_propagate_empty_copy(cfg!(target_os = "windows"), window.modifiers()) {
+            cx.propagate();
         }
     }
 
@@ -1285,6 +1375,9 @@ impl TerminalView {
     }
 
     pub(super) fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exited.is_some() || !matches!(self.ssh_reconnect, SshReconnectState::Idle) {
+            return;
+        }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
@@ -1309,6 +1402,11 @@ impl TerminalView {
             return;
         }
         self.perform_paste(text, cx);
+    }
+
+    pub(super) fn select_all(&mut self, _: &SelectAll, _window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal.select_all();
+        cx.notify();
     }
 
     pub fn clear_terminal_and_scrollback(&mut self, cx: &mut Context<Self>) {
@@ -1352,6 +1450,16 @@ impl TerminalView {
         cx.notify();
     }
 
+    pub(super) fn scroll_to_top(
+        &mut self,
+        _: &ScrollToTop,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal.scroll_to_top();
+        cx.notify();
+    }
+
     pub(super) fn scroll_to_bottom(
         &mut self,
         _: &ScrollToBottom,
@@ -1370,6 +1478,27 @@ impl TerminalView {
     pub(super) fn next_prompt(&mut self, _: &NextPrompt, _window: &mut Window, cx: &mut Context<Self>) {
         self.terminal.scroll_to_next_prompt();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod windows_clipboard_tests {
+    use super::*;
+
+    #[test]
+    fn empty_copy_propagates_ctrl_c_on_windows_but_not_ctrl_shift_c_or_macos() {
+        let ctrl_only = gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let ctrl_shift = gpui::Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(should_propagate_empty_copy(true, ctrl_only));
+        assert!(!should_propagate_empty_copy(true, ctrl_shift));
+        assert!(!should_propagate_empty_copy(false, ctrl_only));
     }
 }
 

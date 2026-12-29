@@ -2811,6 +2811,12 @@ impl Terminal {
         (self.on_event)(TerminalEvent::Wakeup);
     }
 
+    pub fn scroll_to_top(&self) {
+        self.term.lock().scroll_display(Scroll::Top);
+        self.bump_generation();
+        (self.on_event)(TerminalEvent::Wakeup);
+    }
+
     pub fn scroll_to_bottom(&self) {
         self.term.lock().scroll_display(Scroll::Bottom);
         self.bump_generation();
@@ -3428,6 +3434,19 @@ impl Terminal {
         if let Some(selection) = term.selection.as_mut() {
             selection.update(point, side);
         }
+        drop(term);
+        self.bump_generation();
+        (self.on_event)(TerminalEvent::Wakeup);
+    }
+
+    /// Select the entire terminal buffer (scrollback history through the last viewport row).
+    pub fn select_all(&self) {
+        let mut term = self.term.lock();
+        let top = Point::new(term.topmost_line(), Column(0));
+        let bottom = Point::new(term.bottommost_line(), term.last_column());
+        let mut selection = Selection::new(SelectionType::Simple, top, Side::Left);
+        selection.update(bottom, Side::Right);
+        term.selection = Some(selection);
         drop(term);
         self.bump_generation();
         (self.on_event)(TerminalEvent::Wakeup);
@@ -6187,6 +6206,30 @@ mod tests {
         );
         // Row 1: separate columns stay in cols 0..=1 and 12..=13 (never swapped across the table).
         assert_eq!(r1, vec![(0, 'ב'), (1, 'א'), (12, 'ד'), (13, 'ג')]);
+        term.close();
+    }
+
+    #[test]
+    fn select_all_and_scroll_to_top_cover_full_scrollback_buffer() {
+        let palette = TerminalPalette::default();
+        let (term, handle) = Terminal::spawn_headless(SessionSize::new(30, 4), false, |_| {});
+        for i in 1..=8 {
+            handle.feed(format!("line-{i}\r\n").as_bytes());
+        }
+        term.scroll_to_top();
+        let top_snap = term.snapshot(&palette);
+        assert!(top_snap.display_offset > 0);
+        term.scroll_to_bottom();
+        let bot_snap = term.snapshot(&palette);
+        assert_eq!(bot_snap.display_offset, 0);
+
+        term.select_all();
+        assert!(term.has_selection());
+        let text = term.selection_text().expect("select_all produces text");
+        assert!(text.contains("line-1"));
+        assert!(text.contains("line-8"));
+        term.clear_selection();
+        assert!(!term.has_selection());
         term.close();
     }
 }

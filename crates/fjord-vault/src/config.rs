@@ -178,6 +178,10 @@ pub struct LocalAppConfig {
     /// Automatically copy text to the clipboard when finishing a mouse drag selection.
     #[serde(default)]
     pub copy_on_select: bool,
+    /// Right-clicking copies when text is selected and pastes directly when nothing is selected
+    /// (hold Shift+Right-click to open the context menu instead).
+    #[serde(default)]
+    pub right_click_copy_paste: bool,
     /// Enable macOS Secure Keyboard Entry (`EnableSecureEventInput`) while Fjord is active.
     #[serde(default)]
     pub secure_keyboard_entry: bool,
@@ -367,6 +371,8 @@ pub struct SyncedOsSettings {
     pub keybindings: BTreeMap<String, String>,
     #[serde(default = "default_option_as_alt")]
     pub option_as_alt: String,
+    #[serde(default)]
+    pub right_click_copy_paste: bool,
     #[serde(default)]
     pub default_shell: Option<String>,
 }
@@ -613,6 +619,7 @@ impl Default for LocalAppConfig {
             option_as_alt: default_option_as_alt(),
             confirm_multiline_paste: true,
             copy_on_select: false,
+            right_click_copy_paste: false,
             secure_keyboard_entry: false,
             vault_auto_lock_mins: default_vault_auto_lock_mins(),
             cursor_style: default_cursor_style(),
@@ -781,6 +788,7 @@ impl LocalAppConfig {
             macos_thin_strokes: self.macos_thin_strokes,
             keybindings: self.keybindings.clone(),
             option_as_alt: self.option_as_alt.clone(),
+            right_click_copy_paste: self.right_click_copy_paste,
             default_shell: self.default_shell.clone(),
         }
     }
@@ -792,6 +800,7 @@ impl LocalAppConfig {
         self.macos_thin_strokes = os.macos_thin_strokes;
         self.keybindings = os.keybindings;
         self.option_as_alt = os.option_as_alt;
+        self.right_click_copy_paste = os.right_click_copy_paste;
         self.default_shell = os.default_shell;
     }
 

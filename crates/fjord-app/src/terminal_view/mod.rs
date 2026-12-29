@@ -40,7 +40,7 @@ use uuid::Uuid;
 
 use crate::actions::{
     ClearTerminal, Copy, CopyLastCommandOutput, NextPrompt, Paste, PrevPrompt, ResetTerminal,
-    ScrollPageDown, ScrollPageUp, ScrollToBottom,
+    ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAll, ZoomIn, ZoomOut,
 };
 use crate::native_menu::{self, NativeMenuItem};
 use crate::security::unsafe_paste_summary;
@@ -284,6 +284,7 @@ pub struct TerminalView {
     confirm_multiline_paste: bool,
     ssh_auto_reconnect: bool,
     copy_on_select: bool,
+    right_click_copy_paste: bool,
     cursor_blink: bool,
     cursor_blink_visible: bool,
     last_input_at: Instant,
@@ -893,6 +894,7 @@ impl TerminalView {
             confirm_multiline_paste: true,
             ssh_auto_reconnect: true,
             copy_on_select: false,
+            right_click_copy_paste: false,
             cursor_blink: false,
             cursor_blink_visible: true,
             last_input_at: Instant::now() - Duration::from_secs(1),
@@ -1376,6 +1378,10 @@ impl TerminalView {
         self.copy_on_select = enabled;
     }
 
+    pub fn set_right_click_copy_paste(&mut self, enabled: bool) {
+        self.right_click_copy_paste = enabled;
+    }
+
     pub fn set_option_as_alt(&mut self, mode: OptionAsAlt) {
         self.option_as_alt = mode;
     }
@@ -1718,10 +1724,12 @@ impl Render for TerminalView {
                     .on_action(cx.listener(Self::copy))
                     .on_action(cx.listener(Self::copy_last_command_output))
                     .on_action(cx.listener(Self::paste))
+                    .on_action(cx.listener(Self::select_all))
                     .on_action(cx.listener(Self::clear_terminal))
                     .on_action(cx.listener(Self::reset_terminal))
                     .on_action(cx.listener(Self::scroll_page_up))
                     .on_action(cx.listener(Self::scroll_page_down))
+                    .on_action(cx.listener(Self::scroll_to_top))
                     .on_action(cx.listener(Self::scroll_to_bottom))
                     .on_action(cx.listener(Self::prev_prompt))
                     .on_action(cx.listener(Self::next_prompt))
@@ -1879,6 +1887,25 @@ impl Render for TerminalView {
                                             }),
                                         )
                                         .child("Paste"),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-select-all")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(4.0))
+                                        .text_color(menu_theme.text_primary)
+                                        .cursor_default()
+                                        .hover(|h| h.bg(menu_theme.button_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.context_menu = None;
+                                                this.select_all(&SelectAll, window, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Select All"),
                                 )
                                 .child(
                                     div()

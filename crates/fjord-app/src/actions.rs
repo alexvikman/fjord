@@ -50,6 +50,7 @@ actions!(
         Copy,
         CopyLastCommandOutput,
         Paste,
+        SelectAll,
         Find,
         ClearTerminal,
         ResetTerminal,
@@ -60,6 +61,7 @@ actions!(
         ToggleSessionLogging,
         ScrollPageUp,
         ScrollPageDown,
+        ScrollToTop,
         ScrollToBottom,
         PrevPrompt,
         NextPrompt,
@@ -349,7 +351,11 @@ pub const KEYBINDING_SPECS: &[KeybindingSpec] = &[
         label: "Copy Selection",
         category: "Terminal",
         default_macos: "cmd-c",
-        default_other: "ctrl-shift-c",
+        default_other: if cfg!(target_os = "windows") {
+            "ctrl-c"
+        } else {
+            "ctrl-shift-c"
+        },
         context: Some("Terminal"),
     },
     KeybindingSpec {
@@ -365,7 +371,19 @@ pub const KEYBINDING_SPECS: &[KeybindingSpec] = &[
         label: "Paste Clipboard",
         category: "Terminal",
         default_macos: "cmd-v",
-        default_other: "ctrl-shift-v",
+        default_other: if cfg!(target_os = "windows") {
+            "ctrl-v"
+        } else {
+            "ctrl-shift-v"
+        },
+        context: Some("Terminal"),
+    },
+    KeybindingSpec {
+        id: "select_all",
+        label: "Select All",
+        category: "Terminal",
+        default_macos: "cmd-a",
+        default_other: "ctrl-shift-a",
         context: Some("Terminal"),
     },
     KeybindingSpec {
@@ -448,6 +466,7 @@ fn boxed_action_for_id(id: &str) -> Option<Box<dyn Action>> {
         "copy" => Box::new(Copy),
         "copy_last_command_output" => Box::new(CopyLastCommandOutput),
         "paste" => Box::new(Paste),
+        "select_all" => Box::new(SelectAll),
         "prev_prompt" => Box::new(PrevPrompt),
         "next_prompt" => Box::new(NextPrompt),
         "zoom_in" => Box::new(ZoomIn),
@@ -461,9 +480,22 @@ fn boxed_action_for_id(id: &str) -> Option<Box<dyn Action>> {
 pub fn bind_keys_with_overrides(cx: &mut App, overrides: &BTreeMap<String, String>) {
     cx.clear_key_bindings();
 
-    let mut bindings: Vec<KeyBinding> = Vec::with_capacity(KEYBINDING_SPECS.len() + 24);
+    let mut bindings: Vec<KeyBinding> = Vec::with_capacity(KEYBINDING_SPECS.len() + 28);
 
-    // 1. Primary & customizable shortcuts.
+    // 1. Secondary clipboard aliases added before primary specs so primary/user-overridden
+    // bindings retain highest display precedence.
+    #[cfg(target_os = "windows")]
+    bindings.extend([
+        KeyBinding::new("ctrl-shift-c", Copy, Some("Terminal")),
+        KeyBinding::new("ctrl-shift-v", Paste, Some("Terminal")),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    bindings.extend([
+        KeyBinding::new("ctrl-insert", Copy, Some("Terminal")),
+        KeyBinding::new("shift-insert", Paste, Some("Terminal")),
+    ]);
+
+    // 2. Primary & customizable shortcuts.
     for spec in KEYBINDING_SPECS {
         let Some(action) = boxed_action_for_id(spec.id) else {
             continue;
@@ -508,8 +540,12 @@ pub fn bind_keys_with_overrides(cx: &mut App, overrides: &BTreeMap<String, Strin
         KeyBinding::new("cmd-9", SelectTab9, None),
         KeyBinding::new("shift-pageup", ScrollPageUp, Some("Terminal")),
         KeyBinding::new("shift-pagedown", ScrollPageDown, Some("Terminal")),
+        KeyBinding::new("shift-home", ScrollToTop, Some("Terminal")),
         KeyBinding::new("shift-end", ScrollToBottom, Some("Terminal")),
         KeyBinding::new("cmd-+", ZoomIn, None),
+        KeyBinding::new("cmd-numpadadd", ZoomIn, None),
+        KeyBinding::new("cmd-numpadsubtract", ZoomOut, None),
+        KeyBinding::new("cmd-numpad0", ZoomReset, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
@@ -531,8 +567,16 @@ pub fn bind_keys_with_overrides(cx: &mut App, overrides: &BTreeMap<String, Strin
         KeyBinding::new("alt-9", SelectTab9, None),
         KeyBinding::new("shift-pageup", ScrollPageUp, Some("Terminal")),
         KeyBinding::new("shift-pagedown", ScrollPageDown, Some("Terminal")),
+        KeyBinding::new("shift-home", ScrollToTop, Some("Terminal")),
         KeyBinding::new("shift-end", ScrollToBottom, Some("Terminal")),
+        KeyBinding::new("ctrl-shift-pageup", ScrollPageUp, Some("Terminal")),
+        KeyBinding::new("ctrl-shift-pagedown", ScrollPageDown, Some("Terminal")),
+        KeyBinding::new("ctrl-shift-home", ScrollToTop, Some("Terminal")),
+        KeyBinding::new("ctrl-shift-end", ScrollToBottom, Some("Terminal")),
         KeyBinding::new("ctrl-+", ZoomIn, None),
+        KeyBinding::new("ctrl-numpadadd", ZoomIn, None),
+        KeyBinding::new("ctrl-numpadsubtract", ZoomOut, None),
+        KeyBinding::new("ctrl-numpad0", ZoomReset, None),
         KeyBinding::new("f11", ToggleFullScreen, None),
         KeyBinding::new("alt-f4", CloseWindow, None),
     ]);
@@ -593,8 +637,11 @@ pub fn display_keystroke(raw: &str) -> String {
             "down" => "Down".to_string(),
             "left" => "Left".to_string(),
             "right" => "Right".to_string(),
+            "home" => "Home".to_string(),
+            "end" => "End".to_string(),
             "pageup" => "PageUp".to_string(),
             "pagedown" => "PageDown".to_string(),
+            "insert" => "Insert".to_string(),
             "backspace" => "Backspace".to_string(),
             "space" => "Space".to_string(),
             other if other.len() == 1 => other.to_ascii_uppercase(),

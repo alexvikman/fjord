@@ -1880,6 +1880,67 @@ impl SettingsModal {
                             .child(if copy_on_select { "On" } else { "Off" }),
                     )
             })
+            // Right-click smart copy/paste
+            .child({
+                let right_click_cp = self.draft.right_click_copy_paste;
+                div()
+                    .id("settings-right-click-copy-paste-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.chrome_bg)
+                    .border_1()
+                    .border_color(theme.chrome_border)
+                    .cursor_pointer()
+                    .hover(|h| h.border_color(theme.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft.right_click_copy_paste = !this.draft.right_click_copy_paste;
+                            this.mark_dirty(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Right-click to copy / paste"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Right-click copies selection or pastes directly (hold Shift+Right-click for context menu)"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if right_click_cp {
+                                theme.accent
+                            } else {
+                                theme.tab_hover_bg
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if right_click_cp {
+                                theme.accent_fg
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(if right_click_cp { "On" } else { "Off" }),
+                    )
+            })
             // Confirm before pasting multiline text / control chars
             .child({
                 let confirm_paste = self.draft.confirm_multiline_paste;

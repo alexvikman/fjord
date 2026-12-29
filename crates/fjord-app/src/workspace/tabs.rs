@@ -403,6 +403,7 @@ impl Workspace {
         let confirm_paste = self.config.confirm_multiline_paste;
         let ssh_auto_reconnect = self.config.ssh_auto_reconnect;
         let copy_on_select = self.config.copy_on_select;
+        let right_click_copy_paste = self.config.right_click_copy_paste;
         let option_as_alt = OptionAsAlt::from_config(&self.config.option_as_alt);
         let min_contrast = self.config.minimum_contrast;
         let word_mode = self.config.word_selection_mode.clone();
@@ -412,6 +413,7 @@ impl Workspace {
             v.set_confirm_multiline_paste(confirm_paste);
             v.set_ssh_auto_reconnect(ssh_auto_reconnect);
             v.set_copy_on_select(copy_on_select);
+            v.set_right_click_copy_paste(right_click_copy_paste);
             v.set_option_as_alt(option_as_alt);
             v.set_minimum_contrast(min_contrast, cx);
             v.set_word_selection_mode(&word_mode);
