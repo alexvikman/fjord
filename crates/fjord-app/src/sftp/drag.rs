@@ -55,16 +55,76 @@ impl SftpDragPayload {
     }
 }
 
+/// Window-space hitbox for a single visible folder row inside the target SFTP pane.
+#[derive(Debug, Clone)]
+pub(super) struct TargetFolderHitbox {
+    pub(super) bounds: Bounds<Pixels>,
+    pub(super) raw_name: String,
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(super) display_name: String,
+}
+
+/// Snapshot of the opposite pane's drop zone and visible folder rows captured when a native OS
+/// drag begins so the OS overlay can highlight individual folders live at 120 FPS and resolve
+/// the exact target subfolder on drop (even during modal drag run-loop modes).
+#[derive(Debug, Clone)]
+pub(super) struct NativeDropTargetSpec {
+    pub(super) target_side: PaneSide,
+    pub(super) pane_bounds: Bounds<Pixels>,
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(super) current_dir_display: String,
+    pub(super) folder_rows: Vec<TargetFolderHitbox>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) accent_rgba: [f64; 4],
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) accent_fg_rgba: [f64; 4],
+}
+
+impl NativeDropTargetSpec {
+    pub(super) fn folder_index_at(&self, pos: Point<Pixels>) -> Option<usize> {
+        self.folder_rows.iter().position(|f| f.bounds.contains(&pos))
+    }
+
+    pub(super) fn folder_name_at(&self, pos: Point<Pixels>) -> Option<String> {
+        self.folder_index_at(pos)
+            .map(|i| self.folder_rows[i].raw_name.clone())
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(super) fn pill_label(&self, folder_idx: Option<usize>, count: usize) -> String {
+        let items_word = if count == 1 {
+            "1 item".to_string()
+        } else {
+            format!("{count} items")
+        };
+        let dest = folder_idx
+            .and_then(|i| self.folder_rows.get(i))
+            .map(|f| f.display_name.as_str())
+            .unwrap_or(self.current_dir_display.as_str());
+        match self.target_side {
+            PaneSide::Remote => format!("↑ Upload {items_word} to {dest}"),
+            PaneSide::Local => format!("↓ Download {items_word} to {dest}"),
+        }
+    }
+}
+
 /// Events emitted back to `SftpBrowserView` while an OS-native drag session is active.
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub(super) enum NativeDragEvent {
-    /// Pointer is hovering over the Local pane inside this window during a Remote drag.
-    HoverLocal { pos: Point<Pixels>, count: usize },
-    /// Pointer left the Local pane drop zone during a Remote drag.
-    HoverLeave,
-    /// User released a Remote drag onto the Local pane inside this window.
-    DropOnLocal {
+    /// Pointer is hovering over the target pane inside this window during a native drag.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    HoverTarget {
+        target_side: PaneSide,
         pos: Point<Pixels>,
+        count: usize,
+    },
+    /// Pointer left the target pane drop zone during a native drag.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    HoverLeave { target_side: PaneSide },
+    /// User released a native drag onto the opposite pane (or a specific subfolder row inside it).
+    DropOnTarget {
+        target_side: PaneSide,
+        target_folder: Option<String>,
         payload: Box<SftpDragPayload>,
     },
     /// The native OS drag session finished (either completed or cancelled).
@@ -254,10 +314,10 @@ pub(super) fn exceeded_drag_threshold(start: Point<Pixels>, current: Point<Pixel
 pub(super) fn start_native_drag(
     window: &Window,
     payload: SftpDragPayload,
-    local_pane_bounds: Option<Bounds<Pixels>>,
+    target_spec: Option<NativeDropTargetSpec>,
     _cx: &App,
 ) -> Option<async_channel::Receiver<NativeDragEvent>> {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -268,11 +328,13 @@ pub(super) fn start_native_drag(
     use objc2::runtime::{AnyObject, ProtocolObject};
     use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class};
     use objc2_app_kit::{
-        NSApplication, NSDragOperation, NSDraggingContext, NSDraggingDestination,
-        NSDraggingFormation, NSDraggingImageComponent, NSDraggingImageComponentIconKey,
-        NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent,
-        NSEventModifierFlags, NSEventType, NSFilePromiseProvider, NSFilePromiseProviderDelegate,
-        NSFilePromiseReceiver, NSPasteboardWriting, NSView, NSWorkspace,
+        NSApplication, NSBezierPath, NSColor, NSDragOperation, NSDraggingContext,
+        NSDraggingDestination, NSDraggingFormation, NSDraggingImageComponent,
+        NSDraggingImageComponentIconKey, NSDraggingInfo, NSDraggingItem, NSDraggingSession,
+        NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventType, NSFilePromiseProvider,
+        NSFilePromiseProviderDelegate, NSFilePromiseReceiver, NSFont, NSFontAttributeName,
+        NSForegroundColorAttributeName, NSPasteboardTypeFileURL, NSPasteboardWriting,
+        NSStringDrawing, NSView, NSWorkspace,
     };
     use objc2_foundation::{
         NSArray, NSDictionary, NSError, NSLocalizedDescriptionKey, NSObject, NSObjectProtocol,
@@ -613,26 +675,129 @@ pub(super) fn start_native_drag(
     }
 
     struct OverlayIvars {
-        local_pane_bounds: Option<Bounds<Pixels>>,
+        target: NativeDropTargetSpec,
         payload: RefCell<Option<SftpDragPayload>>,
         count: usize,
+        hovered_pane: Cell<bool>,
+        hovered_folder_idx: Cell<Option<usize>>,
         event_tx: async_channel::Sender<NativeDragEvent>,
     }
 
-    // Transient transparent subview mounted strictly for the lifetime of an active Remote
-    // `NSDraggingSession`. Accepts `NSFilePromiseReceiver` drags dropped over Fjord's own
-    // Local pane so dragging remote files between panes — or out to Finder and back in — works
-    // natively in a single AppKit gesture without triggering Finder file-promise writes.
+    // Transient transparent flipped subview mounted strictly for the lifetime of an active
+    // in-app `NSDraggingSession` (both Remote -> Local and Local -> Remote). Renders live
+    // target-pane border, per-folder row highlight, and destination pill directly inside AppKit's
+    // `NSEventTrackingRunLoopMode` (where GCD main queue is paused) and delivers the exact
+    // resolved folder drop back to Fjord over an unbounded channel.
     define_class!(
         #[unsafe(super(NSView))]
         #[thread_kind = MainThreadOnly]
-        #[name = "FjordRemoteDropOverlayView"]
+        #[name = "FjordDropOverlayView"]
         #[ivars = OverlayIvars]
-        struct FjordRemoteDropOverlayView;
+        struct FjordDropOverlayView;
 
-        unsafe impl NSObjectProtocol for FjordRemoteDropOverlayView {}
+        unsafe impl NSObjectProtocol for FjordDropOverlayView {}
 
-        unsafe impl NSDraggingDestination for FjordRemoteDropOverlayView {
+        impl FjordDropOverlayView {
+            #[unsafe(method(isFlipped))]
+            fn is_flipped(&self) -> objc2::runtime::Bool {
+                objc2::runtime::Bool::YES
+            }
+
+            #[unsafe(method(drawRect:))]
+            fn draw_rect(&self, _dirty: NSRect) {
+                let iv = self.ivars();
+                if !iv.hovered_pane.get() {
+                    return;
+                }
+                let [ar, ag, ab, aa] = iv.target.accent_rgba;
+                let [fr, fg, fb, fa] = iv.target.accent_fg_rgba;
+
+                // 1. Target pane accent border
+                let pb = iv.target.pane_bounds;
+                let pane_rect = NSRect::new(
+                    NSPoint::new(
+                        f32::from(pb.origin.x) as f64 + 0.75,
+                        f32::from(pb.origin.y) as f64 + 0.75,
+                    ),
+                    NSSize::new(
+                        (f32::from(pb.size.width) as f64 - 1.5).max(0.0),
+                        (f32::from(pb.size.height) as f64 - 1.5).max(0.0),
+                    ),
+                );
+                let border_color = NSColor::colorWithRed_green_blue_alpha(ar, ag, ab, aa);
+                border_color.setStroke();
+                let border_path =
+                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(pane_rect, 8.0, 8.0);
+                border_path.setLineWidth(1.5);
+                border_path.stroke();
+
+                // 2. Highlighted folder row box (when hovering directly over a subfolder row)
+                let folder_idx = iv.hovered_folder_idx.get();
+                if let Some(idx) = folder_idx
+                    && let Some(row) = iv.target.folder_rows.get(idx)
+                {
+                    let rb = row.bounds;
+                    let row_rect = NSRect::new(
+                        NSPoint::new(f32::from(rb.origin.x) as f64, f32::from(rb.origin.y) as f64),
+                        NSSize::new(
+                            f32::from(rb.size.width) as f64,
+                            f32::from(rb.size.height) as f64,
+                        ),
+                    );
+                    let row_fill = NSColor::colorWithRed_green_blue_alpha(ar, ag, ab, 0.18);
+                    row_fill.setFill();
+                    let row_path =
+                        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(row_rect, 5.0, 5.0);
+                    row_path.fill();
+                    border_color.setStroke();
+                    row_path.setLineWidth(1.5);
+                    row_path.stroke();
+                }
+
+                // 3. Floating destination pill at bottom center of target pane
+                let label = iv.target.pill_label(folder_idx, iv.count);
+                let ns_label = NSString::from_str(&label);
+                let font = NSFont::systemFontOfSize(11.5);
+                let text_color = NSColor::colorWithRed_green_blue_alpha(fr, fg, fb, fa);
+                unsafe {
+                    let font_obj: &AnyObject = &*(Retained::as_ptr(&font) as *const AnyObject);
+                    let color_obj: &AnyObject =
+                        &*(Retained::as_ptr(&text_color) as *const AnyObject);
+                    let attrs = NSDictionary::from_slices(
+                        &[NSFontAttributeName, NSForegroundColorAttributeName],
+                        &[font_obj, color_obj],
+                    );
+                    let text_size = ns_label.sizeWithAttributes(Some(&attrs));
+                    let pad_x = 12.0;
+                    let pad_y = 6.0;
+                    let pill_w = (text_size.width + pad_x * 2.0)
+                        .min((f32::from(pb.size.width) as f64 - 24.0).max(40.0));
+                    let pill_h = text_size.height + pad_y * 2.0;
+                    let pill_x = f32::from(pb.origin.x) as f64
+                        + ((f32::from(pb.size.width) as f64 - pill_w) * 0.5).max(8.0);
+                    let pill_y = f32::from(pb.origin.y) as f64
+                        + f32::from(pb.size.height) as f64
+                        - pill_h
+                        - 12.0;
+                    let pill_rect = NSRect::new(
+                        NSPoint::new(pill_x, pill_y),
+                        NSSize::new(pill_w, pill_h),
+                    );
+                    let pill_bg = NSColor::colorWithRed_green_blue_alpha(ar, ag, ab, 0.96);
+                    pill_bg.setFill();
+                    let pill_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        pill_rect, 8.0, 8.0,
+                    );
+                    pill_path.fill();
+                    ns_label.drawAtPoint_withAttributes(
+                        NSPoint::new(pill_x + pad_x, pill_y + pad_y),
+                        Some(&attrs),
+                    );
+                }
+            }
+        }
+
+        unsafe impl NSDraggingDestination for FjordDropOverlayView {
             #[unsafe(method(draggingEntered:))]
             fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
                 self.handle_drag_hover(sender)
@@ -645,7 +810,12 @@ pub(super) fn start_native_drag(
 
             #[unsafe(method(draggingExited:))]
             fn dragging_exited(&self, _sender: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
-                let _ = self.ivars().event_tx.try_send(NativeDragEvent::HoverLeave);
+                let iv = self.ivars();
+                let was_hovered = iv.hovered_pane.replace(false);
+                let had_folder = iv.hovered_folder_idx.replace(None).is_some();
+                if was_hovered || had_folder {
+                    self.setNeedsDisplay(true);
+                }
             }
 
             #[unsafe(method(performDragOperation:))]
@@ -654,20 +824,20 @@ pub(super) fn start_native_drag(
                 sender: &ProtocolObject<dyn NSDraggingInfo>,
             ) -> objc2::runtime::Bool {
                 let pos = self.gpui_pos_from_info(sender);
-                let Some(bounds) = self.ivars().local_pane_bounds else {
-                    return objc2::runtime::Bool::NO;
-                };
-                if !bounds.contains(&pos) {
+                let iv = self.ivars();
+                iv.hovered_pane.set(false);
+                iv.hovered_folder_idx.set(None);
+                self.setNeedsDisplay(true);
+                if !iv.target.pane_bounds.contains(&pos) {
                     return objc2::runtime::Bool::NO;
                 }
-                if let Some(payload) = self.ivars().payload.borrow_mut().take() {
-                    let _ = self
-                        .ivars()
-                        .event_tx
-                        .try_send(NativeDragEvent::DropOnLocal {
-                            pos,
-                            payload: Box::new(payload),
-                        });
+                let target_folder = iv.target.folder_name_at(pos);
+                if let Some(payload) = iv.payload.borrow_mut().take() {
+                    let _ = iv.event_tx.try_send(NativeDragEvent::DropOnTarget {
+                        target_side: iv.target.target_side,
+                        target_folder,
+                        payload: Box::new(payload),
+                    });
                     return objc2::runtime::Bool::YES;
                 }
                 objc2::runtime::Bool::NO
@@ -675,49 +845,59 @@ pub(super) fn start_native_drag(
         }
     );
 
-    impl FjordRemoteDropOverlayView {
+    impl FjordDropOverlayView {
         fn new(mtm: MainThreadMarker, frame: NSRect, ivars: OverlayIvars) -> Retained<Self> {
             let this = mtm.alloc::<Self>().set_ivars(ivars);
             // SAFETY: `NSView::initWithFrame:` initializes the view with a valid frame.
             let view: Retained<Self> = unsafe { objc2::msg_send![super(this), initWithFrame: frame] };
-            let types = NSFilePromiseReceiver::readableDraggedTypes();
-            view.registerForDraggedTypes(&types);
+            let promise_types = NSFilePromiseReceiver::readableDraggedTypes();
+            let mut all_types: Vec<Retained<NSString>> =
+                Vec::with_capacity(promise_types.count() + 1);
+            for i in 0..promise_types.count() {
+                all_types.push(promise_types.objectAtIndex(i));
+            }
+            // SAFETY: `NSPasteboardTypeFileURL` is a static AppKit pasteboard constant.
+            unsafe {
+                all_types.push(NSPasteboardTypeFileURL.retain());
+            }
+            let type_arr = NSArray::from_retained_slice(&all_types);
+            view.registerForDraggedTypes(&type_arr);
             view
         }
 
         fn gpui_pos_from_info(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Point<Pixels> {
+            // `self` overrides `isFlipped() -> YES` and spans the full content view, so
+            // `convertPoint:fromView:nil` maps AppKit window coords directly into GPUI's
+            // top-left window coordinate space.
             let win_pt = sender.draggingLocation();
             let view_pt = self.convertPoint_fromView(win_pt, None);
-            let h = self.bounds().size.height;
-            let y = if self.isFlipped() {
-                view_pt.y
-            } else {
-                (h - view_pt.y).max(0.0)
-            };
-            point(px(view_pt.x as f32), px(y as f32))
+            point(px(view_pt.x as f32), px(view_pt.y as f32))
         }
 
         fn handle_drag_hover(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
             let pos = self.gpui_pos_from_info(sender);
-            if self
-                .ivars()
-                .local_pane_bounds
-                .is_some_and(|b| b.contains(&pos))
-            {
-                let _ = self.ivars().event_tx.try_send(NativeDragEvent::HoverLocal {
-                    pos,
-                    count: self.ivars().count,
-                });
+            let iv = self.ivars();
+            let in_pane = iv.target.pane_bounds.contains(&pos);
+            let folder_idx = if in_pane {
+                iv.target.folder_index_at(pos)
+            } else {
+                None
+            };
+            let prev_pane = iv.hovered_pane.replace(in_pane);
+            let prev_folder = iv.hovered_folder_idx.replace(folder_idx);
+            if prev_pane != in_pane || prev_folder != folder_idx {
+                self.setNeedsDisplay(true);
+            }
+            if in_pane {
                 NSDragOperation::Copy
             } else {
-                let _ = self.ivars().event_tx.try_send(NativeDragEvent::HoverLeave);
                 NSDragOperation::None
             }
         }
     }
 
     struct DragSourceIvars {
-        overlay: RefCell<Option<Retained<FjordRemoteDropOverlayView>>>,
+        overlay: RefCell<Option<Retained<FjordDropOverlayView>>>,
         event_tx: async_channel::Sender<NativeDragEvent>,
     }
 
@@ -771,7 +951,7 @@ pub(super) fn start_native_drag(
     impl FjordNativeDragSource {
         fn new(
             mtm: MainThreadMarker,
-            overlay: Option<Retained<FjordRemoteDropOverlayView>>,
+            overlay: Option<Retained<FjordDropOverlayView>>,
             event_tx: async_channel::Sender<NativeDragEvent>,
         ) -> Retained<Self> {
             let this = mtm.alloc::<Self>().set_ivars(DragSourceIvars {
@@ -824,9 +1004,8 @@ pub(super) fn start_native_drag(
         NSSize::new(32.0, 32.0),
     );
 
-    let (event_tx, event_rx) = async_channel::bounded::<NativeDragEvent>(64);
+    let (event_tx, event_rx) = async_channel::unbounded::<NativeDragEvent>();
     let mut dragging_items: Vec<Retained<NSDraggingItem>> = Vec::new();
-    let mut remote_overlay: Option<Retained<FjordRemoteDropOverlayView>> = None;
 
     match &payload.items {
         SftpDragItems::Local { paths } => {
@@ -951,33 +1130,32 @@ pub(super) fn start_native_drag(
                 }
                 dragging_items.push(item);
             }
-
-            if !dragging_items.is_empty() && local_pane_bounds.is_some() {
-                let overlay = FjordRemoteDropOverlayView::new(
-                    mtm,
-                    ns_view.bounds(),
-                    OverlayIvars {
-                        local_pane_bounds,
-                        payload: RefCell::new(Some(payload.clone())),
-                        count: payload.count,
-                        event_tx: event_tx.clone(),
-                    },
-                );
-                ns_view.addSubview(&overlay);
-                remote_overlay = Some(overlay);
-            }
         }
     }
 
     if dragging_items.is_empty() {
-        if let Some(overlay) = remote_overlay {
-            overlay.removeFromSuperview();
-        }
         return None;
     }
 
+    let drop_overlay = target_spec.map(|target| {
+        let overlay = FjordDropOverlayView::new(
+            mtm,
+            ns_view.bounds(),
+            OverlayIvars {
+                target,
+                payload: RefCell::new(Some(payload.clone())),
+                count: payload.count,
+                hovered_pane: Cell::new(false),
+                hovered_folder_idx: Cell::new(None),
+                event_tx: event_tx.clone(),
+            },
+        );
+        ns_view.addSubview(&overlay);
+        overlay
+    });
+
     let items_array = NSArray::from_retained_slice(&dragging_items);
-    let source = FjordNativeDragSource::new(mtm, remote_overlay, event_tx);
+    let source = FjordNativeDragSource::new(mtm, drop_overlay, event_tx);
     let source_key = Retained::as_ptr(&source) as usize;
     let source_proto: &ProtocolObject<dyn NSDraggingSource> = ProtocolObject::from_ref(&*source);
     ACTIVE_DRAG_SOURCES.with(|map| {
@@ -996,7 +1174,7 @@ pub(super) fn start_native_drag(
 pub(super) fn start_native_drag(
     window: &Window,
     payload: SftpDragPayload,
-    local_pane_bounds: Option<Bounds<Pixels>>,
+    target_spec: Option<NativeDropTargetSpec>,
     cx: &App,
 ) -> Option<async_channel::Receiver<NativeDragEvent>> {
     use std::ffi::c_void;
@@ -1123,16 +1301,16 @@ pub(super) fn start_native_drag(
     struct FjordWinDropSource {
         hwnd: HWND,
         scale_factor: f32,
-        local_pane_bounds: Option<Bounds<Pixels>>,
-        remote_payload: Mutex<Option<SftpDragPayload>>,
+        target_spec: Option<NativeDropTargetSpec>,
+        drag_payload: Mutex<Option<SftpDragPayload>>,
         item_count: usize,
-        hovering_local: AtomicBool,
+        hovering_target: AtomicBool,
         event_tx: async_channel::Sender<NativeDragEvent>,
     }
 
     impl FjordWinDropSource {
-        fn cursor_in_local_pane(&self) -> Option<Point<Pixels>> {
-            let bounds = self.local_pane_bounds?;
+        fn cursor_in_target_pane(&self) -> Option<(PaneSide, Point<Pixels>)> {
+            let spec = self.target_spec.as_ref()?;
             unsafe {
                 let mut screen_pt = POINT::default();
                 if GetCursorPos(&mut screen_pt).is_err() {
@@ -1149,7 +1327,7 @@ pub(super) fn start_native_drag(
                     px(client_pt.x as f32 / self.scale_factor),
                     px(client_pt.y as f32 / self.scale_factor),
                 );
-                bounds.contains(&pos).then_some(pos)
+                spec.pane_bounds.contains(&pos).then_some((spec.target_side, pos))
             }
         }
     }
@@ -1162,40 +1340,50 @@ pub(super) fn start_native_drag(
             grfkeystate: MODIFIERKEYS_FLAGS,
         ) -> HRESULT {
             if fescapepressed.as_bool() {
-                if self.hovering_local.swap(false, Ordering::AcqRel) {
-                    let _ = self.event_tx.try_send(NativeDragEvent::HoverLeave);
+                if self.hovering_target.swap(false, Ordering::AcqRel)
+                    && let Some(spec) = &self.target_spec
+                {
+                    let _ = self.event_tx.try_send(NativeDragEvent::HoverLeave {
+                        target_side: spec.target_side,
+                    });
                 }
                 return DRAGDROP_S_CANCEL;
             }
-            let local_pos = self.cursor_in_local_pane();
+            let target_hit = self.cursor_in_target_pane();
             if (grfkeystate.0 & MK_LBUTTON) == 0 {
-                if let Some(pos) = local_pos
-                    && let Some(payload) = self.remote_payload.lock().take()
+                if let Some((target_side, pos)) = target_hit
+                    && let Some(spec) = &self.target_spec
+                    && let Some(payload) = self.drag_payload.lock().take()
                 {
-                    let _ = self
-                        .event_tx
-                        .try_send(NativeDragEvent::DropOnLocal {
-                            pos,
-                            payload: Box::new(payload),
-                        });
+                    let target_folder = spec.folder_name_at(pos);
+                    let _ = self.event_tx.try_send(NativeDragEvent::DropOnTarget {
+                        target_side,
+                        target_folder,
+                        payload: Box::new(payload),
+                    });
                     return DRAGDROP_S_CANCEL;
                 }
                 return DRAGDROP_S_DROP;
             }
-            if let Some(pos) = local_pos {
-                self.hovering_local.store(true, Ordering::Release);
-                let _ = self.event_tx.try_send(NativeDragEvent::HoverLocal {
+            if let Some((target_side, pos)) = target_hit {
+                self.hovering_target.store(true, Ordering::Release);
+                let _ = self.event_tx.try_send(NativeDragEvent::HoverTarget {
+                    target_side,
                     pos,
                     count: self.item_count,
                 });
-            } else if self.hovering_local.swap(false, Ordering::AcqRel) {
-                let _ = self.event_tx.try_send(NativeDragEvent::HoverLeave);
+            } else if self.hovering_target.swap(false, Ordering::AcqRel)
+                && let Some(spec) = &self.target_spec
+            {
+                let _ = self.event_tx.try_send(NativeDragEvent::HoverLeave {
+                    target_side: spec.target_side,
+                });
             }
             S_OK
         }
 
         fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
-            if self.hovering_local.load(Ordering::Acquire) {
+            if self.hovering_target.load(Ordering::Acquire) {
                 unsafe {
                     if let Ok(cursor) = LoadCursorW(None, IDC_ARROW) {
                         SetCursor(Some(cursor));
@@ -1717,25 +1905,20 @@ pub(super) fn start_native_drag(
         }
     }
 
-    let (event_tx, event_rx) = async_channel::bounded::<NativeDragEvent>(64);
+    let (event_tx, event_rx) = async_channel::unbounded::<NativeDragEvent>();
     let tx_done = event_tx.clone();
     cx.foreground_executor()
         .spawn(async move {
             unsafe {
                 let ole_hr = OleInitialize(None);
                 let hwnd = HWND(hwnd_raw as *mut c_void);
-                let is_remote = matches!(payload.items, SftpDragItems::Remote { .. });
                 let drop_source: IDropSource = FjordWinDropSource {
                     hwnd,
                     scale_factor,
-                    local_pane_bounds: if is_remote { local_pane_bounds } else { None },
-                    remote_payload: Mutex::new(if is_remote {
-                        Some(payload.clone())
-                    } else {
-                        None
-                    }),
+                    target_spec,
+                    drag_payload: Mutex::new(Some(payload.clone())),
                     item_count: payload.count,
-                    hovering_local: AtomicBool::new(false),
+                    hovering_target: AtomicBool::new(false),
                     event_tx,
                 }
                 .into();
@@ -1781,7 +1964,7 @@ pub(super) fn start_native_drag(
 pub(super) fn start_native_drag(
     _window: &Window,
     _payload: SftpDragPayload,
-    _local_pane_bounds: Option<Bounds<Pixels>>,
+    _target_spec: Option<NativeDropTargetSpec>,
     _cx: &App,
 ) -> Option<async_channel::Receiver<NativeDragEvent>> {
     None
@@ -1859,5 +2042,56 @@ mod tests {
         assert!(!exceeded_drag_threshold(start, point(px(103.0), px(103.0))));
         assert!(exceeded_drag_threshold(start, point(px(105.0), px(100.0))));
         assert!(exceeded_drag_threshold(start, point(px(104.0), px(104.0))));
+    }
+
+    #[test]
+    fn native_drop_target_spec_resolves_specific_folder_and_pill_labels() {
+        let spec = NativeDropTargetSpec {
+            target_side: PaneSide::Remote,
+            pane_bounds: Bounds::new(point(px(10.0), px(50.0)), size(px(400.0), px(500.0))),
+            current_dir_display: "www".to_string(),
+            folder_rows: vec![
+                TargetFolderHitbox {
+                    bounds: Bounds::new(point(px(16.0), px(120.0)), size(px(388.0), px(28.0))),
+                    raw_name: "uploads".to_string(),
+                    display_name: "uploads".to_string(),
+                },
+                TargetFolderHitbox {
+                    bounds: Bounds::new(point(px(16.0), px(152.0)), size(px(388.0), px(28.0))),
+                    raw_name: "assets".to_string(),
+                    display_name: "assets".to_string(),
+                },
+            ],
+            accent_rgba: [0.2, 0.5, 0.9, 1.0],
+            accent_fg_rgba: [1.0, 1.0, 1.0, 1.0],
+        };
+
+        // Inside second folder row
+        let on_assets = point(px(80.0), px(160.0));
+        assert_eq!(spec.folder_index_at(on_assets), Some(1));
+        assert_eq!(spec.folder_name_at(on_assets).as_deref(), Some("assets"));
+        assert_eq!(spec.pill_label(Some(1), 1), "↑ Upload 1 item to assets");
+        assert_eq!(spec.pill_label(Some(1), 3), "↑ Upload 3 items to assets");
+
+        // In empty pane space below folder rows
+        let in_empty = point(px(80.0), px(300.0));
+        assert_eq!(spec.folder_index_at(in_empty), None);
+        assert_eq!(spec.folder_name_at(in_empty), None);
+        assert_eq!(spec.pill_label(None, 2), "↑ Upload 2 items to www");
+
+        // Download direction label
+        let local_spec = NativeDropTargetSpec {
+            target_side: PaneSide::Local,
+            current_dir_display: "Downloads".to_string(),
+            ..spec
+        };
+        assert_eq!(
+            local_spec.pill_label(Some(0), 1),
+            "↓ Download 1 item to uploads"
+        );
+        assert_eq!(
+            local_spec.pill_label(None, 4),
+            "↓ Download 4 items to Downloads"
+        );
     }
 }

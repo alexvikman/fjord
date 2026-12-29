@@ -578,6 +578,30 @@ impl SftpBrowserView {
                     this.open_context_menu(side, None, false, ev.position, window, cx);
                     cx.stop_propagation();
                 }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Back),
+                cx.listener(move |this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    this.focused_pane = side;
+                    this.log_focused = false;
+                    this.active_field = ActiveTextField::None;
+                    this.context_menu = None;
+                    this.go_back(side, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Forward),
+                cx.listener(move |this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    this.focused_pane = side;
+                    this.log_focused = false;
+                    this.active_field = ActiveTextField::None;
+                    this.context_menu = None;
+                    this.go_forward(side, cx);
+                    cx.stop_propagation();
+                }),
             );
 
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -609,22 +633,25 @@ impl SftpBrowserView {
                 }));
         }
 
-        // Capture live window-space bounds of the Local pane so native OS remote drags can
-        // accept internal drops straight back into Fjord's Local pane (including when empty).
-        if !is_remote {
-            let bounds_slot = Rc::clone(&self.local_pane_bounds);
-            pane = pane.child(
-                div().absolute().inset_0().child(
-                    canvas(
-                        move |bounds, _window, _cx| {
-                            *bounds_slot.borrow_mut() = Some(bounds);
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .size_full(),
-                ),
-            );
-        }
+        // Capture live window-space bounds of both panes so native OS drags (Remote -> Local
+        // and Local -> Remote) can highlight target folders live and accept drops directly back
+        // into either pane (including when empty or when panes are swapped).
+        let bounds_slot = if is_remote {
+            Rc::clone(&self.remote_pane_bounds)
+        } else {
+            Rc::clone(&self.local_pane_bounds)
+        };
+        pane = pane.child(
+            div().absolute().inset_0().child(
+                canvas(
+                    move |bounds, _window, _cx| {
+                        *bounds_slot.borrow_mut() = Some(bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .size_full(),
+            ),
+        );
 
         // Allow dropping files/folders from Finder/Explorer onto the Remote pane to upload them.
         if is_remote {
@@ -637,9 +664,9 @@ impl SftpBrowserView {
                         this.clear_drop_target_for(Some(PaneSide::Remote), cx);
                     }
                 }))
-                .on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {
+                .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
                     let paths = dropped.paths().to_vec();
-                    this.handle_external_paths_drop(paths, cx);
+                    this.handle_external_paths_drop(paths, window.mouse_position(), cx);
                 }));
         }
 
@@ -717,6 +744,68 @@ impl SftpBrowserView {
                                 format!("↑ Upload ({sel_count})")
                             }),
                     )
+                })
+                .child({
+                    let can_back = self.can_go_back(side);
+                    div()
+                        .id(SharedString::from(format!("sftp-{side_id}-back")))
+                        .w(px(22.0))
+                        .h(px(24.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.0))
+                        .text_color(if can_back {
+                            theme.text_secondary
+                        } else {
+                            theme.text_muted.opacity(0.4)
+                        })
+                        .when(can_back, |b| {
+                            b.cursor_pointer()
+                                .hover(|h| h.bg(theme.tab_hover_bg).text_color(theme.text_primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                        this.focused_pane = side;
+                                        this.go_back(side, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                        })
+                        .child("‹")
+                })
+                .child({
+                    let can_fwd = self.can_go_forward(side);
+                    div()
+                        .id(SharedString::from(format!("sftp-{side_id}-forward")))
+                        .w(px(22.0))
+                        .h(px(24.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.0))
+                        .text_color(if can_fwd {
+                            theme.text_secondary
+                        } else {
+                            theme.text_muted.opacity(0.4)
+                        })
+                        .when(can_fwd, |b| {
+                            b.cursor_pointer()
+                                .hover(|h| h.bg(theme.tab_hover_bg).text_color(theme.text_primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                        this.focused_pane = side;
+                                        this.go_forward(side, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                        })
+                        .child("›")
                 })
                 .child(icon_btn("up", "↑").on_mouse_down(
                     MouseButton::Left,

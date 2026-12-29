@@ -472,11 +472,97 @@ impl SftpFileListView {
     /// to detect hovering over a folder row).
     pub(super) fn row_index_at_window_pos(&self, position: Point<Pixels>) -> Option<usize> {
         let st = self.state.borrow();
+        let local_x = f32::from(position.x - st.origin.x);
         let local_y = f32::from(position.y - st.origin.y);
-        if local_y < 0.0 || local_y > st.viewport_h {
+        if local_x < 0.0 || local_x > st.viewport_w || local_y < 0.0 || local_y > st.viewport_h {
             return None;
         }
         row_index_at_y(local_y, st.scroll_y, st.last_count)
+    }
+
+    /// Snapshot window-space hitboxes for all currently visible folder rows in this list so
+    /// native OS drag overlays can highlight specific folders live during modal drag loops.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(super) fn visible_folder_hitboxes_remote(
+        &self,
+        rows: &[CachedRemoteRow],
+    ) -> Vec<TargetFolderHitbox> {
+        let st = self.state.borrow();
+        if st.viewport_h <= 0.0 || st.viewport_w <= 0.0 || rows.is_empty() {
+            return Vec::new();
+        }
+        let x0 = f32::from(st.origin.x);
+        let y0 = f32::from(st.origin.y);
+        let pill_w = (st.viewport_w - ROW_OUTER_PAD_X * 2.0).max(0.0);
+        let vis = visible_row_range(rows.len(), st.scroll_y, st.viewport_h);
+        let mut out = Vec::new();
+        for idx in vis {
+            let entry = &rows[idx].entry;
+            if !entry.is_dir {
+                continue;
+            }
+            let row_y = y0 + LIST_PAD_Y + idx as f32 * ROW_HEIGHT - st.scroll_y;
+            let pill_y = row_y + (ROW_HEIGHT - ROW_PILL_HEIGHT) * 0.5;
+            if pill_y + ROW_PILL_HEIGHT < y0 || pill_y > y0 + st.viewport_h {
+                continue;
+            }
+            let top = pill_y.max(y0);
+            let bottom = (pill_y + ROW_PILL_HEIGHT).min(y0 + st.viewport_h);
+            if bottom <= top {
+                continue;
+            }
+            out.push(TargetFolderHitbox {
+                bounds: Bounds::new(
+                    point(px(x0 + ROW_OUTER_PAD_X), px(top)),
+                    size(px(pill_w), px(bottom - top)),
+                ),
+                raw_name: entry.name.clone(),
+                display_name: entry.display_name(),
+            });
+        }
+        out
+    }
+
+    /// Snapshot window-space hitboxes for all currently visible Local folder rows.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(super) fn visible_folder_hitboxes_local(
+        &self,
+        rows: &[CachedLocalRow],
+    ) -> Vec<TargetFolderHitbox> {
+        let st = self.state.borrow();
+        if st.viewport_h <= 0.0 || st.viewport_w <= 0.0 || rows.is_empty() {
+            return Vec::new();
+        }
+        let x0 = f32::from(st.origin.x);
+        let y0 = f32::from(st.origin.y);
+        let pill_w = (st.viewport_w - ROW_OUTER_PAD_X * 2.0).max(0.0);
+        let vis = visible_row_range(rows.len(), st.scroll_y, st.viewport_h);
+        let mut out = Vec::new();
+        for idx in vis {
+            let entry = &rows[idx].entry;
+            if !entry.is_dir || entry.is_symlink {
+                continue;
+            }
+            let row_y = y0 + LIST_PAD_Y + idx as f32 * ROW_HEIGHT - st.scroll_y;
+            let pill_y = row_y + (ROW_HEIGHT - ROW_PILL_HEIGHT) * 0.5;
+            if pill_y + ROW_PILL_HEIGHT < y0 || pill_y > y0 + st.viewport_h {
+                continue;
+            }
+            let top = pill_y.max(y0);
+            let bottom = (pill_y + ROW_PILL_HEIGHT).min(y0 + st.viewport_h);
+            if bottom <= top {
+                continue;
+            }
+            out.push(TargetFolderHitbox {
+                bounds: Bounds::new(
+                    point(px(x0 + ROW_OUTER_PAD_X), px(top)),
+                    size(px(pill_w), px(bottom - top)),
+                ),
+                raw_name: entry.name.clone(),
+                display_name: entry.display_name(),
+            });
+        }
+        out
     }
 
     pub(super) fn scroll_to_top(&mut self, cx: &mut Context<Self>) {

@@ -3,6 +3,20 @@
 use super::*;
 
 
+pub(super) const MAX_NAV_HISTORY: usize = 64;
+
+/// Push `item` onto a navigation history stack, skipping consecutive duplicates and capping
+/// length at `MAX_NAV_HISTORY` by evicting the oldest entry.
+pub(super) fn push_history_capped<T: PartialEq>(stack: &mut Vec<T>, item: T) {
+    if stack.last().is_some_and(|last| last == &item) {
+        return;
+    }
+    if stack.len() >= MAX_NAV_HISTORY {
+        stack.remove(0);
+    }
+    stack.push(item);
+}
+
 pub(super) type CrumbList<T> = Vec<(String, T)>;
 
 /// Build `(visible_breadcrumbs, full_ancestors_leaf_first)` for a POSIX remote path.
@@ -1579,5 +1593,25 @@ mod tests {
         assert_eq!(anchor, "b");
         assert_eq!(cursor, "b");
         assert_eq!(sel, HashSet::from(["b".to_string()]));
+    }
+
+    #[test]
+    fn push_history_capped_dedups_consecutive_and_evicts_oldest() {
+        let mut stack: Vec<String> = Vec::new();
+        push_history_capped(&mut stack, "/a".to_string());
+        push_history_capped(&mut stack, "/a".to_string());
+        assert_eq!(stack, vec!["/a"]);
+
+        push_history_capped(&mut stack, "/b".to_string());
+        push_history_capped(&mut stack, "/a".to_string());
+        assert_eq!(stack, vec!["/a", "/b", "/a"]);
+
+        let mut capped: Vec<usize> = Vec::new();
+        for i in 0..(MAX_NAV_HISTORY + 10) {
+            push_history_capped(&mut capped, i);
+        }
+        assert_eq!(capped.len(), MAX_NAV_HISTORY);
+        assert_eq!(capped.first(), Some(&10));
+        assert_eq!(capped.last(), Some(&(MAX_NAV_HISTORY + 9)));
     }
 }
