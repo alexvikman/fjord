@@ -26,8 +26,10 @@ pub(super) struct TransferDispatchState {
     active_limit: AtomicUsize,
     default_conflict_policy: parking_lot::Mutex<Option<TransferConflictPolicy>>,
     shutdown: AtomicBool,
-    wake_tx: async_channel::Sender<()>,
-    wake_rx: async_channel::Receiver<()>,
+    /// Dedicated 1-slot coalescing wake channel per worker slot so inactive slots
+    /// (`slot >= active_limit`) can never steal wakeups from active slots (`0..active_limit`).
+    slot_wake_tx: Vec<async_channel::Sender<()>>,
+    slot_wake_rx: Vec<async_channel::Receiver<()>>,
 }
 
 impl TransferDispatchState {
@@ -35,15 +37,21 @@ impl TransferDispatchState {
         max_concurrent: usize,
         default_conflict_policy: Option<TransferConflictPolicy>,
     ) -> Self {
-        let (wake_tx, wake_rx) = async_channel::bounded(MAX_WORKER_POOL_CAP * 2);
+        let mut slot_wake_tx = Vec::with_capacity(MAX_WORKER_POOL_CAP);
+        let mut slot_wake_rx = Vec::with_capacity(MAX_WORKER_POOL_CAP);
+        for _ in 0..MAX_WORKER_POOL_CAP {
+            let (tx, rx) = async_channel::bounded(1);
+            slot_wake_tx.push(tx);
+            slot_wake_rx.push(rx);
+        }
         Self {
             pending: parking_lot::Mutex::new(VecDeque::new()),
             paused: AtomicBool::new(false),
             active_limit: AtomicUsize::new(max_concurrent.clamp(1, MAX_WORKER_POOL_CAP)),
             default_conflict_policy: parking_lot::Mutex::new(default_conflict_policy),
             shutdown: AtomicBool::new(false),
-            wake_tx,
-            wake_rx,
+            slot_wake_tx,
+            slot_wake_rx,
         }
     }
 
@@ -71,18 +79,21 @@ impl TransferDispatchState {
         if self.paused.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) {
             return;
         }
-        let limit = self.active_limit.load(Ordering::Acquire);
-        for _ in 0..limit {
-            if self.wake_tx.try_send(()).is_err() {
-                break;
-            }
+        let limit = self
+            .active_limit
+            .load(Ordering::Acquire)
+            .min(self.slot_wake_tx.len());
+        for tx in &self.slot_wake_tx[..limit] {
+            let _ = tx.try_send(());
         }
     }
 
     pub(super) fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.pending.lock().clear();
-        self.wake_tx.close();
+        for tx in &self.slot_wake_tx {
+            tx.close();
+        }
     }
 
     fn is_small_batch_eligible(
@@ -182,7 +193,10 @@ pub(super) fn spawn_persistent_worker(
                     let _ = tx.send(WorkerEvent::BatchFinished { results }).await;
                 }
                 if batch.is_empty() {
-                    if dispatch.wake_rx.recv().await.is_err() {
+                    let Some(slot_rx) = dispatch.slot_wake_rx.get(worker_slot) else {
+                        break;
+                    };
+                    if slot_rx.recv().await.is_err() {
                         break;
                     }
                     continue;
@@ -1673,30 +1687,66 @@ impl SftpBrowserView {
         {
             self.active_conflict = None;
         }
-        if apply_all {
-            for idx in 0..self.queue.len() {
-                if self.queue[idx].id == item_id
-                    || self.queue[idx].status == TransferStatus::AwaitingConflict
-                {
-                    self.queue[idx].conflict_override = Some(policy);
-                    if self.queue[idx].status == TransferStatus::AwaitingConflict {
-                        self.set_item_status(idx, TransferStatus::Queued);
-                        self.dispatch_existing_item(idx);
-                    }
-                }
-            }
-        } else if let Some(&idx) = self.queue_index.get(&item_id)
-            && idx < self.queue.len()
-        {
+
+        let target_indices: Vec<usize> = if apply_all {
+            (0..self.queue.len())
+                .filter(|&idx| {
+                    self.queue[idx].id == item_id
+                        || self.queue[idx].status == TransferStatus::AwaitingConflict
+                })
+                .collect()
+        } else {
+            self.queue_index
+                .get(&item_id)
+                .copied()
+                .filter(|&idx| idx < self.queue.len())
+                .into_iter()
+                .collect()
+        };
+
+        let mut need_pump = false;
+        for idx in target_indices {
             self.queue[idx].conflict_override = Some(policy);
             if self.queue[idx].status == TransferStatus::AwaitingConflict {
-                self.set_item_status(idx, TransferStatus::Queued);
-                self.dispatch_existing_item(idx);
+                if policy == TransferConflictPolicy::Skip {
+                    let name = self.queue[idx].display_name.clone();
+                    self.set_item_status(idx, TransferStatus::Skipped);
+                    self.queue[idx].detail = Some("Skipped (already exists)".to_string());
+                    if let Some(batch) = self.batch_log.as_mut() {
+                        batch.record_skip();
+                    } else {
+                        self.push_log(LogLevel::Warn, format!("SKIP {name} (already exists)"));
+                    }
+                } else {
+                    self.set_item_status(idx, TransferStatus::Queued);
+                    self.dispatch_existing_item(idx);
+                    need_pump = true;
+                }
             }
         }
+
         self.conflict_apply_all = false;
         self.advance_pending_conflict(cx);
-        self.pump_queue(cx);
+        if need_pump {
+            self.pump_queue(cx);
+        }
+        let all_idle = self.queue_counts.active() == 0
+            && self.remote_scans_in_flight == 0
+            && self.local_scans_in_flight == 0;
+        if all_idle && self.active_conflict.is_none() && self.pending_conflicts.is_empty() {
+            self.default_conflict_policy = parse_default_conflict_policy(&self.prefs.conflict_policy);
+            self.dispatch.sync_config(
+                self.queue_paused,
+                self.max_concurrent_transfers(),
+                self.default_conflict_policy,
+            );
+            if let Some(batch) = self.batch_log.take()
+                && let Some(line) = batch.format_final_line()
+            {
+                self.push_log(LogLevel::Success, line);
+            }
+        }
+        cx.emit(SftpViewEvent::StateChanged);
         cx.notify();
     }
 
@@ -1780,4 +1830,41 @@ impl SftpBrowserView {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_workers_targets_only_active_slots_so_inactive_slots_cannot_steal_tokens() {
+        let dispatch = TransferDispatchState::new(4, None);
+
+        // Repeatedly wake active slots while inactive slots 4..8 never drain.
+        for _ in 0..3 {
+            dispatch.wake_workers();
+            for (slot, rx) in dispatch.slot_wake_rx.iter().enumerate().take(4) {
+                assert!(
+                    rx.try_recv().is_ok(),
+                    "active worker slot {slot} must receive a wake token"
+                );
+            }
+            for (slot, rx) in dispatch.slot_wake_rx.iter().enumerate().skip(4) {
+                assert!(
+                    rx.try_recv().is_err(),
+                    "inactive worker slot {slot} must not steal wake tokens"
+                );
+            }
+        }
+
+        // Raising concurrency to 6 wakes slots 0..6 and still leaves 6..8 idle.
+        dispatch.sync_config(false, 6, None);
+        dispatch.wake_workers();
+        for rx in dispatch.slot_wake_rx.iter().take(6) {
+            assert!(rx.try_recv().is_ok());
+        }
+        for rx in dispatch.slot_wake_rx.iter().skip(6) {
+            assert!(rx.try_recv().is_err());
+        }
+    }
 }
