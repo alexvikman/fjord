@@ -2807,7 +2807,26 @@ impl SftpBrowserView {
             }
         });
 
-        let Some(rx) = start_native_drag(window, payload, target_spec, cx) else {
+        #[cfg(target_os = "windows")]
+        let on_hover: Option<NativeHoverCallback> = {
+            let weak = cx.entity().downgrade();
+            let mut async_cx = cx.to_async();
+            let item_count = payload.count;
+            Some(Box::new(move |hover: Option<(PaneSide, Point<Pixels>)>| {
+                let _ = weak.update(&mut async_cx, |this, cx| match hover {
+                    Some((target_side, pos)) => {
+                        this.update_drop_target(target_side, pos, item_count, cx);
+                    }
+                    None => {
+                        this.clear_drop_target_for(None, cx);
+                    }
+                });
+            }))
+        };
+        #[cfg(not(target_os = "windows"))]
+        let on_hover: Option<NativeHoverCallback> = None;
+
+        let Some(rx) = start_native_drag(window, payload, target_spec, on_hover, cx) else {
             return;
         };
         self.native_drag_active = true;
@@ -2815,16 +2834,6 @@ impl SftpBrowserView {
             while let Ok(ev) = rx.recv().await {
                 let is_end = matches!(ev, NativeDragEvent::Ended);
                 let _ = weak.update(cx, |this, cx| match ev {
-                    NativeDragEvent::HoverTarget {
-                        target_side,
-                        pos,
-                        count,
-                    } => {
-                        this.update_drop_target(target_side, pos, count, cx);
-                    }
-                    NativeDragEvent::HoverLeave { target_side } => {
-                        this.clear_drop_target_for(Some(target_side), cx);
-                    }
                     NativeDragEvent::DropOnTarget {
                         target_side,
                         target_folder,

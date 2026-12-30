@@ -108,19 +108,13 @@ impl NativeDropTargetSpec {
     }
 }
 
+/// Synchronous main-thread callback used on Windows to update SFTP drop-target highlights live
+/// during Win32 OLE's modal `DoDragDrop` loop (while GPUI's foreground async task queue is paused).
+pub(super) type NativeHoverCallback = Box<dyn FnMut(Option<(PaneSide, Point<Pixels>)>)>;
+
 /// Events emitted back to `SftpBrowserView` while an OS-native drag session is active.
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub(super) enum NativeDragEvent {
-    /// Pointer is hovering over the target pane inside this window during a native drag.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    HoverTarget {
-        target_side: PaneSide,
-        pos: Point<Pixels>,
-        count: usize,
-    },
-    /// Pointer left the target pane drop zone during a native drag.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    HoverLeave { target_side: PaneSide },
     /// User released a native drag onto the opposite pane (or a specific subfolder row inside it).
     DropOnTarget {
         target_side: PaneSide,
@@ -315,6 +309,7 @@ pub(super) fn start_native_drag(
     window: &Window,
     payload: SftpDragPayload,
     target_spec: Option<NativeDropTargetSpec>,
+    _on_hover: Option<NativeHoverCallback>,
     _cx: &App,
 ) -> Option<async_channel::Receiver<NativeDragEvent>> {
     use std::cell::{Cell, RefCell};
@@ -1175,8 +1170,10 @@ pub(super) fn start_native_drag(
     window: &Window,
     payload: SftpDragPayload,
     target_spec: Option<NativeDropTargetSpec>,
+    on_hover: Option<NativeHoverCallback>,
     cx: &App,
 ) -> Option<async_channel::Receiver<NativeDragEvent>> {
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::io::{Read, Seek, SeekFrom};
     use std::mem::{ManuallyDrop, size_of};
@@ -1190,7 +1187,7 @@ pub(super) fn start_native_drag(
         E_NOTIMPL, FILETIME, GlobalFree, HGLOBAL, HWND, OLE_E_ADVISENOTSUPPORTED, POINT, S_FALSE,
         S_OK,
     };
-    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
     use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
     use windows::Win32::System::Com::{
         DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
@@ -1212,9 +1209,31 @@ pub(super) fn start_native_drag(
         FD_PROGRESSUI, FD_WRITESTIME, FILEDESCRIPTORW, FILEGROUPDESCRIPTORW, SHCreateStdEnumFmtEtc,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, IDC_ARROW, LoadCursorW, SetCursor, WindowFromPoint,
+        GA_ROOT, GetAncestor, GetCursorPos, IDC_ARROW, IDC_NO, LoadCursorW, SetCursor,
+        WindowFromPoint,
     };
     use windows::core::{BOOL, Error, HRESULT, Ref, implement};
+
+    thread_local! {
+        static ACTIVE_WIN_DRAG_HOVER: RefCell<Option<NativeHoverCallback>> =
+            const { RefCell::new(None) };
+    }
+
+    fn dispatch_win_hover(hwnd: HWND, hover: Option<(PaneSide, Point<Pixels>)>) {
+        let mut cb = ACTIVE_WIN_DRAG_HOVER.with(|slot| slot.borrow_mut().take());
+        if let Some(ref mut f) = cb {
+            f(hover);
+        }
+        ACTIVE_WIN_DRAG_HOVER.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.is_none() {
+                *guard = cb;
+            }
+        });
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
 
     const MK_LBUTTON: u32 = 0x0001;
     // Unix epoch (1970-01-01) expressed in 100ns ticks since Windows FILETIME epoch (1601-01-01).
@@ -1297,37 +1316,61 @@ pub(super) fn start_native_drag(
         mtime: Option<u64>,
     }
 
+    struct CursorHit {
+        target_side: PaneSide,
+        pos: Point<Pixels>,
+        folder_idx: Option<usize>,
+    }
+
     #[implement(IDropSource)]
     struct FjordWinDropSource {
         hwnd: HWND,
         scale_factor: f32,
         target_spec: Option<NativeDropTargetSpec>,
         drag_payload: Mutex<Option<SftpDragPayload>>,
-        item_count: usize,
+        in_own_window: AtomicBool,
         hovering_target: AtomicBool,
+        last_hover_key: Mutex<Option<(PaneSide, Option<usize>)>>,
         event_tx: async_channel::Sender<NativeDragEvent>,
     }
 
     impl FjordWinDropSource {
-        fn cursor_in_target_pane(&self) -> Option<(PaneSide, Point<Pixels>)> {
-            let spec = self.target_spec.as_ref()?;
+        /// Returns `(in_own_window, Option<CursorHit>)`.
+        fn cursor_state(&self) -> (bool, Option<CursorHit>) {
             unsafe {
                 let mut screen_pt = POINT::default();
                 if GetCursorPos(&mut screen_pt).is_err() {
-                    return None;
+                    return (false, None);
                 }
-                if WindowFromPoint(screen_pt) != self.hwnd {
-                    return None;
+                let hit_hwnd = WindowFromPoint(screen_pt);
+                let in_own = hit_hwnd == self.hwnd || GetAncestor(hit_hwnd, GA_ROOT) == self.hwnd;
+                if !in_own {
+                    return (false, None);
                 }
+                let Some(spec) = self.target_spec.as_ref() else {
+                    return (true, None);
+                };
                 let mut client_pt = screen_pt;
                 if !ScreenToClient(self.hwnd, &mut client_pt).as_bool() {
-                    return None;
+                    return (true, None);
                 }
                 let pos = point(
                     px(client_pt.x as f32 / self.scale_factor),
                     px(client_pt.y as f32 / self.scale_factor),
                 );
-                spec.pane_bounds.contains(&pos).then_some((spec.target_side, pos))
+                if spec.pane_bounds.contains(&pos) {
+                    let folder_idx = spec.folder_index_at(pos);
+                    (
+                        true,
+                        Some(CursorHit {
+                            target_side: spec.target_side,
+                            pos,
+                            folder_idx,
+                        }),
+                    )
+                } else {
+                    (true, None)
+                }
             }
         }
     }
@@ -1339,53 +1382,76 @@ pub(super) fn start_native_drag(
             fescapepressed: BOOL,
             grfkeystate: MODIFIERKEYS_FLAGS,
         ) -> HRESULT {
+            let (in_own, target_hit) = self.cursor_state();
+            self.in_own_window.store(in_own, Ordering::Release);
+            self.hovering_target.store(target_hit.is_some(), Ordering::Release);
+
             if fescapepressed.as_bool() {
-                if self.hovering_target.swap(false, Ordering::AcqRel)
-                    && let Some(spec) = &self.target_spec
-                {
-                    let _ = self.event_tx.try_send(NativeDragEvent::HoverLeave {
-                        target_side: spec.target_side,
-                    });
+                if self.last_hover_key.lock().take().is_some() {
+                    dispatch_win_hover(self.hwnd, None);
                 }
                 return DRAGDROP_S_CANCEL;
             }
-            let target_hit = self.cursor_in_target_pane();
             if (grfkeystate.0 & MK_LBUTTON) == 0 {
-                if let Some((target_side, pos)) = target_hit
+                if self.last_hover_key.lock().take().is_some() {
+                    dispatch_win_hover(self.hwnd, None);
+                }
+                if let Some(hit) = target_hit
                     && let Some(spec) = &self.target_spec
                     && let Some(payload) = self.drag_payload.lock().take()
                 {
-                    let target_folder = spec.folder_name_at(pos);
+                    let target_folder = spec.folder_name_at(hit.pos);
                     let _ = self.event_tx.try_send(NativeDragEvent::DropOnTarget {
-                        target_side,
+                        target_side: hit.target_side,
                         target_folder,
                         payload: Box::new(payload),
                     });
                     return DRAGDROP_S_CANCEL;
                 }
+                if in_own {
+                    // Dropped over the source pane or chrome inside Fjord: cancel cleanly so
+                    // GPUI's window-level `IDropTarget` does not trigger a stray self-drop.
+                    return DRAGDROP_S_CANCEL;
+                }
                 return DRAGDROP_S_DROP;
             }
-            if let Some((target_side, pos)) = target_hit {
-                self.hovering_target.store(true, Ordering::Release);
-                let _ = self.event_tx.try_send(NativeDragEvent::HoverTarget {
-                    target_side,
-                    pos,
-                    count: self.item_count,
-                });
-            } else if self.hovering_target.swap(false, Ordering::AcqRel)
-                && let Some(spec) = &self.target_spec
-            {
-                let _ = self.event_tx.try_send(NativeDragEvent::HoverLeave {
-                    target_side: spec.target_side,
-                });
+
+            let next_key = target_hit
+                .as_ref()
+                .map(|hit| (hit.target_side, hit.folder_idx));
+            let changed = {
+                let mut prev = self.last_hover_key.lock();
+                if *prev != next_key {
+                    *prev = next_key;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                dispatch_win_hover(
+                    self.hwnd,
+                    target_hit.map(|hit| (hit.target_side, hit.pos)),
+                );
             }
             S_OK
         }
 
-        fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
+        fn GiveFeedback(&self, dweffect: DROPEFFECT) -> HRESULT {
             if self.hovering_target.load(Ordering::Acquire) {
+                if (dweffect.0 & DROPEFFECT_COPY.0) != 0 {
+                    return DRAGDROP_S_USEDEFAULTCURSORS;
+                }
                 unsafe {
                     if let Ok(cursor) = LoadCursorW(None, IDC_ARROW) {
+                        SetCursor(Some(cursor));
+                    }
+                }
+                return S_OK;
+            }
+            if self.in_own_window.load(Ordering::Acquire) {
+                unsafe {
+                    if let Ok(cursor) = LoadCursorW(None, IDC_NO) {
                         SetCursor(Some(cursor));
                     }
                 }
@@ -1909,6 +1975,9 @@ pub(super) fn start_native_drag(
     let tx_done = event_tx.clone();
     cx.foreground_executor()
         .spawn(async move {
+            ACTIVE_WIN_DRAG_HOVER.with(|slot| {
+                *slot.borrow_mut() = on_hover;
+            });
             unsafe {
                 let ole_hr = OleInitialize(None);
                 let hwnd = HWND(hwnd_raw as *mut c_void);
@@ -1917,8 +1986,9 @@ pub(super) fn start_native_drag(
                     scale_factor,
                     target_spec,
                     drag_payload: Mutex::new(Some(payload.clone())),
-                    item_count: payload.count,
+                    in_own_window: AtomicBool::new(true),
                     hovering_target: AtomicBool::new(false),
+                    last_hover_key: Mutex::new(None),
                     event_tx,
                 }
                 .into();
@@ -1953,6 +2023,9 @@ pub(super) fn start_native_drag(
                     OleUninitialize();
                 }
             }
+            ACTIVE_WIN_DRAG_HOVER.with(|slot| {
+                slot.borrow_mut().take();
+            });
             let _ = tx_done.try_send(NativeDragEvent::Ended);
         })
         .detach();
@@ -1965,6 +2038,7 @@ pub(super) fn start_native_drag(
     _window: &Window,
     _payload: SftpDragPayload,
     _target_spec: Option<NativeDropTargetSpec>,
+    _on_hover: Option<NativeHoverCallback>,
     _cx: &App,
 ) -> Option<async_channel::Receiver<NativeDragEvent>> {
     None
