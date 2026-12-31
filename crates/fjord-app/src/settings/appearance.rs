@@ -779,6 +779,248 @@ impl SettingsModal {
                 }
 
                 let p = &main_theme.terminal_palette;
+                let preview_full_tabs = self.draft.full_width_tabs;
+                let preview_seamless = self.draft.seamless_panes;
+                let preview_terminal_content = div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .bg(rgb(p.background.to_hex()))
+                    .font_family(preview_mono.clone())
+                    .text_size(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().text_color(rgb(p.ansi[2].to_hex())).child("➜"))
+                            .child(div().text_color(rgb(p.ansi[6].to_hex())).child("~/fjord"))
+                            .child(div().text_color(rgb(p.ansi[4].to_hex())).child("git:(main)"))
+                            .child(
+                                div()
+                                    .text_color(rgb(p.foreground.to_hex()))
+                                    .child("ssh prod-eu-01"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().text_color(rgb(p.ansi[2].to_hex())).child("✓"))
+                            .child(
+                                div()
+                                    .text_color(rgb(p.foreground.to_hex()))
+                                    .child("Authenticated via SSH Agent"),
+                            )
+                            .child(div().text_color(rgb(p.ansi[3].to_hex())).child("14ms")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_color(rgb(p.ansi[6].to_hex()))
+                                    .child("deploy@prod-eu-01"),
+                            )
+                            .child(div().text_color(rgb(p.ansi[8].to_hex())).child("~"))
+                            .child(div().text_color(rgb(p.foreground.to_hex())).child("$"))
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(13.0))
+                                    .bg(rgb(p.cursor.to_hex())),
+                            ),
+                    );
+
+                let preview_tabbar = if preview_full_tabs {
+                    div()
+                        .w_full()
+                        .h(px(32.0))
+                        .bg(main_theme.chrome_bg)
+                        .flex()
+                        .items_stretch()
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .bg(rgb(p.background.to_hex()))
+                                .border_r_1()
+                                .border_color(main_theme.chrome_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(main_theme.text_primary)
+                                        .child("fjord"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .border_r_1()
+                                .border_b_1()
+                                .border_color(main_theme.chrome_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(main_theme.accent)
+                                        .child("⇄"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(main_theme.text_secondary)
+                                        .child("prod-eu-01"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(28.0))
+                                .h_full()
+                                .border_b_1()
+                                .border_color(main_theme.chrome_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(13.0))
+                                .text_color(main_theme.text_muted)
+                                .child("+"),
+                        )
+                } else {
+                    div()
+                        .w_full()
+                        .h(px(34.0))
+                        .px(px(10.0))
+                        .bg(main_theme.chrome_bg)
+                        .border_b_1()
+                        .border_color(main_theme.chrome_border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .h(px(24.0))
+                                        .px(px(9.0))
+                                        .rounded(px(6.0))
+                                        .bg(main_theme.pill_tab_active_bg())
+                                        .border_1()
+                                        .border_color(main_theme.pill_tab_active_border())
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(main_theme.text_primary)
+                                                .child("fjord"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .h(px(24.0))
+                                        .px(px(9.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(main_theme.accent)
+                                                .child("⇄"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(main_theme.text_secondary)
+                                                .child("prod-eu-01"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(main_theme.text_muted)
+                                .child(format!("{active_ui_name} · {active_scheme_name}")),
+                        )
+                };
+
+                let preview_body = if preview_seamless {
+                    div()
+                        .w_full()
+                        .bg(rgb(p.background.to_hex()))
+                        .child(preview_terminal_content)
+                } else {
+                    div()
+                        .w_full()
+                        .p(px(8.0))
+                        .bg(main_theme.pane_canvas_bg())
+                        .child(
+                            div()
+                                .w_full()
+                                .rounded(px(8.0))
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(main_theme.pane_border(true, true))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .h(px(26.0))
+                                        .px(px(10.0))
+                                        .bg(main_theme.pane_header_bg(true))
+                                        .border_b_1()
+                                        .border_color(main_theme.pane_header_border(true))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .px(px(4.0))
+                                                .rounded(px(3.0))
+                                                .bg(main_theme.pane_icon_bg())
+                                                .border_1()
+                                                .border_color(main_theme.pane_icon_border())
+                                                .font_family(preview_mono.clone())
+                                                .text_size(px(9.0))
+                                                .text_color(main_theme.text_primary)
+                                                .child(">_"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(main_theme.text_primary)
+                                                .child("zsh"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(preview_mono)
+                                                .text_size(px(10.5))
+                                                .text_color(main_theme.text_muted)
+                                                .child("~/Repositories/fjord"),
+                                        ),
+                                )
+                                .child(preview_terminal_content),
+                        )
+                };
+
                 let live_preview = div()
                     .w_full()
                     .rounded(px(9.0))
@@ -787,231 +1029,231 @@ impl SettingsModal {
                     .border_color(main_theme.modal_border())
                     .flex()
                     .flex_col()
-                    // Simulated Window Theme titlebar + pill tab strip
+                    .child(preview_tabbar)
+                    .child(preview_body);
+
+                let layout_controls = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .w_full()
-                            .h(px(34.0))
-                            .px(px(10.0))
-                            .bg(main_theme.chrome_bg)
-                            .border_b_1()
-                            .border_color(main_theme.chrome_border)
                             .flex()
-                            .items_center()
+                            .items_baseline()
                             .justify_between()
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .h(px(24.0))
-                                            .px(px(9.0))
-                                            .rounded(px(6.0))
-                                            .bg(main_theme.pill_tab_active_bg())
-                                            .border_1()
-                                            .border_color(main_theme.pill_tab_active_border())
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .w(px(6.0))
-                                                    .h(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(main_theme.status_active),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(main_theme.text_primary)
-                                                    .child("fjord"),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(px(24.0))
-                                            .px(px(9.0))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .w(px(6.0))
-                                                    .h(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(main_theme.accent),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(main_theme.text_secondary)
-                                                    .child("prod-eu-01"),
-                                            ),
-                                    ),
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .child("Tabs & Split Panes"),
                             )
                             .child(
                                 div()
                                     .text_size(px(10.5))
-                                    .text_color(main_theme.text_muted)
-                                    .child(format!("{active_ui_name} · {active_scheme_name}")),
+                                    .text_color(theme.text_muted)
+                                    .child("Synced across devices"),
                             ),
                     )
-                    // Simulated rounded terminal pane card on matte canvas
-                    .child(
+                    .child({
+                        let full_tabs = self.draft.full_width_tabs;
+                        let t = theme.clone();
                         div()
-                            .w_full()
-                            .p(px(8.0))
-                            .bg(main_theme.pane_canvas_bg())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .px(px(11.0))
+                            .py(px(9.0))
+                            .rounded(px(7.0))
+                            .bg(t.chrome_bg)
+                            .border_1()
+                            .border_color(t.chrome_border)
                             .child(
                                 div()
-                                    .w_full()
-                                    .rounded(px(8.0))
-                                    .overflow_hidden()
-                                    .border_1()
-                                    .border_color(main_theme.pane_border(true, true))
                                     .flex()
                                     .flex_col()
+                                    .gap(px(2.0))
                                     .child(
                                         div()
-                                            .h(px(26.0))
-                                            .px(px(10.0))
-                                            .bg(main_theme.pane_header_bg(true))
-                                            .border_b_1()
-                                            .border_color(main_theme.pane_header_border(true))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        div()
-                                                            .px(px(4.0))
-                                                            .rounded(px(3.0))
-                                                            .bg(main_theme.pane_icon_bg())
-                                                            .border_1()
-                                                            .border_color(
-                                                                main_theme.pane_icon_border(),
-                                                            )
-                                                            .font_family(preview_mono.clone())
-                                                            .text_size(px(9.0))
-                                                            .text_color(main_theme.text_primary)
-                                                            .child(">_"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.0))
-                                                            .text_color(main_theme.text_primary)
-                                                            .child("zsh"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .font_family(preview_mono.clone())
-                                                            .text_size(px(10.5))
-                                                            .text_color(main_theme.text_muted)
-                                                            .child("~/Repositories/fjord"),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(6.0))
-                                                    .h(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(main_theme.status_active),
-                                            ),
+                                            .text_size(px(12.0))
+                                            .text_color(t.text_primary)
+                                            .child("Tab bar style"),
                                     )
                                     .child(
                                         div()
-                                            .w_full()
-                                            .px(px(12.0))
-                                            .py(px(10.0))
-                                            .bg(rgb(p.background.to_hex()))
-                                            .font_family(preview_mono)
-                                            .text_size(px(12.0))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        div()
-                                                            .text_color(rgb(p.ansi[2].to_hex()))
-                                                            .child("➜"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_color(rgb(p.ansi[6].to_hex()))
-                                                            .child("~/fjord"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_color(rgb(p.ansi[4].to_hex()))
-                                                            .child("git:(main)"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_color(rgb(p.foreground.to_hex()))
-                                                            .child("ssh prod-eu-01"),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(8.0))
-                                                    .child(
-                                                        div()
-                                                            .text_color(rgb(p.ansi[2].to_hex()))
-                                                            .child("✓"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_color(rgb(p.foreground.to_hex()))
-                                                            .child("Authenticated via SSH Agent"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_color(rgb(p.ansi[3].to_hex()))
-                                                            .child("14ms"),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        div()
-                                                            .text_color(rgb(p.ansi[6].to_hex()))
-                                                            .child("deploy@prod-eu-01"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_color(rgb(p.ansi[8].to_hex()))
-                                                            .child("~"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_color(rgb(p.foreground.to_hex()))
-                                                            .child("$"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .w(px(7.0))
-                                                            .h(px(13.0))
-                                                            .bg(rgb(p.cursor.to_hex())),
-                                                    ),
-                                            ),
+                                            .text_size(px(10.5))
+                                            .text_color(t.text_muted)
+                                            .child("Stretch tabs evenly across the full titlebar or use compact rounded pills"),
                                     ),
-                            ),
-                    );
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .id("set-tabs-full-width")
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .bg(if full_tabs {
+                                                t.accent
+                                            } else {
+                                                t.tab_hover_bg
+                                            })
+                                            .text_color(if full_tabs {
+                                                t.accent_fg
+                                            } else {
+                                                t.text_secondary
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    if !this.draft.full_width_tabs {
+                                                        this.draft.full_width_tabs = true;
+                                                        this.mark_dirty(cx);
+                                                    }
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Full Width"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("set-tabs-compact-pills")
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .bg(if !full_tabs {
+                                                t.accent
+                                            } else {
+                                                t.tab_hover_bg
+                                            })
+                                            .text_color(if !full_tabs {
+                                                t.accent_fg
+                                            } else {
+                                                t.text_secondary
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    if this.draft.full_width_tabs {
+                                                        this.draft.full_width_tabs = false;
+                                                        this.mark_dirty(cx);
+                                                    }
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Compact Pills"),
+                                    ),
+                            )
+                    })
+                    .child({
+                        let seamless = self.draft.seamless_panes;
+                        let t = theme.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .px(px(11.0))
+                            .py(px(9.0))
+                            .rounded(px(7.0))
+                            .bg(t.chrome_bg)
+                            .border_1()
+                            .border_color(t.chrome_border)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(t.text_primary)
+                                            .child("Split pane style"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(t.text_muted)
+                                            .child("Edge-to-edge panes with 1px dividers or rounded cards with permanent headers"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .id("set-panes-seamless")
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .bg(if seamless {
+                                                t.accent
+                                            } else {
+                                                t.tab_hover_bg
+                                            })
+                                            .text_color(if seamless {
+                                                t.accent_fg
+                                            } else {
+                                                t.text_secondary
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    if !this.draft.seamless_panes {
+                                                        this.draft.seamless_panes = true;
+                                                        this.mark_dirty(cx);
+                                                    }
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Seamless"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("set-panes-cards")
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .bg(if !seamless {
+                                                t.accent
+                                            } else {
+                                                t.tab_hover_bg
+                                            })
+                                            .text_color(if !seamless {
+                                                t.accent_fg
+                                            } else {
+                                                t.text_secondary
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    if this.draft.seamless_panes {
+                                                        this.draft.seamless_panes = false;
+                                                        this.mark_dirty(cx);
+                                                    }
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child("Cards"),
+                                    ),
+                            )
+                    });
 
                 div()
                     .flex()
@@ -1042,6 +1284,7 @@ impl SettingsModal {
                             )
                             .child(live_preview),
                     )
+                    .child(layout_controls)
                     .child(
                         div()
                             .flex()

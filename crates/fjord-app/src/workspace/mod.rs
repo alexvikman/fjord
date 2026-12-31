@@ -88,6 +88,7 @@ const MIN_FONT_SIZE: f32 = 8.0;
 const MAX_FONT_SIZE: f32 = 32.0;
 const SIDEBAR_WIDTH_PX: f32 = 260.0;
 const SPLITTER_THICKNESS_PX: f32 = 9.0;
+const SEAMLESS_SPLITTER_THICKNESS_PX: f32 = 5.0;
 const PANE_CANVAS_PAD_PX: f32 = 9.0;
 const PANE_HEADER_HEIGHT_PX: f32 = 33.0;
 
@@ -827,7 +828,8 @@ impl Render for Workspace {
         let is_multi_pane = self.tabs.get(self.active_tab).is_some_and(|t| {
             !t.is_special() && t.pane_count() > 1 && t.zoomed_pane.is_none()
         });
-        let canvas_inset = if is_multi_pane {
+        let use_card_panes = is_multi_pane && !self.config.seamless_panes;
+        let canvas_inset = if use_card_panes {
             PANE_CANVAS_PAD_PX * 2.0
         } else {
             0.0
@@ -1126,10 +1128,10 @@ impl Render for Workspace {
                             .min_w_0()
                             .h_full()
                             .overflow_hidden()
-                            .when(is_multi_pane, |el| {
+                            .when(use_card_panes, |el| {
                                 el.bg(self.theme.pane_canvas_bg()).p(px(PANE_CANVAS_PAD_PX))
                             })
-                            .when(!is_multi_pane && !is_settings_active, |el| {
+                            .when(!use_card_panes && !is_settings_active, |el| {
                                 el.bg(self.theme.terminal_bg)
                             })
                             .when_some(active_pane_tree, |container, tree| container.child(tree)),

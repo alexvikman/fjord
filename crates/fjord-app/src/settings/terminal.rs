@@ -1265,7 +1265,7 @@ impl SettingsModal {
                             .child(if highlight_activity { "On" } else { "Off" }),
                     )
             })
-            // Dim inactive split panes (opt-in, Off by default)
+            // Dim inactive split panes (On by default)
             .child({
                 let dim_inactive = self.draft.dim_inactive_panes;
                 div()

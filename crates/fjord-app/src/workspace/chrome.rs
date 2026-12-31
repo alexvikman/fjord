@@ -621,7 +621,37 @@ impl Workspace {
     }
 
     pub(super) fn render_tab_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn ssh_link_glyph(color: gpui::Hsla) -> AnyElement {
+            canvas(
+                move |_bounds, _window, _cx| {},
+                move |bounds: Bounds<Pixels>, _, window, _cx| {
+                    let x0 = f32::from(bounds.origin.x);
+                    let y0 = f32::from(bounds.origin.y);
+                    let mut pb = PathBuilder::stroke(px(1.25));
+                    // Diagonal bidirectional link / remote arrows inside 11x11 box
+                    pb.move_to(point(px(x0 + 2.0), px(y0 + 9.0)));
+                    pb.line_to(point(px(x0 + 9.0), px(y0 + 2.0)));
+                    // Top-right arrowhead
+                    pb.move_to(point(px(x0 + 5.2), px(y0 + 2.0)));
+                    pb.line_to(point(px(x0 + 9.0), px(y0 + 2.0)));
+                    pb.line_to(point(px(x0 + 9.0), px(y0 + 5.8)));
+                    // Bottom-left arrowhead
+                    pb.move_to(point(px(x0 + 5.8), px(y0 + 9.0)));
+                    pb.line_to(point(px(x0 + 2.0), px(y0 + 9.0)));
+                    pb.line_to(point(px(x0 + 2.0), px(y0 + 5.2)));
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, color);
+                    }
+                },
+            )
+            .flex_none()
+            .w(px(11.0))
+            .h(px(11.0))
+            .into_any_element()
+        }
+
         let theme = self.theme.clone();
+        let full_width_tabs = self.config.full_width_tabs;
         let active_idx = self.active_tab;
         let tab_count = self.tabs.len();
         let active_zoomed = self
@@ -697,28 +727,8 @@ impl Workspace {
                 let is_activity = !is_active && show_activity && tab.has_activity;
                 let has_attention = is_bell || is_cmd_failed || is_cmd_ok || is_activity;
                 let tab_progress = tab.progress;
-                let dot_color = if is_settings || is_connections {
-                    theme.accent
-                } else if is_sftp && is_exited {
-                    rgb(0xe06c75).into()
-                } else if is_sftp {
-                    theme.accent
-                } else if is_exited {
-                    theme.status_exited
-                } else if is_bell {
-                    rgb(0xf0a040).into()
-                } else if is_cmd_failed {
-                    rgb(0xe06c75).into()
-                } else if is_cmd_ok || is_activity {
-                    rgb(0x4ade80).into()
-                } else if let Some(hex) = host_color_hex(tab.color_tag.as_deref()) {
-                    rgb(hex).into()
-                } else {
-                    match kind {
-                        SessionKind::Local => theme.status_active,
-                        SessionKind::Ssh => theme.accent,
-                    }
-                };
+                let host_accent: Option<gpui::Hsla> =
+                    host_color_hex(tab.color_tag.as_deref()).map(|hex| rgb(hex).into());
                 let progress_bar = match tab_progress {
                     ProgressState::None => None,
                     ProgressState::Normal(pct) => {
@@ -756,7 +766,11 @@ impl Workspace {
                     .clamp(22.0, 28.0);
                 let active_bg = tab_theme.pill_tab_active_bg();
                 let active_border = tab_theme.pill_tab_active_border();
-                let show_inline_controls = is_active;
+                let full_active_bg = if is_special {
+                    tab_theme.modal_sidebar_bg()
+                } else {
+                    tab_theme.terminal_bg
+                };
                 let tab_shortcut_num: Option<usize> = if self.show_tab_numbers {
                     if idx < 8 {
                         Some(idx + 1)
@@ -765,6 +779,154 @@ impl Workspace {
                     } else {
                         None
                     }
+                } else {
+                    None
+                };
+                let mac_shortcut_hint: Option<String> = if cfg!(target_os = "macos")
+                    && full_width_tabs
+                    && tab_count > 1
+                {
+                    if idx < 8 {
+                        Some(format!("⌘{}", idx + 1))
+                    } else if idx == tab_count.saturating_sub(1) && tab_count >= 9 {
+                        Some("⌘9".to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                // Semantic tab indicator: idle local tabs intentionally render NO dot at all so
+                // background activity, running commands, failures, and remote SSH sessions stand
+                // out unambiguously.
+                let indicator: Option<AnyElement> = if let Some(num) = tab_shortcut_num {
+                    Some(
+                        div()
+                            .flex_none()
+                            .w(px(15.0))
+                            .h(px(15.0))
+                            .rounded(px(4.0))
+                            .bg(if is_active {
+                                tab_theme.accent
+                            } else {
+                                tab_theme.badge_bg
+                            })
+                            .border_1()
+                            .border_color(if is_active {
+                                tab_theme.accent
+                            } else {
+                                tab_theme.chrome_border
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_active {
+                                tab_theme.accent_fg
+                            } else {
+                                tab_theme.text_primary
+                            })
+                            .child(num.to_string())
+                            .into_any_element(),
+                    )
+                } else if is_bell {
+                    let amber: gpui::Hsla = rgb(0xf59e0b).into();
+                    Some(
+                        div()
+                            .flex_none()
+                            .w(px(12.0))
+                            .h(px(12.0))
+                            .rounded_full()
+                            .bg(amber.opacity(0.24))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(amber))
+                            .into_any_element(),
+                    )
+                } else if is_cmd_failed {
+                    let red = rgb(0xf87171);
+                    Some(
+                        div()
+                            .flex_none()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .rounded(px(3.5))
+                            .border_1()
+                            .border_color(red)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(red)
+                            .child("!")
+                            .into_any_element(),
+                    )
+                } else if is_cmd_ok {
+                    Some(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x34d399))
+                            .child("✓")
+                            .into_any_element(),
+                    )
+                } else if is_activity && !is_active {
+                    let blue: gpui::Hsla = rgb(0x60a5fa).into();
+                    Some(
+                        div()
+                            .flex_none()
+                            .w(px(12.0))
+                            .h(px(12.0))
+                            .rounded_full()
+                            .bg(blue.opacity(0.24))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(blue))
+                            .into_any_element(),
+                    )
+                } else if any_busy
+                    && !has_attention
+                    && !is_exited
+                    && !is_settings
+                    && !is_connections
+                {
+                    Some(
+                        div()
+                            .flex_none()
+                            .w(px(9.0))
+                            .h(px(9.0))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(rgb(0x60a5fa))
+                            .into_any_element(),
+                    )
+                } else if is_exited {
+                    let color: gpui::Hsla = if is_sftp {
+                        rgb(0xf87171).into()
+                    } else {
+                        tab_theme.status_exited
+                    };
+                    Some(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.0))
+                            .text_color(color)
+                            .child("⊘")
+                            .into_any_element(),
+                    )
+                } else if kind == SessionKind::Ssh || is_sftp {
+                    let tint = host_accent.unwrap_or(tab_theme.accent);
+                    Some(ssh_link_glyph(if is_active {
+                        tint
+                    } else {
+                        tint.opacity(0.82)
+                    }))
                 } else {
                     None
                 };
@@ -781,41 +943,121 @@ impl Workspace {
                 });
                 let tab_bounds_ref = Rc::clone(&self.tab_bounds);
                 let drag_tab_label = title.clone();
+                let show_close = tab_count > 1 || is_special;
 
-                div()
+                let close_btn = show_close.then(|| {
+                    let btn = div()
+                        .id(("tab-close", tab_id.as_u128() as usize))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .rounded(px(4.0))
+                        .text_size(px(13.0))
+                        .text_color(tab_theme.text_muted)
+                        .hover(|h| {
+                            h.bg(tab_theme.button_hover_bg)
+                                .text_color(tab_theme.text_primary)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.dock_drag = None;
+                                this.close_tab_by_id(tab_id, window, cx);
+                            }),
+                        )
+                        .child("×");
+
+                    if full_width_tabs {
+                        btn.absolute()
+                            .when(cfg!(target_os = "macos"), |b| b.left(px(7.0)))
+                            .when(!cfg!(target_os = "macos"), |b| b.right(px(7.0)))
+                            .opacity(0.0)
+                            .group_hover("tab-item", |g| g.opacity(1.0))
+                    } else {
+                        btn.when(!is_active, |d| {
+                            d.opacity(0.0).group_hover("tab-item", |g| g.opacity(1.0))
+                        })
+                    }
+                });
+
+                let inactive_text_color = if is_bell {
+                    rgb(0xfcd34d).into()
+                } else if is_activity {
+                    tab_theme.text_primary
+                } else {
+                    tab_theme.text_secondary
+                };
+
+                let base = div()
                     .id(("tab", tab_id.as_u128() as usize))
                     .group("tab-item")
                     .relative()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .h(px(pill_height))
-                    .min_w(px(92.0))
-                    .max_w(px(230.0))
-                    .pl(px(8.0))
-                    .pr(px(7.0))
-                    .rounded(px(7.0))
-                    .border_1()
                     .cursor_pointer()
-                    .when(is_being_dragged_tab, |s| s.opacity(0.55))
-                    .when(tab_drop_highlight, |s| {
-                        s.bg(tab_theme.accent.opacity(0.22))
-                            .border_color(tab_theme.accent)
-                            .text_color(tab_theme.text_primary)
-                    })
-                    .when(!tab_drop_highlight && is_active, |s| {
-                        s.bg(active_bg)
-                            .border_color(active_border)
-                            .text_color(tab_theme.text_primary)
-                    })
-                    .when(!tab_drop_highlight && !is_active, |s| {
-                        s.border_color(rgba(0x00000000))
-                            .text_color(tab_theme.text_secondary)
-                            .hover(|h| {
+                    .when(is_being_dragged_tab, |s| s.opacity(0.55));
+
+                let styled = if full_width_tabs {
+                    base.flex_1()
+                        .min_w(px(64.0))
+                        .h_full()
+                        .justify_center()
+                        .px(px(28.0))
+                        .border_r_1()
+                        .when(idx == 0, |s| s.border_l_1())
+                        .when(!is_active, |s| s.border_b_1())
+                        .border_color(if tab_drop_highlight {
+                            tab_theme.accent
+                        } else {
+                            tab_theme.chrome_border
+                        })
+                        .when(tab_drop_highlight, |s| {
+                            s.bg(tab_theme.accent.opacity(0.22))
+                                .text_color(tab_theme.text_primary)
+                        })
+                        .when(!tab_drop_highlight && is_active, |s| {
+                            s.bg(full_active_bg).text_color(tab_theme.text_primary)
+                        })
+                        .when(!tab_drop_highlight && !is_active, |s| {
+                            s.text_color(inactive_text_color).hover(|h| {
                                 h.bg(tab_theme.tab_hover_bg)
                                     .text_color(tab_theme.text_primary)
                             })
-                    })
+                        })
+                } else {
+                    base.gap(px(6.0))
+                        .h(px(pill_height))
+                        .min_w(px(92.0))
+                        .max_w(px(230.0))
+                        .pl(px(9.0))
+                        .pr(px(7.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .when(tab_drop_highlight, |s| {
+                            s.bg(tab_theme.accent.opacity(0.22))
+                                .border_color(tab_theme.accent)
+                                .text_color(tab_theme.text_primary)
+                        })
+                        .when(!tab_drop_highlight && is_active, |s| {
+                            s.bg(active_bg)
+                                .border_color(active_border)
+                                .text_color(tab_theme.text_primary)
+                        })
+                        .when(!tab_drop_highlight && !is_active, |s| {
+                            s.border_color(rgba(0x00000000))
+                                .text_color(inactive_text_color)
+                                .hover(|h| {
+                                    h.bg(tab_theme.tab_hover_bg)
+                                        .text_color(tab_theme.text_primary)
+                                })
+                        })
+                };
+
+                let tab_el = styled
                     .child(
                         canvas(
                             move |bounds, _, _| {
@@ -878,161 +1120,101 @@ impl Workspace {
                             cx.stop_propagation();
                         }),
                     )
+                    .when_some(host_accent, |s, accent| {
+                        let bar_color = if is_active {
+                            accent.opacity(0.95)
+                        } else {
+                            accent.opacity(0.55)
+                        };
+                        if full_width_tabs {
+                            s.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(2.0))
+                                    .bg(bar_color),
+                            )
+                        } else {
+                            s.child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left(px(10.0))
+                                    .right(px(10.0))
+                                    .h(px(2.0))
+                                    .rounded(px(1.0))
+                                    .bg(bar_color),
+                            )
+                        }
+                    })
                     .when_some(progress_bar, |s, (fraction, color)| {
                         s.child(
                             div()
                                 .absolute()
                                 .bottom(px(0.0))
-                                .left(px(4.0))
+                                .left(if full_width_tabs { px(0.0) } else { px(4.0) })
                                 .w(relative(fraction))
                                 .h(px(2.0))
                                 .rounded(px(1.0))
                                 .bg(color),
                         )
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(15.0))
-                            .h(px(15.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(if let Some(num) = tab_shortcut_num {
-                                div()
-                                    .w(px(15.0))
-                                    .h(px(15.0))
-                                    .rounded(px(4.0))
-                                    .bg(if is_active {
-                                        tab_theme.accent
-                                    } else {
-                                        tab_theme.badge_bg
-                                    })
-                                    .border_1()
-                                    .border_color(if is_active {
-                                        tab_theme.accent
-                                    } else {
-                                        tab_theme.chrome_border
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if is_active {
-                                        tab_theme.accent_fg
-                                    } else {
-                                        tab_theme.text_primary
-                                    })
-                                    .child(num.to_string())
-                                    .into_any_element()
-                            } else if is_bell || is_cmd_failed || is_cmd_ok {
-                                let (badge_text, badge_color) = if is_bell {
-                                    ("!", rgb(0xf0a040))
-                                } else if is_cmd_failed {
-                                    ("!", rgb(0xe06c75))
-                                } else {
-                                    ("✓", rgb(0x4ade80))
-                                };
-                                div()
-                                    .w(px(14.0))
-                                    .h(px(14.0))
-                                    .rounded(px(3.5))
-                                    .bg(tab_theme.chrome_bg)
-                                    .border_1()
-                                    .border_color(badge_color)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(9.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(badge_color)
-                                    .child(badge_text)
-                                    .into_any_element()
-                            } else if is_activity && !is_active {
-                                let green: gpui::Hsla = rgb(0x4ade80).into();
-                                div()
-                                    .w(px(13.0))
-                                    .h(px(13.0))
-                                    .rounded_full()
-                                    .bg(green.opacity(0.22))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        div()
-                                            .w(px(7.0))
-                                            .h(px(7.0))
-                                            .rounded_full()
-                                            .bg(green),
-                                    )
-                                    .into_any_element()
-                            } else if any_busy
-                                && !has_attention
-                                && !is_exited
-                                && !is_settings
-                                && !is_connections
-                            {
-                                div()
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .rounded_full()
-                                    .border_2()
-                                    .border_color(rgb(0x60a5fa))
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .bg(dot_color)
-                                    .when(!is_active, |d| d.opacity(0.5))
-                                    .into_any_element()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(12.0))
-                            // Keep a uniform font weight across active and inactive tabs so
-                            // switching tabs never shifts glyph widths or moves the `+` button.
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(title),
-                    )
-                    .when(tab_count > 1 || is_special, |el| {
-                        el.child(
+                    });
+
+                if full_width_tabs {
+                    tab_el
+                        .when_some(close_btn, |el, btn| el.child(btn))
+                        .child(
                             div()
-                                .id(("tab-close", tab_id.as_u128() as usize))
-                                .flex_none()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .w(px(18.0))
-                                .h(px(18.0))
-                                .rounded(px(4.0))
-                                .text_size(px(13.0))
-                                .text_color(tab_theme.text_muted)
-                                .when(!show_inline_controls, |d| {
-                                    d.opacity(0.0).group_hover("tab-item", |g| g.opacity(1.0))
-                                })
-                                .hover(|h| {
-                                    h.bg(tab_theme.button_hover_bg)
-                                        .text_color(tab_theme.text_primary)
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.dock_drag = None;
-                                        this.close_tab_by_id(tab_id, window, cx);
-                                    }),
-                                )
-                                .child("×"),
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .max_w_full()
+                                .overflow_hidden()
+                                .when_some(indicator, |row, ind| row.child(ind))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(title),
+                                ),
                         )
-                    })
+                        .when_some(mac_shortcut_hint, |el, hint| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .right(px(9.0))
+                                    .text_size(px(10.5))
+                                    .text_color(tab_theme.text_muted)
+                                    .opacity(0.68)
+                                    .child(hint),
+                            )
+                        })
+                } else {
+                    tab_el
+                        .when_some(indicator, |row, ind| row.child(ind))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.0))
+                                // Keep a uniform font weight across active and inactive tabs so
+                                // switching tabs never shifts glyph widths or moves the `+` button.
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(title),
+                        )
+                        .when_some(close_btn, |el, btn| el.child(btn))
+                }
             })
             .collect();
 
@@ -1040,81 +1222,55 @@ impl Workspace {
         // GPUI checks `window_control_hitboxes` in paint order (parent before children), so a
         // parent `Drag` hitbox masks child `Min`/`Max`/`Close` areas on Windows (`HTCAPTION`
         // swallows `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE`) and intercepts menu clicks.
-        let sidebar_open = self.sidebar_open;
-        let titlebar = div()
-            .id("titlebar")
-            .flex()
-            .items_center()
-            .w_full()
-            .h(px(theme.titlebar_height))
-            .bg(theme.chrome_bg)
-            .border_b_1()
-            .border_color(theme.chrome_border)
-            .font_family(self.ui_font_family.clone())
-            .when(cfg!(target_os = "macos"), |s| {
-                let left_pad = if window.is_fullscreen() { 8.0 } else { 78.0 };
-                s.child(div().flex_none().w(px(left_pad)).h_full())
-            })
-            .when(!cfg!(target_os = "macos"), |s| {
-                let menu_open = self.app_menu_open;
-                let dot_color = if menu_open {
+        let detach_highlight = self
+            .dock_drag
+            .as_ref()
+            .is_some_and(|d| d.active && d.target == Some(DockDropTarget::NewTab));
+        let new_tab_btn = {
+            let base = div()
+                .id("new-tab-button")
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(15.0))
+                .text_color(if detach_highlight {
                     theme.accent
                 } else {
-                    theme.text_primary
-                };
-                s.child(
-                    div()
-                        .id("app-menu-button")
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(3.0))
-                        .ml(px(6.0))
-                        .mr(px(4.0))
-                        .w(px(28.0))
-                        .h(px(26.0))
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .when(menu_open, |b| b.bg(theme.button_hover_bg))
-                        .hover(|h| h.bg(theme.button_hover_bg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                if !this.open_native_app_menu(window, cx) {
-                                    this.app_menu_open = !this.app_menu_open;
-                                    this.app_menu_submenu = None;
-                                }
-                                cx.notify();
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(div().w(px(3.0)).h(px(3.0)).rounded_full().bg(dot_color))
-                        .child(div().w(px(3.0)).h(px(3.0)).rounded_full().bg(dot_color))
-                        .child(div().w(px(3.0)).h(px(3.0)).rounded_full().bg(dot_color)),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
+                    theme.text_secondary
+                })
+                .cursor_pointer()
+                .hover(|h| {
+                    h.bg(theme.button_hover_bg)
+                        .text_color(theme.text_primary)
+                })
+                .tooltip(action_tooltip(
+                    "New Tab",
+                    Some(if cfg!(target_os = "macos") {
+                        "⌘T"
+                    } else {
+                        "Ctrl+Shift+T"
+                    }),
+                    theme.clone(),
+                    self.ui_font_family.clone(),
+                ))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.add_local_tab(window, cx);
+                }))
+                .child("+");
+
+            if full_width_tabs {
+                base.w(px(34.0))
                     .h_full()
-                    .overflow_hidden()
-                    .children(tab_items),
-            )
-            .child({
-                let detach_highlight = self
-                    .dock_drag
-                    .as_ref()
-                    .is_some_and(|d| d.active && d.target == Some(DockDropTarget::NewTab));
-                div()
-                    .id("new-tab-button")
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .ml(px(4.0))
+                    .border_b_1()
+                    .border_color(if detach_highlight {
+                        theme.accent
+                    } else {
+                        theme.chrome_border
+                    })
+                    .when(detach_highlight, |d| d.bg(theme.accent.opacity(0.22)))
+            } else {
+                base.ml(px(4.0))
                     .w(px(26.0))
                     .h(px(26.0))
                     .rounded(px(6.0))
@@ -1125,38 +1281,27 @@ impl Workspace {
                         rgba(0x00000000).into()
                     })
                     .when(detach_highlight, |d| d.bg(theme.accent.opacity(0.22)))
-                    .text_size(px(15.0))
-                    .text_color(if detach_highlight {
-                        theme.accent
-                    } else {
-                        theme.text_secondary
-                    })
-                    .cursor_pointer()
-                    .hover(|h| {
-                        h.bg(theme.button_hover_bg)
-                            .text_color(theme.text_primary)
-                    })
-                    .tooltip(action_tooltip(
-                        "New Tab",
-                        Some(if cfg!(target_os = "macos") {
-                            "⌘T"
-                        } else {
-                            "Ctrl+Shift+T"
-                        }),
-                        theme.clone(),
-                        self.ui_font_family.clone(),
-                    ))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.add_local_tab(window, cx);
-                    }))
-                    .child("+")
+            }
+        };
+
+        let titlebar = div()
+            .id("titlebar")
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(theme.titlebar_height))
+            .bg(theme.chrome_bg)
+            .when(!full_width_tabs, |s| {
+                s.border_b_1().border_color(theme.chrome_border)
             })
-            .child(
-                div()
-                    .id("titlebar-drag-spacer")
-                    .window_control_area(WindowControlArea::Drag)
-                    .when(cfg!(target_os = "macos"), |el| {
-                        el.on_mouse_down(MouseButton::Left, |event, window, cx| {
+            .font_family(self.ui_font_family.clone())
+            .when(cfg!(target_os = "macos"), |s| {
+                let left_pad = if window.is_fullscreen() { 8.0 } else { 78.0 };
+                s.child(
+                    div()
+                        .id("macos-traffic-lights-drag")
+                        .window_control_area(WindowControlArea::Drag)
+                        .on_mouse_down(MouseButton::Left, |event, window, cx| {
                             if event.click_count >= 2 {
                                 window.titlebar_double_click();
                             } else {
@@ -1164,10 +1309,96 @@ impl Workspace {
                             }
                             cx.stop_propagation();
                         })
-                    })
-                    .flex_1()
-                    .h_full(),
+                        .flex_none()
+                        .w(px(left_pad))
+                        .h_full()
+                        .when(full_width_tabs, |el| {
+                            el.border_b_1().border_color(theme.chrome_border)
+                        }),
+                )
+            })
+            .when(!cfg!(target_os = "macos"), |s| {
+                let menu_open = self.app_menu_open;
+                let dot_color = if menu_open {
+                    theme.accent
+                } else {
+                    theme.text_primary
+                };
+                let btn = div()
+                    .id("app-menu-button")
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.0))
+                    .cursor_pointer()
+                    .when(menu_open, |b| b.bg(theme.button_hover_bg))
+                    .hover(|h| h.bg(theme.button_hover_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            if !this.open_native_app_menu(window, cx) {
+                                this.app_menu_open = !this.app_menu_open;
+                                this.app_menu_submenu = None;
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(div().w(px(3.0)).h(px(3.0)).rounded_full().bg(dot_color))
+                    .child(div().w(px(3.0)).h(px(3.0)).rounded_full().bg(dot_color))
+                    .child(div().w(px(3.0)).h(px(3.0)).rounded_full().bg(dot_color));
+
+                s.child(if full_width_tabs {
+                    btn.w(px(38.0))
+                        .h_full()
+                        .border_b_1()
+                        .border_color(theme.chrome_border)
+                } else {
+                    btn.ml(px(6.0))
+                        .mr(px(4.0))
+                        .w(px(28.0))
+                        .h(px(26.0))
+                        .rounded(px(6.0))
+                })
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .when(full_width_tabs, |row| row.flex_1())
+                    .when(!full_width_tabs, |row| row.gap(px(4.0)))
+                    .children(tab_items),
             )
+            .child(new_tab_btn)
+            .when(!full_width_tabs || cfg!(target_os = "windows"), |bar| {
+                bar.child(
+                    div()
+                        .id("titlebar-drag-spacer")
+                        .window_control_area(WindowControlArea::Drag)
+                        .when(cfg!(target_os = "macos"), |el| {
+                            el.on_mouse_down(MouseButton::Left, |event, window, cx| {
+                                if event.click_count >= 2 {
+                                    window.titlebar_double_click();
+                                } else {
+                                    window.start_window_move();
+                                }
+                                cx.stop_propagation();
+                            })
+                        })
+                        .when(full_width_tabs, |el| {
+                            el.flex_none()
+                                .w(px(24.0))
+                                .border_b_1()
+                                .border_color(theme.chrome_border)
+                        })
+                        .when(!full_width_tabs, |el| el.flex_1())
+                        .h_full(),
+                )
+            })
             .when_some(
                 match &self.update_state {
                     UpdateState::Available { release, .. } => Some(release.display_version()),
@@ -1176,25 +1407,38 @@ impl Workspace {
                 |el, ver| {
                     el.child(
                         div()
-                            .id("status-pill-update")
                             .flex_none()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .mr(px(8.0))
-                            .rounded(px(5.0))
-                            .bg(theme.accent)
-                            .text_size(px(10.5))
-                            .text_color(theme.accent_fg)
-                            .cursor_pointer()
-                            .hover(|h| h.opacity(0.9))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_settings_at(SettingsSection::Updates, window, cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child(format!("Update {ver}")),
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .pr(px(6.0))
+                            .when(full_width_tabs, |c| {
+                                c.border_b_1().border_color(theme.chrome_border)
+                            })
+                            .child(
+                                div()
+                                    .id("status-pill-update")
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.accent)
+                                    .text_size(px(10.5))
+                                    .text_color(theme.accent_fg)
+                                    .cursor_pointer()
+                                    .hover(|h| h.opacity(0.9))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_settings_at(
+                                                SettingsSection::Updates,
+                                                window,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(format!("Update {ver}")),
+                            ),
                     )
                 },
             )
@@ -1202,11 +1446,15 @@ impl Workspace {
                 el.child(
                     div()
                         .flex_none()
+                        .h_full()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .mr(px(8.0))
+                        .pr(px(8.0))
+                        .when(full_width_tabs, |c| {
+                            c.border_b_1().border_color(theme.chrome_border)
+                        })
                         .when(active_zoomed, |row| {
                             row.child(
                                 div()
@@ -1270,110 +1518,81 @@ impl Workspace {
                     .is_some();
                 bar.child(
                     div()
-                        .id("toggle-mcp-share-button")
                         .flex_none()
+                        .h_full()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .h(px(24.0))
-                        .px(px(9.0))
-                        .mr(px(6.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .cursor_pointer()
-                        .text_size(px(11.5))
-                        .when(active_shared, |b| {
-                            b.bg(theme.accent)
-                                .border_color(theme.accent)
-                                .text_color(theme.accent_fg)
+                        .pr(px(8.0))
+                        .when(full_width_tabs, |c| {
+                            c.border_b_1().border_color(theme.chrome_border)
                         })
-                        .when(!active_shared, |b| {
-                            b.bg(theme.chrome_bg)
-                                .border_color(theme.tab_border)
-                                .text_color(theme.text_secondary)
-                                .hover(|h| {
-                                    h.bg(theme.button_hover_bg)
-                                        .text_color(theme.text_primary)
+                        .child(
+                            div()
+                                .id("toggle-mcp-share-button")
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(24.0))
+                                .px(px(9.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .when(active_shared, |b| {
+                                    b.bg(theme.accent)
+                                        .border_color(theme.accent)
+                                        .text_color(theme.accent_fg)
                                 })
-                        })
-                        .tooltip(action_tooltip(
-                            if active_shared {
-                                "Revoke MCP Access for Active Pane"
-                            } else {
-                                "Share Active Pane with MCP"
-                            },
-                            Option::<&str>::None,
-                            theme.clone(),
-                            self.ui_font_family.clone(),
-                        ))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                if let Some(pane_id) = active_pane_id {
-                                    this.toggle_share_pane_with_mcp(pane_id, window, cx);
+                                .when(!active_shared, |b| {
+                                    b.bg(theme.chrome_bg)
+                                        .border_color(theme.tab_border)
+                                        .text_color(theme.text_secondary)
+                                        .hover(|h| {
+                                            h.bg(theme.button_hover_bg)
+                                                .text_color(theme.text_primary)
+                                        })
+                                })
+                                .tooltip(action_tooltip(
+                                    if active_shared {
+                                        "Revoke MCP Access for Active Pane"
+                                    } else {
+                                        "Share Active Pane with MCP"
+                                    },
+                                    Option::<&str>::None,
+                                    theme.clone(),
+                                    self.ui_font_family.clone(),
+                                ))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        if let Some(pane_id) = active_pane_id {
+                                            this.toggle_share_pane_with_mcp(pane_id, window, cx);
+                                        } else {
+                                            this.open_mcp_activity_log(window, cx);
+                                        }
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(if active_shared {
+                                    "MCP Shared"
                                 } else {
-                                    this.open_mcp_activity_log(window, cx);
-                                }
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(if active_shared {
-                            "MCP Shared"
-                        } else {
-                            "Share MCP"
-                        }),
+                                    "Share MCP"
+                                }),
+                        ),
                 )
-            })
-            .child(
-                div()
-                    .id("toggle-hosts-button")
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .h(px(24.0))
-                    .px(px(9.0))
-                    .mr(px(8.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .cursor_pointer()
-                    .text_size(px(11.5))
-                    .when(sidebar_open, |b| {
-                        b.bg(theme.pill_tab_active_bg())
-                            .border_color(theme.pill_tab_active_border())
-                            .text_color(theme.text_primary)
-                    })
-                    .when(!sidebar_open, |b| {
-                        b.bg(theme.chrome_bg)
-                            .border_color(theme.tab_border)
-                            .text_color(theme.text_secondary)
-                            .hover(|h| {
-                                h.bg(theme.button_hover_bg)
-                                    .text_color(theme.text_primary)
-                            })
-                    })
-                    .tooltip(action_tooltip(
-                        "Toggle Hosts Sidebar",
-                        Some(if cfg!(target_os = "macos") {
-                            "⌘B"
-                        } else {
-                            "Ctrl+Shift+B"
-                        }),
-                        theme.clone(),
-                        self.ui_font_family.clone(),
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.on_toggle_sidebar(&ToggleSidebar, window, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child("Hosts"),
-            );
+            });
 
         #[cfg(target_os = "windows")]
-        let titlebar = titlebar.child(self.render_windows_controls(window));
+        let titlebar = titlebar.child(
+            div()
+                .flex_none()
+                .h_full()
+                .when(full_width_tabs, |c| {
+                    c.border_b_1().border_color(theme.chrome_border)
+                })
+                .child(self.render_windows_controls(window)),
+        );
         #[cfg(not(target_os = "windows"))]
         let _ = window;
 

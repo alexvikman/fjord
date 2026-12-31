@@ -196,8 +196,15 @@ pub struct LocalAppConfig {
     /// Minimum WCAG contrast ratio enforced for terminal text (`1.0` = off, `3.0` = subtle, `4.5` = AA, `7.0` = high).
     #[serde(default = "default_minimum_contrast")]
     pub minimum_contrast: f32,
-    /// Opt-in subtle dimming of unfocused split panes so the active pane stands out immediately.
-    #[serde(default)]
+    /// Stretch tabs equally across the full titlebar width (`false` = compact rounded pills).
+    #[serde(default = "default_true")]
+    pub full_width_tabs: bool,
+    /// Render split panes edge-to-edge separated by crisp 1px dividers without card boxes or
+    /// permanent pane headers (`false` = rounded pane cards with headers).
+    #[serde(default = "default_true")]
+    pub seamless_panes: bool,
+    /// Subtle dimming of unfocused split panes so the active pane stands out immediately.
+    #[serde(default = "default_true")]
     pub dim_inactive_panes: bool,
     /// Tint pane borders/headers and show an environment badge on color-tagged SSH hosts (e.g. red = PROD).
     #[serde(default = "default_true")]
@@ -320,7 +327,11 @@ pub struct SyncedGlobalSettings {
     pub cursor_blink: bool,
     #[serde(default = "default_minimum_contrast")]
     pub minimum_contrast: f32,
-    #[serde(default)]
+    #[serde(default = "default_true")]
+    pub full_width_tabs: bool,
+    #[serde(default = "default_true")]
+    pub seamless_panes: bool,
+    #[serde(default = "default_true")]
     pub dim_inactive_panes: bool,
     #[serde(default = "default_true")]
     pub highlight_colored_ssh_panes: bool,
@@ -625,7 +636,9 @@ impl Default for LocalAppConfig {
             cursor_style: default_cursor_style(),
             cursor_blink: false,
             minimum_contrast: default_minimum_contrast(),
-            dim_inactive_panes: false,
+            full_width_tabs: true,
+            seamless_panes: true,
+            dim_inactive_panes: true,
             highlight_colored_ssh_panes: true,
             word_selection_mode: default_word_selection_mode(),
             bell_mode: default_bell_mode(),
@@ -715,6 +728,8 @@ impl LocalAppConfig {
             cursor_style: self.cursor_style.clone(),
             cursor_blink: self.cursor_blink,
             minimum_contrast: self.minimum_contrast.clamp(1.0, 21.0),
+            full_width_tabs: self.full_width_tabs,
+            seamless_panes: self.seamless_panes,
             dim_inactive_panes: self.dim_inactive_panes,
             highlight_colored_ssh_panes: self.highlight_colored_ssh_panes,
             word_selection_mode: self.word_selection_mode.clone(),
@@ -760,6 +775,8 @@ impl LocalAppConfig {
         self.cursor_style = gs.cursor_style;
         self.cursor_blink = gs.cursor_blink;
         self.minimum_contrast = gs.minimum_contrast;
+        self.full_width_tabs = gs.full_width_tabs;
+        self.seamless_panes = gs.seamless_panes;
         self.dim_inactive_panes = gs.dim_inactive_panes;
         self.highlight_colored_ssh_panes = gs.highlight_colored_ssh_panes;
         self.word_selection_mode = gs.word_selection_mode;

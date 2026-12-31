@@ -185,15 +185,17 @@ impl Workspace {
                 .into_any_element()
         });
 
-        // Single-pane tabs render full-bleed directly under the tab bar without an extra card
-        // border or redundant pane header; splitting (or right-clicking to split) introduces
-        // rounded pane cards and headers only when multiple panes are visible.
-        if !multi_pane {
+        // Single-pane tabs (and multi-pane tabs in Seamless mode) render edge-to-edge without an
+        // outer card border or permanent pane header bar. Pane Cards mode introduces rounded cards
+        // and headers when multiple panes are visible.
+        if !multi_pane || self.config.seamless_panes {
+            let dim_inactive = multi_pane && !is_active && self.config.dim_inactive_panes;
             let top_accent: Option<gpui::Hsla> = if broadcast_active {
                 Some(rgb(0xf0a040).into())
             } else {
-                host_accent.map(|c| c.opacity(0.85))
+                host_accent.map(|c| c.opacity(if active_chrome { 0.88 } else { 0.45 }))
             };
+            let show_corner_badges = is_logging || (multi_pane && env_badge.is_some());
             return div()
                 .id(("pane-leaf", pane_id.as_u128() as usize))
                 .relative()
@@ -222,6 +224,7 @@ impl Workspace {
                         .w_full()
                         .min_h_0()
                         .overflow_hidden()
+                        .when(dim_inactive, |d| d.opacity(0.68))
                         .child(entry.view.clone()),
                 )
                 .when_some(top_accent, |el, accent| {
@@ -233,6 +236,71 @@ impl Workspace {
                             .right_0()
                             .h(px(2.0))
                             .bg(accent),
+                    )
+                })
+                .when(show_corner_badges, |el| {
+                    let badge_accent = host_accent.unwrap_or(theme.accent);
+                    let env_label: Option<SharedString> = env_badge.map(|badge| match &header_info.subtitle {
+                        Some(sub) if !sub.is_empty() => format!("{badge} · {sub}").into(),
+                        _ => badge,
+                    });
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(7.0))
+                            .right(px(9.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .font_family(self.ui_font_family.clone())
+                            .when(dim_inactive, |d| d.opacity(0.72))
+                            .when_some(env_label, |row, label| {
+                                row.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.5))
+                                        .bg(badge_accent.opacity(0.16))
+                                        .border_1()
+                                        .border_color(badge_accent.opacity(0.42))
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(badge_accent)
+                                        .child(label),
+                                )
+                            })
+                            .when(is_logging, |row| {
+                                let rec_color: gpui::Hsla = rgb(0xe06c75).into();
+                                row.child(
+                                    div()
+                                        .id(("pane-logging-pill", pane_id.as_u128() as usize))
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.5))
+                                        .bg(rec_color.opacity(0.20))
+                                        .border_1()
+                                        .border_color(rec_color.opacity(0.55))
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rec_color)
+                                        .cursor_pointer()
+                                        .tooltip(action_tooltip(
+                                            "Session logging active · Click to stop",
+                                            None::<&'static str>,
+                                            theme.clone(),
+                                            self.ui_font_family.clone(),
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.focus_pane_by_id(tab_id, pane_id, window, cx);
+                                                this.toggle_active_session_logging(window, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("● LOG"),
+                                )
+                            }),
                     )
                 })
                 .when(bell_flash, |el| {
@@ -616,55 +684,45 @@ impl Workspace {
                                         )
                                     }),
                             )
-                            .child(
-                                div()
-                                    .id(("pane-status-dot", pane_id.as_u128() as usize))
-                                    .flex_none()
-                                    .w(px(16.0))
-                                    .h(px(16.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .tooltip(action_tooltip(
-                                        if header_info.is_exited {
-                                            "Session Exited"
-                                        } else if header_info.is_busy {
-                                            "Command Running"
+                            .when(header_info.is_exited || header_info.is_busy, |row| {
+                                row.child(
+                                    div()
+                                        .id(("pane-status-dot", pane_id.as_u128() as usize))
+                                        .flex_none()
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .tooltip(action_tooltip(
+                                            if header_info.is_exited {
+                                                "Session Exited"
+                                            } else {
+                                                "Command Running"
+                                            },
+                                            None::<&'static str>,
+                                            theme.clone(),
+                                            self.ui_font_family.clone(),
+                                        ))
+                                        .child(if header_info.is_exited {
+                                            div()
+                                                .flex_none()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.status_exited)
+                                                .child("⊘")
+                                                .into_any_element()
                                         } else {
-                                            "Ready (Idle)"
-                                        },
-                                        None::<&'static str>,
-                                        theme.clone(),
-                                        self.ui_font_family.clone(),
-                                    ))
-                                    .child(if header_info.is_exited {
-                                        div()
-                                            .flex_none()
-                                            .w(px(7.0))
-                                            .h(px(7.0))
-                                            .rounded_full()
-                                            .bg(theme.status_exited)
-                                            .into_any_element()
-                                    } else if header_info.is_busy {
-                                        div()
-                                            .flex_none()
-                                            .w(px(10.0))
-                                            .h(px(10.0))
-                                            .rounded_full()
-                                            .border_2()
-                                            .border_color(rgb(0x60a5fa))
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .flex_none()
-                                            .w(px(7.0))
-                                            .h(px(7.0))
-                                            .rounded_full()
-                                            .bg(theme.status_active)
-                                            .when(!active_chrome, |d| d.opacity(0.6))
-                                            .into_any_element()
-                                    }),
-                            ),
+                                            div()
+                                                .flex_none()
+                                                .w(px(10.0))
+                                                .h(px(10.0))
+                                                .rounded_full()
+                                                .border_2()
+                                                .border_color(rgb(0x60a5fa))
+                                                .into_any_element()
+                                        }),
+                                )
+                            }),
                     ),
             )
             .when_some(mcp_banner, |el, banner| el.child(banner))
@@ -873,16 +931,32 @@ impl Workspace {
                 let is_dragging = self
                     .split_drag
                     .is_some_and(|d| d.split_id == split_id);
+                let seamless = self.config.seamless_panes;
+                let splitter_px = if seamless {
+                    SEAMLESS_SPLITTER_THICKNESS_PX
+                } else {
+                    SPLITTER_THICKNESS_PX
+                };
                 let grip_color = if is_dragging {
                     self.theme.accent
                 } else {
                     self.theme.pane_border(true, true)
                 };
-                let canvas_bg = self.theme.pane_canvas_bg();
+                let hairline_color = if is_dragging {
+                    self.theme.accent
+                } else {
+                    self.theme.chrome_border
+                };
+                let hover_accent = self.theme.accent;
+                let canvas_bg = if seamless {
+                    self.theme.terminal_bg
+                } else {
+                    self.theme.pane_canvas_bg()
+                };
 
                 match axis {
                     SplitAxis::Vertical => {
-                        let usable_w = (avail_w - SPLITTER_THICKNESS_PX).max(40.0);
+                        let usable_w = (avail_w - splitter_px).max(40.0);
                         let first_w = (usable_w * ratio).round().max(20.0);
                         let second_w = (usable_w - first_w).max(20.0);
                         let first_el = self.render_pane_node(
@@ -927,7 +1001,7 @@ impl Workspace {
                                     .id(("splitter", split_id.as_u128() as usize))
                                     .group("split-handle")
                                     .flex_none()
-                                    .w(px(SPLITTER_THICKNESS_PX))
+                                    .w(px(splitter_px))
                                     .h_full()
                                     .bg(canvas_bg)
                                     .cursor(CursorStyle::ResizeLeftRight)
@@ -948,7 +1022,18 @@ impl Workspace {
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child(
+                                    .child(if seamless {
+                                        div()
+                                            .w(px(if is_dragging { 2.0 } else { 1.0 }))
+                                            .h_full()
+                                            .bg(hairline_color)
+                                            .when(!is_dragging, |d| {
+                                                d.group_hover("split-handle", move |g| {
+                                                    g.w(px(2.0)).bg(hover_accent)
+                                                })
+                                            })
+                                            .into_any_element()
+                                    } else {
                                         div()
                                             .w(px(2.0))
                                             .h(px(36.0))
@@ -957,8 +1042,9 @@ impl Workspace {
                                             .when(!is_dragging, |d| {
                                                 d.opacity(0.0)
                                                     .group_hover("split-handle", |g| g.opacity(0.85))
-                                            }),
-                                    ),
+                                            })
+                                            .into_any_element()
+                                    }),
                             )
                             .child(
                                 div()
@@ -971,7 +1057,7 @@ impl Workspace {
                             .into_any_element()
                     }
                     SplitAxis::Horizontal => {
-                        let usable_h = (avail_h - SPLITTER_THICKNESS_PX).max(40.0);
+                        let usable_h = (avail_h - splitter_px).max(40.0);
                         let first_h = (usable_h * ratio).round().max(20.0);
                         let second_h = (usable_h - first_h).max(20.0);
                         let first_el = self.render_pane_node(
@@ -1016,7 +1102,7 @@ impl Workspace {
                                     .id(("splitter", split_id.as_u128() as usize))
                                     .group("split-handle")
                                     .flex_none()
-                                    .h(px(SPLITTER_THICKNESS_PX))
+                                    .h(px(splitter_px))
                                     .w_full()
                                     .bg(canvas_bg)
                                     .cursor(CursorStyle::ResizeUpDown)
@@ -1037,7 +1123,18 @@ impl Workspace {
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child(
+                                    .child(if seamless {
+                                        div()
+                                            .h(px(if is_dragging { 2.0 } else { 1.0 }))
+                                            .w_full()
+                                            .bg(hairline_color)
+                                            .when(!is_dragging, |d| {
+                                                d.group_hover("split-handle", move |g| {
+                                                    g.h(px(2.0)).bg(hover_accent)
+                                                })
+                                            })
+                                            .into_any_element()
+                                    } else {
                                         div()
                                             .h(px(2.0))
                                             .w(px(36.0))
@@ -1046,8 +1143,9 @@ impl Workspace {
                                             .when(!is_dragging, |d| {
                                                 d.opacity(0.0)
                                                     .group_hover("split-handle", |g| g.opacity(0.85))
-                                            }),
-                                    ),
+                                            })
+                                            .into_any_element()
+                                    }),
                             )
                             .child(
                                 div()
