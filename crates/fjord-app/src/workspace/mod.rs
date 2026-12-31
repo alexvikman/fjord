@@ -142,56 +142,10 @@ struct Tab {
     progress: ProgressState,
 }
 
-/// Hover tooltip rendered when resting the pointer over a tab in the titlebar.
-struct TabTooltip {
-    title: String,
-    cwd: Option<String>,
-    status: Option<String>,
-    theme: Theme,
-    ui_font_family: SharedString,
-}
+const TAB_TOOLTIP_DWELL: Duration = Duration::from_millis(900);
 
-impl Render for TabTooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .font_family(self.ui_font_family.clone())
-            .max_w(px(480.0))
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(6.0))
-            .bg(self.theme.tab_active_bg)
-            .border_1()
-            .border_color(self.theme.chrome_border)
-            .shadow_md()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(self.theme.text_primary)
-                    .child(self.title.clone()),
-            )
-            .when_some(self.cwd.clone(), |el, cwd| {
-                el.child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(self.theme.text_muted)
-                        .child(cwd),
-                )
-            })
-            .when_some(self.status.clone(), |el, status| {
-                el.child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(self.theme.accent)
-                        .child(status),
-                )
-            })
-    }
-}
-
-/// Compact hover tooltip for icon buttons and status indicators.
+/// Compact hover tooltip for icon buttons and status indicators, offset below the pointer so it
+/// never covers the hovered control.
 struct ActionTooltip {
     label: SharedString,
     shortcut: Option<SharedString>,
@@ -201,34 +155,47 @@ struct ActionTooltip {
 
 impl Render for ActionTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .font_family(self.ui_font_family.clone())
-            .px(px(8.0))
-            .py(px(5.0))
-            .rounded(px(6.0))
-            .bg(self.theme.tab_active_bg)
-            .border_1()
-            .border_color(self.theme.chrome_border)
-            .shadow_md()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(self.theme.text_primary)
-                    .whitespace_nowrap()
-                    .child(self.label.clone()),
-            )
-            .when_some(self.shortcut.clone(), |el, key| {
-                el.child(
+        let dark = self.theme.is_ui_dark();
+        let surface: gpui::Hsla = if dark {
+            rgb(0x1f2229).into()
+        } else {
+            rgb(0xffffff).into()
+        };
+        let border: gpui::Hsla = if dark {
+            rgba(0xffffff24).into()
+        } else {
+            rgba(0x0000001e).into()
+        };
+        div().pt(px(18.0)).pl(px(4.0)).child(
+            div()
+                .font_family(self.ui_font_family.clone())
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .bg(surface)
+                .border_1()
+                .border_color(border)
+                .shadow_lg()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
                     div()
-                        .text_size(px(10.5))
-                        .text_color(self.theme.text_muted)
+                        .text_size(px(11.5))
+                        .text_color(self.theme.text_primary)
                         .whitespace_nowrap()
-                        .child(key),
+                        .child(self.label.clone()),
                 )
-            })
+                .when_some(self.shortcut.clone(), |el, key| {
+                    el.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(self.theme.text_muted)
+                            .whitespace_nowrap()
+                            .child(key),
+                    )
+                }),
+        )
     }
 }
 
@@ -428,6 +395,9 @@ pub struct Workspace {
     app_menu_submenu: Option<AppMenuSubmenu>,
     tab_context_menu: Option<(Uuid, gpui::Point<Pixels>)>,
     _tab_menu_task: Option<Task<()>>,
+    tab_hover_tooltip: Option<(Uuid, gpui::Point<Pixels>)>,
+    tab_hover_candidate: Option<(Uuid, gpui::Point<Pixels>)>,
+    _tab_tooltip_task: Option<Task<()>>,
     split_drag: Option<SplitDrag>,
     ssh_launch_target: SshLaunchTarget,
     quit_prompt_open: bool,
@@ -578,9 +548,12 @@ impl Workspace {
                     if this.split_drag.take().is_some()
                         || this.dock_drag.take().is_some()
                         || this.tab_context_menu.take().is_some()
+                        || this.tab_hover_tooltip.take().is_some()
                     {
                         ui_dirty = true;
                     }
+                    this.tab_hover_candidate = None;
+                    this._tab_tooltip_task = None;
                     if this.app_menu_open {
                         this.app_menu_open = false;
                         this.app_menu_submenu = None;
@@ -655,6 +628,9 @@ impl Workspace {
             app_menu_submenu: None,
             tab_context_menu: None,
             _tab_menu_task: None,
+            tab_hover_tooltip: None,
+            tab_hover_candidate: None,
+            _tab_tooltip_task: None,
             split_drag: None,
             ssh_launch_target: SshLaunchTarget::NewTab,
             quit_prompt_open: false,
@@ -894,11 +870,13 @@ impl Render for Workspace {
             .on_mouse_move(cx.listener(|this, event, window, cx| {
                 this.record_activity();
                 this.on_split_mouse_move(event, window, cx);
+                this.update_tab_hover_tooltip(event.position, window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.record_activity();
+                    this.clear_tab_hover_tooltip(cx);
                     if this.tab_context_menu.take().is_some() {
                         cx.notify();
                     }
@@ -920,6 +898,7 @@ impl Render for Workspace {
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.record_activity();
+                this.clear_tab_hover_tooltip(cx);
                 if event.keystroke.key == "escape" {
                     if this.dock_drag.take().is_some() || this.tab_context_menu.take().is_some() {
                         cx.notify();
@@ -1163,6 +1142,9 @@ impl Render for Workspace {
                     .and_then(|(id, pos)| self.render_tab_context_menu(id, pos, window, cx)),
                 |root, menu| root.child(menu),
             )
+            .when_some(self.render_tab_hover_tooltip(window, cx), |root, tip| {
+                root.child(tip)
+            })
             .when_some(self.render_rename_tab_modal(cx), |root, modal| {
                 root.child(modal)
             })

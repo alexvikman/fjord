@@ -897,6 +897,7 @@ impl Workspace {
         if index >= self.tabs.len() {
             return;
         }
+        self.clear_tab_hover_tooltip(cx);
         if index != self.active_tab {
             crate::diagnostics::record_breadcrumb("tab:switch");
         }

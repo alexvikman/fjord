@@ -742,24 +742,6 @@ impl Workspace {
                         Some((pct.max(4) as f32 / 100.0, rgb(0xf0a040).into()))
                     }
                 };
-                let tooltip_title = title.to_string();
-                let tooltip_view = tab.active_view().cloned();
-                let tooltip_status = {
-                    let mut parts: Vec<String> = Vec::new();
-                    if is_bell {
-                        parts.push("Bell / Notification".to_string());
-                    } else if let Some(code_opt) = cmd_finished {
-                        match code_opt {
-                            Some(0) | None => parts.push("Command succeeded".to_string()),
-                            Some(code) => parts.push(format!("Command failed (exit {code})")),
-                        }
-                    } else if is_activity {
-                        parts.push("New output".to_string());
-                    }
-                    (!parts.is_empty()).then(|| parts.join(" · "))
-                };
-                let tooltip_theme = tab_theme.clone();
-                let tooltip_font = self.ui_font_family.clone();
                 let pill_height = tab_theme
                     .tab_height
                     .min(tab_theme.titlebar_height - 8.0)
@@ -1081,32 +1063,10 @@ impl Workspace {
                         .inset_0()
                         .size_full(),
                     )
-                    .tooltip(move |_window, cx| {
-                        let title = tooltip_title.clone();
-                        let cwd = tooltip_view
-                            .as_ref()
-                            .and_then(|v| {
-                                let info = v.read(cx).pane_header_info();
-                                info.subtitle
-                                    .map(|s| format!("{} — {}", info.app_name, s))
-                                    .or_else(|| Some(info.app_name.to_string()))
-                            })
-                            .filter(|detail| detail != &title);
-                        let status = tooltip_status.clone();
-                        let theme = tooltip_theme.clone();
-                        let ui_font_family = tooltip_font.clone();
-                        cx.new(move |_| TabTooltip {
-                            title,
-                            cwd,
-                            status,
-                            theme,
-                            ui_font_family,
-                        })
-                        .into()
-                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            this.clear_tab_hover_tooltip(cx);
                             this.tab_context_menu = None;
                             if single_tab_window_drag {
                                 this.dock_drag = None;
@@ -1142,6 +1102,7 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            this.clear_tab_hover_tooltip(cx);
                             this.app_menu_open = false;
                             this.app_menu_submenu = None;
                             this.dock_drag = None;
@@ -1274,6 +1235,7 @@ impl Workspace {
                     theme.clone(),
                     self.ui_font_family.clone(),
                 ))
+                .tooltip_show_delay(Duration::from_millis(850))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.add_local_tab(window, cx);
                 }))
@@ -1617,6 +1579,244 @@ impl Workspace {
         let _ = window;
 
         titlebar
+    }
+
+    pub(super) fn clear_tab_hover_tooltip(&mut self, cx: &mut Context<Self>) {
+        self.tab_hover_candidate = None;
+        self._tab_tooltip_task = None;
+        if self.tab_hover_tooltip.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Native-style dwell tooltip controller for titlebar tabs:
+    /// - Only opens after the pointer rests still on a tab for `TAB_TOOLTIP_DWELL` (900 ms)
+    /// - Sweeping across tabs resets the timer so moving the mouse never flashes popups
+    /// - Dismisses immediately when the pointer moves away, leaves the tab bar, or any menu/drag opens
+    pub(super) fn update_tab_hover_tooltip(
+        &mut self,
+        pos: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if f32::from(pos.y) > self.theme.titlebar_height + 2.0
+            || !window.is_window_active()
+            || self.dock_drag.is_some()
+            || self.split_drag.is_some()
+            || self.tab_context_menu.is_some()
+            || self.app_menu_open
+            || self.has_any_modal()
+        {
+            self.clear_tab_hover_tooltip(cx);
+            return;
+        }
+
+        let hovered_tab = {
+            let bounds_map = self.tab_bounds.borrow();
+            self.tabs.iter().find_map(|t| {
+                let b = bounds_map.get(&t.id)?;
+                let in_x = pos.x >= b.origin.x && pos.x <= b.origin.x + b.size.width;
+                let in_y = pos.y >= b.origin.y && pos.y <= b.origin.y + b.size.height;
+                (in_x && in_y).then_some(t.id)
+            })
+        };
+
+        let Some(tab_id) = hovered_tab else {
+            self.clear_tab_hover_tooltip(cx);
+            return;
+        };
+
+        let moved_sq = |a: gpui::Point<Pixels>, b: gpui::Point<Pixels>| {
+            let dx = f32::from(a.x) - f32::from(b.x);
+            let dy = f32::from(a.y) - f32::from(b.y);
+            dx * dx + dy * dy
+        };
+
+        if let Some((vis_id, vis_pos)) = self.tab_hover_tooltip {
+            if vis_id == tab_id && moved_sq(vis_pos, pos) <= 100.0 {
+                return;
+            }
+            self.tab_hover_tooltip = None;
+            cx.notify();
+        }
+
+        if let Some((cand_id, cand_pos)) = self.tab_hover_candidate
+            && cand_id == tab_id
+            && moved_sq(cand_pos, pos) <= 16.0
+        {
+            return;
+        }
+
+        self.tab_hover_candidate = Some((tab_id, pos));
+        self._tab_tooltip_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor().timer(TAB_TOOLTIP_DWELL).await;
+            let _ = cx.update(|window, cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        let still_same = this
+                            .tab_hover_candidate
+                            .is_some_and(|(id, p)| id == tab_id && p == pos);
+                        if still_same
+                            && window.is_window_active()
+                            && this.dock_drag.is_none()
+                            && this.split_drag.is_none()
+                            && this.tab_context_menu.is_none()
+                            && !this.app_menu_open
+                            && !this.has_any_modal()
+                        {
+                            this.tab_hover_tooltip = Some((tab_id, pos));
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+        }));
+    }
+
+    pub(super) fn render_tab_hover_tooltip(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let (tab_id, anchor_pos) = self.tab_hover_tooltip?;
+        let tab_idx = self.tabs.iter().position(|t| t.id == tab_id)?;
+        let tab = &self.tabs[tab_idx];
+        let is_active = tab_idx == self.active_tab;
+
+        let (title, detail, command_line) = if tab.is_settings() {
+            ("Settings".to_string(), None, None)
+        } else if tab.is_connections() {
+            ("Connections".to_string(), None, None)
+        } else if let Some(sftp) = &tab.sftp {
+            let s = sftp.view.read(cx);
+            (
+                format!("SFTP · {}", s.display_host()),
+                Some(if s.has_error() {
+                    "Disconnected".to_string()
+                } else {
+                    "Connected".to_string()
+                }),
+                None,
+            )
+        } else {
+            let view = tab.active_view()?;
+            let v = view.read(cx);
+            let title = tab
+                .custom_title
+                .clone()
+                .unwrap_or_else(|| v.default_tab_title().to_string());
+            let info = v.pane_header_info();
+            let detail = match info.subtitle {
+                Some(sub) if !sub.is_empty() && sub.as_ref() != title.as_str() => {
+                    Some(format!("{} · {}", info.app_name, sub))
+                }
+                _ if info.app_name.as_ref() != title.as_str() => Some(info.app_name.to_string()),
+                _ => None,
+            };
+            let kind_line = match v.kind() {
+                SessionKind::Ssh => Some("Session: SSH".to_string()),
+                SessionKind::Local => None,
+            };
+            (title, detail, kind_line)
+        };
+
+        let status = if !is_active {
+            if tab.has_bell {
+                Some(("Bell / Notification".to_string(), gpui::Hsla::from(rgb(0xf59e0b))))
+            } else if let Some(code_opt) = tab.finished_command {
+                match code_opt {
+                    Some(0) | None => Some(("Command succeeded".to_string(), gpui::Hsla::from(rgb(0x34d399)))),
+                    Some(code) => Some((
+                        format!("Command failed (exit {code})"),
+                        gpui::Hsla::from(rgb(0xf87171)),
+                    )),
+                }
+            } else if self.config.highlight_tab_activity && tab.has_activity {
+                Some(("New output".to_string(), gpui::Hsla::from(rgb(0x60a5fa))))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let theme = &self.theme;
+        let dark = theme.is_ui_dark();
+        let surface: gpui::Hsla = if dark {
+            rgb(0x22242a).into()
+        } else {
+            rgb(0xffffff).into()
+        };
+        let border: gpui::Hsla = if dark {
+            rgba(0xffffff26).into()
+        } else {
+            rgba(0x0000001e).into()
+        };
+
+        let vp = window.viewport_size();
+        let max_left = (f32::from(vp.width) - 260.0).max(8.0);
+        let left = (f32::from(anchor_pos.x) - 16.0).clamp(8.0, max_left);
+        let top = theme.titlebar_height + 6.0;
+
+        Some(
+            div()
+                .id("tab-hover-tooltip")
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .max_w(px(360.0))
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(7.0))
+                .bg(surface)
+                .border_1()
+                .border_color(border)
+                .shadow_lg()
+                .font_family(self.ui_font_family.clone())
+                .flex()
+                .flex_col()
+                .gap(px(2.5))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_primary)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(title),
+                )
+                .when_some(detail, |el, d| {
+                    el.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_secondary)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(d),
+                    )
+                })
+                .when_some(command_line, |el, line| {
+                    el.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .child(line),
+                    )
+                })
+                .when_some(status, |el, (msg, color)| {
+                    el.child(
+                        div()
+                            .pt(px(2.0))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color)
+                            .child(msg),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
 }
