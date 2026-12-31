@@ -1,4 +1,4 @@
-//! Keyboard-first Command Palette (`Cmd+K` / `Ctrl+K`) for hosts, snippets, and actions.
+//! Keyboard-first Command Palette (`Cmd+K` / `Ctrl+Shift+K`) for hosts, snippets, and actions.
 
 use fjord_ssh::SshSignal;
 use fjord_vault::{Snippet, VaultSnapshot};

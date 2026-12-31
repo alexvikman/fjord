@@ -199,7 +199,7 @@ impl Workspace {
                 vec![
                     NativeMenuItem::action(10, "Connection Manager…\tCtrl+Shift+O"),
                     NativeMenuItem::action(11, "Quick Connect SSH…\tCtrl+Shift+S"),
-                    NativeMenuItem::action(12, "Toggle Hosts Sidebar\tCtrl+B"),
+                    NativeMenuItem::action(12, "Toggle Hosts Sidebar\tCtrl+Shift+B"),
                     NativeMenuItem::Separator,
                     NativeMenuItem::action(13, "SFTP File Browser…\tCtrl+Alt+F"),
                     NativeMenuItem::action(14, "Snippets & Port Forwards…\tCtrl+Shift+P"),
@@ -217,7 +217,7 @@ impl Workspace {
                 ],
             ),
             NativeMenuItem::Separator,
-            NativeMenuItem::action(30, "Command Palette…\tCtrl+K"),
+            NativeMenuItem::action(30, "Command Palette…\tCtrl+Shift+K"),
             NativeMenuItem::action(31, "Settings…\tCtrl+,"),
             NativeMenuItem::action(32, "Check for Updates…"),
             NativeMenuItem::Separator,
@@ -459,7 +459,7 @@ impl Workspace {
                     .child(menu_item(
                         "menu-toggle-sidebar",
                         "Toggle Hosts Sidebar",
-                        "Ctrl+B",
+                        "Ctrl+Shift+B",
                         false,
                         Box::new(|this, w, cx| this.on_toggle_sidebar(&ToggleSidebar, w, cx)),
                     ))
@@ -587,7 +587,7 @@ impl Workspace {
                     .child(menu_item(
                         "menu-palette",
                         "Command Palette…",
-                        "Ctrl+K",
+                        "Ctrl+Shift+K",
                         true,
                         Box::new(|this, w, cx| this.open_command_palette(w, cx)),
                     ))

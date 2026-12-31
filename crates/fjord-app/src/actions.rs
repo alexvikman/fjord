@@ -271,7 +271,7 @@ pub const KEYBINDING_SPECS: &[KeybindingSpec] = &[
         label: "Command Palette",
         category: "SSH & Tools",
         default_macos: "cmd-k",
-        default_other: "ctrl-k",
+        default_other: "ctrl-shift-k",
         context: None,
     },
     KeybindingSpec {
@@ -295,7 +295,7 @@ pub const KEYBINDING_SPECS: &[KeybindingSpec] = &[
         label: "Toggle Hosts Sidebar",
         category: "SSH & Tools",
         default_macos: "cmd-b",
-        default_other: "ctrl-b",
+        default_other: "ctrl-shift-b",
         context: None,
     },
     KeybindingSpec {
@@ -668,6 +668,24 @@ mod tests {
             assert!(
                 boxed_action_for_id(spec.id).is_some(),
                 "missing boxed_action_for_id entry for {}",
+                spec.id
+            );
+        }
+    }
+
+    #[test]
+    fn windows_linux_defaults_never_hijack_bare_ctrl_letters_needed_by_tmux_and_shells() {
+        for spec in KEYBINDING_SPECS {
+            if matches!(spec.id, "copy" | "paste") {
+                continue;
+            }
+            let key = spec.default_other;
+            let is_bare_ctrl_letter = key
+                .strip_prefix("ctrl-")
+                .is_some_and(|rest| rest.len() == 1 && rest.as_bytes()[0].is_ascii_alphabetic());
+            assert!(
+                !is_bare_ctrl_letter,
+                "action `{}` default_other `{key}` would hijack a bare Ctrl+<letter> control code (e.g. tmux Ctrl+B)",
                 spec.id
             );
         }

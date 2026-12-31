@@ -35,7 +35,7 @@ Download the latest **Stable** or **Nightly** installer from [GitHub Releases](h
   - Multi-hop **Jump Hosts (`ProxyJump`)**, interactive **MFA / PAM** prompts, **local (`-L`) and SOCKS5 (`-D`) port forwarding**, opt-in **SSH agent forwarding**, automatic session rekeying, Happy Eyeballs IPv6/IPv4 racing, keepalives, and one-key **Reconnect (`R`)**.
   - Standalone **dual-pane SFTP file browser** tab (independent of SSH terminal sessions) with a background **Transfer Queue**, selectable **Activity Log**, interactive home-anchored breadcrumbs, type-ahead navigation, customizable columns and sorting (readable local-timezone or ISO dates, mixed or folders-first), binary-safe transfers, multi-file drag-and-drop uploads, remote file editing, native macOS context menus (including Quick Look, Open, and Open With), folder creation, rename, and confirmed delete.
 - **Encrypted Connection Manager & Multi-Device Sync**:
-  - Organize saved hosts, groups, tags, color labels, and snippets in the **Connection Manager** (`Cmd+O` / `Ctrl+Shift+O`) or collapsible **Hosts** sidebar (`Cmd+B` / `Ctrl+B`), or import existing hosts from `~/.ssh/config` via **Settings → Vault & Sync**.
+  - Organize saved hosts, groups, tags, color labels, and snippets in the **Connection Manager** (`Cmd+O` / `Ctrl+Shift+O`) or collapsible **Hosts** sidebar (`Cmd+B` / `Ctrl+Shift+B`), or import existing hosts from `~/.ssh/config` via **Settings → Vault & Sync**.
   - **Clean Sync Model** built for Dropbox, iCloud Drive, OneDrive, Syncthing, or Git:
     - **Plaintext dotfiles** (`settings.json` for global preferences and `os/macos.json` / `os/windows.json` for OS-specific fonts and keybindings) load immediately on startup without unlocking the vault and never collide across operating systems.
     - **End-to-end encrypted vault** (`Argon2id` + `XChaCha20-Poly1305`, file-per-object) protects all sensitive data: `hosts/`, `groups/`, `snippets/`, `forwards/`, and per-machine encrypted session backups (`devices/<id>.fjord`, restorable from **Settings → Vault & Sync**).
@@ -52,7 +52,7 @@ Download the latest **Stable** or **Nightly** installer from [GitHub Releases](h
 
 | Action | macOS | Windows |
 | --- | --- | --- |
-| Command Palette | `Cmd+K` | `Ctrl+K` |
+| Command Palette | `Cmd+K` | `Ctrl+Shift+K` |
 | Connection Manager | `Cmd+O` | `Ctrl+Shift+O` |
 | Settings | `Cmd+,` | `Ctrl+,` |
 | New Local Tab | `Cmd+T` | `Ctrl+Shift+T` |
@@ -72,7 +72,7 @@ Download the latest **Stable** or **Nightly** installer from [GitHub Releases](h
 | Clear Terminal | `Cmd+Shift+K` | — |
 | SFTP File Browser | `Cmd+Shift+F` | `Ctrl+Alt+F` |
 | Snippets & Port Forwards | `Cmd+Shift+P` | `Ctrl+Shift+P` |
-| Toggle Hosts Sidebar (auto-focus search) | `Cmd+B` | `Ctrl+B` |
+| Toggle Hosts Sidebar (auto-focus search) | `Cmd+B` | `Ctrl+Shift+B` |
 | Close Active Pane / Tab | `Cmd+W` | `Ctrl+Shift+W` |
 | Switch Tabs | `Cmd+1..9`, `Cmd+Shift+[/]`, `Ctrl+Tab` | `Alt+1..9`, `Ctrl+Tab` |
 | Copy / Paste | `Cmd+C` / `Cmd+V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
