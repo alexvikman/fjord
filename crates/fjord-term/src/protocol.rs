@@ -7,7 +7,8 @@
 //! - OSC 7 (`file://host/path`) current working directory tracking with RFC 8089 host validation
 //! - OSC 133 (`A/B/C/D`) semantic shell prompt & command marks
 
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -125,6 +126,259 @@ fn find_osc_stop(slice: &[u8]) -> usize {
 #[inline]
 fn find_st_stop(slice: &[u8]) -> usize {
     memchr::memchr3(0x1b, 0x18, 0x1a, slice).unwrap_or(slice.len())
+}
+
+/// Maximum single dropped file size encoded inline for `OSC 7770` file-drop (20 MiB).
+pub const MAX_INLINE_FILE_DROP_BYTES: usize = 20 * 1024 * 1024;
+
+/// Maximum combined raw bytes encoded across a multi-file `OSC 7770` drop batch (40 MiB).
+pub const MAX_INLINE_FILE_DROP_TOTAL_BYTES: usize = 40 * 1024 * 1024;
+
+/// Maximum number of dropped files processed in a single `OSC 7770` drop batch.
+pub const MAX_INLINE_FILE_DROP_COUNT: usize = 32;
+
+/// Opt-in inline file-drop policy negotiated by a TUI application via `OSC 7770;file-drop=<filter>`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FileDropPolicy {
+    /// Inline file drops are disabled; normal shell path pasting applies.
+    #[default]
+    Disabled,
+    /// Accept dropped local regular files whose inferred MIME type matches any normalized entry
+    /// (exact MIME such as `"application/x-bittorrent"`, type wildcard such as `"image/*"`,
+    /// or `"*/*"`).
+    AllowMimes(Vec<String>),
+}
+
+impl FileDropPolicy {
+    /// Returns `true` when inline file drops are enabled for at least one MIME filter.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        matches!(self, Self::AllowMimes(mimes) if !mimes.is_empty())
+    }
+
+    /// Returns the resolved MIME type for `path` if it matches this policy, or `None` when
+    /// `path` should not be sent inline.
+    pub fn match_path(&self, path: &Path) -> Option<&'static str> {
+        let Self::AllowMimes(allowed) = self else {
+            return None;
+        };
+        if allowed.is_empty() {
+            return None;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        let inferred = ext.as_deref().and_then(mime_for_extension);
+        let candidate = inferred.unwrap_or("application/octet-stream");
+        let (cand_type, _) = candidate.split_once('/').unwrap_or((candidate, ""));
+
+        for rule in allowed {
+            if rule == "*/*" {
+                return Some(candidate);
+            }
+            if let Some(prefix) = rule.strip_suffix("/*") {
+                if inferred.is_some() && prefix == cand_type {
+                    return Some(candidate);
+                }
+            } else if inferred.is_some() && rule == candidate {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+}
+
+/// Prepared batch of Data URIs ready to stream via Bracketed Paste for an `OSC 7770` file drop.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InlineFileDropBatch {
+    /// Formatted `data:<mime>;name=<percent-encoded>;base64,<data>` URIs.
+    pub uris: Vec<String>,
+    /// Total raw file bytes included in `uris`.
+    pub total_bytes: usize,
+    /// Number of matching files skipped because they exceeded the size limit.
+    pub oversized_count: usize,
+    /// Number of matching paths skipped because they were not readable non-empty regular files.
+    pub skipped_count: usize,
+}
+
+fn mime_for_extension(ext: &str) -> Option<&'static str> {
+    match ext {
+        "torrent" => Some("application/x-bittorrent"),
+        "json" => Some("application/json"),
+        "yaml" | "yml" => Some("application/yaml"),
+        "toml" => Some("application/toml"),
+        "xml" => Some("application/xml"),
+        "csv" => Some("text/csv"),
+        "md" | "markdown" => Some("text/markdown"),
+        "txt" | "log" => Some("text/plain"),
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        "pdf" => Some("application/pdf"),
+        "zip" => Some("application/zip"),
+        "gz" | "gzip" => Some("application/gzip"),
+        _ => None,
+    }
+}
+
+/// Percent-encode a filename (RFC 3986 unreserved characters pass through unchanged).
+pub fn percent_encode_filename(name: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(name.len() + 8);
+    for &b in name.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Encode raw file bytes and basename as a single `OSC 7770` Data URI line.
+pub fn encode_inline_file_drop_data_uri(filename: &str, mime: &str, bytes: &[u8]) -> String {
+    let encoded_name = percent_encode_filename(filename);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    format!("data:{mime};name={encoded_name};base64,{b64}")
+}
+
+/// Safely read regular local files matching `policy` with bounded I/O and encode them into
+/// `data:<mime>;name=<basename>;base64,<bytes>` URIs. Intended to run off the UI thread.
+pub fn prepare_inline_file_drops(
+    paths: &[PathBuf],
+    policy: &FileDropPolicy,
+    max_file_bytes: usize,
+) -> InlineFileDropBatch {
+    let mut batch = InlineFileDropBatch::default();
+    if !policy.is_enabled() || max_file_bytes == 0 {
+        return batch;
+    }
+    let per_file_cap = max_file_bytes.min(MAX_INLINE_FILE_DROP_BYTES);
+
+    for path in paths.iter().take(MAX_INLINE_FILE_DROP_COUNT) {
+        let Some(mime) = policy.match_path(path) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            batch.skipped_count += 1;
+            continue;
+        };
+        // Only read regular files (never symlinks, directories, FIFOs, or device nodes).
+        if !meta.file_type().is_file() {
+            batch.skipped_count += 1;
+            continue;
+        }
+        if meta.len() == 0 {
+            batch.skipped_count += 1;
+            continue;
+        }
+        if meta.len() > per_file_cap as u64 {
+            batch.oversized_count += 1;
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(path) else {
+            batch.skipped_count += 1;
+            continue;
+        };
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(per_file_cap));
+        if file
+            .take((per_file_cap as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            batch.skipped_count += 1;
+            continue;
+        }
+        if bytes.is_empty() {
+            batch.skipped_count += 1;
+            continue;
+        }
+        if bytes.len() > per_file_cap
+            || batch.total_bytes.saturating_add(bytes.len()) > MAX_INLINE_FILE_DROP_TOTAL_BYTES
+        {
+            batch.oversized_count += 1;
+            continue;
+        }
+        let Some(raw_name) = path.file_name().map(|n| n.to_string_lossy()) else {
+            batch.skipped_count += 1;
+            continue;
+        };
+        let clean_name: String = raw_name
+            .chars()
+            .filter(|c| !c.is_control() && *c != '\0')
+            .take(255)
+            .collect();
+        if clean_name.is_empty() {
+            batch.skipped_count += 1;
+            continue;
+        }
+        batch.total_bytes += bytes.len();
+        batch
+            .uris
+            .push(encode_inline_file_drop_data_uri(&clean_name, mime, &bytes));
+    }
+
+    batch
+}
+
+fn parse_osc7770_file_drop(body: &str) -> Option<FileDropPolicy> {
+    let mut parsed: Option<FileDropPolicy> = None;
+    for directive in body.split(';').take(16) {
+        let Some((key, val)) = directive.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("file-drop") {
+            continue;
+        }
+        let trimmed = val.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("false")
+        {
+            parsed = Some(FileDropPolicy::Disabled);
+            continue;
+        }
+        let mut mimes = Vec::new();
+        for token in trimmed.split(',').take(16) {
+            let norm = token.trim().to_ascii_lowercase();
+            if norm.is_empty() || norm.len() > 128 {
+                continue;
+            }
+            if norm == "*" || norm == "*/*" {
+                if !mimes.iter().any(|m| m == "*/*") {
+                    mimes.push("*/*".to_string());
+                }
+                continue;
+            }
+            let Some((ty, sub)) = norm.split_once('/') else {
+                continue;
+            };
+            let valid_part = |s: &str, allow_star: bool| {
+                if allow_star && s == "*" {
+                    return true;
+                }
+                !s.is_empty()
+                    && s.bytes().all(|b| {
+                        b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || matches!(b, b'-' | b'.' | b'+' | b'_')
+                    })
+            };
+            if valid_part(ty, false) && valid_part(sub, true) && !mimes.contains(&norm) {
+                mimes.push(norm);
+            }
+        }
+        if !mimes.is_empty() {
+            parsed = Some(FileDropPolicy::AllowMimes(mimes));
+        }
+    }
+    parsed
 }
 
 /// Progress bar state reported via `OSC 9;4;<state>[;<progress>]`.
@@ -246,6 +500,8 @@ pub(crate) struct ScanOutcome {
     pub progress: Option<ProgressState>,
     /// Desktop notifications emitted via `OSC 9` / `OSC 777`.
     pub notifications: Vec<TerminalNotification>,
+    /// Updated inline file-drop policy from `OSC 7770;file-drop=...` (or reset to `Disabled`).
+    pub file_drop_policy: Option<FileDropPolicy>,
 }
 
 /// Format a DEC 2031 / CSI ? 997 n color scheme notification (`1` = dark, `2` = light).
@@ -752,6 +1008,7 @@ impl ProtocolInterceptor {
                                     || self.osc_buf.starts_with(b"99;")
                                     || self.osc_buf.starts_with(b"133;")
                                     || self.osc_buf.starts_with(b"777;")
+                                    || self.osc_buf.starts_with(b"7770;")
                                 {
                                     self.osc_limit = MAX_OSC_BUF;
                                 } else {
@@ -953,6 +1210,7 @@ impl ProtocolInterceptor {
                         outcome.notifications.clear();
                         outcome.progress = None;
                         outcome.cwd = None;
+                        outcome.file_drop_policy = Some(FileDropPolicy::Disabled);
                         outcome.had_ris_reset = true;
                         outcome.had_full_clear = true;
                         outcome.sync_ended = true;
@@ -1281,6 +1539,12 @@ impl ProtocolInterceptor {
             let mut emitted_2048_in_csi = false;
             for param in params.split(|&b| b == b';') {
                 match (param, enable) {
+                    // Leaving alternate screen (`?1049l` / `?1047l` / `?47l`) auto-clears any
+                    // opt-in inline file-drop policy so a crashed or abruptly exited TUI never
+                    // leaves raw Base64 drops active for a normal shell prompt.
+                    (b"1049" | b"1047" | b"47", false) => {
+                        outcome.file_drop_policy = Some(FileDropPolicy::Disabled);
+                    }
                     // DECSCNM (DEC mode 5): reverse video screen mode.
                     (b"5", true) => {
                         self.reverse_video.store(true, Ordering::Release);
@@ -1782,6 +2046,12 @@ impl ProtocolInterceptor {
                             },
                         });
                     }
+                }
+            }
+            // OSC 7770: Opt-in inline file-drop capability negotiation (`7770;file-drop=<mime|off>`)
+            "7770" => {
+                if let Some(policy) = parse_osc7770_file_drop(body) {
+                    outcome.file_drop_policy = Some(policy);
                 }
             }
             _ => {}
@@ -2584,5 +2854,74 @@ mod tests {
         );
         // Mutating resize and title-readback XTWINOPS must never reply.
         assert!(interceptor.scan(b"\x1b[8;50;120t\x1b[21t").replies.is_empty());
+    }
+
+    #[test]
+    fn parses_osc7770_file_drop_and_auto_resets_on_alt_screen_exit_and_ris() {
+        let (mut interceptor, _, _) = make_interceptor(true);
+
+        // Opt in for BitTorrent files (BEL terminated).
+        let r1 = interceptor.scan(b"\x1b]7770;file-drop=application/x-bittorrent\x07");
+        assert_eq!(
+            r1.file_drop_policy,
+            Some(FileDropPolicy::AllowMimes(vec![
+                "application/x-bittorrent".to_string()
+            ]))
+        );
+
+        // Opt out cleanly (ST terminated).
+        let r2 = interceptor.scan(b"\x1b]7770;file-drop=off\x1b\\");
+        assert_eq!(r2.file_drop_policy, Some(FileDropPolicy::Disabled));
+
+        // Wildcard and comma-separated MIME list.
+        let r3 = interceptor.scan(b"\x1b]7770;file-drop=image/*,application/json\x07");
+        assert_eq!(
+            r3.file_drop_policy,
+            Some(FileDropPolicy::AllowMimes(vec![
+                "image/*".to_string(),
+                "application/json".to_string(),
+            ]))
+        );
+
+        // Leaving alt-screen auto-resets to Disabled.
+        let r4 = interceptor.scan(b"\x1b[?1049l");
+        assert_eq!(r4.file_drop_policy, Some(FileDropPolicy::Disabled));
+
+        // RIS (`ESC c`) auto-resets to Disabled.
+        let r5 = interceptor.scan(b"\x1bc");
+        assert_eq!(r5.file_drop_policy, Some(FileDropPolicy::Disabled));
+    }
+
+    #[test]
+    fn prepares_inline_file_drops_with_percent_encoding_base64_and_size_caps() {
+        let policy = FileDropPolicy::AllowMimes(vec!["application/x-bittorrent".to_string()]);
+        assert_eq!(
+            policy.match_path(Path::new("/tmp/Ubuntu 24.04.TORRENT")),
+            Some("application/x-bittorrent")
+        );
+        assert_eq!(policy.match_path(Path::new("/tmp/readme.txt")), None);
+
+        let dir = std::env::temp_dir().join(format!(
+            "fjord-osc7770-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let good = dir.join("My Movie (2025).torrent");
+        let big = dir.join("huge.torrent");
+        let other = dir.join("notes.txt");
+        std::fs::write(&good, b"d8:announce1:xe").unwrap();
+        std::fs::write(&big, vec![b'A'; 128]).unwrap();
+        std::fs::write(&other, b"ignored").unwrap();
+
+        let batch = prepare_inline_file_drops(&[good.clone(), big.clone(), other.clone()], &policy, 64);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(batch.uris.len(), 1);
+        assert_eq!(batch.total_bytes, 15);
+        assert_eq!(batch.oversized_count, 1);
+        assert_eq!(
+            batch.uris[0],
+            "data:application/x-bittorrent;name=My%20Movie%20%282025%29.torrent;base64,ZDg6YW5ub3VuY2UxOnhl"
+        );
     }
 }

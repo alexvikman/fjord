@@ -231,7 +231,11 @@ pub use input::{
     encode_key_event, encode_mouse_event, is_mouse_reporting_mode,
 };
 pub use palette::{RgbColor, TerminalPalette};
-pub use protocol::{ProgressState, TerminalNotification};
+pub use protocol::{
+    FileDropPolicy, InlineFileDropBatch, MAX_INLINE_FILE_DROP_BYTES, ProgressState,
+    TerminalNotification, encode_inline_file_drop_data_uri, percent_encode_filename,
+    prepare_inline_file_drops,
+};
 pub use session_extras::{
     TriggerActionKind, TriggerMatchEvent, TriggerRuleSpec, validate_trigger_regex,
 };
@@ -1303,6 +1307,7 @@ struct IoPipelineState {
     in_band_resize_reporting: Arc<AtomicBool>,
     reverse_video: Arc<AtomicBool>,
     modify_other_keys: Arc<AtomicU8>,
+    file_drop_policy: Arc<Mutex<FileDropPolicy>>,
     line_attrs: Arc<Mutex<HashMap<i32, LineWidthAttr>>>,
     graphics: Arc<Mutex<graphics::GraphicsStore>>,
     session_logger: Arc<Mutex<Option<session_extras::SessionLogger>>>,
@@ -1344,6 +1349,7 @@ pub struct Terminal {
     in_band_resize_reporting: Arc<AtomicBool>,
     reverse_video: Arc<AtomicBool>,
     modify_other_keys: Arc<AtomicU8>,
+    file_drop_policy: Arc<Mutex<FileDropPolicy>>,
     line_attrs: Arc<Mutex<HashMap<i32, LineWidthAttr>>>,
     graphics: Arc<Mutex<graphics::GraphicsStore>>,
     session_logger: Arc<Mutex<Option<session_extras::SessionLogger>>>,
@@ -1657,6 +1663,7 @@ impl Terminal {
         let in_band_resize_reporting = Arc::new(AtomicBool::new(false));
         let reverse_video = Arc::new(AtomicBool::new(false));
         let modify_other_keys = Arc::new(AtomicU8::new(0));
+        let file_drop_policy = Arc::new(Mutex::new(FileDropPolicy::Disabled));
         let line_attrs = Arc::new(Mutex::new(HashMap::new()));
         let graphics = Arc::new(Mutex::new(graphics::GraphicsStore::new()));
         let session_logger: Arc<Mutex<Option<session_extras::SessionLogger>>> =
@@ -1711,6 +1718,7 @@ impl Terminal {
             in_band_resize_reporting: Arc::clone(&in_band_resize_reporting),
             reverse_video: Arc::clone(&reverse_video),
             modify_other_keys: Arc::clone(&modify_other_keys),
+            file_drop_policy: Arc::clone(&file_drop_policy),
             line_attrs: Arc::clone(&line_attrs),
             graphics: Arc::clone(&graphics),
             session_logger: Arc::clone(&session_logger),
@@ -1753,6 +1761,7 @@ impl Terminal {
             in_band_resize_reporting,
             reverse_video,
             modify_other_keys,
+            file_drop_policy,
             line_attrs,
             graphics,
             session_logger,
@@ -1791,6 +1800,7 @@ impl IoPipelineState {
         let reader_palette = Arc::clone(&self.palette);
         let reader_dynamic_colors = Arc::clone(&self.dynamic_colors);
         let reader_modify_other_keys = Arc::clone(&self.modify_other_keys);
+        let reader_file_drop_policy = Arc::clone(&self.file_drop_policy);
         let reader_line_attrs = Arc::clone(&self.line_attrs);
         let reader_resize_gen = Arc::clone(&self.resize_gen);
         let reader_last_resize_at = Arc::clone(&self.last_resize_at);
@@ -1820,12 +1830,14 @@ impl IoPipelineState {
 
         let connected_session_gen = Arc::clone(&self.session_gen);
         let connected_exited = Arc::clone(&self.exited);
+        let connected_file_drop_policy = Arc::clone(&self.file_drop_policy);
         let connected_on_event = Arc::clone(&self.on_event);
         let on_connected: ConnectedCallback = Box::new(move || {
             if connected_session_gen.load(Ordering::Acquire) != expected_gen {
                 return;
             }
             connected_exited.store(false, Ordering::SeqCst);
+            *connected_file_drop_policy.lock() = FileDropPolicy::Disabled;
             (connected_on_event)(TerminalEvent::Connected);
         });
 
@@ -1882,6 +1894,9 @@ impl IoPipelineState {
             }
             for note in std::mem::take(&mut scan.notifications) {
                 (reader_on_event)(TerminalEvent::Notification(note));
+            }
+            if let Some(policy) = scan.file_drop_policy.take() {
+                *reader_file_drop_policy.lock() = policy;
             }
 
             let skip_vte = scan.skip_vte_entirely
@@ -2393,6 +2408,9 @@ impl IoPipelineState {
                 if saw_prompt_start {
                     let mut locked = reader_term.lock();
                     let mode = locked.mode();
+                    if !mode.contains(TermMode::ALT_SCREEN) {
+                        *reader_file_drop_policy.lock() = FileDropPolicy::Disabled;
+                    }
                     if !mode.contains(TermMode::ALT_SCREEN) && mode.intersects(TermMode::MOUSE_MODE)
                     {
                         locked.unset_private_mode(ansi::PrivateMode::Named(
@@ -2674,6 +2692,73 @@ impl Terminal {
             });
     }
 
+    /// Active opt-in inline file-drop policy (`OSC 7770`), gated on Bracketed Paste (`?2004h`)
+    /// so inline Base64 Data URIs are never sent to a shell or app that is not expecting them.
+    pub fn active_file_drop_policy(&self) -> FileDropPolicy {
+        if self.is_exited() || !self.mode().contains(TermMode::BRACKETED_PASTE) {
+            return FileDropPolicy::Disabled;
+        }
+        self.file_drop_policy.lock().clone()
+    }
+
+    /// Stream an `OSC 7770` inline file-drop payload (`data:<mime>;name=...;base64,...` lines)
+    /// wrapped in Bracketed Paste (`\x1b[200~` … `\x1b[201~`) asynchronously so large binary
+    /// drops (up to 40 MiB raw) never stall the UI thread or hit the 1 MiB text-paste cap.
+    /// Returns `true` when accepted and queued for transmission.
+    pub fn send_inline_file_drop_payload(&self, data_uris_payload: String) -> bool {
+        if data_uris_payload.is_empty()
+            || self.is_exited()
+            || !self.mode().contains(TermMode::BRACKETED_PASTE)
+        {
+            return false;
+        }
+        // Defense-in-depth: Data URIs contain strictly printable ASCII + `\n`, never ESC or NUL.
+        if data_uris_payload.bytes().any(|b| b == 0x1b || b == 0x00) {
+            return false;
+        }
+
+        let mut payload = Vec::with_capacity(data_uris_payload.len() + 12);
+        payload.extend_from_slice(b"\x1b[200~");
+        payload.extend_from_slice(data_uris_payload.as_bytes());
+        payload.extend_from_slice(b"\x1b[201~");
+
+        if payload.len() <= CHUNKED_PASTE_THRESHOLD {
+            self.write_bytes(&payload);
+            return true;
+        }
+
+        let transport = self.current_transport();
+        let exited = Arc::clone(&self.exited);
+        let write_lock = Arc::clone(&self.paste_write_lock);
+        const INLINE_DROP_CHUNK_SIZE: usize = 8192;
+        const INLINE_DROP_CHUNK_DELAY_MS: u64 = 1;
+        let _ = std::thread::Builder::new()
+            .name("fjord-inline-file-drop".to_string())
+            .spawn(move || {
+                let _guard = write_lock.lock();
+                let mut offset = 0usize;
+                let mut idx = 0usize;
+                while offset < payload.len() {
+                    if exited.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let end = (offset + INLINE_DROP_CHUNK_SIZE).min(payload.len());
+                    if idx > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            INLINE_DROP_CHUNK_DELAY_MS,
+                        ));
+                    }
+                    if let Err(err) = transport.write(&payload[offset..end]) {
+                        debug!("inline file drop aborted: {err}");
+                        break;
+                    }
+                    offset = end;
+                    idx += 1;
+                }
+            });
+        true
+    }
+
     /// Resize the terminal grid and underlying PTY/transport.
     pub fn resize(&self, size: SessionSize) {
         let clamped = SessionSize::with_pixels(
@@ -2909,6 +2994,7 @@ impl Terminal {
         self.color_scheme_reporting.store(false, Ordering::Release);
         self.reverse_video.store(false, Ordering::Release);
         self.modify_other_keys.store(0, Ordering::Release);
+        *self.file_drop_policy.lock() = FileDropPolicy::Disabled;
         self.line_attrs.lock().clear();
         (self.on_event)(TerminalEvent::Progress(ProgressState::None));
         self.bump_generation();
@@ -6362,6 +6448,49 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, TerminalEvent::OutputActivity))
         );
+        term.close();
+    }
+
+    #[test]
+    fn osc7770_inline_file_drop_requires_bracketed_paste_and_auto_resets() {
+        let (term, handle) = Terminal::spawn_headless(SessionSize::new(80, 24), false, |_| {});
+
+        // Disabled by default.
+        assert_eq!(term.active_file_drop_policy(), FileDropPolicy::Disabled);
+
+        // Opt-in without Bracketed Paste (`?2004h`) stays gated off.
+        handle.feed(b"\x1b]7770;file-drop=application/x-bittorrent\x07");
+        assert_eq!(term.active_file_drop_policy(), FileDropPolicy::Disabled);
+
+        // Once the TUI enables Bracketed Paste (`?2004h`), the policy becomes active.
+        handle.feed(b"\x1b[?2004h");
+        assert_eq!(
+            term.active_file_drop_policy(),
+            FileDropPolicy::AllowMimes(vec!["application/x-bittorrent".to_string()])
+        );
+
+        // Streaming a Data URI payload wraps it in Bracketed Paste markers.
+        let uri = encode_inline_file_drop_data_uri(
+            "Ubuntu 24.04.torrent",
+            "application/x-bittorrent",
+            b"d8:announce1:xe",
+        );
+        assert!(term.send_inline_file_drop_payload(uri.clone()));
+        assert_eq!(
+            handle.take_replies(),
+            format!("\x1b[200~{uri}\x1b[201~").into_bytes()
+        );
+
+        // Returning to a primary-screen shell prompt (`OSC 133;A`) auto-clears the policy.
+        handle.feed(b"\x1b]133;A\x07");
+        assert_eq!(term.active_file_drop_policy(), FileDropPolicy::Disabled);
+
+        // Re-enable in alt-screen, then leaving alt-screen (`?1049l`) auto-clears it.
+        handle.feed(b"\x1b[?1049h\x1b]7770;file-drop=application/x-bittorrent\x07");
+        assert!(term.active_file_drop_policy().is_enabled());
+        handle.feed(b"\x1b[?1049l");
+        assert_eq!(term.active_file_drop_policy(), FileDropPolicy::Disabled);
+
         term.close();
     }
 }

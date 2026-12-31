@@ -1334,14 +1334,78 @@ impl TerminalView {
         if self.exited.is_some() {
             return;
         }
-        let is_windows_local = cfg!(windows) && self.kind == SessionKind::Local;
-        let shell_family = DropShellFamily::detect(is_windows_local, self.terminal.default_label());
-        let Some(formatted) = format_dropped_paths_for_shell(paths.paths(), shell_family) else {
+        let dropped = paths.paths();
+        if dropped.is_empty() {
             return;
-        };
+        }
+
         self.focus_handle.focus(window, cx);
         self.terminal.set_focused(true);
         cx.emit(TerminalViewEvent::Focused);
+
+        // If the running TUI explicitly opted in via `OSC 7770;file-drop=<mime>` (and has
+        // Bracketed Paste active), read matching local regular files on a background thread
+        // and stream them inline as Base64 Data URIs without blocking the UI thread.
+        let drop_policy = self.terminal.active_file_drop_policy();
+        if drop_policy.is_enabled() && dropped.iter().any(|p| drop_policy.match_path(p).is_some()) {
+            let owned_paths: Vec<std::path::PathBuf> = dropped.to_vec();
+            let is_windows_local = cfg!(windows) && self.kind == SessionKind::Local;
+            let shell_family =
+                DropShellFamily::detect(is_windows_local, self.terminal.default_label());
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |weak, cx| {
+                let paths_for_io = owned_paths.clone();
+                let batch = bg
+                    .spawn(async move {
+                        prepare_inline_file_drops(
+                            &paths_for_io,
+                            &drop_policy,
+                            MAX_INLINE_FILE_DROP_BYTES,
+                        )
+                    })
+                    .await;
+                cx.update(|cx| {
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |this, cx| {
+                            if !batch.uris.is_empty() {
+                                let count = batch.uris.len();
+                                let payload = batch.uris.join("\n");
+                                if this.terminal.send_inline_file_drop_payload(payload) {
+                                    let size_label = format_inline_drop_bytes(batch.total_bytes);
+                                    let noun = if count == 1 { "file" } else { "files" };
+                                    let msg = if batch.oversized_count > 0 {
+                                        format!(
+                                            "Sent {count} {noun} ({size_label}) · {} skipped (>20 MiB)",
+                                            batch.oversized_count
+                                        )
+                                    } else {
+                                        format!("Sent {count} {noun} ({size_label})")
+                                    };
+                                    this.show_toast(msg, cx);
+                                }
+                            } else if batch.oversized_count > 0 {
+                                this.show_toast(
+                                    "File exceeds 20 MiB inline drop limit",
+                                    cx,
+                                );
+                            } else if let Some(formatted) =
+                                format_dropped_paths_for_shell(&owned_paths, shell_family)
+                            {
+                                this.perform_paste(formatted, cx);
+                            }
+                        });
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let is_windows_local = cfg!(windows) && self.kind == SessionKind::Local;
+        let shell_family = DropShellFamily::detect(is_windows_local, self.terminal.default_label());
+        let Some(formatted) = format_dropped_paths_for_shell(dropped, shell_family) else {
+            return;
+        };
         self.perform_paste(formatted, cx);
     }
 

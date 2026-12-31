@@ -18,11 +18,12 @@ use fjord_ssh::ssh::{SshConfig, sanitize_terminal_text};
 use fjord_ssh::{SessionExit, SessionExitKind, SessionSize};
 use fjord_term::input::{OptionAsAlt, should_defer_to_os_text_input};
 use fjord_term::{
-    CellSide, KeyEncodeOptions, KeyEventKind, KeyModifiers, LineWidthAttr, Mode as TermMode,
-    MouseButton as TermMouseButton, MouseEventKind, ProgressState, RenderCell, RenderSnapshot,
-    SearchMatch, TermCursorShape, TermSelectionType, Terminal, TerminalEvent,
-    TerminalNotification, TriggerMatchEvent, TriggerRuleSpec, UnderlineKind, UnderlineSpan,
-    UrlMatch, encode_key_event, suspicious_url_reason,
+    CellSide, KeyEncodeOptions, KeyEventKind, KeyModifiers, LineWidthAttr,
+    MAX_INLINE_FILE_DROP_BYTES, Mode as TermMode, MouseButton as TermMouseButton, MouseEventKind,
+    ProgressState, RenderCell, RenderSnapshot, SearchMatch, TermCursorShape, TermSelectionType,
+    Terminal, TerminalEvent, TerminalNotification, TriggerMatchEvent, TriggerRuleSpec,
+    UnderlineKind, UnderlineSpan, UrlMatch, encode_key_event, prepare_inline_file_drops,
+    suspicious_url_reason,
 };
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Edges,

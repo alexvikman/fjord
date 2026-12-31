@@ -333,6 +333,16 @@ pub(super) fn format_dropped_paths_for_shell(
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
+pub(super) fn format_inline_drop_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 pub(super) const SCROLLBAR_HIT_WIDTH: f32 = 14.0;
 pub(super) const SCROLLBAR_PAD_Y: f32 = 4.0;
 pub(super) const SCROLLBAR_MIN_THUMB_H: f32 = 28.0;
