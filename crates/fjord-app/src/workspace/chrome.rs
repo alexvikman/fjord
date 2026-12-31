@@ -1004,11 +1004,28 @@ impl Workspace {
                         .px(px(if cfg!(target_os = "macos") { 28.0 } else { 40.0 }))
                         .border_r_1()
                         .when(idx == 0, |s| s.border_l_1())
-                        .when(!is_active, |s| s.border_b_1())
                         .border_color(if tab_drop_highlight {
                             tab_theme.accent
                         } else {
                             tab_theme.chrome_border
+                        })
+                        .when(!is_active, |s| {
+                            // Paint the 1px bottom hairline as an overlay rather than a layout
+                            // border so active and inactive tabs have identical inner heights and
+                            // titles never shift vertically by 1px when switching tabs.
+                            s.child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(1.0))
+                                    .bg(if tab_drop_highlight {
+                                        tab_theme.accent
+                                    } else {
+                                        tab_theme.chrome_border
+                                    }),
+                            )
                         })
                         .when(tab_drop_highlight, |s| {
                             s.bg(tab_theme.accent.opacity(0.22))
