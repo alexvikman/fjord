@@ -771,62 +771,54 @@ impl Workspace {
                 } else {
                     tab_theme.terminal_bg
                 };
-                let tab_shortcut_num: Option<usize> = if self.show_tab_numbers {
-                    if idx < 8 {
-                        Some(idx + 1)
-                    } else if idx == tab_count.saturating_sub(1) && tab_count >= 9 {
-                        Some(9)
-                    } else {
-                        None
-                    }
+                let shortcut_num: Option<usize> = if idx < 8 {
+                    Some(idx + 1)
+                } else if idx == tab_count.saturating_sub(1) && tab_count >= 9 {
+                    Some(9)
                 } else {
                     None
                 };
-                let mac_shortcut_hint: Option<String> = if cfg!(target_os = "macos")
-                    && full_width_tabs
-                    && tab_count > 1
-                {
-                    if idx < 8 {
-                        Some(format!("⌘{}", idx + 1))
-                    } else if idx == tab_count.saturating_sub(1) && tab_count >= 9 {
-                        Some("⌘9".to_string())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let shortcut_highlighted = self.show_tab_numbers;
+                let single_tab_window_drag = tab_count == 1 && !is_special;
+                let show_close = (tab_count > 1 || is_special)
+                    && !(shortcut_highlighted && (!full_width_tabs || !cfg!(target_os = "macos")));
 
-                let shortcut_badge: Option<AnyElement> = tab_shortcut_num.map(|num| {
-                    div()
-                        .absolute()
-                        .right(px(if full_width_tabs { 9.0 } else { 6.0 }))
-                        .w(px(18.0))
-                        .h(px(18.0))
-                        .rounded(px(4.5))
-                        .bg(if is_active {
-                            tab_theme.accent
-                        } else {
-                            tab_theme.badge_bg
+                let shortcut_label: Option<AnyElement> =
+                    if full_width_tabs || shortcut_highlighted {
+                        shortcut_num.map(|num| {
+                            let label = if cfg!(target_os = "macos") {
+                                format!("⌘{num}")
+                            } else {
+                                format!("Alt+{num}")
+                            };
+                            div()
+                                .absolute()
+                                .right(px(if full_width_tabs { 10.0 } else { 7.0 }))
+                                .text_size(px(11.0))
+                                .font_weight(if shortcut_highlighted {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if shortcut_highlighted {
+                                    tab_theme.text_primary
+                                } else {
+                                    tab_theme.text_muted
+                                })
+                                .when(!shortcut_highlighted, |el| el.opacity(0.65))
+                                .when(
+                                    full_width_tabs
+                                        && !cfg!(target_os = "macos")
+                                        && show_close
+                                        && !shortcut_highlighted,
+                                    |el| el.group_hover("tab-item", |g| g.opacity(0.0)),
+                                )
+                                .child(label)
+                                .into_any_element()
                         })
-                        .when(!is_active, |b| {
-                            b.border_1().border_color(tab_theme.chrome_border)
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(self.mono_font_family.clone())
-                        .text_size(px(10.5))
-                        .line_height(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if is_active {
-                            tab_theme.accent_fg
-                        } else {
-                            tab_theme.text_primary
-                        })
-                        .child(num.to_string())
-                        .into_any_element()
-                });
+                    } else {
+                        None
+                    };
 
                 // Semantic tab indicator: idle local tabs intentionally render NO dot at all so
                 // background activity, running commands, failures, and remote SSH sessions stand
@@ -943,9 +935,6 @@ impl Workspace {
                 });
                 let tab_bounds_ref = Rc::clone(&self.tab_bounds);
                 let drag_tab_label = title.clone();
-                let show_close = (tab_count > 1 || is_special)
-                    && !(tab_shortcut_num.is_some()
-                        && (!full_width_tabs || !cfg!(target_os = "macos")));
 
                 let close_btn = show_close.then(|| {
                     let btn = div()
@@ -1000,7 +989,11 @@ impl Workspace {
                     .relative()
                     .flex()
                     .items_center()
-                    .cursor_pointer()
+                    .when(single_tab_window_drag, |s| {
+                        s.window_control_area(WindowControlArea::Drag)
+                            .cursor_default()
+                    })
+                    .when(!single_tab_window_drag, |s| s.cursor_pointer())
                     .when(is_being_dragged_tab, |s| s.opacity(0.55));
 
                 let styled = if full_width_tabs {
@@ -1008,7 +1001,7 @@ impl Workspace {
                         .min_w(px(64.0))
                         .h_full()
                         .justify_center()
-                        .px(px(28.0))
+                        .px(px(if cfg!(target_os = "macos") { 28.0 } else { 40.0 }))
                         .border_r_1()
                         .when(idx == 0, |s| s.border_l_1())
                         .when(!is_active, |s| s.border_b_1())
@@ -1096,8 +1089,25 @@ impl Workspace {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                             this.tab_context_menu = None;
+                            if single_tab_window_drag {
+                                this.dock_drag = None;
+                                #[cfg(target_os = "macos")]
+                                {
+                                    if event.click_count >= 2 {
+                                        window.titlebar_double_click();
+                                    } else {
+                                        window.start_window_move();
+                                    }
+                                    cx.stop_propagation();
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                {
+                                    let _ = window;
+                                }
+                                return;
+                            }
                             this.dock_drag = Some(DockDragState {
                                 source: DockDragSource::Tab {
                                     tab_id,
@@ -1188,20 +1198,7 @@ impl Workspace {
                                         .child(title),
                                 ),
                         )
-                        .when_some(shortcut_badge, |el, badge| el.child(badge))
-                        .when(tab_shortcut_num.is_none(), |el| {
-                            el.when_some(mac_shortcut_hint, |el, hint| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .right(px(9.0))
-                                        .text_size(px(10.5))
-                                        .text_color(tab_theme.text_muted)
-                                        .opacity(0.68)
-                                        .child(hint),
-                                )
-                            })
-                        })
+                        .when_some(shortcut_label, |el, label| el.child(label))
                 } else {
                     tab_el
                         .when_some(indicator, |row, ind| row.child(ind))
@@ -1219,7 +1216,7 @@ impl Workspace {
                                 .child(title),
                         )
                         .when_some(close_btn, |el, btn| el.child(btn))
-                        .when_some(shortcut_badge, |el, badge| el.child(badge))
+                        .when_some(shortcut_label, |el, label| el.child(label))
                 }
             })
             .collect();
