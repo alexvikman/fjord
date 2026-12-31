@@ -818,7 +818,8 @@ impl Element for TerminalElement {
             }
         }
 
-        // Paint pixel-snapped GPU vector box-drawing & block elements (`U+2500..=U+259F`).
+        // Paint pixel-snapped GPU vector box-drawing, block elements, and Powerline dividers
+        // (`U+2500..=U+259F`, `U+E0B0..=U+E0BF`, `U+E0D6..=U+E0D7`).
         for row_idx in 0..prepaint.snapshot.rows {
             let row_cells = prepaint.snapshot.row_cells(row_idx);
             if row_cells.is_empty() {
@@ -1228,7 +1229,8 @@ fn shape_row_chunks(
 
     let mut i = 0;
     while i < cells.len() {
-        // Skip box-drawing and block-element cells painted directly by the GPU vector renderer.
+        // Skip box-drawing, block-element, and Powerline divider cells painted directly by the
+        // GPU vector renderer.
         if !cells[i].ch.is_ascii()
             && !cells[i].has_zerowidth()
             && is_gpu_box_char(cells[i].ch)

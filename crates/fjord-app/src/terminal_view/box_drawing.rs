@@ -1,18 +1,29 @@
-//! Pixel-perfect GPU vector rendering for Unicode Box Drawing (`U+2500..=U+257F`) and
-//! Block Elements (`U+2580..=U+259F`).
+//! Pixel-perfect GPU vector rendering for Unicode Box Drawing (`U+2500..=U+257F`),
+//! Block Elements (`U+2580..=U+259F`), and Powerline geometric dividers
+//! (`U+E0B0..=U+E0BF`, `U+E0D6..=U+E0D7`).
 //!
-//! Painting box borders, rounded corners, T-junctions, double lines, shade blocks, and quadrant
-//! mosaics directly on snapped physical pixel boundaries eliminates the hairline gaps and font
-//! metric mismatches common when TUI borders rely on font glyphs across varying line heights and
-//! HiDPI scale factors.
+//! Painting box borders, rounded corners, T-junctions, double lines, shade blocks, quadrant
+//! mosaics, and Powerline separators directly on snapped physical pixel boundaries eliminates
+//! hairline seams, height mismatches against cell backgrounds, and font metric drift across
+//! varying fonts, line heights, and HiDPI scale factors.
 
 use gpui::{Bounds, Hsla, PathBuilder, Pixels, Window, fill, point, px, size};
 
-/// Returns `true` when `ch` is painted natively by the GPU box/block renderer instead of
+/// Cubic Bézier control-point factor (`4/3 * (sqrt(2) - 1)`) for quarter-ellipses.
+const ELLIPSE_KAPPA: f32 = 0.552_284_8;
+
+/// Returns `true` when `ch` is a geometric Powerline divider painted natively by the GPU
+/// vector renderer.
+#[inline]
+pub(super) fn is_gpu_powerline_char(ch: char) -> bool {
+    matches!(ch, '\u{E0B0}'..='\u{E0BF}' | '\u{E0D6}'..='\u{E0D7}')
+}
+
+/// Returns `true` when `ch` is painted natively by the GPU vector renderer instead of
 /// being shaped through the platform font engine.
 #[inline]
 pub(super) fn is_gpu_box_char(ch: char) -> bool {
-    matches!(ch, '\u{2500}'..='\u{259F}')
+    matches!(ch, '\u{2500}'..='\u{259F}') || is_gpu_powerline_char(ch)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +55,8 @@ fn paint_rect(x0: f32, y0: f32, x1: f32, y1: f32, color: Hsla, window: &mut Wind
     }
 }
 
-/// Paint a box-drawing or block-element character cleanly inside `(x, y, cell_w, line_h)`.
+/// Paint a box-drawing, block-element, or Powerline divider character cleanly inside
+/// `(x, y, cell_w, line_h)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_box_or_block_char(
     ch: char,
@@ -79,6 +91,11 @@ pub(super) fn paint_box_or_block_char(
     let t_heavy = snap(t_light * 2.0, scale).max(2.0 / scale);
     let cx = snap(x0 + cw * 0.5, scale);
     let cy = snap(y0 + ch_h * 0.5, scale);
+
+    if is_gpu_powerline_char(ch) {
+        paint_powerline_char(ch, x0, y0, x1, y1, cw, ch_h, cy, t_light, scale, color, window);
+        return;
+    }
 
     // Rounded corners (`╭ ╮ ╰ ╯`)
     if matches!(ch, '\u{256D}'..='\u{2570}') {
@@ -624,6 +641,225 @@ fn box_arms(ch: char) -> Option<(Arm, Arm, Arm, Arm)> {
     Some(arms)
 }
 
+#[inline]
+fn paint_filled_polygon(pts: &[(f32, f32)], color: Hsla, window: &mut Window) {
+    let mut b = PathBuilder::fill();
+    let gpu_pts: Vec<_> = pts.iter().map(|&(x, y)| point(px(x), px(y))).collect();
+    b.add_polygon(&gpu_pts, true);
+    if let Ok(path) = b.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Compute horizontal ribbon width `tx` so a diagonal segment spanning `(cw, dy)` renders with
+/// approximate perpendicular stroke width `thick`, while staying strictly inside the cell width.
+#[inline]
+fn diagonal_ribbon_tx(cw: f32, dy: f32, thick: f32, scale: f32) -> f32 {
+    let min_px = 1.0 / scale;
+    let safe_dy = dy.max(min_px);
+    let raw = thick * cw.hypot(safe_dy) / safe_dy;
+    let max_tx = (cw * 0.45).max(min_px);
+    raw.clamp(thick.min(max_tx), max_tx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_powerline_char(
+    ch: char,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    cw: f32,
+    ch_h: f32,
+    cy: f32,
+    thick: f32,
+    scale: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let mid_y = y0 + ch_h * 0.5;
+    match ch {
+        //  Right-pointing filled triangle (left hard divider)
+        '\u{E0B0}' => {
+            paint_filled_polygon(&[(x0, y0), (x1, cy), (x0, y1)], color, window);
+        }
+        //  Right-pointing thin chevron (left soft divider)
+        '\u{E0B1}' => {
+            let tx = diagonal_ribbon_tx(cw, ch_h * 0.5, thick, scale);
+            paint_filled_polygon(
+                &[
+                    (x0, y0),
+                    (x0 + tx, y0),
+                    (x1, cy),
+                    (x0 + tx, y1),
+                    (x0, y1),
+                    (x1 - tx, cy),
+                ],
+                color,
+                window,
+            );
+        }
+        //  Left-pointing filled triangle (right hard divider)
+        '\u{E0B2}' => {
+            paint_filled_polygon(&[(x1, y0), (x1, y1), (x0, cy)], color, window);
+        }
+        //  Left-pointing thin chevron (right soft divider)
+        '\u{E0B3}' => {
+            let tx = diagonal_ribbon_tx(cw, ch_h * 0.5, thick, scale);
+            paint_filled_polygon(
+                &[
+                    (x1 - tx, y0),
+                    (x1, y0),
+                    (x0 + tx, cy),
+                    (x1, y1),
+                    (x1 - tx, y1),
+                    (x0, cy),
+                ],
+                color,
+                window,
+            );
+        }
+        //  Right half-circle filled (rounded pill right cap)
+        '\u{E0B4}' => {
+            let rx = cw;
+            let ry = ch_h * 0.5;
+            let mut b = PathBuilder::fill();
+            b.move_to(point(px(x0), px(y0)));
+            b.cubic_bezier_to(
+                point(px(x1), px(mid_y)),
+                point(px(x0 + rx * ELLIPSE_KAPPA), px(y0)),
+                point(px(x1), px(mid_y - ry * ELLIPSE_KAPPA)),
+            );
+            b.cubic_bezier_to(
+                point(px(x0), px(y1)),
+                point(px(x1), px(mid_y + ry * ELLIPSE_KAPPA)),
+                point(px(x0 + rx * ELLIPSE_KAPPA), px(y1)),
+            );
+            b.close();
+            if let Ok(path) = b.build() {
+                window.paint_path(path, color);
+            }
+        }
+        //  Right half-circle thin arc
+        '\u{E0B5}' => {
+            let half = thick * 0.5;
+            let min_r = 0.5 / scale;
+            let rx = (cw - half).max(min_r);
+            let ry = (ch_h * 0.5 - half).max(min_r);
+            let top = (y0 + half).min(mid_y);
+            let bot = (y1 - half).max(mid_y);
+            let peak_x = x0 + rx;
+            let mut b = PathBuilder::stroke(px(thick));
+            b.move_to(point(px(x0), px(top)));
+            b.cubic_bezier_to(
+                point(px(peak_x), px(mid_y)),
+                point(px(x0 + rx * ELLIPSE_KAPPA), px(top)),
+                point(px(peak_x), px(mid_y - ry * ELLIPSE_KAPPA)),
+            );
+            b.cubic_bezier_to(
+                point(px(x0), px(bot)),
+                point(px(peak_x), px(mid_y + ry * ELLIPSE_KAPPA)),
+                point(px(x0 + rx * ELLIPSE_KAPPA), px(bot)),
+            );
+            if let Ok(path) = b.build() {
+                window.paint_path(path, color);
+            }
+        }
+        //  Left half-circle filled (rounded pill left cap)
+        '\u{E0B6}' => {
+            let rx = cw;
+            let ry = ch_h * 0.5;
+            let mut b = PathBuilder::fill();
+            b.move_to(point(px(x1), px(y0)));
+            b.line_to(point(px(x1), px(y1)));
+            b.cubic_bezier_to(
+                point(px(x0), px(mid_y)),
+                point(px(x1 - rx * ELLIPSE_KAPPA), px(y1)),
+                point(px(x0), px(mid_y + ry * ELLIPSE_KAPPA)),
+            );
+            b.cubic_bezier_to(
+                point(px(x1), px(y0)),
+                point(px(x0), px(mid_y - ry * ELLIPSE_KAPPA)),
+                point(px(x1 - rx * ELLIPSE_KAPPA), px(y0)),
+            );
+            b.close();
+            if let Ok(path) = b.build() {
+                window.paint_path(path, color);
+            }
+        }
+        //  Left half-circle thin arc
+        '\u{E0B7}' => {
+            let half = thick * 0.5;
+            let min_r = 0.5 / scale;
+            let rx = (cw - half).max(min_r);
+            let ry = (ch_h * 0.5 - half).max(min_r);
+            let top = (y0 + half).min(mid_y);
+            let bot = (y1 - half).max(mid_y);
+            let peak_x = x1 - rx;
+            let mut b = PathBuilder::stroke(px(thick));
+            b.move_to(point(px(x1), px(top)));
+            b.cubic_bezier_to(
+                point(px(peak_x), px(mid_y)),
+                point(px(x1 - rx * ELLIPSE_KAPPA), px(top)),
+                point(px(peak_x), px(mid_y - ry * ELLIPSE_KAPPA)),
+            );
+            b.cubic_bezier_to(
+                point(px(x1), px(bot)),
+                point(px(peak_x), px(mid_y + ry * ELLIPSE_KAPPA)),
+                point(px(x1 - rx * ELLIPSE_KAPPA), px(bot)),
+            );
+            if let Ok(path) = b.build() {
+                window.paint_path(path, color);
+            }
+        }
+        //  Lower-left filled triangle
+        '\u{E0B8}' => {
+            paint_filled_polygon(&[(x0, y0), (x1, y1), (x0, y1)], color, window);
+        }
+        //  /  Backslash separator
+        '\u{E0B9}' | '\u{E0BF}' => {
+            let tx = diagonal_ribbon_tx(cw, ch_h, thick, scale);
+            paint_filled_polygon(
+                &[(x0, y0), (x0 + tx, y0), (x1, y1), (x1 - tx, y1)],
+                color,
+                window,
+            );
+        }
+        //  Lower-right filled triangle
+        '\u{E0BA}' => {
+            paint_filled_polygon(&[(x1, y0), (x1, y1), (x0, y1)], color, window);
+        }
+        //  /  Forward-slash separator
+        '\u{E0BB}' | '\u{E0BD}' => {
+            let tx = diagonal_ribbon_tx(cw, ch_h, thick, scale);
+            paint_filled_polygon(
+                &[(x1 - tx, y0), (x1, y0), (x0 + tx, y1), (x0, y1)],
+                color,
+                window,
+            );
+        }
+        //  Upper-left filled triangle
+        '\u{E0BC}' => {
+            paint_filled_polygon(&[(x0, y0), (x1, y0), (x0, y1)], color, window);
+        }
+        //  Upper-right filled triangle
+        '\u{E0BE}' => {
+            paint_filled_polygon(&[(x0, y0), (x1, y0), (x1, y1)], color, window);
+        }
+        //  Right hard divider inverse (flat left edge, leftward triangle cutout)
+        '\u{E0D6}' => {
+            paint_filled_polygon(&[(x0, y0), (x1, y0), (x0, cy)], color, window);
+            paint_filled_polygon(&[(x0, cy), (x1, y1), (x0, y1)], color, window);
+        }
+        //  Left hard divider inverse (flat right edge, rightward triangle cutout)
+        '\u{E0D7}' => {
+            paint_filled_polygon(&[(x0, y0), (x1, y0), (x1, cy)], color, window);
+            paint_filled_polygon(&[(x1, cy), (x1, y1), (x0, y1)], color, window);
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,6 +869,7 @@ mod tests {
         for cp in 0x2500u32..=0x259Fu32 {
             let ch = char::from_u32(cp).unwrap();
             assert!(is_gpu_box_char(ch));
+            assert!(!is_gpu_powerline_char(ch));
             if cp >= 0x2580 {
                 continue;
             }
@@ -643,5 +880,41 @@ mod tests {
         }
         assert!(!is_gpu_box_char('A'));
         assert!(!is_gpu_box_char('─' as u32 as u8 as char));
+    }
+
+    #[test]
+    fn powerline_geometric_dividers_are_classified_and_artistic_glyphs_fall_through() {
+        for cp in 0xE0B0u32..=0xE0BFu32 {
+            let ch = char::from_u32(cp).unwrap();
+            assert!(is_gpu_powerline_char(ch), "expected U+{cp:04X} to be Powerline");
+            assert!(is_gpu_box_char(ch), "expected U+{cp:04X} to be GPU-rendered");
+        }
+        for cp in [0xE0D6u32, 0xE0D7u32] {
+            let ch = char::from_u32(cp).unwrap();
+            assert!(is_gpu_powerline_char(ch));
+            assert!(is_gpu_box_char(ch));
+        }
+        // Branch/lock icons (`U+E0A0..=U+E0A3`) and artistic Powerline Extra glyphs
+        // (flames, pixelation, waveforms, honeycomb, lego) should still shape via the font.
+        for cp in (0xE0A0u32..=0xE0AFu32).chain(0xE0C0u32..=0xE0D5u32) {
+            let ch = char::from_u32(cp).unwrap();
+            assert!(!is_gpu_powerline_char(ch), "U+{cp:04X} should use font shaper");
+            assert!(!is_gpu_box_char(ch), "U+{cp:04X} should use font shaper");
+        }
+    }
+
+    #[test]
+    fn diagonal_ribbon_tx_stays_strictly_within_cell_bounds() {
+        for &(cw, ch_h, thick, scale) in &[
+            (8.0f32, 16.0, 1.5, 2.0),
+            (6.0, 14.0, 1.0, 1.0),
+            (4.0, 10.0, 2.0, 1.5),
+            (12.0, 24.0, 2.0, 2.0),
+        ] {
+            let tx_chevron = diagonal_ribbon_tx(cw, ch_h * 0.5, thick, scale);
+            assert!(tx_chevron > 0.0 && tx_chevron < cw * 0.5);
+            let tx_slash = diagonal_ribbon_tx(cw, ch_h, thick, scale);
+            assert!(tx_slash > 0.0 && tx_slash < cw * 0.5);
+        }
     }
 }
