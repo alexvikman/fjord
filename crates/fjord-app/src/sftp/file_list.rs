@@ -71,6 +71,19 @@ const KIND_COL_W: f32 = 106.0;
 const PERMS_COL_W: f32 = 72.0;
 const MAX_SHAPED_CACHE_ENTRIES: usize = 4_096;
 
+#[derive(Debug, Clone)]
+struct MarqueeDragState {
+    anchor_x: f32,
+    anchor_content_y: f32,
+    current_x: f32,
+    current_y: f32,
+    active: bool,
+    additive: bool,
+    base_selection: HashSet<String>,
+}
+
+const MARQUEE_THRESHOLD_PX: f32 = 3.0;
+
 #[derive(Debug, Default)]
 struct FileListScrollState {
     scroll_y: f32,
@@ -84,6 +97,11 @@ struct FileListScrollState {
     last_scroll_at: Option<Instant>,
     scrollbar_hovered: bool,
     scrollbar_dragging: Option<f32>,
+    marquee: Option<MarqueeDragState>,
+    /// Right edge of each painted visible filename (in viewport-local X coordinates) so dragging
+    /// in the blank gap between filename text and metadata columns starts a marquee selection.
+    row_name_right: HashMap<usize, f32>,
+    meta_left_local_x: f32,
 }
 
 const SCROLLBAR_HIT_W: f32 = 14.0;
@@ -409,6 +427,25 @@ pub(super) fn row_index_at_y(
     }
     let idx = (content_y / ROW_HEIGHT).floor() as usize;
     (idx < count).then_some(idx)
+}
+
+/// Return the range of row indices `[start..end)` intersecting `[min_content_y, max_content_y]`
+/// (in list content coordinates starting at `0.0`), used by rubber-band marquee selection.
+pub(super) fn marquee_row_range(
+    min_content_y: f32,
+    max_content_y: f32,
+    count: usize,
+) -> Option<Range<usize>> {
+    if count == 0 || max_content_y <= LIST_PAD_Y {
+        return None;
+    }
+    let top = (min_content_y - LIST_PAD_Y).max(0.0);
+    let bottom = (max_content_y - LIST_PAD_Y).max(0.0);
+    let first = (top / ROW_HEIGHT).floor() as usize;
+    let last_excl = (bottom / ROW_HEIGHT).ceil() as usize;
+    let start = first.min(count);
+    let end = last_excl.min(count);
+    (start < end).then_some(start..end)
 }
 
 pub(super) fn compute_scroll_to_item_nearest(
@@ -820,7 +857,12 @@ impl Render for SftpFileListView {
                     {
                         *candidate_left.borrow_mut() = None;
                     }
-                    if let Some(parent) = parent_left.upgrade() {
+                    let additive = if cfg!(target_os = "macos") {
+                        ev.modifiers.platform
+                    } else {
+                        ev.modifiers.control
+                    };
+                    let base_selection = if let Some(parent) = parent_left.upgrade() {
                         parent.update(cx, |sftp, cx| {
                             sftp.focus_handle.focus(window, cx);
                             sftp.focused_pane = side;
@@ -828,8 +870,36 @@ impl Render for SftpFileListView {
                             sftp.active_field = ActiveTextField::None;
                             sftp.context_menu = None;
                             sftp.pending_plain_click = None;
+                            let base = if additive {
+                                sftp.snapshot_selection(side)
+                            } else {
+                                if !ev.modifiers.shift {
+                                    sftp.clear_selection_for(side, cx);
+                                }
+                                HashSet::new()
+                            };
                             cx.notify();
+                            base
+                        })
+                    } else {
+                        HashSet::new()
+                    };
+                    {
+                        let mut st = state_left.borrow_mut();
+                        let local_x = f32::from(ev.position.x - st.origin.x);
+                        let local_y = f32::from(ev.position.y - st.origin.y);
+                        st.marquee = Some(MarqueeDragState {
+                            anchor_x: local_x,
+                            anchor_content_y: local_y + st.scroll_y,
+                            current_x: local_x,
+                            current_y: local_y,
+                            active: false,
+                            additive,
+                            base_selection,
                         });
+                    }
+                    if let Some(view) = self_weak_down.upgrade() {
+                        view.update(cx, |_, cx| cx.notify());
                     }
                     cx.stop_propagation();
                     return;
@@ -845,14 +915,61 @@ impl Render for SftpFileListView {
                     }
                     return;
                 };
+                let additive = if cfg!(target_os = "macos") {
+                    ev.modifiers.platform
+                } else {
+                    ev.modifiers.control
+                };
+                let in_blank_row_gap = {
+                    let st = state_left.borrow();
+                    let local_x = f32::from(ev.position.x - st.origin.x);
+                    let in_outer_margin = local_x < ROW_OUTER_PAD_X
+                        || local_x > (st.viewport_w - ROW_OUTER_PAD_X).max(0.0);
+                    let in_name_meta_gap = st.row_name_right.get(&idx).is_some_and(|&name_r| {
+                        local_x > name_r + 14.0 && local_x < st.meta_left_local_x - 8.0
+                    });
+                    in_outer_margin || in_name_meta_gap
+                };
+                let (was_selected, base_before_click) = parent.read_with(cx, |sftp, _| {
+                    (
+                        sftp.is_row_selected(side, idx),
+                        if additive {
+                            sftp.snapshot_selection(side)
+                        } else {
+                            HashSet::new()
+                        },
+                    )
+                });
+                let arm_marquee_on_drag =
+                    ev.click_count == 1 && !ev.modifiers.shift && !was_selected && in_blank_row_gap;
+
                 let payload = parent.update(cx, |sftp, cx| {
                     sftp.handle_file_row_left_click(side, idx, ev, window, cx);
-                    if ev.click_count == 1 {
+                    if ev.click_count == 1 && !arm_marquee_on_drag {
                         sftp.build_drag_payload(side)
                     } else {
                         None
                     }
                 });
+                if arm_marquee_on_drag {
+                    let mut st = state_left.borrow_mut();
+                    let local_x = f32::from(ev.position.x - st.origin.x);
+                    let local_y = f32::from(ev.position.y - st.origin.y);
+                    st.marquee = Some(MarqueeDragState {
+                        anchor_x: local_x,
+                        anchor_content_y: local_y + st.scroll_y,
+                        current_x: local_x,
+                        current_y: local_y,
+                        active: false,
+                        additive,
+                        base_selection: base_before_click,
+                    });
+                    if let Some(view) = self_weak_down.upgrade() {
+                        view.update(cx, |_, cx| cx.notify());
+                    }
+                } else {
+                    state_left.borrow_mut().marquee = None;
+                }
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 {
                     *pending_left.borrow_mut() = payload.map(|p| (ev.position, p));
@@ -861,16 +978,18 @@ impl Render for SftpFileListView {
                 {
                     *candidate_left.borrow_mut() = payload;
                 }
-                if ev.click_count >= 2 {
+                if ev.click_count >= 2 || arm_marquee_on_drag {
                     cx.stop_propagation();
                 }
             })
             .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                let was_dragging_sb = {
+                let was_dragging_ui = {
                     let mut st = state_up.borrow_mut();
-                    st.scrollbar_dragging.take().is_some()
+                    let sb = st.scrollbar_dragging.take().is_some();
+                    let mq = st.marquee.take().is_some();
+                    sb || mq
                 };
-                if was_dragging_sb {
+                if was_dragging_ui {
                     if let Some(view) = self_weak_up.upgrade() {
                         view.update(cx, |_, cx| cx.notify());
                     }
@@ -894,9 +1013,10 @@ impl Render for SftpFileListView {
                 let changed = {
                     let mut st = state_up_out.borrow_mut();
                     let d = st.scrollbar_dragging.take().is_some();
+                    let m = st.marquee.take().is_some();
                     let h = st.scrollbar_hovered;
                     st.scrollbar_hovered = false;
-                    d || h
+                    d || m || h
                 };
                 if changed && let Some(view) = self_weak_up_out.upgrade() {
                     view.update(cx, |_, cx| cx.notify());
@@ -985,7 +1105,13 @@ impl Render for SftpFileListView {
                 }
             });
 
+        let marquee_tracking = self.state.borrow().marquee.is_some();
+        let state_marquee_win = Rc::clone(&self.state);
+        let parent_marquee_win = self.parent.clone();
+        let self_weak_marquee = cx.entity().downgrade();
+
         outer
+            .relative()
             .child(
                 inner
                     .child(
@@ -1179,6 +1305,12 @@ impl Render for SftpFileListView {
                         let icon_x = inner_left;
                         let name_x = inner_left + ICON_W + ICON_GAP;
                         let name_max_w = (cursor_right - name_x).max(20.0);
+                        let meta_left_local_x = (cursor_right - x0).max(0.0);
+                        {
+                            let mut st = state_paint.borrow_mut();
+                            st.row_name_right.clear();
+                            st.meta_left_local_x = meta_left_local_x;
+                        }
 
                         let ui_font = Font {
                             family: ui_font_family.clone(),
@@ -1354,6 +1486,9 @@ impl Render for SftpFileListView {
                                     &mut cache_hits,
                                     &mut cache_misses,
                                 );
+                                let name_right_local =
+                                    (name_x - x0) + f32::from(shaped_name.width);
+                                state_paint.borrow_mut().row_name_right.insert(idx, name_right_local);
                                 let _ = shaped_name.paint(
                                     point(px(name_x), px(row_y)),
                                     row_line_h,
@@ -1476,6 +1611,35 @@ impl Render for SftpFileListView {
                                 }
                             }
 
+                            // Translucent rubber-band marquee selection rectangle
+                            let marquee_rect = {
+                                let st = state_paint.borrow();
+                                st.marquee.as_ref().filter(|m| m.active).map(|m| {
+                                    let ay = (m.anchor_content_y - scroll_y).clamp(0.0, vh);
+                                    let cy = m.current_y.clamp(0.0, vh);
+                                    let ax = m.anchor_x.clamp(0.0, vw);
+                                    let cx_pos = m.current_x.clamp(0.0, vw);
+                                    let rx = ax.min(cx_pos);
+                                    let ry = ay.min(cy);
+                                    let rw = (ax - cx_pos).abs().max(1.0);
+                                    let rh = (ay - cy).abs().max(1.0);
+                                    (rx, ry, rw, rh)
+                                })
+                            };
+                            if let Some((rx, ry, rw, rh)) = marquee_rect {
+                                window.paint_quad(gpui::quad(
+                                    Bounds::new(
+                                        point(px(x0 + rx), px(y0 + ry)),
+                                        size(px(rw), px(rh)),
+                                    ),
+                                    px(3.0),
+                                    accent.opacity(0.14),
+                                    px(1.0),
+                                    accent.opacity(0.75),
+                                    gpui::BorderStyle::Solid,
+                                ));
+                            }
+
                             // Interactive overlay scrollbar thumb (widens & highlights on hover/drag)
                             if let Some(sb) = compute_list_scrollbar(row_count, scroll_y, vh) {
                                 let (sb_hovered, sb_dragging) = {
@@ -1541,6 +1705,118 @@ impl Render for SftpFileListView {
                 .size_full(),
                     ),
             )
+            .when(marquee_tracking, |el| {
+                let st_move = Rc::clone(&state_marquee_win);
+                let st_up = state_marquee_win;
+                let parent_move = parent_marquee_win;
+                let self_move = self_weak_marquee.clone();
+                let self_up = self_weak_marquee;
+                el.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _cx| {
+                            let st_m = Rc::clone(&st_move);
+                            let p_m = parent_move.clone();
+                            let v_m = self_move.clone();
+                            window.on_mouse_event(
+                                move |ev: &MouseMoveEvent, phase, _window, cx| {
+                                    if phase != DispatchPhase::Bubble {
+                                        return;
+                                    }
+                                    if ev.pressed_button != Some(MouseButton::Left) {
+                                        let cleared = st_m.borrow_mut().marquee.take().is_some();
+                                        if cleared && let Some(v) = v_m.upgrade() {
+                                            v.update(cx, |_, cx| cx.notify());
+                                        }
+                                        return;
+                                    }
+                                    let update = {
+                                        let mut st = st_m.borrow_mut();
+                                        let origin_x = f32::from(st.origin.x);
+                                        let origin_y = f32::from(st.origin.y);
+                                        let vh = st.viewport_h;
+                                        let row_count = st.last_count;
+                                        let max_s = max_scroll_for(row_count, vh);
+                                        let local_x = f32::from(ev.position.x) - origin_x;
+                                        let local_y = f32::from(ev.position.y) - origin_y;
+
+                                        let cur_scroll_y = st.scroll_y;
+                                        let marquee_step = if let Some(m) = st.marquee.as_mut() {
+                                            m.current_x = local_x;
+                                            m.current_y = local_y;
+                                            if !m.active {
+                                                let anchor_vy = m.anchor_content_y - cur_scroll_y;
+                                                let dx = local_x - m.anchor_x;
+                                                let dy = local_y - anchor_vy;
+                                                if dx * dx + dy * dy
+                                                    >= MARQUEE_THRESHOLD_PX * MARQUEE_THRESHOLD_PX
+                                                {
+                                                    m.active = true;
+                                                }
+                                            }
+                                            if m.active {
+                                                Some((
+                                                    m.anchor_content_y,
+                                                    m.additive,
+                                                    m.base_selection.clone(),
+                                                ))
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        if let Some((anchor_cy, additive, base)) = marquee_step {
+                                            // Auto-scroll smoothly when dragging above/below viewport
+                                            if local_y < 0.0 && st.scroll_y > 0.0 {
+                                                let step = (-local_y).clamp(4.0, 28.0);
+                                                st.scroll_y = (st.scroll_y - step).max(0.0);
+                                            } else if local_y > vh && st.scroll_y < max_s {
+                                                let step = (local_y - vh).clamp(4.0, 28.0);
+                                                st.scroll_y = (st.scroll_y + step).min(max_s);
+                                            }
+                                            let cur_cy = local_y.clamp(0.0, vh) + st.scroll_y;
+                                            let min_cy = anchor_cy.min(cur_cy);
+                                            let max_cy = anchor_cy.max(cur_cy);
+                                            let range =
+                                                marquee_row_range(min_cy, max_cy, row_count);
+                                            Some((range, additive, base))
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some((range, additive, base)) = update {
+                                        if let Some(parent) = p_m.upgrade() {
+                                            parent.update(cx, |sftp, cx| {
+                                                sftp.apply_marquee_selection(
+                                                    side, range, additive, &base, cx,
+                                                );
+                                            });
+                                        }
+                                        if let Some(v) = v_m.upgrade() {
+                                            v.update(cx, |_, cx| cx.notify());
+                                        }
+                                    }
+                                },
+                            );
+                            let st_u = Rc::clone(&st_up);
+                            let v_u = self_up.clone();
+                            window.on_mouse_event(
+                                move |_ev: &MouseUpEvent, phase, _window, cx| {
+                                    if phase == DispatchPhase::Bubble
+                                        && st_u.borrow_mut().marquee.take().is_some()
+                                        && let Some(v) = v_u.upgrade()
+                                    {
+                                        v.update(cx, |_, cx| cx.notify());
+                                    }
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                    .size(px(0.0)),
+                )
+            })
             .into_any_element()
     }
 }
@@ -1639,5 +1915,26 @@ mod tests {
         let mid_top = top.track_top + (top.track_h - top.thumb_h) * 0.5;
         let mid_scroll = list_scroll_for_thumb_top(top, mid_top);
         assert!((mid_scroll - top.max_scroll * 0.5).abs() < 0.5);
+    }
+
+    #[test]
+    fn marquee_row_range_selects_intersecting_rows_in_both_directions() {
+        assert_eq!(marquee_row_range(0.0, 4.0, 10), None);
+        assert_eq!(marquee_row_range(0.0, 100.0, 0), None);
+        // Dragging from below row 3 up to row 1 selects rows 1..4
+        let top_y = LIST_PAD_Y + ROW_HEIGHT + 5.0; // inside row 1
+        let bot_y = LIST_PAD_Y + 3.0 * ROW_HEIGHT + 10.0; // inside row 3
+        assert_eq!(marquee_row_range(top_y, bot_y, 10), Some(1..4));
+        // Dragging starting from empty space below last row (count = 4) up into row 2 selects 2..4
+        let empty_y = LIST_PAD_Y + 8.0 * ROW_HEIGHT;
+        assert_eq!(
+            marquee_row_range(LIST_PAD_Y + 2.0 * ROW_HEIGHT + 2.0, empty_y, 4),
+            Some(2..4)
+        );
+        // Dragging entirely in empty space below last row selects nothing
+        assert_eq!(
+            marquee_row_range(LIST_PAD_Y + 5.0 * ROW_HEIGHT, empty_y, 4),
+            None
+        );
     }
 }

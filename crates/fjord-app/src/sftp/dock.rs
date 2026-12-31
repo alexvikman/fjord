@@ -2,6 +2,68 @@
 
 use super::*;
 
+const LOG_ROW_H: f32 = 20.0;
+const LOG_PAD_Y: f32 = 4.0;
+const LOG_SB_HIT_W: f32 = 14.0;
+const LOG_SB_MIN_THUMB: f32 = 24.0;
+const LOG_SB_PAD_Y: f32 = 3.0;
+const DOCK_MIN_HEIGHT: f32 = 110.0;
+const DOCK_MAX_HEIGHT: f32 = 520.0;
+
+#[derive(Clone, Copy)]
+struct LogScrollbarMetrics {
+    thumb_top: f32,
+    thumb_h: f32,
+    track_top: f32,
+    track_h: f32,
+    max_scroll: f32,
+}
+
+fn compute_log_scrollbar(
+    item_count: usize,
+    scroll_y: f32,
+    viewport_h: f32,
+    reported_max_scroll: f32,
+) -> Option<LogScrollbarMetrics> {
+    if item_count == 0 || viewport_h <= LOG_SB_PAD_Y * 2.0 + 1.0 {
+        return None;
+    }
+    let estimated_max = (item_count as f32 * LOG_ROW_H + LOG_PAD_Y * 2.0 - viewport_h).max(0.0);
+    let max_scroll = if reported_max_scroll > 0.5 {
+        reported_max_scroll
+    } else {
+        estimated_max
+    };
+    if max_scroll <= 0.5 {
+        return None;
+    }
+    let total_h = viewport_h + max_scroll;
+    let track_top = LOG_SB_PAD_Y;
+    let track_h = (viewport_h - LOG_SB_PAD_Y * 2.0).max(1.0);
+    let thumb_h = ((viewport_h / total_h) * track_h)
+        .max(LOG_SB_MIN_THUMB)
+        .min(track_h);
+    let max_travel = (track_h - thumb_h).max(0.0);
+    let ratio = (scroll_y / max_scroll).clamp(0.0, 1.0);
+    let thumb_top = track_top + ratio * max_travel;
+    Some(LogScrollbarMetrics {
+        thumb_top,
+        thumb_h,
+        track_top,
+        track_h,
+        max_scroll,
+    })
+}
+
+fn log_scroll_for_thumb_top(metrics: LogScrollbarMetrics, target_top: f32) -> f32 {
+    let max_travel = (metrics.track_h - metrics.thumb_h).max(0.0);
+    if max_travel <= 0.0 {
+        return 0.0;
+    }
+    let ratio = ((target_top - metrics.track_top) / max_travel).clamp(0.0, 1.0);
+    ratio * metrics.max_scroll
+}
+
 impl SftpBrowserView {
     pub(super) fn has_log_selection(&self) -> bool {
         normalized_log_selection(self.log_selection).is_some()
@@ -190,6 +252,32 @@ impl SftpBrowserView {
         if !self.log_dragging {
             return;
         }
+        // Auto-scroll the Activity Log when dragging selection past the top or bottom viewport edge.
+        if let Some(vp) = *self.log_viewport_bounds.borrow() {
+            let py = f32::from(pos.y);
+            let top = f32::from(vp.origin.y);
+            let bottom = f32::from(vp.bottom());
+            let delta = if py < top {
+                -((top - py).clamp(4.0, 32.0))
+            } else if py > bottom {
+                (py - bottom).clamp(4.0, 32.0)
+            } else {
+                0.0
+            };
+            if delta.abs() > 0.1 {
+                let state = self.log_scroll.0.borrow();
+                let cur_y = (-f32::from(state.base_handle.offset().y)).max(0.0);
+                let max_y = f32::from(state.base_handle.max_offset().y).max(
+                    (self.log_entries.len() as f32 * LOG_ROW_H
+                        + LOG_PAD_Y * 2.0
+                        - f32::from(vp.size.height))
+                    .max(0.0),
+                );
+                let next_y = (cur_y + delta).clamp(0.0, max_y);
+                state.base_handle.set_offset(point(px(0.0), px(-next_y)));
+                cx.notify();
+            }
+        }
         let Some(hit) = self.hit_test_log_pos(pos) else {
             return;
         };
@@ -199,6 +287,25 @@ impl SftpBrowserView {
             self.log_selection = Some((anchor, hit));
             cx.notify();
         }
+    }
+
+    fn current_log_scrollbar(&self) -> Option<(LogScrollbarMetrics, Bounds<Pixels>)> {
+        let vp = (*self.log_viewport_bounds.borrow())?;
+        let state = self.log_scroll.0.borrow();
+        let scroll_y = (-f32::from(state.base_handle.offset().y)).max(0.0);
+        let reported_max = f32::from(state.base_handle.max_offset().y).max(0.0);
+        let metrics = compute_log_scrollbar(
+            self.log_entries.len(),
+            scroll_y,
+            f32::from(vp.size.height),
+            reported_max,
+        )?;
+        Some((metrics, vp))
+    }
+
+    fn set_log_scroll_y(&self, next_y: f32) {
+        let state = self.log_scroll.0.borrow();
+        state.base_handle.set_offset(point(px(0.0), px(-next_y.max(0.0))));
     }
 
     pub(super) fn open_log_context_menu(
@@ -720,6 +827,12 @@ impl SftpBrowserView {
                 .track_scroll(&self.log_scroll);
                 list.interactivity().base_style.restrict_scroll_to_axis = Some(true);
 
+                let log_vp_bounds = Rc::clone(&self.log_viewport_bounds);
+                let log_sb_dragging = self.log_scrollbar_dragging.is_some();
+                let log_sb_hovered = self.log_scrollbar_hovered;
+                let log_sb_metrics = self.current_log_scrollbar().map(|(m, _)| m);
+                let log_sb_color = theme.text_muted;
+
                 div()
                     .id("sftp-log-viewport")
                     .relative()
@@ -728,6 +841,32 @@ impl SftpBrowserView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                            if let Some((metrics, vp)) = this.current_log_scrollbar() {
+                                let local_x = f32::from(ev.position.x - vp.origin.x);
+                                let local_y = f32::from(ev.position.y - vp.origin.y);
+                                let vw = f32::from(vp.size.width);
+                                if vw > LOG_SB_HIT_W
+                                    && local_x >= vw - LOG_SB_HIT_W
+                                    && local_x <= vw
+                                {
+                                    let grab = if local_y >= metrics.thumb_top
+                                        && local_y <= metrics.thumb_top + metrics.thumb_h
+                                    {
+                                        local_y - metrics.thumb_top
+                                    } else {
+                                        let half = metrics.thumb_h * 0.5;
+                                        let next = log_scroll_for_thumb_top(metrics, local_y - half);
+                                        this.set_log_scroll_y(next);
+                                        half
+                                    };
+                                    this.log_scrollbar_dragging = Some(grab);
+                                    this.log_scrollbar_hovered = true;
+                                    this.log_dragging = false;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                            }
                             this.log_mouse_down(
                                 ev.position,
                                 ev.click_count,
@@ -738,6 +877,20 @@ impl SftpBrowserView {
                             cx.stop_propagation();
                         }),
                     )
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        if this.log_scrollbar_dragging.is_some() {
+                            return;
+                        }
+                        let over = this.current_log_scrollbar().is_some_and(|(_, vp)| {
+                            let local_x = f32::from(ev.position.x - vp.origin.x);
+                            let vw = f32::from(vp.size.width);
+                            vw > LOG_SB_HIT_W && local_x >= vw - LOG_SB_HIT_W && local_x <= vw
+                        });
+                        if over != this.log_scrollbar_hovered {
+                            this.log_scrollbar_hovered = over;
+                            cx.notify();
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
@@ -748,8 +901,41 @@ impl SftpBrowserView {
                             cx.stop_propagation();
                         }),
                     )
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                *log_vp_bounds.borrow_mut() = Some(bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
                     .child(list)
-                    .when(is_dragging, |viewport| {
+                    .when_some(log_sb_metrics, |viewport, metrics| {
+                        let active = log_sb_hovered || log_sb_dragging;
+                        let thumb_w = if active { 7.0 } else { 5.0 };
+                        let thumb_bg = if log_sb_dragging {
+                            log_sb_color.opacity(0.8)
+                        } else if log_sb_hovered {
+                            log_sb_color.opacity(0.6)
+                        } else {
+                            log_sb_color.opacity(0.35)
+                        };
+                        viewport.child(
+                            div()
+                                .absolute()
+                                .top(px(metrics.thumb_top))
+                                .right(px(3.0))
+                                .w(px(thumb_w))
+                                .h(px(metrics.thumb_h))
+                                .rounded(px(thumb_w * 0.5))
+                                .bg(thumb_bg)
+                                .cursor_pointer(),
+                        )
+                    })
+                    .when(is_dragging || log_sb_dragging, |viewport| {
                         let weak_move = weak_drag.clone();
                         let weak_up = weak_drag;
                         viewport.child(
@@ -761,7 +947,27 @@ impl SftpBrowserView {
                                         move |event: &MouseMoveEvent, phase, _window, cx| {
                                             if phase == DispatchPhase::Bubble {
                                                 let _ = wm.update(cx, |this, cx| {
-                                                    if this.log_dragging {
+                                                    if let Some(grab) = this.log_scrollbar_dragging {
+                                                        if event.pressed_button
+                                                            != Some(MouseButton::Left)
+                                                        {
+                                                            this.log_scrollbar_dragging = None;
+                                                            this.log_scrollbar_hovered = false;
+                                                            cx.notify();
+                                                        } else if let Some((metrics, vp)) =
+                                                            this.current_log_scrollbar()
+                                                        {
+                                                            let local_y = f32::from(
+                                                                event.position.y - vp.origin.y,
+                                                            );
+                                                            let next = log_scroll_for_thumb_top(
+                                                                metrics,
+                                                                local_y - grab,
+                                                            );
+                                                            this.set_log_scroll_y(next);
+                                                            cx.notify();
+                                                        }
+                                                    } else if this.log_dragging {
                                                         if event.pressed_button
                                                             != Some(MouseButton::Left)
                                                         {
@@ -780,8 +986,16 @@ impl SftpBrowserView {
                                         move |_event: &MouseUpEvent, phase, _window, cx| {
                                             if phase == DispatchPhase::Bubble {
                                                 let _ = wu.update(cx, |this, cx| {
+                                                    let mut changed = false;
                                                     if this.log_dragging {
                                                         this.log_dragging = false;
+                                                        changed = true;
+                                                    }
+                                                    if this.log_scrollbar_dragging.take().is_some()
+                                                    {
+                                                        changed = true;
+                                                    }
+                                                    if changed {
                                                         cx.notify();
                                                     }
                                                 });
@@ -820,15 +1034,86 @@ impl SftpBrowserView {
             parts.join(" · ")
         });
 
+        let dock_resizing = self.dock_resizing.is_some();
+        let weak_resize = cx.entity().downgrade();
+
         div()
             .flex_none()
-            .h(px(190.0))
+            .relative()
+            .h(px(self.dock_height))
             .w_full()
             .bg(theme.modal_bg())
             .border_t_1()
             .border_color(theme.chrome_border)
             .flex()
             .flex_col()
+            // Top edge resize handle so the user can drag the dock taller or shorter
+            .child(
+                div()
+                    .id("sftp-dock-resize-handle")
+                    .absolute()
+                    .top(px(-3.0))
+                    .left_0()
+                    .right_0()
+                    .h(px(6.0))
+                    .cursor_row_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                            this.dock_resizing = Some((f32::from(ev.position.y), this.dock_height));
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .when(dock_resizing, |dock| {
+                let wm = weak_resize.clone();
+                let wu = weak_resize;
+                dock.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _cx| {
+                            let wm = wm.clone();
+                            window.on_mouse_event(
+                                move |event: &MouseMoveEvent, phase, _window, cx| {
+                                    if phase == DispatchPhase::Bubble {
+                                        let _ = wm.update(cx, |this, cx| {
+                                            if let Some((start_y, start_h)) = this.dock_resizing {
+                                                if event.pressed_button != Some(MouseButton::Left) {
+                                                    this.dock_resizing = None;
+                                                    cx.notify();
+                                                } else {
+                                                    let dy = start_y - f32::from(event.position.y);
+                                                    let next_h = (start_h + dy)
+                                                        .clamp(DOCK_MIN_HEIGHT, DOCK_MAX_HEIGHT);
+                                                    if (next_h - this.dock_height).abs() > 0.5 {
+                                                        this.dock_height = next_h;
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                },
+                            );
+                            let wu = wu.clone();
+                            window.on_mouse_event(
+                                move |_event: &MouseUpEvent, phase, _window, cx| {
+                                    if phase == DispatchPhase::Bubble {
+                                        let _ = wu.update(cx, |this, cx| {
+                                            if this.dock_resizing.take().is_some() {
+                                                cx.notify();
+                                            }
+                                        });
+                                    }
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                    .size(px(0.0)),
+                )
+            })
             .child(
                 div()
                     .flex_none()

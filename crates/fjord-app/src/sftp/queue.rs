@@ -1351,7 +1351,6 @@ impl SftpBrowserView {
                             BatchItemResult::Completed(outcome) => {
                                 let dir = self.queue[idx].direction;
                                 let name = self.queue[idx].display_name.clone();
-                                let elapsed = outcome.elapsed_ms as f64 / 1000.0;
                                 if outcome.skipped {
                                     let reason = outcome
                                         .skip_reason
@@ -1389,11 +1388,11 @@ impl SftpBrowserView {
                                     } else {
                                         format!(" ({})", notes.join(", "))
                                     };
-                                    self.queue[idx].detail = Some(format!(
-                                        "{} in {:.1}s{suffix}",
-                                        format_bytes(outcome.bytes_transferred),
-                                        elapsed.max(0.1)
-                                    ));
+                                    let stats = format_transfer_stats(
+                                        outcome.bytes_transferred,
+                                        outcome.elapsed_ms,
+                                    );
+                                    self.queue[idx].detail = Some(format!("{stats}{suffix}"));
                                     if let Some(batch) = self.batch_log.as_mut() {
                                         batch.record_transfer(
                                             dir,
@@ -1408,10 +1407,8 @@ impl SftpBrowserView {
                                         self.push_log(
                                             LogLevel::Success,
                                             format!(
-                                                "{verb} {name} -> {} ({} in {:.1}s){suffix}",
+                                                "{verb} {name} -> {} ({stats}){suffix}",
                                                 outcome.dest_path,
-                                                format_bytes(outcome.bytes_transferred),
-                                                elapsed.max(0.1)
                                             ),
                                         );
                                     }
@@ -1479,7 +1476,8 @@ impl SftpBrowserView {
                         && idx < self.queue.len()
                     {
                         let name = self.queue[idx].display_name.clone();
-                        let elapsed = outcome.elapsed_ms as f64 / 1000.0;
+                        let stats =
+                            format_transfer_stats(outcome.bytes_transferred, outcome.elapsed_ms);
                         self.set_item_status(idx, TransferStatus::Completed);
                         if let Some(total) = self.queue[idx].total {
                             self.queue[idx].transferred = total;
@@ -1487,11 +1485,7 @@ impl SftpBrowserView {
                             self.queue[idx].transferred =
                                 outcome.bytes_transferred + outcome.resumed_from;
                         }
-                        self.queue[idx].detail = Some(format!(
-                            "{} in {:.1}s",
-                            format_bytes(outcome.bytes_transferred),
-                            elapsed.max(0.1)
-                        ));
+                        self.queue[idx].detail = Some(stats.clone());
                         if let Some(batch) = self.batch_log.as_mut() {
                             batch.record_transfer(
                                 TransferDirection::Download,
@@ -1501,12 +1495,7 @@ impl SftpBrowserView {
                         } else {
                             self.push_log(
                                 LogLevel::Success,
-                                format!(
-                                    "DOWNLOAD {name} -> {} ({} in {:.1}s)",
-                                    outcome.dest_path,
-                                    format_bytes(outcome.bytes_transferred),
-                                    elapsed.max(0.1)
-                                ),
+                                format!("DOWNLOAD {name} -> {} ({stats})", outcome.dest_path),
                             );
                         }
                         if self.queue[idx]

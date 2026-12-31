@@ -3,6 +3,23 @@
 use super::*;
 
 
+/// Format a completed transfer's size, duration, and average throughput (e.g. `2.8 MB in 0.5s · 5.6 MB/s`).
+pub(super) fn format_transfer_stats(bytes: u64, elapsed_ms: u64) -> String {
+    let elapsed_secs = elapsed_ms as f64 / 1000.0;
+    let shown_secs = elapsed_secs.max(0.1);
+    if bytes > 0 && elapsed_ms > 0 {
+        let bps = (bytes as f64 / elapsed_secs).round().max(1.0) as u64;
+        format!(
+            "{} in {:.1}s · {}/s",
+            format_bytes(bytes),
+            shown_secs,
+            format_bytes(bps)
+        )
+    } else {
+        format!("{} in {:.1}s", format_bytes(bytes), shown_secs)
+    }
+}
+
 pub(super) const MAX_NAV_HISTORY: usize = 64;
 
 /// Push `item` onto a navigation history stack, skipping consecutive duplicates and capping
@@ -1613,5 +1630,14 @@ mod tests {
         assert_eq!(capped.len(), MAX_NAV_HISTORY);
         assert_eq!(capped.first(), Some(&10));
         assert_eq!(capped.last(), Some(&(MAX_NAV_HISTORY + 9)));
+    }
+
+    #[test]
+    fn format_transfer_stats_includes_average_speed() {
+        assert_eq!(
+            format_transfer_stats(2 * 1024 * 1024, 500),
+            "2.0 MB in 0.5s · 4.0 MB/s"
+        );
+        assert_eq!(format_transfer_stats(0, 100), "0 B in 0.1s");
     }
 }

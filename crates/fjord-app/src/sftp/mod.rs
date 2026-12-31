@@ -642,9 +642,14 @@ pub struct SftpBrowserView {
     local_view_dirty: bool,
 
     // Activity log (O(1) ring buffer, virtualized list, batch coalescing, read-only text selection)
+    dock_height: f32,
+    dock_resizing: Option<(f32, f32)>,
     log_entries: VecDeque<ActivityLogEntry>,
     next_log_seq: u64,
     log_scroll: UniformListScrollHandle,
+    log_viewport_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    log_scrollbar_dragging: Option<f32>,
+    log_scrollbar_hovered: bool,
     log_layout: Rc<RefCell<LogLayoutCache>>,
     log_frame_gen: Cell<u64>,
     log_selection: Option<(LogTextPos, LogTextPos)>,
@@ -886,9 +891,14 @@ impl SftpBrowserView {
             local_view_gen: 1,
             remote_view_dirty: true,
             local_view_dirty: true,
+            dock_height: 190.0,
+            dock_resizing: None,
             log_entries: VecDeque::with_capacity(128),
             next_log_seq: 1,
             log_scroll: UniformListScrollHandle::new(),
+            log_viewport_bounds: Rc::new(RefCell::new(None)),
+            log_scrollbar_dragging: None,
+            log_scrollbar_hovered: false,
             log_layout: Rc::new(RefCell::new(LogLayoutCache::default())),
             log_frame_gen: Cell::new(0),
             log_selection: None,
@@ -2006,6 +2016,8 @@ impl SftpBrowserView {
             } else if !self.type_ahead_buf.is_empty() {
                 self.type_ahead_buf.clear();
                 cx.notify();
+            } else {
+                self.clear_selection_for(self.focused_pane, cx);
             }
             cx.stop_propagation();
             return;
@@ -2576,6 +2588,132 @@ impl SftpBrowserView {
             }
         }
         cx.notify();
+    }
+
+    fn clear_selection_for(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+        self.pending_plain_click = None;
+        let changed = match side {
+            PaneSide::Remote => {
+                let had = !self.remote_selected.is_empty();
+                self.remote_selected.clear();
+                self.remote_anchor = None;
+                self.remote_cursor = None;
+                had
+            }
+            PaneSide::Local => {
+                let had = !self.local_selected.is_empty();
+                self.local_selected.clear();
+                self.local_anchor = None;
+                self.local_cursor = None;
+                had
+            }
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn is_row_selected(&self, side: PaneSide, idx: usize) -> bool {
+        match side {
+            PaneSide::Remote => self
+                .cached_remote_view
+                .get(idx)
+                .is_some_and(|r| self.remote_selected.contains(&r.entry.name)),
+            PaneSide::Local => self
+                .cached_local_view
+                .get(idx)
+                .is_some_and(|r| self.local_selected.contains(&r.entry.name)),
+        }
+    }
+
+    fn snapshot_selection(&self, side: PaneSide) -> HashSet<String> {
+        match side {
+            PaneSide::Remote => self.remote_selected.clone(),
+            PaneSide::Local => self.local_selected.clone(),
+        }
+    }
+
+    fn apply_marquee_selection(
+        &mut self,
+        side: PaneSide,
+        range: Option<std::ops::Range<usize>>,
+        additive: bool,
+        base: &HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_plain_click = None;
+        let mut next: HashSet<String> = if additive {
+            base.clone()
+        } else {
+            HashSet::new()
+        };
+        let mut first_name: Option<String> = None;
+        let mut last_name: Option<String> = None;
+
+        if let Some(r) = range {
+            match side {
+                PaneSide::Remote => {
+                    let end = r.end.min(self.cached_remote_view.len());
+                    for row in &self.cached_remote_view[r.start.min(end)..end] {
+                        let name = &row.entry.name;
+                        if first_name.is_none() {
+                            first_name = Some(name.clone());
+                        }
+                        last_name = Some(name.clone());
+                        if additive {
+                            if !next.remove(name) {
+                                next.insert(name.clone());
+                            }
+                        } else {
+                            next.insert(name.clone());
+                        }
+                    }
+                }
+                PaneSide::Local => {
+                    let end = r.end.min(self.cached_local_view.len());
+                    for row in &self.cached_local_view[r.start.min(end)..end] {
+                        let name = &row.entry.name;
+                        if first_name.is_none() {
+                            first_name = Some(name.clone());
+                        }
+                        last_name = Some(name.clone());
+                        if additive {
+                            if !next.remove(name) {
+                                next.insert(name.clone());
+                            }
+                        } else {
+                            next.insert(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let changed = match side {
+            PaneSide::Remote => {
+                if self.remote_selected != next {
+                    self.remote_selected = next;
+                    self.remote_anchor = first_name;
+                    self.remote_cursor = last_name;
+                    true
+                } else {
+                    false
+                }
+            }
+            PaneSide::Local => {
+                if self.local_selected != next {
+                    self.local_selected = next;
+                    self.local_anchor = first_name;
+                    self.local_cursor = last_name;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if changed {
+            cx.notify();
+        }
     }
 
     fn handle_file_row_left_mouse_up(&mut self, side: PaneSide, cx: &mut Context<Self>) {
