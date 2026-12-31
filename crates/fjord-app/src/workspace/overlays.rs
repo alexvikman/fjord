@@ -227,6 +227,8 @@ impl Workspace {
             broadcast_input: false,
             has_bell: false,
             has_activity: false,
+            has_been_viewed: true,
+            last_deactivated_at: None,
             finished_command: None,
             progress: ProgressState::None,
         };
@@ -602,6 +604,8 @@ impl Workspace {
             broadcast_input: false,
             has_bell: false,
             has_activity: false,
+            has_been_viewed: true,
+            last_deactivated_at: None,
             finished_command: None,
             progress: ProgressState::None,
         };
@@ -918,6 +922,8 @@ impl Workspace {
             broadcast_input: false,
             has_bell: false,
             has_activity: false,
+            has_been_viewed: true,
+            last_deactivated_at: None,
             finished_command: None,
             progress: ProgressState::None,
         };

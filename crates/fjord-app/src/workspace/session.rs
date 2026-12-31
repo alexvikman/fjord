@@ -230,6 +230,8 @@ impl Workspace {
                 broadcast_input: false,
                 has_bell: false,
                 has_activity: false,
+                has_been_viewed: false,
+                last_deactivated_at: None,
                 finished_command: None,
                 progress: ProgressState::None,
             });
@@ -242,6 +244,9 @@ impl Workspace {
 
         self.sidebar_open = saved.sidebar_open;
         self.active_tab = saved.active_tab.min(self.tabs.len() - 1);
+        if let Some(active) = self.tabs.get_mut(self.active_tab) {
+            active.has_been_viewed = true;
+        }
         self.focus_active_terminal(window, cx);
         self.sync_window_title(window, cx);
         self.sync_secure_keyboard_entry(window, cx);

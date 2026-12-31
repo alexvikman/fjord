@@ -240,6 +240,9 @@ pub use session_extras::{
 #[derive(Debug, Clone)]
 pub enum TerminalEvent {
     Wakeup,
+    /// Emitted when the underlying PTY or SSH transport produces genuine visible output
+    /// (never emitted for local UI repaints, resizes, option updates, or pure control sequences).
+    OutputActivity,
     /// Deferred wakeup used while a `DEC 2026` or transient `DECTCEM` (`CSI ? 25 l`) frame
     /// is in flight so the UI flushes automatically if the app never ends the block.
     DeferredWakeup(std::time::Duration),
@@ -1308,6 +1311,7 @@ struct IoPipelineState {
     palette: Arc<Mutex<TerminalPalette>>,
     dynamic_colors: Arc<Mutex<Colors>>,
     resize_gen: Arc<AtomicU64>,
+    last_resize_at: Arc<Mutex<Option<std::time::Instant>>>,
     pending_chunk_replies: Arc<Mutex<Vec<Vec<u8>>>>,
     exited: Arc<AtomicBool>,
     session_gen: Arc<AtomicU64>,
@@ -1325,6 +1329,7 @@ pub struct Terminal {
     palette: Arc<Mutex<TerminalPalette>>,
     size: Arc<Mutex<SessionSize>>,
     resize_gen: Arc<AtomicU64>,
+    last_resize_at: Arc<Mutex<Option<std::time::Instant>>>,
     scrollback_lines: Mutex<usize>,
     cursor_shape: Mutex<CursorShape>,
     minimum_contrast: Mutex<f32>,
@@ -1661,6 +1666,7 @@ impl Terminal {
         let pending_chunk_replies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
         let dynamic_colors = Arc::new(Mutex::new(Colors::default()));
         let resize_gen = Arc::new(AtomicU64::new(0));
+        let last_resize_at = Arc::new(Mutex::new(None));
         let proxy = EventProxy {
             on_event: Arc::clone(&on_event),
             pending_replies: Arc::clone(&pending_chunk_replies),
@@ -1713,6 +1719,7 @@ impl Terminal {
             palette: Arc::clone(&palette),
             dynamic_colors,
             resize_gen: Arc::clone(&resize_gen),
+            last_resize_at: Arc::clone(&last_resize_at),
             pending_chunk_replies,
             exited: Arc::clone(&exited),
             session_gen,
@@ -1731,6 +1738,7 @@ impl Terminal {
             palette,
             size,
             resize_gen,
+            last_resize_at,
             scrollback_lines: Mutex::new(10_000),
             cursor_shape: Mutex::new(CursorShape::Block),
             minimum_contrast: Mutex::new(3.0),
@@ -1785,6 +1793,7 @@ impl IoPipelineState {
         let reader_modify_other_keys = Arc::clone(&self.modify_other_keys);
         let reader_line_attrs = Arc::clone(&self.line_attrs);
         let reader_resize_gen = Arc::clone(&self.resize_gen);
+        let reader_last_resize_at = Arc::clone(&self.last_resize_at);
         let reader_proxy_replies = Arc::clone(&self.pending_chunk_replies);
         let reader_session_gen = Arc::clone(&self.session_gen);
         let mut parser: ansi::Processor = ansi::Processor::new();
@@ -2420,6 +2429,13 @@ impl IoPipelineState {
                 }
             }
 
+            let resized_recently = reader_last_resize_at
+                .lock()
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(750));
+            if !resized_recently && (graphics_dirty || chunk_has_visible_output(bytes)) {
+                (reader_on_event)(TerminalEvent::OutputActivity);
+            }
+
             if !scan.suppress_wakeup || graphics_dirty {
                 *reader_deferred_until.lock() = None;
                 reader_gen.fetch_add(1, Ordering::Release);
@@ -2680,6 +2696,7 @@ impl Terminal {
         };
         self.term.lock().resize(dims);
         self.resize_gen.fetch_add(1, Ordering::Release);
+        *self.last_resize_at.lock() = Some(std::time::Instant::now());
         self.bump_generation();
         let transport = self.current_transport();
         if let Err(err) = transport.resize(clamped) {
@@ -3929,6 +3946,66 @@ pub fn enforce_minimum_contrast(fg: RgbColor, bg: RgbColor, min_ratio: f32) -> R
 #[inline]
 fn is_decorative_block_or_powerline(ch: char) -> bool {
     matches!(ch, '\u{2500}'..='\u{259F}' | '\u{E0B0}'..='\u{E0D7}')
+}
+
+/// Returns `true` if a raw PTY/SSH byte chunk contains at least one visible non-whitespace
+/// character outside ANSI/VT escape sequences (CSI, OSC, DCS/APC/PM/SOS, or 2-byte ESC).
+/// Prevents pure cursor/title/focus/mode control frames from flagging idle background tabs
+/// as having unread output.
+fn chunk_has_visible_output(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    let n = bytes.len();
+    while i < n {
+        let b = bytes[i];
+        if b == 0x1b {
+            i += 1;
+            if i >= n {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    // CSI: parameter/intermediate bytes 0x20..=0x3F, final byte 0x40..=0x7E
+                    i += 1;
+                    while i < n && !(0x40..=0x7E).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < n {
+                        i += 1;
+                    }
+                }
+                b']' | b'P' | b'_' | b'^' | b'X' => {
+                    // OSC / DCS / APC / PM / SOS terminated by BEL (0x07) or ST (ESC \)
+                    i += 1;
+                    while i < n {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < n && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'(' | b')' | b'*' | b'+' | b'#' => {
+                    // 3-byte charset / DEC line-attribute sequence
+                    i = (i + 2).min(n);
+                }
+                _ => {
+                    // Standard 2-byte ESC sequence
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Visible ASCII (excluding control bytes and bare space) or UTF-8 multibyte text.
+        if (0x21..=0x7E).contains(&b) || b >= 0xC0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[inline]
@@ -6230,6 +6307,61 @@ mod tests {
         assert!(text.contains("line-8"));
         term.clear_selection();
         assert!(!term.has_selection());
+        term.close();
+    }
+
+    #[test]
+    fn chunk_has_visible_output_ignores_control_only_frames_and_detects_real_text() {
+        // Pure cursor hide/show, positioning, OSC title, OSC 7 CWD, whitespace, and BEL.
+        assert!(!chunk_has_visible_output(b""));
+        assert!(!chunk_has_visible_output(b"   \r\n\t"));
+        assert!(!chunk_has_visible_output(b"\x1b[?25l\x1b[1;1H\x1b[?25h"));
+        assert!(!chunk_has_visible_output(b"\x1b]0;gpu_worker\x07\x1b]9;9;C:\\Users\\a\x1b\\"));
+        assert!(!chunk_has_visible_output(b"\x1b(B\x1b[0m\x1b[?2026h\x1b[?2026l"));
+
+        // Actual visible ASCII or UTF-8 text outside escape sequences.
+        assert!(chunk_has_visible_output(b"\x1b[32mOK\x1b[0m"));
+        assert!(chunk_has_visible_output("✓ done\r\n".as_bytes()));
+    }
+
+    #[test]
+    fn ui_options_and_scroll_emit_wakeup_without_false_output_activity() {
+        let events: Arc<Mutex<Vec<TerminalEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        let (term, handle) = Terminal::spawn_headless(SessionSize::new(40, 10), false, move |ev| {
+            sink_events.lock().push(ev);
+        });
+
+        term.set_minimum_contrast(4.5);
+        term.set_cursor_shape(CursorShape::Beam);
+        term.scroll_to_bottom();
+        {
+            let recorded = events.lock();
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|e| matches!(e, TerminalEvent::OutputActivity)),
+                "local UI/option wakeups must not emit OutputActivity"
+            );
+        }
+
+        // Control-only PTY chunk also does not emit OutputActivity.
+        handle.feed(b"\x1b[?25l\x1b[1;1H\x1b[?25h");
+        assert!(
+            !events
+                .lock()
+                .iter()
+                .any(|e| matches!(e, TerminalEvent::OutputActivity))
+        );
+
+        // Real visible PTY output DOES emit OutputActivity.
+        handle.feed(b"build finished\r\n");
+        assert!(
+            events
+                .lock()
+                .iter()
+                .any(|e| matches!(e, TerminalEvent::OutputActivity))
+        );
         term.close();
     }
 }

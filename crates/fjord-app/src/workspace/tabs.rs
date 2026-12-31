@@ -214,6 +214,10 @@ impl Workspace {
                     if let Some(tab_idx) = this.tabs.iter().position(|t| t.id == tab_id)
                         && tab_idx != this.active_tab
                         && !this.tabs[tab_idx].has_activity
+                        && this.tabs[tab_idx].has_been_viewed
+                        && this.tabs[tab_idx]
+                            .last_deactivated_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(600))
                     {
                         this.tabs[tab_idx].has_activity = true;
                         if this.config.highlight_tab_activity {
@@ -554,6 +558,9 @@ impl Workspace {
         self.configure_terminal_view(&created, cx);
         let subscription = self.subscribe_pane(tab_id, pane_id, &created, window, cx);
 
+        if let Some(prev_tab) = self.tabs.get_mut(self.active_tab) {
+            prev_tab.last_deactivated_at = Some(Instant::now());
+        }
         self.tabs.push(Tab {
             id: tab_id,
             root: Some(PaneNode::new_leaf(
@@ -573,6 +580,8 @@ impl Workspace {
             broadcast_input: false,
             has_bell: false,
             has_activity: false,
+            has_been_viewed: true,
+            last_deactivated_at: None,
             finished_command: None,
             progress: ProgressState::None,
         });
@@ -744,8 +753,15 @@ impl Workspace {
             return;
         };
         let changed = self.active_tab != tab_idx || self.tabs[tab_idx].active_pane != pane_id;
+        if self.active_tab != tab_idx
+            && let Some(prev_tab) = self.tabs.get_mut(self.active_tab)
+        {
+            prev_tab.last_deactivated_at = Some(Instant::now());
+        }
         self.active_tab = tab_idx;
         self.tabs[tab_idx].active_pane = pane_id;
+        self.tabs[tab_idx].has_been_viewed = true;
+        self.tabs[tab_idx].last_deactivated_at = None;
         if changed {
             self.sync_window_title(window, cx);
             self.schedule_persist_window_state(window, cx);
@@ -887,8 +903,9 @@ impl Workspace {
         // Explicitly clear focus on the deactivated tab so background SSH panes never retain
         // stale `is_focused == true` (which gates OSC 52 clipboard writes).
         if index != self.active_tab
-            && let Some(prev_tab) = self.tabs.get(self.active_tab)
+            && let Some(prev_tab) = self.tabs.get_mut(self.active_tab)
         {
+            prev_tab.last_deactivated_at = Some(Instant::now());
             prev_tab.for_each_view(&mut |view| {
                 view.update(cx, |v, cx| v.sync_window_focus(false, window, cx));
             });
@@ -896,6 +913,8 @@ impl Workspace {
         self.active_tab = index;
         self.tabs[index].has_bell = false;
         self.tabs[index].has_activity = false;
+        self.tabs[index].has_been_viewed = true;
+        self.tabs[index].last_deactivated_at = None;
         self.tabs[index].finished_command = None;
         self.focus_active_terminal(window, cx);
         self.sync_window_title(window, cx);
@@ -1415,6 +1434,8 @@ impl Workspace {
                     broadcast_input: false,
                     has_bell: false,
                     has_activity: false,
+                    has_been_viewed: true,
+                    last_deactivated_at: None,
                     finished_command: None,
                     progress: ProgressState::None,
                 });
@@ -2395,6 +2416,8 @@ impl Workspace {
             broadcast_input: false,
             has_bell: false,
             has_activity: false,
+            has_been_viewed: true,
+            last_deactivated_at: None,
             finished_command: None,
             progress: ProgressState::None,
         });

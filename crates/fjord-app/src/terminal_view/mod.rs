@@ -484,6 +484,7 @@ fn make_event_sink(
         let is_droppable = matches!(
             event,
             TerminalEvent::Wakeup
+                | TerminalEvent::OutputActivity
                 | TerminalEvent::DeferredWakeup(_)
                 | TerminalEvent::Title(_)
                 | TerminalEvent::ResetTitle
@@ -612,10 +613,11 @@ impl TerminalView {
                             match event {
                                 TerminalEvent::Wakeup => {
                                     saw_wakeup = true;
+                                }
+                                TerminalEvent::OutputActivity => {
                                     saw_output = true;
                                 }
                                 TerminalEvent::DeferredWakeup(delay) => {
-                                    saw_output = true;
                                     deferred_delay = Some(match deferred_delay {
                                         Some(prev) => prev.max(delay),
                                         None => delay,

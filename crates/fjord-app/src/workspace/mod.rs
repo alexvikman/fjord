@@ -136,6 +136,8 @@ struct Tab {
     broadcast_input: bool,
     has_bell: bool,
     has_activity: bool,
+    has_been_viewed: bool,
+    last_deactivated_at: Option<Instant>,
     finished_command: Option<Option<i32>>,
     progress: ProgressState,
 }
